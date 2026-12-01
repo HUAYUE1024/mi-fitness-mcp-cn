@@ -403,12 +403,16 @@ class MiFitnessCloudAdapter(DataAdapter):
         return items
 
     def _sleep_stage_name(self, state: Any) -> str:
+        # Verified against the top-level sleep_deep/light/rem/awake durations on
+        # real cn-region records (2026-09-14..17): 2=deep, 3=light, 4=REM, 5=awake.
+        # Code 1 was not observed; it falls back to light. Community-reported, not
+        # independently verified beyond those records.
         mapping = {
-            1: "deep",
-            2: "light",
+            1: "light",
+            2: "deep",
             3: "light",
-            4: "awake",
-            5: "rem",
+            4: "rem",
+            5: "awake",
         }
         try:
             return mapping.get(int(state), "light")

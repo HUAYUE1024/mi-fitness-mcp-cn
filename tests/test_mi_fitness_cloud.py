@@ -100,3 +100,13 @@ def test_authentication_error_detection():
     assert _is_authentication_error(0, "session expired")
     assert _is_authentication_error(-10001, "unknown")
     assert not _is_authentication_error(500, "temporary server failure")
+
+
+def test_sleep_stage_codes_match_verified_mapping():
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    assert adapter._sleep_stage_name(2) == "deep"
+    assert adapter._sleep_stage_name(3) == "light"
+    assert adapter._sleep_stage_name(4) == "rem"
+    assert adapter._sleep_stage_name(5) == "awake"
+    assert adapter._sleep_stage_name(1) == "light"
+    assert adapter._sleep_stage_name(None) == "light"
