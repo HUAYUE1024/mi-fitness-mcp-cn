@@ -1,7 +1,9 @@
 """Sync service: pulls records from an adapter and upserts them in per-chunk transactions."""
 
 import asyncio
+import contextlib
 import logging
+import os
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -14,6 +16,7 @@ from mi_fitness_mcp.storage.schema import TABLES
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+DEFAULT_SYNC_CONCURRENCY = 3
 
 ADAPTER_ITERATORS = {
     "daily_activity": "iter_daily_activity",
@@ -27,6 +30,16 @@ ADAPTER_ITERATORS = {
 }
 
 
+def _default_concurrency() -> int:
+    raw = os.environ.get("MI_FITNESS_SYNC_CONCURRENCY")
+    if not raw:
+        return DEFAULT_SYNC_CONCURRENCY
+    try:
+        return max(1, min(8, int(raw.strip())))
+    except ValueError:
+        return DEFAULT_SYNC_CONCURRENCY
+
+
 class SyncService:
     """Synchronizes adapter data into the local database, one date chunk at a time."""
 
@@ -36,12 +49,15 @@ class SyncService:
         db: Database,
         default_lookback_days: int = 30,
         chunk_days: int = 7,
+        max_concurrency: int | None = None,
     ):
         self.adapter = adapter
         self.db = db
         self.default_lookback_days = default_lookback_days
         self.chunk_days = chunk_days
+        self.max_concurrency = max(1, max_concurrency or _default_concurrency())
         self._sync_lock = asyncio.Lock()
+        self._db_write_lock = asyncio.Lock()
         self._sync_active = False
 
     @property
@@ -51,6 +67,12 @@ class SyncService:
     @property
     def user_id(self) -> str:
         return self.adapter.get_user_id() or "unknown"
+
+    def _cache_bypass_ctx(self, force_full: bool):
+        bypass = getattr(self.adapter, "bypass_cache", None)
+        if force_full and callable(bypass):
+            return bypass(True)
+        return contextlib.nullcontext()
 
     async def sync_data_type(
         self,
@@ -67,9 +89,10 @@ class SyncService:
         self._sync_active = True
         try:
             async with self._sync_lock:
-                return await self._sync_data_type_unlocked(
-                    data_type, start_date, end_date, force_full, on_progress
-                )
+                with self._cache_bypass_ctx(force_full):
+                    return await self._sync_data_type_unlocked(
+                        data_type, start_date, end_date, force_full, on_progress
+                    )
         finally:
             self._sync_active = False
 
@@ -127,7 +150,12 @@ class SyncService:
                 raise
             except Exception as exc:
                 chunks.append(
-                    {**chunk, "status": "error", "error_code": type(exc).__name__, "error": str(exc)}
+                    {
+                        **chunk,
+                        "status": "error",
+                        "error_code": type(exc).__name__,
+                        "error": str(exc),
+                    }
                 )
                 if on_progress:
                     on_progress({"data_type": data_type, **chunks[-1]})
@@ -157,6 +185,14 @@ class SyncService:
             "chunks": chunks,
         }
 
+    def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str) -> dict[str, int]:
+        stats = self.db.upsert(data_type, records)
+        times = [t for r in records if (t := getattr(r, cursor_attr, None)) is not None]
+        if times:
+            # 一个分块整体入库成功后才推进游标，中途失败不会跳过未入库的数据
+            self.db.update_sync_state(self.user_id, data_type, max(times))
+        return stats
+
     async def _sync_range(self, data_type: str, start_date: str, end_date: str) -> dict:
         table = TABLES[data_type]
         iterator = getattr(self.adapter, ADAPTER_ITERATORS[data_type], None)
@@ -169,11 +205,13 @@ class SyncService:
         else:
             records = list(records_iter)
 
-        stats = self.db.upsert(data_type, records)
-        times = [t for r in records if (t := getattr(r, table.cursor_attr, None)) is not None]
-        if times:
-            # 一个分块整体入库成功后才推进游标，中途失败不会跳过未入库的数据
-            self.db.update_sync_state(self.user_id, data_type, max(times))
+        async with self._db_write_lock:
+            if len(records) >= 50:
+                stats = await asyncio.to_thread(
+                    self._persist_chunk, data_type, records, table.cursor_attr
+                )
+            else:
+                stats = self._persist_chunk(data_type, records, table.cursor_attr)
 
         logger.info("Synced %s %s..%s: %s", data_type, start_date, end_date, stats)
         return {"data_type": data_type, **stats, "start_date": start_date, "end_date": end_date}
@@ -188,51 +226,65 @@ class SyncService:
         sync_id: str | None = None,
         on_progress: ProgressCallback | None = None,
     ) -> dict:
-        """依次同步多种数据，单类型失败/超时不影响其它类型，返回统一汇总。"""
+        """受控并发同步多种数据（Semaphore 限流防风控），单类型失败/超时不影响其它类型。"""
         supported = list(self.adapter.get_available_data_types())
         data_types = data_types or supported
         unknown = sorted(set(data_types) - set(supported))
         if unknown:
             raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
 
+        if self._sync_active or self._sync_lock.locked():
+            raise RuntimeError("Another synchronization is already in progress")
+
         started_at = datetime.now(UTC)
-        totals = {"added": 0, "updated": 0, "skipped": 0}
-        details: list[dict[str, Any]] = []
-        for data_type in data_types:
-            began = datetime.now(UTC)
-            try:
-                result = await asyncio.wait_for(
-                    self.sync_data_type(
-                        data_type, start_date, end_date, force_full, on_progress=on_progress
-                    ),
-                    timeout=timeout_seconds,
-                )
-            except TimeoutError:
-                details.append(
-                    {
+        sem = asyncio.Semaphore(self.max_concurrency)
+
+        async def _sync_one(data_type: str) -> dict[str, Any]:
+            async with sem:
+                began = datetime.now(UTC)
+                try:
+                    with self._cache_bypass_ctx(force_full):
+                        result = await asyncio.wait_for(
+                            self._sync_data_type_unlocked(
+                                data_type,
+                                start_date,
+                                end_date,
+                                force_full,
+                                on_progress=on_progress,
+                            ),
+                            timeout=timeout_seconds,
+                        )
+                except TimeoutError:
+                    return {
                         "data_type": data_type,
                         "status": "error",
                         "error_code": "timeout",
                         "error": "Data type synchronization timed out",
                     }
-                )
-                continue
-            except Exception as exc:
-                logger.exception("Failed to sync %s", data_type)
-                details.append(
-                    {
+                except Exception as exc:
+                    logger.exception("Failed to sync %s", data_type)
+                    return {
                         "data_type": data_type,
                         "status": "error",
                         "error_code": type(exc).__name__,
                         "error": str(exc),
                     }
-                )
-                continue
+                return {
+                    **result,
+                    "duration_seconds": (datetime.now(UTC) - began).total_seconds(),
+                }
+
+        self._sync_active = True
+        try:
+            async with self._sync_lock:
+                details = list(await asyncio.gather(*(_sync_one(dt) for dt in data_types)))
+        finally:
+            self._sync_active = False
+
+        totals = {"added": 0, "updated": 0, "skipped": 0}
+        for item in details:
             for key in totals:
-                totals[key] += result.get(key, 0)
-            details.append(
-                {**result, "duration_seconds": (datetime.now(UTC) - began).total_seconds()}
-            )
+                totals[key] += item.get(key, 0)
 
         succeeded = [d["data_type"] for d in details if d["status"] == "ok"]
         if len(succeeded) == len(details):

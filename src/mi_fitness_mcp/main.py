@@ -10,13 +10,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from mi_fitness_mcp import __version__
-from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-from mi_fitness_mcp.auth import load_mi_fitness_token, save_mi_fitness_token
-from mi_fitness_mcp.config import Config, get_config_path, load_config, save_config
-from mi_fitness_mcp.models import DATA_TYPES
-from mi_fitness_mcp.services.analytics import AnalyticsService
-from mi_fitness_mcp.services.sync_service import SyncService
-from mi_fitness_mcp.storage import Database
+from mi_fitness_mcp.constants import DATA_TYPES
 
 PROGRAM_NAME = "mi-fitness-mcp"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -44,12 +38,18 @@ def _fail(message: str, hint: str | None = None) -> None:
 # ------------------------------------------------------------------ context
 
 
-def _open_service(args) -> tuple[AnalyticsService, str]:
+def _open_service(args):
     """返回分析服务与数据来源说明。--demo 用合成数据，否则读本机库中当前账号的数据。"""
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
     if getattr(args, "demo", False):
         from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 
         return AnalyticsService(demo_database(), DEMO_USER_ID), "演示数据"
+    from mi_fitness_mcp.auth import load_mi_fitness_token
+    from mi_fitness_mcp.config import load_config
+    from mi_fitness_mcp.storage import Database
+
     config = load_config()
     user_id, _ = load_mi_fitness_token()
     if not user_id:
@@ -70,6 +70,9 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
 
 
 def cmd_setup(args):
+    from mi_fitness_mcp.auth import save_mi_fitness_token
+    from mi_fitness_mcp.config import Config, save_config
+
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
         user_id, pass_token, region = args.user_id, args.pass_token, args.region or "cn"
     else:
@@ -89,6 +92,11 @@ def cmd_setup(args):
 
 
 def cmd_doctor(args):
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.auth import load_mi_fitness_token
+    from mi_fitness_mcp.config import get_config_path, load_config
+    from mi_fitness_mcp.storage import Database
+
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
     config_path = get_config_path()
     print(f"配置文件： {config_path}")
@@ -109,7 +117,8 @@ def cmd_doctor(args):
             print(f"❌ 未找到 Mi Fitness 凭据，请运行： {PROGRAM_NAME} setup")
         print(f"\n数据库： {config.database_path}")
         if config.database_path.exists():
-            Database(config.database_path)
+            db = Database(config.database_path)
+            db.close()
             print("✅ 数据库可用")
         else:
             print("ℹ️  数据库将在首次同步时创建")
@@ -118,6 +127,12 @@ def cmd_doctor(args):
 
 
 async def cmd_sync_async(args):
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.auth import load_mi_fitness_token
+    from mi_fitness_mcp.config import load_config
+    from mi_fitness_mcp.services.sync_service import SyncService
+    from mi_fitness_mcp.storage import Database
+
     print(f"{PROGRAM_NAME} - 同步\n{'=' * 50}\n")
     config = load_config()
     if config.mode == "not_configured":
@@ -132,8 +147,9 @@ async def cmd_sync_async(args):
     adapter.max_pages = config.max_pages
     if not await adapter.connect():
         _fail("无法连接到 Mi Fitness API", adapter.last_error)
+    db = Database(config.database_path)
     service = SyncService(
-        adapter, Database(config.database_path), config.default_lookback_days, config.sync_chunk_days
+        adapter, db, config.default_lookback_days, config.sync_chunk_days
     )
 
     def progress(event: dict) -> None:
@@ -151,6 +167,7 @@ async def cmd_sync_async(args):
         )
     finally:
         await adapter.close()
+        db.close()
     for item in result["results"]:
         if item["status"] == "ok":
             print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}")

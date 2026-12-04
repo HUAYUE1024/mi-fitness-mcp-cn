@@ -1,0 +1,292 @@
+"""Observable TTL/LRU cache with Singleflight request coalescing.
+
+Key convention:
+    ``<namespace>:<user_id>:v<version>:<operation>:<params_hash>``
+
+TTL tiers:
+    - Immutable historical ranges (``end_date < today``): long TTL (default 3600s)
+    - Near-real-time / today ranges: short TTL (default 120s)
+    - Cloud health checks: short TTL (default 60s)
+
+Runtime switches (env vars):
+    - ``MI_FITNESS_CACHE_ENABLED`` (default ``1``; set ``0``/``false``/``off`` to bypass)
+    - ``MI_FITNESS_HISTORY_CACHE_TTL`` (default ``3600``)
+    - ``MI_FITNESS_TODAY_CACHE_TTL`` (default ``120``)
+    - ``MI_FITNESS_HEALTH_CHECK_TTL`` (default ``60``)
+    - ``MI_FITNESS_CACHE_MAX_ENTRIES`` (default ``512``)
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import os
+import threading
+import time
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, TypeVar
+
+T = TypeVar("T")
+
+_FALSY = {"0", "false", "no", "off"}
+
+
+def cache_enabled() -> bool:
+    raw = os.environ.get("MI_FITNESS_CACHE_ENABLED", "1").strip().lower()
+    return raw not in _FALSY
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, float(raw.strip()))
+    except ValueError:
+        return default
+
+
+def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return max(minimum, int(raw.strip()))
+    except ValueError:
+        return default
+
+
+def history_cache_ttl() -> float:
+    return _env_float("MI_FITNESS_HISTORY_CACHE_TTL", 3600.0)
+
+
+def today_cache_ttl() -> float:
+    return _env_float("MI_FITNESS_TODAY_CACHE_TTL", 120.0)
+
+
+def health_check_cache_ttl() -> float:
+    return _env_float("MI_FITNESS_HEALTH_CHECK_TTL", 60.0)
+
+
+def default_max_entries() -> int:
+    return _env_int("MI_FITNESS_CACHE_MAX_ENTRIES", 512)
+
+
+def local_today_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d")
+
+
+def ttl_for_date_range(end_date: str | None, *, today: str | None = None) -> float:
+    """Return long TTL for immutable past ranges (end_date < today), short TTL otherwise."""
+    ref_today = today or local_today_str()
+    if end_date and end_date < ref_today:
+        return history_cache_ttl()
+    return today_cache_ttl()
+
+
+def make_cache_key(
+    namespace: str,
+    user_id: str,
+    version: int | str,
+    operation: str,
+    params: dict[str, Any] | tuple[Any, ...] | None = None,
+) -> str:
+    """Build a deterministic, observable cache key."""
+    if not params:
+        param_token = "-"
+    else:
+        encoded = json.dumps(params, sort_keys=True, separators=(",", ":"), default=str)
+        if len(encoded) <= 64:
+            param_token = encoded
+        else:
+            param_token = "sha256:" + hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:16]
+    return f"{namespace}:{user_id}:v{version}:{operation}:{param_token}"
+
+
+def _clone(value: Any) -> Any:
+    """Fast recursive copy for JSON-like containers to prevent caller mutation of cached data."""
+    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+        return value
+    if isinstance(value, list):
+        return [_clone(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _clone(v) for k, v in value.items()}
+    if isinstance(value, tuple):
+        return tuple(_clone(item) for item in value)
+    return value
+
+
+@dataclass
+class _Entry:
+    value: Any
+    expires_at: float
+
+
+class TTLCache:
+    """Thread-safe bounded LRU + TTL cache with async Singleflight coalescing."""
+
+    def __init__(
+        self,
+        namespace: str,
+        max_entries: int | None = None,
+        *,
+        copy_on_read: bool = True,
+    ):
+        self.namespace = namespace
+        self._max_entries_override = max_entries
+        self.copy_on_read = copy_on_read
+        self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        self._lock = threading.Lock()
+        # Keyed by (id(event_loop), cache_key) so cross-loop pytest runs never collide
+        self._inflight: dict[tuple[int, str], asyncio.Future[Any]] = {}
+
+        # Observability counters
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.expirations = 0
+        self.coalesced = 0
+        self.bypasses = 0
+
+    @property
+    def max_entries(self) -> int:
+        return self._max_entries_override or default_max_entries()
+
+    def _read_value(self, value: Any) -> Any:
+        return _clone(value) if self.copy_on_read else value
+
+    def get(self, key: str, *, force_refresh: bool = False) -> tuple[bool, Any]:
+        if force_refresh or not cache_enabled():
+            with self._lock:
+                self.bypasses += 1
+            return False, None
+        now = time.monotonic()
+        with self._lock:
+            entry = self._entries.get(key)
+            if entry is None:
+                self.misses += 1
+                return False, None
+            if entry.expires_at <= now:
+                self._entries.pop(key, None)
+                self.expirations += 1
+                self.misses += 1
+                return False, None
+            self._entries.move_to_end(key)
+            self.hits += 1
+            val = entry.value
+        return True, self._read_value(val)
+
+    def set(self, key: str, value: Any, ttl_seconds: float) -> None:
+        if ttl_seconds <= 0 or not cache_enabled():
+            return
+        stored = _clone(value) if self.copy_on_read else value
+        expires_at = time.monotonic() + ttl_seconds
+        limit = self.max_entries
+        with self._lock:
+            self._entries[key] = _Entry(stored, expires_at)
+            self._entries.move_to_end(key)
+            while len(self._entries) > limit:
+                self._entries.popitem(last=False)
+                self.evictions += 1
+
+    def get_or_set(
+        self,
+        key: str,
+        factory: Callable[[], T],
+        ttl_seconds: float,
+        *,
+        force_refresh: bool = False,
+    ) -> T:
+        hit, cached = self.get(key, force_refresh=force_refresh)
+        if hit:
+            return cached
+        result = factory()
+        if ttl_seconds > 0 and cache_enabled():
+            self.set(key, result, ttl_seconds)
+        return result
+
+    async def get_or_set_async(
+        self,
+        key: str,
+        factory: Callable[[], Awaitable[T]],
+        ttl_seconds: float,
+        *,
+        force_refresh: bool = False,
+    ) -> T:
+        """Async lookup with Singleflight coalescing for concurrent misses on the same key."""
+        use_cache = cache_enabled()
+        if not force_refresh and use_cache:
+            hit, cached = self.get(key)
+            if hit:
+                return cached
+        elif force_refresh:
+            with self._lock:
+                self.bypasses += 1
+
+        loop = asyncio.get_running_loop()
+        flight_key = (id(loop), key)
+
+        if not force_refresh:
+            existing = self._inflight.get(flight_key)
+            if existing is not None and not existing.done():
+                with self._lock:
+                    self.coalesced += 1
+                result = await asyncio.shield(existing)
+                return self._read_value(result)
+
+        future: asyncio.Future[Any] = loop.create_future()
+        if not force_refresh:
+            self._inflight[flight_key] = future
+
+        try:
+            result = await factory()
+            if use_cache and ttl_seconds > 0:
+                self.set(key, result, ttl_seconds)
+            if not future.done():
+                future.set_result(result)
+            return self._read_value(result)
+        except BaseException as exc:
+            if not future.done():
+                future.set_exception(exc)
+                # Prevent "Future exception was never retrieved" if no follower awaited it
+                future.exception()
+            raise
+        finally:
+            if self._inflight.get(flight_key) is future:
+                self._inflight.pop(flight_key, None)
+
+    def delete(self, key: str) -> None:
+        with self._lock:
+            self._entries.pop(key, None)
+
+    def invalidate_prefix(self, prefix: str) -> int:
+        with self._lock:
+            victim_keys = [k for k in self._entries if k.startswith(prefix)]
+            for k in victim_keys:
+                self._entries.pop(k, None)
+            return len(victim_keys)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+
+    def stats(self) -> dict[str, Any]:
+        with self._lock:
+            total = self.hits + self.misses
+            return {
+                "namespace": self.namespace,
+                "enabled": cache_enabled(),
+                "size": len(self._entries),
+                "max_entries": self.max_entries,
+                "hits": self.hits,
+                "misses": self.misses,
+                "coalesced": self.coalesced,
+                "bypasses": self.bypasses,
+                "evictions": self.evictions,
+                "expirations": self.expirations,
+                "hit_rate": round(self.hits / total, 4) if total else 0.0,
+            }

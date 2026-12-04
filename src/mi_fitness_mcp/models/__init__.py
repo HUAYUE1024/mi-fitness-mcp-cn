@@ -5,16 +5,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
-DATA_TYPES: tuple[str, ...] = (
-    "daily_activity",
-    "heart_rate",
-    "body_measurements",
-    "sleep",
-    "workouts",
-    "spo2",
-    "stress",
-    "abnormal_heart_beat",
-)
+from mi_fitness_mcp.constants import DATA_TYPES as DATA_TYPES
 
 
 class BaseEntity(BaseModel):

@@ -1,20 +1,37 @@
 """SQLite storage layer. Table shapes live in `schema.py`; this module does the I/O."""
 
+from __future__ import annotations
+
 import contextlib
 import os
 import sqlite3
-from collections.abc import Iterable, Iterator
+import threading
+import weakref
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
-
-from pydantic import BaseModel
+from typing import TYPE_CHECKING, Any
 
 from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
 
+if TYPE_CHECKING:
+    from pydantic import BaseModel
+
 UPSERT_CHUNK = 400  # 2 bound params per row for the existence probe stays far below SQLite limits
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
+SCHEMA_VERSION = 4
+
+
+def _close_tracked_connections(
+    connections: set[sqlite3.Connection], lock: threading.Lock
+) -> None:
+    with lock:
+        conns = list(connections)
+        connections.clear()
+    for conn in conns:
+        with contextlib.suppress(Exception):
+            conn.close()
 
 
 def validate_date(value: str, name: str = "date") -> str:
@@ -30,21 +47,60 @@ def _next_day(value: str) -> str:
 
 
 class Database:
-    """SQLite database manager (WAL mode, one short-lived connection per call)."""
+    """SQLite database manager (WAL mode, thread-local persistent connections)."""
 
     def __init__(self, db_path: Path | str):
         self.db_path = Path(db_path)
+        self._local = threading.local()
+        self._connections: set[sqlite3.Connection] = set()
+        self._conn_lock = threading.Lock()
+        self._write_lock = threading.Lock()
+        self._write_seq = 0
+        self._closed = False
+        self._finalizer = weakref.finalize(
+            self, _close_tracked_connections, self._connections, self._conn_lock
+        )
         self._init_db()
+
+    def _open_thread_connection(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            return conn
+        # Each connection is only queried by its owning thread via threading.local(),
+        # while check_same_thread=False allows close() / GC finalizer from any thread.
+        conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA synchronous=NORMAL")
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-16000")
+        conn.execute("PRAGMA busy_timeout=30000")
+        with self._conn_lock:
+            self._connections.add(conn)
+        self._local.conn = conn
+        return conn
 
     @contextmanager
     def _get_connection(self) -> Iterator[sqlite3.Connection]:
-        conn = sqlite3.connect(self.db_path, timeout=30)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA synchronous=NORMAL")
+        conn = self._open_thread_connection()
         try:
             yield conn
-        finally:
-            conn.close()
+        except Exception:
+            if conn.in_transaction:
+                with contextlib.suppress(Exception):
+                    conn.rollback()
+            raise
+
+    def close(self) -> None:
+        """Close all thread-local connections held by this Database instance."""
+        self._closed = True
+        self._local = threading.local()
+        _close_tracked_connections(self._connections, self._conn_lock)
+
+    def cache_token(self) -> tuple[int, int]:
+        """Return (in_process_write_seq, sqlite_data_version) for cross-process cache coherence."""
+        with self._get_connection() as conn:
+            data_ver = int(conn.execute("PRAGMA data_version").fetchone()[0])
+        return (self._write_seq, data_ver)
 
     # ------------------------------------------------------------------ schema
 
@@ -52,11 +108,17 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.db_path.exists()
         with self._get_connection() as conn:
+            if not fresh:
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version == SCHEMA_VERSION:
+                    return
             conn.execute("PRAGMA journal_mode=WAL")
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
                 conn.execute(table.ddl())
                 conn.execute(table.index_ddl())
+                for extra_ddl in table.extra_index_ddls():
+                    conn.execute(extra_ddl)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sync_cursor (
@@ -83,6 +145,7 @@ class Database:
                 """
             )
             self._migrate_legacy_cursor(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         if fresh:
             # 健康数据属于敏感文件：仅当前用户可读写（Windows 上 chmod 基本无效，忽略即可）
@@ -149,7 +212,7 @@ class Database:
 
         sql = self._upsert_sql(table)
         batch = list(unique.items())
-        with self._get_connection() as conn:
+        with self._write_lock, self._get_connection() as conn:
             for i in range(0, len(batch), UPSERT_CHUNK):
                 chunk = batch[i : i + UPSERT_CHUNK]
                 probe = ",".join(["(?,?)"] * len(chunk))
@@ -166,6 +229,8 @@ class Database:
                 stats["updated"] += updated
                 stats["skipped"] += existing - updated
             conn.commit()
+            if stats["added"] or stats["updated"]:
+                self._write_seq += 1
         return stats
 
     @staticmethod
@@ -187,7 +252,7 @@ class Database:
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
         )
-        with self._get_connection() as conn:
+        with self._write_lock, self._get_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO sync_cursor (user_id, data_type, last_sync_at, last_record_timestamp)
@@ -201,6 +266,7 @@ class Database:
                 (user_id, data_type, ts),
             )
             conn.commit()
+            self._write_seq += 1
 
     # ------------------------------------------------------------------- reads
 
@@ -215,6 +281,30 @@ class Database:
         state = dict(row)
         state["last_record_timestamp"] = state["last_record_timestamp"] or None
         return state
+
+    def get_all_sync_states(self, user_id: str) -> dict[str, dict[str, Any]]:
+        """Batch fetch all sync cursors for one user in a single SQL round-trip."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM sync_cursor WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        states: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            state = dict(row)
+            state["last_record_timestamp"] = state["last_record_timestamp"] or None
+            states[state["data_type"]] = state
+        return states
+
+    @staticmethod
+    def _select_clause(table: Table, columns: Sequence[str] | None) -> str:
+        if not columns:
+            return "*"
+        valid = table.all_columns
+        for col in columns:
+            if col not in valid:
+                raise ValueError(f"{table.data_type} 没有字段 {col!r}")
+        return ", ".join(columns)
 
     @staticmethod
     def _range_filter(
@@ -246,12 +336,14 @@ class Database:
         where: dict[str, Any] | None = None,
         limit: int | None = None,
         descending: bool = False,
+        columns: Sequence[str] | None = None,
     ) -> list[dict[str, Any]]:
         """按日期闭区间读取。时间列保存本地时区 ISO 串，字符串区间比较即可走 (user_id, 时间) 索引。"""
         table = TABLES[data_type]
+        select_cols = self._select_clause(table, columns)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
         sql = (
-            f"SELECT * FROM {table.name} WHERE {where_sql} "
+            f"SELECT {select_cols} FROM {table.name} WHERE {where_sql} "
             f"ORDER BY {table.time_col} {'DESC' if descending else 'ASC'}"
         )
         if limit is not None:
@@ -321,16 +413,122 @@ class Database:
             ).fetchone()
         return {name: int(row[i] or 0) for i, (name, _, _) in enumerate(edges)}
 
-    def count(self, data_type: str, user_id: str, start_date: str, end_date: str) -> int:
+    def count(
+        self,
+        data_type: str,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        *,
+        where: dict[str, Any] | None = None,
+    ) -> int:
         table = TABLES[data_type]
-        validate_date(start_date, "start_date")
-        validate_date(end_date, "end_date")
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
         with self._get_connection() as conn:
             return conn.execute(
-                f"SELECT COUNT(*) FROM {table.name} "
-                f"WHERE user_id = ? AND {table.time_col} >= ? AND {table.time_col} < ?",
-                (user_id, start_date, _next_day(end_date)),
+                f"SELECT COUNT(*) FROM {table.name} WHERE {where_sql}",
+                params,
             ).fetchone()[0]
+
+    def heart_rate_summary_data(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        edges: tuple[tuple[str, float, float], ...],
+    ) -> dict[str, Any]:
+        """Single-scan daily + resting + overall + zone aggregation over heart_rate_samples."""
+        table = TABLES["heart_rate"]
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
+        zone_exprs = ", ".join(
+            f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
+            for i in range(len(edges))
+        )
+        bounds = [bound for _, low, high in edges for bound in (low, high)]
+        sql = (
+            f"SELECT substr(timestamp, 1, 10) AS bucket, "
+            f"COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+            f"ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
+            f"MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm, "
+            f"{zone_exprs} "
+            f"FROM {table.name} WHERE {where_sql} "
+            f"GROUP BY bucket ORDER BY bucket"
+        )
+        with self._get_connection() as conn:
+            raw_rows = conn.execute(sql, [*bounds, *params]).fetchall()
+
+        if not raw_rows:
+            return {
+                "days": [],
+                "overall": {"count": 0, "sum": None, "min": None, "avg": None, "max": None},
+                "zone_samples": {name: 0 for name, _, _ in edges},
+            }
+
+        days = [
+            {
+                "date": r["bucket"],
+                "resting_bpm": r["resting_bpm"],
+                "min_bpm": r["min"],
+                "avg_bpm": r["avg"],
+                "max_bpm": r["max"],
+                "samples": r["count"],
+            }
+            for r in raw_rows
+        ]
+        total_count = sum(int(r["count"]) for r in raw_rows)
+        total_sum = sum(int(r["sum"]) for r in raw_rows)
+        overall = {
+            "count": total_count,
+            "sum": total_sum,
+            "min": min(r["min"] for r in raw_rows),
+            "avg": round(total_sum / total_count, 1) if total_count else None,
+            "max": max(r["max"] for r in raw_rows),
+        }
+        zone_samples = {
+            name: sum(int(r[f"z_{i}"] or 0) for r in raw_rows)
+            for i, (name, _, _) in enumerate(edges)
+        }
+        return {"days": days, "overall": overall, "zone_samples": zone_samples}
+
+    def period_heart_rate_stats(
+        self, user_id: str, start_date: str, end_date: str
+    ) -> tuple[float | None, float | None]:
+        """Single-scan overall avg bpm and resting avg bpm for period reports."""
+        table = TABLES["heart_rate"]
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
+        sql = (
+            f"SELECT ROUND(AVG(bpm), 1) AS avg_bpm, "
+            f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1) AS resting_avg "
+            f"FROM {table.name} WHERE {where_sql}"
+        )
+        with self._get_connection() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return (row["avg_bpm"], row["resting_avg"]) if row else (None, None)
+
+    def period_workout_stats(
+        self, user_id: str, start_date: str, end_date: str
+    ) -> tuple[int, int, float]:
+        """Single-scan count, total minutes, and total kcal for workouts in range."""
+        table = TABLES["workouts"]
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
+        sql = (
+            f"SELECT COUNT(*) AS n, COALESCE(SUM(duration_minutes), 0) AS mins, "
+            f"COALESCE(SUM(calories_kcal), 0.0) AS kcal "
+            f"FROM {table.name} WHERE {where_sql}"
+        )
+        with self._get_connection() as conn:
+            row = conn.execute(sql, params).fetchone()
+        return int(row["n"]), int(row["mins"]), float(row["kcal"])
+
+    def daily_max_steps(self, user_id: str) -> list[tuple[str, int]]:
+        """Fetch deduplicated daily max steps across all history in one indexed scan."""
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                "SELECT date, MAX(steps) AS steps FROM daily_activity "
+                "WHERE user_id = ? GROUP BY date ORDER BY date",
+                (user_id,),
+            ).fetchall()
+        return [(r["date"], int(r["steps"] or 0)) for r in rows]
 
     def get_data_coverage(self, user_id: str) -> list[dict[str, Any]]:
         """每类数据的首/末日期、有数据的天数与记录条数。"""
@@ -372,11 +570,13 @@ class Database:
         *,
         descending: bool = True,
         where: dict[str, Any] | None = None,
+        columns: Sequence[str] | None = None,
     ) -> dict[str, Any] | None:
         """某数值列（忽略 NULL 与 0）的极值所在整行，用于个人纪录。"""
         table = TABLES[data_type]
         if column not in table.field_names:
             raise ValueError(f"{data_type} 没有字段 {column!r}")
+        select_cols = self._select_clause(table, columns)
         clauses = ["user_id = ?", f"{column} > 0"]
         params: list[Any] = [user_id]
         for key, value in (where or {}).items():
@@ -387,7 +587,7 @@ class Database:
         order = "DESC" if descending else "ASC"
         with self._get_connection() as conn:
             row = conn.execute(
-                f"SELECT * FROM {table.name} WHERE {' AND '.join(clauses)} "
+                f"SELECT {select_cols} FROM {table.name} WHERE {' AND '.join(clauses)} "
                 f"ORDER BY {column} {order} LIMIT 1",
                 params,
             ).fetchone()

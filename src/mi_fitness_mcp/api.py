@@ -37,6 +37,7 @@ from pydantic import BaseModel
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.auth import load_mi_fitness_token
+from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
@@ -59,6 +60,8 @@ LOGIN_PREFIX = "&&&START&&&"
 QR_MAX_SESSIONS = 20
 QR_FAILURE_PAUSE = 2.0
 MAX_SYNC_TASKS = 100
+API_KEY_SECRET_TTL_SECONDS = 300.0
+LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
 
 # ---------------------------------------------------------------- 用户上下文
 
@@ -124,6 +127,9 @@ async def lifespan(app: FastAPI):
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
+    app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
+    app.state.key_last_touched = {}
+    app.state.qr_http_client = None
     try:
         yield
     finally:
@@ -137,6 +143,23 @@ async def lifespan(app: FastAPI):
         for ctx in filter(None, contexts):
             if ctx.adapter:
                 await ctx.adapter.close()
+        if app.state.qr_http_client is not None:
+            await app.state.qr_http_client.aclose()
+            app.state.qr_http_client = None
+        if hasattr(db, "close"):
+            db.close()
+
+
+def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
+    client = getattr(state, "qr_http_client", None)
+    if client is None:
+        client = httpx.AsyncClient(
+            follow_redirects=False,
+            timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
+            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10, keepalive_expiry=60.0),
+        )
+        state.qr_http_client = client
+    return client
 
 
 def _secret_equals(provided: str | None, expected: str | None) -> bool:
@@ -144,7 +167,7 @@ def _secret_equals(provided: str | None, expected: str | None) -> bool:
 
 
 async def _gate(request: Request, x_api_key: str | None = Header(default=None)) -> None:
-    """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性。"""
+    """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性并缓存到 request.state。"""
     env_key = os.environ.get("MI_FITNESS_API_KEY")
     if x_api_key is None:
         if env_key:
@@ -155,6 +178,7 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     row = request.app.state.db.api_key_row(x_api_key)
     if row is None or row["revoked"]:
         raise HTTPException(status_code=401, detail="Invalid API key")
+    request.state._api_key_row = dict(row)
 
 
 app = FastAPI(
@@ -206,10 +230,22 @@ def _resolve_context(request: Request) -> UserContext:
     header = request.headers.get("x-api-key")
     ctx = state.default_context
     if header and not _secret_equals(header, os.environ.get("MI_FITNESS_API_KEY")):
-        row = state.db.api_key_row(header)
+        row = getattr(request.state, "_api_key_row", None)
+        if row is None:
+            db_row = state.db.api_key_row(header)
+            row = dict(db_row) if db_row is not None else None
         if row is not None and not row["revoked"]:
-            # passToken 优先读系统 keyring；为空则回退 DB 列（无 keyring 环境的降级存储）
-            pass_token = load_api_key_secret(header) or row["pass_token"]
+            # passToken 优先读内存短 TTL 缓存 → 系统 keyring → DB 降级列
+            secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+            hit, cached_secret = (
+                secret_cache.get(header) if secret_cache is not None else (False, None)
+            )
+            if hit:
+                pass_token = cached_secret
+            else:
+                pass_token = load_api_key_secret(header) or row["pass_token"]
+                if pass_token and secret_cache is not None:
+                    secret_cache.set(header, pass_token, API_KEY_SECRET_TTL_SECONDS)
             if not pass_token:
                 raise HTTPException(status_code=401, detail="API key credentials unavailable")
             cache_key = (row["user_id"], pass_token, row["region"])
@@ -217,12 +253,16 @@ def _resolve_context(request: Request) -> UserContext:
             if ctx is None:
                 ctx = _build_context(state.db, state.config, *cache_key)
                 state.contexts[cache_key] = ctx
-            with state.db._get_connection() as conn:
-                conn.execute(
-                    "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
-                    (datetime.now(UTC).isoformat(), header),
-                )
-                conn.commit()
+            now_mono = time.monotonic()
+            touched: dict[str, float] = getattr(state, "key_last_touched", {})
+            if now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS:
+                touched[header] = now_mono
+                with state.db._write_lock, state.db._get_connection() as conn:
+                    conn.execute(
+                        "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
+                        (datetime.now(UTC).isoformat(), header),
+                    )
+                    conn.commit()
     if ctx is None or ctx.query_service is None:
         raise HTTPException(status_code=503, detail="Server not configured")
     return ctx
@@ -289,21 +329,37 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
     """用小米凭据换取 API Key。会真实登录一次验证凭据有效性。"""
     _require_admin(request)
     state = request.app.state
+    region = body.region or "cn"
     adapter = MiFitnessCloudAdapter(
-        user_id=body.user_id, pass_token=body.pass_token, region=body.region or "cn"
+        user_id=body.user_id, pass_token=body.pass_token, region=region
     )
     adapter.http_timeout = state.config.http_timeout_seconds
     adapter.request_retries = state.config.request_retries
+    adapter.max_pages = state.config.max_pages
     connected = await adapter.connect()
     error = adapter.last_error
-    await adapter.close()
     if not connected:
+        await adapter.close()
         raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
-    key = _create_key_record(state.db, body.user_id, body.pass_token, body.region or "cn", body.label)
+    key = _create_key_record(state.db, body.user_id, body.pass_token, region, body.label)
+    # 复用已通过登录验证的热连接上下文，避免新 Key 首次调用时二次登录
+    cache_key = (body.user_id, body.pass_token, region)
+    if cache_key not in state.contexts:
+        state.contexts[cache_key] = UserContext(
+            user_id=body.user_id,
+            region=region,
+            adapter=adapter,
+            sync_service=SyncService(
+                adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
+            ),
+            query_service=AnalyticsService(state.db, body.user_id),
+        )
+    else:
+        await adapter.close()
     return {
         "api_key": key,
         "user_id": body.user_id,
-        "region": body.region or "cn",
+        "region": region,
         "label": body.label,
         "note": "完整 Key 只显示这一次，请妥善保存",
     }
@@ -352,6 +408,10 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
         conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (matches[0],))
         conn.commit()
     delete_api_key_secret(matches[0])
+    if getattr(request.app.state, "secret_cache", None) is not None:
+        request.app.state.secret_cache.delete(matches[0])
+    if getattr(request.app.state, "key_last_touched", None) is not None:
+        request.app.state.key_last_touched.pop(matches[0], None)
     return {"status": "ok", "revoked": [_mask(matches[0])]}
 
 
@@ -388,17 +448,17 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         "_locale": "zh_CN",
         "_dc": str(int(time.time() * 1000)),
     }
-    async with httpx.AsyncClient(follow_redirects=False, timeout=20) as client:
-        try:
-            resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
-            data = _parse_login_payload(resp.text)
-            if "qr" not in data or "lp" not in data:
-                raise HTTPException(status_code=502, detail=f"小米未返回二维码: {list(data)[:8]}")
-            png = (await client.get(data["qr"])).content
-        except httpx.HTTPError as exc:
-            raise HTTPException(status_code=502, detail=f"请求小米登录服务失败: {exc}") from exc
-        except json.JSONDecodeError as exc:
-            raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
+    client = _get_qr_http_client(state)
+    try:
+        resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
+        data = _parse_login_payload(resp.text)
+        if "qr" not in data or "lp" not in data:
+            raise HTTPException(status_code=502, detail=f"小米未返回二维码: {list(data)[:8]}")
+        png = (await client.get(data["qr"])).content
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail=f"请求小米登录服务失败: {exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
 
     token = uuid.uuid4().hex
     expires_in = int(data.get("timeout", 300))
@@ -443,8 +503,8 @@ async def qr_poll(token: str, request: Request) -> dict:
         return {"status": "expired"}
 
     try:
-        async with httpx.AsyncClient(timeout=15) as client:
-            resp = await client.get(sess["lp"])
+        client = _get_qr_http_client(state)
+        resp = await client.get(sess["lp"], timeout=15)
         body = _parse_login_payload(resp.text) if resp.status_code == 200 else {}
     except (httpx.HTTPError, json.JSONDecodeError):
         return {"status": "waiting"}

@@ -1,5 +1,7 @@
 import asyncio
 import base64
+import contextlib
+import contextvars
 import hashlib
 import json
 import logging
@@ -8,14 +10,22 @@ import random
 import struct
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any
 from urllib.parse import urlencode
 
 import httpx
 
 from mi_fitness_mcp.adapters.base import DataAdapter
+from mi_fitness_mcp.cache import (
+    TTLCache,
+    cache_enabled,
+    health_check_cache_ttl,
+    make_cache_key,
+    ttl_for_date_range,
+)
 from mi_fitness_mcp.models import (
     DATA_TYPES,
     AbnormalHeartBeatEvent,
@@ -41,6 +51,20 @@ AUTH_ERROR_MARKERS = (
     "session expired",
     "unauthorized",
 )
+RATE_LIMIT_MARKERS = (
+    "too many requests",
+    "rate limit",
+    "frequently",
+    "system busy",
+    "try again later",
+    "service busy",
+)
+DEFAULT_MAX_CONCURRENCY = 3
+MAX_RETRY_BACKOFF_SECONDS = 30.0
+RC4_OFFLOAD_THRESHOLD = 32 * 1024
+_FORCE_REFRESH_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "mi_fitness_force_refresh", default=False
+)
 logger = logging.getLogger(__name__)
 
 
@@ -48,11 +72,53 @@ class MiFitnessAuthenticationError(RuntimeError):
     """The Xiaomi cloud session is no longer authenticated."""
 
 
+class MiFitnessRateLimitError(RuntimeError):
+    """The Xiaomi cloud API throttled the request."""
+
+    def __init__(self, message: str, retry_after: float | None = None):
+        super().__init__(message)
+        self.retry_after = retry_after
+
+
+def _env_concurrency() -> int:
+    raw = os.environ.get("MI_FITNESS_SYNC_CONCURRENCY")
+    if not raw:
+        return DEFAULT_MAX_CONCURRENCY
+    try:
+        return max(1, min(8, int(raw.strip())))
+    except ValueError:
+        return DEFAULT_MAX_CONCURRENCY
+
+
 def _is_authentication_error(code: Any, message: str) -> bool:
     normalized = message.casefold()
     return code in {401, 403, -6, -10001} or any(
         marker in normalized for marker in AUTH_ERROR_MARKERS
     )
+
+
+def _is_rate_limit_error(code: Any, message: str) -> bool:
+    normalized = message.casefold()
+    return code in {429, -20001} or any(marker in normalized for marker in RATE_LIMIT_MARKERS)
+
+
+def _parse_retry_after(header_value: str | None) -> float | None:
+    if not header_value:
+        return None
+    raw = header_value.strip()
+    try:
+        seconds = float(raw)
+        return max(0.0, min(MAX_RETRY_BACKOFF_SECONDS, seconds))
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        delta = (dt - datetime.now(UTC)).total_seconds()
+        return max(0.0, min(MAX_RETRY_BACKOFF_SECONDS, delta))
+    except Exception:
+        return None
 
 
 def _read_login_payload(text: str) -> dict:
@@ -67,25 +133,31 @@ def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
     j = 0
     key_len = len(key)
     for i in range(256):
-        j = (j + s[i] + key[i % key_len]) % 256
+        j = (j + s[i] + key[i % key_len]) & 255
         s[i], s[j] = s[j], s[i]
+
     i = 0
     j = 0
-
-    def next_byte() -> int:
-        nonlocal i, j
-        i = (i + 1) % 256
-        j = (j + s[i]) % 256
-        s[i], s[j] = s[j], s[i]
-        return s[(s[i] + s[j]) % 256]
-
     for _ in range(1024):
-        next_byte()
+        i = (i + 1) & 255
+        j = (j + s[i]) & 255
+        si, sj = s[i], s[j]
+        s[i], s[j] = sj, si
 
-    output = bytearray()
-    for value in payload:
-        output.append(value ^ next_byte())
+    output = bytearray(len(payload))
+    for idx, value in enumerate(payload):
+        i = (i + 1) & 255
+        j = (j + s[i]) & 255
+        si, sj = s[i], s[j]
+        s[i], s[j] = sj, si
+        output[idx] = value ^ s[(si + sj) & 255]
     return bytes(output)
+
+
+async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
+    if len(payload) >= RC4_OFFLOAD_THRESHOLD:
+        return await asyncio.to_thread(_rc4_crypt, key, payload)
+    return _rc4_crypt(key, payload)
 
 
 def _gen_nonce() -> bytes:
@@ -108,7 +180,12 @@ def _gen_signature(method: str, path: str, values: dict[str, str], signed_nonce:
 
 class MiFitnessCloudAdapter(DataAdapter):
     def __init__(
-        self, user_id: str | None = None, pass_token: str | None = None, region: str = "ru"
+        self,
+        user_id: str | None = None,
+        pass_token: str | None = None,
+        region: str = "ru",
+        *,
+        max_concurrency: int | None = None,
     ):
         self.user_id = user_id
         self.pass_token = pass_token
@@ -119,30 +196,77 @@ class MiFitnessCloudAdapter(DataAdapter):
         self._connected = False
         self._available_types: list[str] = []
         self._connect_lock = asyncio.Lock()
+        self._reauth_lock = asyncio.Lock()
+        self._auth_epoch = 0
+        self._cooldown_until = 0.0
+        self._max_concurrency = max_concurrency or _env_concurrency()
+        self._request_sem: tuple[int, asyncio.Semaphore] | None = None
+        self._cloud_cache = TTLCache("cloud")
+        self._last_health_ok_monotonic: float | None = None
         self.last_error: str | None = None
         self.last_health_check_at: datetime | None = None
         self.max_pages = 200
         self.request_retries = 3
         self.http_timeout = 20.0
 
-    async def connect(self) -> bool:
+    def _get_semaphore(self) -> asyncio.Semaphore:
+        loop_id = id(asyncio.get_running_loop())
+        if self._request_sem is None or self._request_sem[0] != loop_id:
+            self._request_sem = (loop_id, asyncio.Semaphore(max(1, self._max_concurrency)))
+        return self._request_sem[1]
+
+    @contextlib.contextmanager
+    def bypass_cache(self, enabled: bool = True) -> Iterator[None]:
+        token = _FORCE_REFRESH_CTX.set(enabled)
+        try:
+            yield
+        finally:
+            _FORCE_REFRESH_CTX.reset(token)
+
+    def clear_cache(self) -> None:
+        self._cloud_cache.clear()
+        self._last_health_ok_monotonic = None
+
+    def cache_stats(self) -> dict[str, Any]:
+        return self._cloud_cache.stats()
+
+    def _build_client(self) -> httpx.AsyncClient:
+        timeout = httpx.Timeout(
+            connect=min(5.0, self.http_timeout),
+            read=self.http_timeout,
+            write=min(10.0, self.http_timeout),
+            pool=min(5.0, self.http_timeout),
+        )
+        limits = httpx.Limits(
+            max_keepalive_connections=10,
+            max_connections=16,
+            keepalive_expiry=60.0,
+        )
+        return httpx.AsyncClient(
+            timeout=timeout,
+            limits=limits,
+            follow_redirects=False,
+            # 浏览器 UA 与 Cookie 登录来源一致，避免暴露 python-httpx 指纹
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+                )
+            },
+        )
+
+    async def connect(self, *, force: bool = False) -> bool:
+        if not force and self.is_connected():
+            return True
         async with self._connect_lock:
+            if not force and self.is_connected():
+                return True
             if not self.user_id or not self.pass_token:
                 self.last_error = "Missing Mi Fitness credentials"
                 self._connected = False
                 return False
-            await self._close_client()
-            self._client = httpx.AsyncClient(
-                timeout=self.http_timeout,
-                follow_redirects=False,
-                # 浏览器 UA 与 Cookie 登录来源一致，避免暴露 python-httpx 指纹
-                headers={
-                    "User-Agent": (
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                    )
-                },
-            )
+            if self._client is None:
+                self._client = self._build_client()
             try:
                 await self._login_with_token(self.user_id, self.pass_token)
                 # Trust an explicitly configured region. Expensive cross-region discovery
@@ -151,27 +275,54 @@ class MiFitnessCloudAdapter(DataAdapter):
                     self.region = await self._discover_region("cn")
                 self._available_types = await self._discover_data_types()
                 self._connected = True
+                self._auth_epoch += 1
                 self.last_error = None
                 return True
             except Exception as exc:
                 self.last_error = f"{type(exc).__name__}: {exc}"
                 logger.warning("Mi Fitness connection failed: %s", self.last_error)
                 self._connected = False
+                self._last_health_ok_monotonic = None
                 await self._close_client()
                 return False
 
-    async def health_check(self) -> bool:
-        self.last_health_check_at = datetime.now(UTC)
+    async def health_check(self, *, force: bool = False) -> bool:
         if not self.is_connected():
-            return await self.connect()
-        try:
+            self.last_health_check_at = datetime.now(UTC)
+            ok = await self.connect(force=force)
+            if ok:
+                self._last_health_ok_monotonic = time.monotonic()
+            return ok
+
+        ttl = health_check_cache_ttl()
+        if (
+            not force
+            and cache_enabled()
+            and self._last_health_ok_monotonic is not None
+            and (time.monotonic() - self._last_health_ok_monotonic) < ttl
+        ):
+            self._cloud_cache.hits += 1
+            return True
+
+        hc_key = make_cache_key("cloud", self.user_id or "unknown", self._auth_epoch, "health_check")
+
+        async def _probe() -> bool:
+            self.last_health_check_at = datetime.now(UTC)
             # A one-day query is small and verifies authentication and the data API.
             today = datetime.now(self._request_timezone()).date().isoformat()
-            await self._fetch_key("steps", today, today)
+            with self.bypass_cache(force):
+                await self._fetch_key("steps", today, today)
             self.last_error = None
+            self._last_health_ok_monotonic = time.monotonic()
             return True
+
+        try:
+            return await self._cloud_cache.get_or_set_async(
+                hc_key, _probe, ttl, force_refresh=force
+            )
         except Exception as exc:
             self.last_error = f"{type(exc).__name__}: {exc}"
+            self._last_health_ok_monotonic = None
             # Request handling already marks explicit HTTP authentication failures
             # disconnected. Keep a valid session on transient network/API failures.
             return False
@@ -194,83 +345,158 @@ class MiFitnessCloudAdapter(DataAdapter):
         if not self._client:
             raise RuntimeError("client not initialized")
 
-        response = await self._client.get(
-            "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=miothealth",
-            headers={"Cookie": f"userId={user_id}; passToken={pass_token}"},
-        )
-        response.raise_for_status()
-        payload = _read_login_payload(response.text)
-        self.pass_token = payload["passToken"]
-        self.user_id = str(payload["userId"])
-        self._ssecurity = base64.b64decode(payload["ssecurity"])
+        last_exc: Exception | None = None
+        for attempt in range(2):
+            try:
+                response = await self._client.get(
+                    "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=miothealth",
+                    headers={"Cookie": f"userId={user_id}; passToken={pass_token}"},
+                )
+                response.raise_for_status()
+                payload = _read_login_payload(response.text)
+                self.pass_token = payload["passToken"]
+                self.user_id = str(payload["userId"])
+                self._ssecurity = base64.b64decode(payload["ssecurity"])
 
-        redirect = await self._client.get(payload["location"])
-        redirect.raise_for_status()
-        cookie_parts = [value.split(";", 1)[0] for value in redirect.headers.get_list("set-cookie")]
-        self._cookies = "; ".join(cookie_parts)
+                redirect = await self._client.get(payload["location"])
+                redirect.raise_for_status()
+                cookie_parts = [
+                    value.split(";", 1)[0] for value in redirect.headers.get_list("set-cookie")
+                ]
+                self._cookies = "; ".join(cookie_parts)
+                return
+            except (httpx.TimeoutException, httpx.NetworkError) as exc:
+                last_exc = exc
+                if attempt == 0:
+                    await asyncio.sleep(0.5 + random.random() * 0.2)
+                    continue
+                raise
+        if last_exc:
+            raise last_exc
+
+    async def _refresh_auth(self, observed_epoch: int) -> bool:
+        """Coalesce concurrent 401/403 re-auth attempts under a single lock."""
+        async with self._reauth_lock:
+            if self._auth_epoch != observed_epoch and self._connected:
+                return True
+            if not self.user_id or not self.pass_token:
+                self._connected = False
+                return False
+            self._connected = False
+            try:
+                await self._login_with_token(self.user_id, self.pass_token)
+                self._connected = True
+                self._auth_epoch += 1
+                self._last_health_ok_monotonic = time.monotonic()
+                return True
+            except Exception as login_exc:
+                self.last_error = f"Authentication refresh failed: {login_exc}"
+                self._last_health_ok_monotonic = None
+                return False
+
+    async def _wait_for_cooldown(self) -> None:
+        delay = self._cooldown_until - time.monotonic()
+        if delay > 0:
+            await asyncio.sleep(delay)
+
+    def _record_cooldown(self, seconds: float) -> None:
+        capped = max(0.0, min(MAX_RETRY_BACKOFF_SECONDS, seconds))
+        self._cooldown_until = max(self._cooldown_until, time.monotonic() + capped)
 
     async def _request(self, base_url: str, api_path: str, payload: dict) -> dict:
         if not self._client:
             raise RuntimeError("client not initialized")
 
         last_error: Exception | None = None
+        sem = self._get_semaphore()
         for attempt in range(self.request_retries):
+            await self._wait_for_cooldown()
+            observed_epoch = self._auth_epoch
             try:
-                form = {"data": json.dumps(payload, separators=(",", ":"))}
-                nonce = _gen_nonce()
-                signed_nonce = _gen_signed_nonce(self._ssecurity, nonce)
-                form["rc4_hash__"] = _gen_signature("POST", api_path, form, signed_nonce)
+                async with sem:
+                    await self._wait_for_cooldown()
+                    form = {"data": json.dumps(payload, separators=(",", ":"))}
+                    nonce = _gen_nonce()
+                    signed_nonce = _gen_signed_nonce(self._ssecurity, nonce)
+                    form["rc4_hash__"] = _gen_signature("POST", api_path, form, signed_nonce)
 
-                encrypted: dict[str, str] = {}
-                for key, value in form.items():
-                    encrypted[key] = base64.b64encode(
-                        _rc4_crypt(signed_nonce, value.encode())
-                    ).decode()
+                    encrypted: dict[str, str] = {}
+                    for key, value in form.items():
+                        raw_bytes = value.encode()
+                        cipher = await _rc4_crypt_async(signed_nonce, raw_bytes)
+                        encrypted[key] = base64.b64encode(cipher).decode()
 
-                encrypted["signature"] = _gen_signature("POST", api_path, encrypted, signed_nonce)
-                encrypted["_nonce"] = base64.b64encode(nonce).decode()
+                    encrypted["signature"] = _gen_signature(
+                        "POST", api_path, encrypted, signed_nonce
+                    )
+                    encrypted["_nonce"] = base64.b64encode(nonce).decode()
 
-                response = await self._client.post(
-                    base_url + api_path,
-                    headers={
-                        "Cookie": self._cookies,
-                        "Content-Type": "application/x-www-form-urlencoded",
-                    },
-                    content=urlencode(encrypted),
-                )
-                response.raise_for_status()
-                plaintext = _rc4_crypt(signed_nonce, base64.b64decode(response.text))
+                    response = await self._client.post(
+                        base_url + api_path,
+                        headers={
+                            "Cookie": self._cookies,
+                            "Content-Type": "application/x-www-form-urlencoded",
+                        },
+                        content=urlencode(encrypted),
+                    )
+                    response.raise_for_status()
+                    plaintext = await _rc4_crypt_async(
+                        signed_nonce, base64.b64decode(response.text)
+                    )
                 body = json.loads(plaintext)
                 if body.get("code") != 0:
                     message = str(body.get("message", "unknown mi fitness error"))
                     if _is_authentication_error(body.get("code"), message):
                         raise MiFitnessAuthenticationError(message)
+                    if _is_rate_limit_error(body.get("code"), message):
+                        raise MiFitnessRateLimitError(message)
                     raise RuntimeError(message)
                 return body.get("result", {})
             except Exception as exc:
                 last_error = exc
                 retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
+                rate_limited = isinstance(exc, MiFitnessRateLimitError)
+                retry_after: float | None = (
+                    exc.retry_after if isinstance(exc, MiFitnessRateLimitError) else None
+                )
                 authentication_error = isinstance(exc, MiFitnessAuthenticationError)
                 if isinstance(exc, httpx.HTTPStatusError):
                     status = exc.response.status_code
                     authentication_error = status in (401, 403)
-                    if not authentication_error:
-                        retryable = status == 429 or status >= 500
+                    if status == 429:
+                        rate_limited = True
+                        retryable = True
+                        retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
+                    elif not authentication_error:
+                        retryable = status >= 500
+                if rate_limited:
+                    retryable = True
                 if authentication_error:
                     self._connected = False
-                    if attempt < self.request_retries - 1 and self.user_id and self.pass_token:
-                        try:
-                            await self._login_with_token(self.user_id, self.pass_token)
-                            self._connected = True
-                            retryable = True
-                        except Exception as login_exc:
-                            self.last_error = f"Authentication refresh failed: {login_exc}"
-                            retryable = False
+                    if attempt < self.request_retries - 1:
+                        retryable = await self._refresh_auth(observed_epoch)
                     else:
                         retryable = False
                 if attempt == self.request_retries - 1 or not retryable:
                     break
-                await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
+                if rate_limited:
+                    base_wait = (
+                        retry_after
+                        if retry_after is not None
+                        else min(MAX_RETRY_BACKOFF_SECONDS, 2.0 * (2**attempt))
+                    )
+                    backoff = min(MAX_RETRY_BACKOFF_SECONDS, base_wait + random.uniform(0.1, 0.8))
+                    self._record_cooldown(backoff)
+                    logger.warning(
+                        "Mi Fitness rate-limited on %s; backing off %.2fs (attempt %d/%d)",
+                        api_path,
+                        backoff,
+                        attempt + 1,
+                        self.request_retries,
+                    )
+                    await asyncio.sleep(backoff)
+                else:
+                    await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
         if isinstance(last_error, MiFitnessAuthenticationError):
             raise last_error
         raise RuntimeError(f"Mi Fitness request failed: {last_error}") from last_error
@@ -299,36 +525,55 @@ class MiFitnessCloudAdapter(DataAdapter):
         self, key: str, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
         region_name = region or self.region
-        base_url = self._base_url(region_name)
-        start_time, end_time = self._date_range_to_timestamps(start_date, end_date, region_name)
-        next_key = None
-        items: list[dict] = []
+        cache_key = make_cache_key(
+            "cloud",
+            self.user_id or "unknown",
+            region_name,
+            f"key:{key}",
+            {"s": start_date, "e": end_date},
+        )
+        ttl = ttl_for_date_range(
+            end_date, today=datetime.now(self._request_timezone(region_name)).date().isoformat()
+        )
+        force = _FORCE_REFRESH_CTX.get()
 
-        seen_keys: set[str] = set()
-        page = 0
-        while True:
-            page += 1
-            if page > self.max_pages:
-                raise RuntimeError("Mi Fitness pagination exceeded safety limit")
-            payload = {
-                "start_time": start_time,
-                "end_time": end_time,
-                "key": key,
-            }
-            if next_key:
-                payload["next_key"] = next_key
+        async def _load() -> list[dict]:
+            base_url = self._base_url(region_name)
+            start_time, end_time = self._date_range_to_timestamps(
+                start_date, end_date, region_name
+            )
+            next_key = None
+            items: list[dict] = []
 
-            result = await self._request(base_url, "/app/v1/data/get_fitness_data_by_time", payload)
-            items.extend(result.get("data_list", []))
-            if not result.get("has_more") or not result.get("next_key"):
-                break
-            candidate = str(result.get("next_key"))
-            if candidate in seen_keys:
-                raise RuntimeError("Mi Fitness pagination cursor loop detected")
-            seen_keys.add(candidate)
-            next_key = candidate
+            seen_keys: set[str] = set()
+            page = 0
+            while True:
+                page += 1
+                if page > self.max_pages:
+                    raise RuntimeError("Mi Fitness pagination exceeded safety limit")
+                payload: dict[str, Any] = {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "key": key,
+                }
+                if next_key:
+                    payload["next_key"] = next_key
 
-        return items
+                result = await self._request(
+                    base_url, "/app/v1/data/get_fitness_data_by_time", payload
+                )
+                items.extend(result.get("data_list", []))
+                if not result.get("has_more") or not result.get("next_key"):
+                    break
+                candidate = str(result.get("next_key"))
+                if candidate in seen_keys:
+                    raise RuntimeError("Mi Fitness pagination cursor loop detected")
+                seen_keys.add(candidate)
+                next_key = candidate
+
+            return items
+
+        return await self._cloud_cache.get_or_set_async(cache_key, _load, ttl, force_refresh=force)
 
     async def _discover_region(self, preferred_region: str) -> str:
         candidates = [preferred_region] + [
@@ -369,38 +614,55 @@ class MiFitnessCloudAdapter(DataAdapter):
         self, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
         region_name = region or self.region
-        base_url = self._base_url(region_name)
-        start_time, end_time = self._date_range_to_timestamps(start_date, end_date, region_name)
-        next_key = None
-        items: list[dict] = []
+        cache_key = make_cache_key(
+            "cloud",
+            self.user_id or "unknown",
+            region_name,
+            "sport_records",
+            {"s": start_date, "e": end_date},
+        )
+        ttl = ttl_for_date_range(
+            end_date, today=datetime.now(self._request_timezone(region_name)).date().isoformat()
+        )
+        force = _FORCE_REFRESH_CTX.get()
 
-        seen_keys: set[str] = set()
-        page = 0
-        while True:
-            page += 1
-            if page > self.max_pages:
-                raise RuntimeError("Mi Fitness sport pagination exceeded safety limit")
-            payload: dict[str, Any] = {
-                "start_time": start_time,
-                "end_time": end_time,
-                "limit": 50,
-            }
-            if next_key:
-                payload["next_key"] = next_key
-
-            result = await self._request(
-                base_url, "/app/v1/data/get_sport_records_by_time", payload
+        async def _load() -> list[dict]:
+            base_url = self._base_url(region_name)
+            start_time, end_time = self._date_range_to_timestamps(
+                start_date, end_date, region_name
             )
-            items.extend(result.get("sport_records", []))
-            if not result.get("has_more") or not result.get("next_key"):
-                break
-            candidate = str(result.get("next_key"))
-            if candidate in seen_keys:
-                raise RuntimeError("Mi Fitness sport pagination cursor loop detected")
-            seen_keys.add(candidate)
-            next_key = candidate
+            next_key = None
+            items: list[dict] = []
 
-        return items
+            seen_keys: set[str] = set()
+            page = 0
+            while True:
+                page += 1
+                if page > self.max_pages:
+                    raise RuntimeError("Mi Fitness sport pagination exceeded safety limit")
+                payload: dict[str, Any] = {
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "limit": 50,
+                }
+                if next_key:
+                    payload["next_key"] = next_key
+
+                result = await self._request(
+                    base_url, "/app/v1/data/get_sport_records_by_time", payload
+                )
+                items.extend(result.get("sport_records", []))
+                if not result.get("has_more") or not result.get("next_key"):
+                    break
+                candidate = str(result.get("next_key"))
+                if candidate in seen_keys:
+                    raise RuntimeError("Mi Fitness sport pagination cursor loop detected")
+                seen_keys.add(candidate)
+                next_key = candidate
+
+            return items
+
+        return await self._cloud_cache.get_or_set_async(cache_key, _load, ttl, force_refresh=force)
 
     def _sleep_stage_name(self, state: Any) -> str:
         mapping = {
@@ -436,7 +698,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("steps", start_date, end_date)
+        records, calorie_records = await asyncio.gather(
+            self._fetch_key("steps", start_date, end_date),
+            self._fetch_key("calories", start_date, end_date),
+        )
         daily: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
                 "steps": 0,
@@ -460,7 +725,6 @@ class MiFitnessCloudAdapter(DataAdapter):
             ):
                 daily[date_str]["collected_at"] = collected_at
 
-        calorie_records = await self._fetch_key("calories", start_date, end_date)
         calorie_totals: dict[str, float] = defaultdict(float)
         for item in calorie_records:
             payload = self._parse_value(item)
@@ -659,10 +923,14 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("heart_rate", start_date, end_date)
+        records, resting_records = await asyncio.gather(
+            self._fetch_key("heart_rate", start_date, end_date),
+            self._fetch_key("resting_heart_rate", start_date, end_date),
+        )
         for item in records:
             payload = self._parse_value(item)
             sample_type = "passive" if int(payload.get("type", 0)) == 0 else "active"
+            dt = self._record_datetime(item)
             yield HeartRateSample(
                 id=f"mi_fitness_hr_{int(item.get('time', 0))}",
                 provider="mi_fitness",
@@ -670,13 +938,12 @@ class MiFitnessCloudAdapter(DataAdapter):
                 source_record_id=str(item.get("time", "")) or None,
                 user_id=self.user_id or "unknown",
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
-                timestamp=self._record_datetime(item),
+                collected_at=dt,
+                timestamp=dt,
                 bpm=int(payload.get("bpm", 0)),
                 sample_type=sample_type,
             )
 
-        resting_records = await self._fetch_key("resting_heart_rate", start_date, end_date)
         for item in resting_records:
             payload = self._parse_value(item)
             timestamp = payload.get("date_time") or item.get("time")

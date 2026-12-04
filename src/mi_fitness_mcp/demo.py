@@ -9,17 +9,6 @@ from pathlib import Path
 
 from platformdirs import user_data_dir
 
-from mi_fitness_mcp.models import (
-    AbnormalHeartBeatEvent,
-    BodyMeasurement,
-    DailyActivity,
-    HeartRateSample,
-    SleepSession,
-    SleepStage,
-    SpO2Sample,
-    StressSample,
-    Workout,
-)
 from mi_fitness_mcp.storage import TABLES, Database
 
 DEMO_USER_ID = "demo"
@@ -42,6 +31,18 @@ def generate_demo_data(
     db: Database, days: int = 90, seed: int = 42, end: date | None = None
 ) -> dict[str, dict[str, int]]:
     """写入 `days` 天的演示数据，返回每类数据的写入统计。"""
+    from mi_fitness_mcp.models import (
+        AbnormalHeartBeatEvent,
+        BodyMeasurement,
+        DailyActivity,
+        HeartRateSample,
+        SleepSession,
+        SleepStage,
+        SpO2Sample,
+        StressSample,
+        Workout,
+    )
+
     rng = random.Random(seed)
     end = end or date.today()
     batches: dict[str, list] = {t: [] for t in (
@@ -166,7 +167,16 @@ def generate_demo_data(
 
 
 def demo_database(path: Path | str | None = None, days: int = 90) -> Database:
-    """打开（并刷新到今天）演示数据库；写入幂等，重复调用只补新的日期。"""
+    """打开（并按需刷新到今天）演示数据库；当日已就绪时直接复用，跳过全量重建。"""
     db = Database(path or Path(user_data_dir("mi-fitness-mcp")) / "demo.db")
+    today_str = date.today().isoformat()
+    state = db.get_sync_state(DEMO_USER_ID, "daily_activity")
+    last_ts = state.get("last_record_timestamp") if state else None
+    if last_ts and last_ts[:10] >= today_str:
+        window_start = (date.today() - timedelta(days=max(1, days) - 1)).isoformat()
+        if db.count("daily_activity", DEMO_USER_ID, window_start, today_str) >= max(
+            1, int(days * 0.7)
+        ):
+            return db
     generate_demo_data(db, days=days)
     return db

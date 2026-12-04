@@ -1,0 +1,49 @@
+"""Zero-dependency domain constants shared by CLI, MCP server, models and services."""
+
+DATA_TYPES: tuple[str, ...] = (
+    "daily_activity",
+    "heart_rate",
+    "body_measurements",
+    "sleep",
+    "workouts",
+    "spo2",
+    "stress",
+    "abnormal_heart_beat",
+)
+
+SERIES_METRICS: dict[str, tuple[str, str, str]] = {
+    # metric -> (data_type, column, how the same-day rows combine)
+    "steps": ("daily_activity", "steps", "sum"),
+    "distance_m": ("daily_activity", "distance_m", "sum"),
+    "active_kcal": ("daily_activity", "active_kcal", "sum"),
+    "sleep_minutes": ("sleep", "time_asleep_minutes", "sum"),
+    "workout_minutes": ("workouts", "duration_minutes", "sum"),
+    "workout_kcal": ("workouts", "calories_kcal", "sum"),
+    "resting_heart_rate": ("heart_rate", "bpm", "min"),
+    "avg_heart_rate": ("heart_rate", "bpm", "avg"),
+    "max_heart_rate": ("heart_rate", "bpm", "max"),
+    "spo2": ("spo2", "spo2_pct", "avg"),
+    "stress": ("stress", "stress_score", "avg"),
+    "weight_kg": ("body_measurements", "weight_kg", "latest"),
+    "bmi": ("body_measurements", "bmi", "latest"),
+    "body_fat_pct": ("body_measurements", "body_fat_pct", "latest"),
+}
+
+GRANULARITIES: tuple[str, ...] = ("day", "week", "month")
+AGGREGATIONS: tuple[str, ...] = ("sum", "avg", "min", "max", "latest")
+HEART_RATE_ZONES: tuple[tuple[str, float, float], ...] = (
+    ("rest", 0, 60),
+    ("light", 60, 100),
+    ("moderate", 100, 140),
+    ("vigorous", 140, 1000),
+)
+OPTIONAL_BODY_FIELDS: tuple[str, ...] = (
+    "bmi",
+    "body_fat_pct",
+    "muscle_mass_kg",
+    "water_pct",
+    "bone_mass_kg",
+    "visceral_fat_score",
+    "basal_metabolism_kcal",
+    "metabolic_age",
+)
