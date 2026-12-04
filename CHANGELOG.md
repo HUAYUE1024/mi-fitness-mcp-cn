@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.6.0（第三轮深度性能优化与并发加固）
+
+### 优化
+
+- **SQLite 原地覆盖索引与 `mmap_size`（`SCHEMA_VERSION = 6`）**：
+  - 将 `heart_rate_samples`、`spo2_samples`、`stress_samples` 的时间与过滤索引原地升级为覆盖索引（保留原索引名与同刻排序语义，不增加额外 B-Tree 数量），旧库升级在 `BEGIN IMMEDIATE` 事务内原子重建变更索引；为常规线程连接启用 `PRAGMA mmap_size=128 MiB`（导出专用连接保持无 mmap 以维持低 RSS）。
+  - `period_heart_rate_stats` 与 `heart_rate_summary_data` 在同一只读快照内利用覆盖过滤索引剥离稀有静息/非被动样本，主扫描彻底消除 `sample_type` 字符串比较（缺索引时自动回退）。
+  - `_indexed_days()` 移除 2.8 年（1,024 天）硬上限，超长跨度改为首/中/尾 O(1) 32 天窗口密度探测，并将密集跳读扩展至 `stress` 与 `spo2`。
+- **同步与写入吞吐突破**：
+  - `Table.__post_init__` 预编译 `encode()`（`operator.attrgetter` + `collected_at is timestamp` 去重 `isoformat()`）并缓存 SQL；`Database.upsert()` 扩块至 `2000` 行，单账号探针改走主键前缀 `user_id = ? AND id IN (...)`，在 `BEGIN IMMEDIATE` 且 `existing == 0` 时使用多行 `INSERT`（500 行/语句）。
+  - `TTLCache` 为扁平基础类型 dict 提供 C 级 `copy()` 快路径，消除 miss 路径二次深拷贝并在只读同步迭代中通过 `_READONLY_FETCH_CTX` 零拷贝读取（同时保持直接调用与合并等待者的完整写隔离）；`_raw_page_weight()` 大页改为 16 点均匀 O(1) 采样；云端迭代器缓存时区对象、复用 `JSONDecoder.decode` 与 chunk 级时间戳。
+- **SQLite 原生 `json_object()` 零 dict 流式导出**：
+  - `Database.export_rows(..., as_json=True)` 直接在 SQLite C 层输出紧凑 JSON 对象字符串，免除每行 Python `dict(zip(...))` 与 `json.dumps()` 分配，导出正文与旧版逐字节一致。
+
+### 修复
+
+- **MCP 优雅停机顺序**：`server.main()` 关闭阶段先取消并等待 `sync_tasks` 完成，再通过 `asyncio.to_thread` 非阻塞关闭查询线程池，最后关闭适配器与数据库。
+- **Web 代理连接清理**：`web.create_app()` 为内部 `httpx.Client` 注册 `weakref.finalize` 清理器，避免应用回收时连接池泄漏。
+- **锁与事务加固**：`api.py` 中 `_migrate_key_secrets`、`_create_key_record`、`revoke_key` 统一纳入 `db._write_lock` + `BEGIN IMMEDIATE`；`Database.cache_token()` 的观察连接解耦至独立 `_observer_lock`，消除与连接池锁竞争；`TTLCache.set()` 显式保护无预算模式下的驱逐条件；`MiFitnessCloudAdapter._request()` 循环顶部无条件初始化 `observed_epoch`。
+- **重定向白名单边界**：`security.xiaomi_https_url()` 同时允许精确根域名 `xiaomi.com` / `io.mi.com` 与其子域名，继续严格拒绝非 HTTPS、带 userinfo 或仿冒后缀地址。
+
+### 兼容性与实测（对比 `v0.5.5`）
+
+- **零破坏性兼容**：全部 20 个 MCP 工具 Schema（`schema_sha256`）及 8×2 份 CSV/JSON 导出 SHA-256 与 `v0.5.5` 100% 一致；测试数从 232 增至 **243** 个（全部离线通过）。
+- **365 天（525,965 条心率）实测**：
+  - `get_period_report` 冷 P50：**132.87 → 24.30 ms (-81.7%)**；`daily_avg_heart_rate`：**149.18 → 43.12 ms (-71.1%)**；`get_heart_rate_summary`：**235.34 → 76.23 ms (-67.6%)**；`get_data_coverage`：**28.11 → 11.58 ms (-58.8%)**。
+  - 全年同步耗时：**13,170 → 6,977 ms (-47.0%)**，`upsert` 吞吐：**68,865 → 113,467 rows/s (+64.8%)**，同步 Python 峰值内存 **23.19 → 21.64 MiB (-6.7%)**。
+  - MCP stdio 串行冷调用 P50：**214.31 → 77.53 ms (-63.8%)**，8 路并发冷批量 P50：**1,289.15 → 335.40 ms (-74.0%)**，8 路并发期间 ping P95：**10.81 → 8.29 ms (-23.4%)**。
+  - HTTP 全年 JSON 导出总耗时（39.7 MiB）：**831.40 → 331.60 ms (-60.1%)**，API Python 峰值内存 **0.60 → 0.39 MiB (-33.9%)**；CSV 导出总耗时 **677.20 → 526.62 ms (-22.2%)**。
+
 ## 0.5.5（第二轮性能优化与一致性修复）
 
 ### 修复

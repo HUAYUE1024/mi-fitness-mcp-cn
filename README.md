@@ -3,7 +3,7 @@
 [![CI](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg)](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.5.5-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.0-orange.svg)](CHANGELOG.md)
 
 **让 AI 读懂你的小米手环数据。** 把小米运动健康（Mi Fitness）里你自己的数据同步到本机 SQLite，再通过 **MCP / REST API / 命令行 / Web 仪表盘** 随时查询、分析、导出。数据不出本机。
 
@@ -267,7 +267,7 @@ MCP SDK 2.x 移除了该 API，本项目固定 `mcp>=1.0.0,<2`。从旧版本升
 
 ## 性能与调优
 
-本版加入按日索引跳读、MCP 冷查询线程池、流式导出和认证/取消修复，详见 [v0.5.5 更新日志](CHANGELOG.md)。
+本版升级高频样本原地覆盖索引、多行批量写入、零拷贝只读云缓存与 SQLite `json_object()` 流式导出，并完成并发与停机路径加固，详见 [v0.6.0 更新日志](CHANGELOG.md)。
 
 - **全链路优化**：线程局部 SQLite 持久连接 + 复合索引 + 单扫 SQL 聚合；历史不可变区间（默认 3600s）/ 当天准实时（默认 120s）/ 云端探活（默认 60s）分层缓存与异步 Singleflight；`Semaphore` 受控并发同步与 `Retry-After` 全局冷却退避；MCP 紧凑 JSON、睡眠分期汇总与高频样本默认 500 条保护。
 - **常用调优环境变量**（详见 [.env.example](.env.example)）：
