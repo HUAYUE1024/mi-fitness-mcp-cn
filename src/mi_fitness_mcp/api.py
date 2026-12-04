@@ -21,17 +21,20 @@ import io
 import json
 import os
 import secrets
+import threading
 import time
 import uuid
-from contextlib import asynccontextmanager
+from collections.abc import AsyncIterator, Generator
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
+import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel
 
 from mi_fitness_mcp import __version__
@@ -48,10 +51,16 @@ from mi_fitness_mcp.security import (
     host_allowed,
     load_api_key_secret,
     store_api_key_secret,
+    xiaomi_https_url,
 )
 from mi_fitness_mcp.services.analytics import AnalyticsService
-from mi_fitness_mcp.services.query_service import AGGREGATIONS, GRANULARITIES, SERIES_METRICS
-from mi_fitness_mcp.services.sync_service import SyncService
+from mi_fitness_mcp.services.query_service import (
+    AGGREGATIONS,
+    GRANULARITIES,
+    RAW_SAMPLE_COLUMNS,
+    SERIES_METRICS,
+)
+from mi_fitness_mcp.services.sync_service import SyncService, _finish_worker_on_cancel
 from mi_fitness_mcp.storage import Database, validate_date
 
 STRESS_LEVELS = ["low", "medium", "high"]
@@ -124,6 +133,7 @@ async def lifespan(app: FastAPI):
     app.state.demo = demo
     app.state.default_context = default_context
     app.state.contexts = {}
+    app.state.context_lock = threading.Lock()
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
@@ -249,14 +259,17 @@ def _resolve_context(request: Request) -> UserContext:
             if not pass_token:
                 raise HTTPException(status_code=401, detail="API key credentials unavailable")
             cache_key = (row["user_id"], pass_token, row["region"])
-            ctx = state.contexts.get(cache_key)
-            if ctx is None:
-                ctx = _build_context(state.db, state.config, *cache_key)
-                state.contexts[cache_key] = ctx
-            now_mono = time.monotonic()
-            touched: dict[str, float] = getattr(state, "key_last_touched", {})
-            if now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS:
-                touched[header] = now_mono
+            with state.context_lock:
+                ctx = state.contexts.get(cache_key)
+                if ctx is None:
+                    ctx = _build_context(state.db, state.config, *cache_key)
+                    state.contexts[cache_key] = ctx
+                now_mono = time.monotonic()
+                touched = state.key_last_touched
+                should_touch = now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
+                if should_touch:
+                    touched[header] = now_mono
+            if should_touch:
                 with state.db._write_lock, state.db._get_connection() as conn:
                     conn.execute(
                         "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
@@ -309,14 +322,19 @@ def _create_key_record(
     db: Database, user_id: str, pass_token: str, region: str, label: str | None
 ) -> str:
     key = "mif_sk_" + secrets.token_hex(20)
-    stored = store_api_key_secret(key, pass_token)  # keyring 不可用才降级写 DB 明文列
-    with db._get_connection() as conn:
-        conn.execute(
-            "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
-            "VALUES (?,?,?,?,?,?)",
-            (key, label, user_id, "" if stored else pass_token, region, datetime.now(UTC).isoformat()),
-        )
-        conn.commit()
+    if not store_api_key_secret(key, pass_token):
+        raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
+    try:
+        with db._get_connection() as conn:
+            conn.execute(
+                "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
+                "VALUES (?,?,?,'',?,?)",
+                (key, label, user_id, region, datetime.now(UTC).isoformat()),
+            )
+            conn.commit()
+    except Exception:
+        delete_api_key_secret(key)
+        raise
     return key
 
 
@@ -341,20 +359,26 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
     if not connected:
         await adapter.close()
         raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
-    key = _create_key_record(state.db, body.user_id, body.pass_token, region, body.label)
+    try:
+        key = _create_key_record(state.db, body.user_id, body.pass_token, region, body.label)
+    except Exception:
+        await adapter.close()
+        raise
     # 复用已通过登录验证的热连接上下文，避免新 Key 首次调用时二次登录
     cache_key = (body.user_id, body.pass_token, region)
-    if cache_key not in state.contexts:
-        state.contexts[cache_key] = UserContext(
-            user_id=body.user_id,
-            region=region,
-            adapter=adapter,
-            sync_service=SyncService(
-                adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
-            ),
-            query_service=AnalyticsService(state.db, body.user_id),
-        )
-    else:
+    with state.context_lock:
+        keep_adapter = cache_key not in state.contexts
+        if keep_adapter:
+            state.contexts[cache_key] = UserContext(
+                user_id=body.user_id,
+                region=region,
+                adapter=adapter,
+                sync_service=SyncService(
+                    adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
+                ),
+                query_service=AnalyticsService(state.db, body.user_id),
+            )
+    if not keep_adapter:
         await adapter.close()
     return {
         "api_key": key,
@@ -410,7 +434,7 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
     delete_api_key_secret(matches[0])
     if getattr(request.app.state, "secret_cache", None) is not None:
         request.app.state.secret_cache.delete(matches[0])
-    if getattr(request.app.state, "key_last_touched", None) is not None:
+    with request.app.state.context_lock:
         request.app.state.key_last_touched.pop(matches[0], None)
     return {"status": "ok", "revoked": [_mask(matches[0])]}
 
@@ -454,16 +478,20 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         data = _parse_login_payload(resp.text)
         if "qr" not in data or "lp" not in data:
             raise HTTPException(status_code=502, detail=f"小米未返回二维码: {list(data)[:8]}")
-        png = (await client.get(data["qr"])).content
+        poll_url = xiaomi_https_url(data["lp"])
+        login_url = data.get("loginUrl", "") or ""
+        if login_url:
+            xiaomi_https_url(login_url)
+        png = (await client.get(xiaomi_https_url(data["qr"]))).content
     except httpx.HTTPError as exc:
-        raise HTTPException(status_code=502, detail=f"请求小米登录服务失败: {exc}") from exc
-    except json.JSONDecodeError as exc:
+        raise HTTPException(status_code=502, detail="请求小米登录服务失败") from exc
+    except ValueError as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
 
     token = uuid.uuid4().hex
     expires_in = int(data.get("timeout", 300))
     state.qr_sessions[token] = {
-        "lp": data["lp"],
+        "lp": poll_url,
         "region": region or "cn",
         "created_at": time.time(),
         "expires_in": expires_in,
@@ -473,7 +501,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
     return {
         "qr_token": token,
         "qr_image": f"/api/auth/qr/{token}.png",
-        "login_url": data.get("loginUrl", ""),
+        "login_url": login_url,
         "expires_in": expires_in,
         "instruction": "用小米运动健康/小米账号 App 扫码，或在浏览器打开 login_url 确认；然后轮询 /api/auth/qr/poll?token=...",
     }
@@ -512,8 +540,8 @@ async def qr_poll(token: str, request: Request) -> dict:
         return {"status": "waiting"}
 
     user_id, pass_token = str(body["userId"]), body.get("passToken", "")
-    sess.update(status="confirmed", user_id=user_id)
     if not pass_token:
+        sess.update(status="confirmed", user_id=user_id)
         return {
             "status": "confirmed",
             "user_id": user_id,
@@ -521,6 +549,7 @@ async def qr_poll(token: str, request: Request) -> dict:
             "note": "小米未在扫码结果中返回 passToken，请改用 POST /api/auth/keys 手动发放",
         }
     key = _create_key_record(state.db, user_id, pass_token, sess["region"], "qr-login")
+    sess.update(status="confirmed", user_id=user_id)
     sess.pop("png", None)
     return {"status": "confirmed", "api_key": key, "user_id": user_id}
 
@@ -814,6 +843,77 @@ EXPORT_SOURCES = {
 }
 
 
+class _ExportStream(StreamingResponse):
+    """Explicitly close the SQLite snapshot even when ASGI stops iterating."""
+
+    def __init__(self, chunks: Generator[bytes, None, None], **kwargs: Any):
+        self._chunks = chunks
+        self._read_job: asyncio.Future[bytes | None] | None = None
+        super().__init__(self._batches(), **kwargs)
+
+    async def _batches(self) -> AsyncIterator[bytes]:
+        loop = asyncio.get_running_loop()
+        while True:
+            self._read_job = loop.run_in_executor(None, next, self._chunks, None)
+            chunk = await asyncio.shield(self._read_job)
+            self._read_job = None
+            if chunk is None:
+                return
+            yield chunk
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # ASGI can cancel the await on next() while SQLite is still executing
+            # it. Drain that exact job before handing the generator to close().
+            with anyio.CancelScope(shield=True):
+                try:
+                    if self._read_job is not None:
+                        with suppress(Exception):
+                            await _finish_worker_on_cancel(self._read_job)
+                finally:
+                    self._read_job = None
+                    close = asyncio.get_running_loop().run_in_executor(None, self._chunks.close)
+                    await _finish_worker_on_cancel(close)
+
+
+def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, format: str, headers: dict) -> Response:
+    columns = RAW_SAMPLE_COLUMNS[data_type]
+    is_json = format == "json"
+    snapshot = qs.db.export_rows(data_type, qs.user_id, start, end, columns, include_count=is_json)
+
+    def chunks() -> Generator[bytes, None, None]:
+        with snapshot as (count, cursor):
+            batch_size = 1024
+            if is_json:
+                yield f'{{"status":"ok","count":{count},"data":['.encode()
+                separator = ""
+                while rows := cursor.fetchmany(batch_size):
+                    body = json.dumps(
+                        [dict(zip(columns, row, strict=True)) for row in rows],
+                        ensure_ascii=False, separators=(",", ":"), allow_nan=False,
+                    )
+                    yield (separator + body[1:-1]).encode()
+                    separator = ","
+                yield b"]}"
+            else:
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                rows = cursor.fetchmany(batch_size)
+                writer.writerow(columns if rows else ())
+                yield ("\ufeff" + buf.getvalue()).encode()
+                while rows:
+                    buf.seek(0)
+                    buf.truncate(0)
+                    writer.writerows(rows)
+                    yield buf.getvalue().encode()
+                    rows = cursor.fetchmany(batch_size)
+
+    media_type = "application/json" if is_json else "text/csv; charset=utf-8"
+    return _ExportStream(chunks(), media_type=media_type, headers=headers)
+
+
 @app.get("/api/export", response_model=None)
 def export_data(
     request: Request, data_type: str, start_date: Date, end_date: Date, format: str = "json"
@@ -823,13 +923,14 @@ def export_data(
         raise HTTPException(status_code=400, detail=f"data_type 必须是 {sorted(EXPORT_SOURCES)} 之一")
     if format not in ("json", "csv"):
         raise HTTPException(status_code=400, detail="format 必须是 json 或 csv")
-    data = EXPORT_SOURCES[data_type](_qs(request), start_date, end_date)
+    qs = _qs(request)
+    headers = {} if format == "json" else {
+        "Content-Disposition": f'attachment; filename="mi_fitness_{data_type}_{start_date}_{end_date}.csv"'
+    }
+    if data_type in RAW_SAMPLE_COLUMNS:
+        return _stream_samples(qs, data_type, start_date, end_date, format, headers)
+    # Keep the existing aggregation/normalization for the low-frequency export sources.
+    data = EXPORT_SOURCES[data_type](qs, start_date, end_date)
     if format == "json":
         return _listing(data)
-    return Response(
-        content=_to_csv(data),
-        media_type="text/csv; charset=utf-8",
-        headers={
-            "Content-Disposition": f'attachment; filename="mi_fitness_{data_type}_{start_date}_{end_date}.csv"'
-        },
-    )
+    return Response(content=_to_csv(data), media_type="text/csv; charset=utf-8", headers=headers)

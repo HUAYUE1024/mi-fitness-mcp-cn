@@ -1,6 +1,7 @@
 """Tests for local security hardening (host allowlist, CORS, keyring secrets, CSV export)."""
 
 import keyring
+import pytest
 
 from mi_fitness_mcp.api import _to_csv
 from mi_fitness_mcp.security import (
@@ -87,3 +88,14 @@ def test_to_csv_flattens_and_adds_bom():
     # CSV 规范内层引号转义为两个引号
     assert '"[{""stage"": ""deep"", ""minutes"": 60}]"' in csv_text
     assert "2026-08-31" in csv_text
+
+
+def test_cloud_redirect_destination_is_https_xiaomi_only():
+    from mi_fitness_mcp.security import xiaomi_https_url
+
+    assert xiaomi_https_url("https://sts.api.io.mi.com/sts") == "https://sts.api.io.mi.com/sts"
+    assert xiaomi_https_url("https://account.xiaomi.com/") == "https://account.xiaomi.com/"
+    for address in ("http://account.xiaomi.com/", "https://example.invalid/", "file:///local",
+                    "https://account.xiaomi.com.example.invalid/"):
+        with pytest.raises(ValueError, match="地址"):
+            xiaomi_https_url(address)

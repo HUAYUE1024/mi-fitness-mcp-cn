@@ -89,3 +89,50 @@ async def test_demo_mode_blocks_cloud_sync_and_reports_mode(demo_server):
 async def test_non_ascii_survives_json_encoding(demo_server):
     (content,) = await server.call_tool("get_connection_status", None)
     assert "演示模式" in content.text  # ensure_ascii=False：模型看到的是汉字而不是 \uXXXX
+
+
+async def test_mcp_cold_reads_use_two_workers_and_hot_hit_does_not_submit(monkeypatch):
+    import asyncio
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    class Query:
+        user_id = "fixture"
+
+        def get_heart_rate_summary(self, *args, **kwargs):
+            nonlocal active
+            with lock:
+                active += 1
+                calls.append(threading.get_ident())
+                if active == 2:
+                    started.set()
+            try:
+                assert release.wait(5)
+                return {"days": []}
+            finally:
+                with lock:
+                    active -= 1
+
+    active = 0
+    calls = []
+    lock = threading.Lock()
+    started, release = threading.Event(), threading.Event()
+    main_thread = threading.get_ident()
+    monkeypatch.setattr(server, "query_service", Query())
+    args = {"start_date": "2025-04-01", "end_date": "2025-04-02"}
+    server.clear_caches()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        monkeypatch.setattr(server, "_query_pool", pool)
+        tasks = [asyncio.create_task(server.call_tool("get_heart_rate_summary", {**args, "force_refresh": True}))
+                 for _ in range(4)]
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            assert len(calls) == 2
+            assert main_thread not in calls
+        finally:
+            release.set()
+        outcomes = await asyncio.wait_for(asyncio.gather(*tasks), 5)
+        assert len(calls) == 4 and len(set(calls)) == 2
+        cached = await server.call_tool("get_heart_rate_summary", args)
+        assert cached[0].text in [r[0].text for r in outcomes] and len(calls) == 4
+    server.clear_caches()

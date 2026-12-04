@@ -100,3 +100,164 @@ def test_list_keys_exposes_prefix_for_the_dashboard(client):
     item = client.get("/api/auth/keys").json()["data"][0]
     assert item["prefix"].startswith("mif_sk_") and "…" in item["key_masked"]
     assert "pass_token" not in item and "key" not in item
+
+
+def test_concurrent_issued_key_uses_one_context(client, monkeypatch):
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+
+    state = client.app.state
+    key = api_module._create_key_record(state.db, "u1", "fixture", "cn", None)
+    rendezvous = threading.Barrier(2)
+    builds = []
+    build = api_module._build_context
+
+    def get_secret(_key):
+        rendezvous.wait(timeout=5)
+        return "fixture"
+
+    def slow_build(*args):
+        builds.append(1)
+        time.sleep(0.02)  # Let both request threads contend for the same context.
+        return build(*args)
+
+    monkeypatch.setattr(api_module, "load_api_key_secret", get_secret)
+    monkeypatch.setattr(api_module, "_build_context", slow_build)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(
+            lambda _: client.get("/api/overview", headers={"X-API-Key": key}), range(2)
+        ))
+    assert [resp.status_code for resp in results] == [200, 200]
+    assert len(builds) == len(state.contexts) == 1
+
+
+def test_keyring_failure_does_not_store_pass_token(client, monkeypatch):
+    from fastapi import HTTPException
+
+    monkeypatch.setattr(api_module, "store_api_key_secret", lambda *_: False)
+    db = client.app.state.db
+    with pytest.raises(HTTPException) as exc:
+        api_module._create_key_record(db, "u1", "fixture", "cn", None)
+    assert exc.value.status_code == 503
+    with db._get_connection() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 0
+
+
+
+@pytest.mark.parametrize("data_type", list(api_module.EXPORT_SOURCES))
+@pytest.mark.parametrize("fmt", ["csv", "json"])
+def test_export_bytes_match_materialized_reference(client, data_type, fmt):
+    import hashlib
+
+    from fastapi.responses import JSONResponse
+
+    limits = window(client)
+    service = client.app.state.default_context.query_service
+    rows = api_module.EXPORT_SOURCES[data_type](service, limits["start_date"], limits["end_date"])
+    if fmt == "csv":
+        expected = api_module._to_csv(rows).encode()
+    else:
+        expected = JSONResponse(api_module._listing(rows)).body
+    res = client.get("/api/export", params={**limits, "data_type": data_type, "format": fmt})
+    assert res.status_code == 200
+    assert hashlib.sha256(res.content).digest() == hashlib.sha256(expected).digest()
+    if fmt == "csv":
+        filename = f'mi_fitness_{data_type}_{limits["start_date"]}_{limits["end_date"]}.csv'
+        assert res.headers["content-disposition"] == f'attachment; filename="{filename}"'
+
+
+def test_export_empty_csv_and_invalid_date(client):
+    params = {"data_type": "heart_rate", "start_date": "2000-01-01", "end_date": "2000-01-01"}
+    assert client.get("/api/export", params={**params, "format": "csv"}).content == b"\xef\xbb\xbf\r\n"
+    assert client.get("/api/export", params=params).content == b'{"status":"ok","count":0,"data":[]}'
+    assert client.get("/api/export", params={**params, "end_date": "2000-02-30"}).status_code == 400
+
+
+async def test_asgi_disconnect_closes_export_snapshot(tmp_path):
+    import asyncio
+
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    db = Database(tmp_path / "export.db")
+    response = api_module._stream_samples(
+        AnalyticsService(db, "u"), "heart_rate", "2025-04-01", "2025-04-01", "csv", {}
+    )
+    first = asyncio.Event()
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            assert db._active_leases == 1
+            first.set()
+            await asyncio.sleep(30)
+
+    async def receive():
+        await first.wait()
+        return {"type": "http.disconnect"}
+
+    await asyncio.wait_for(
+        response({"type": "http", "asgi": {"spec_version": "2.3"}}, receive, send), 3
+    )
+    assert first.is_set() and db._active_leases == 0
+    db.close()
+
+
+@pytest.mark.parametrize("spec_version", ["2.3", "2.4"])
+async def test_export_drains_cancelled_read_before_closing_snapshot(tmp_path, monkeypatch, spec_version):
+    import asyncio
+    import threading
+    from contextlib import contextmanager
+
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    db = Database(tmp_path / "cancelled-export.db")
+    started, release = threading.Event(), threading.Event()
+    open_rows = db.export_rows
+
+    class PausedCursor:
+        def __init__(self, cursor):
+            self.cursor = cursor
+
+        def fetchmany(self, n):
+            started.set()
+            assert release.wait(5)
+            return self.cursor.fetchmany(n)
+
+    @contextmanager
+    def paused_rows(*args, **kwargs):
+        with open_rows(*args, **kwargs) as (count, cursor):
+            yield count, PausedCursor(cursor)
+
+    monkeypatch.setattr(db, "export_rows", paused_rows)
+    response = api_module._stream_samples(
+        AnalyticsService(db, "fixture"), "heart_rate", "2025-04-01", "2025-04-01", "csv", {}
+    )
+
+    async def send(_):
+        pass
+
+    async def receive():
+        await asyncio.Future()
+
+    task = asyncio.create_task(
+        response({"type": "http", "asgi": {"spec_version": spec_version}}, receive, send)
+    )
+    try:
+        try:
+            assert await asyncio.to_thread(started.wait, 3)
+            task.cancel()
+            await asyncio.sleep(0)
+            task.cancel()
+            done, _ = await asyncio.wait({task}, timeout=0.025)
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 3)
+        assert not done
+        assert db._active_leases == 0
+    finally:
+        # Clean up the deliberately paused generator even when running the old revision.
+        while response._chunks.gi_running:
+            await asyncio.sleep(0.001)
+        response._chunks.close()
+        db.close()

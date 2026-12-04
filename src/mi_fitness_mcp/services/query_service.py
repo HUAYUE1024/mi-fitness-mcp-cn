@@ -38,6 +38,12 @@ _SLEEP_BASE_COLS = (
     "is_nap",
 )
 _SLEEP_STAGE_ORDER = ("deep", "rem", "light", "awake")
+RAW_SAMPLE_COLUMNS = {
+    "heart_rate": ("timestamp", "bpm", "sample_type"),
+    "spo2": ("timestamp", "spo2_pct"),
+    "stress": ("timestamp", "stress_score", "level"),
+    "abnormal_heart_beat": ("event_id", "start_at", "end_at", "duration_seconds"),
+}
 _WORKOUT_COLS = (
     "workout_id",
     "activity_type",
@@ -348,7 +354,7 @@ class QueryService:
                 end_date,
                 where=where,
                 limit=limit,
-                columns=("timestamp", "bpm", "sample_type"),
+                columns=RAW_SAMPLE_COLUMNS["heart_rate"],
             )
 
         return self._cached(
@@ -374,7 +380,7 @@ class QueryService:
                 start_date,
                 end_date,
                 limit=limit,
-                columns=("timestamp", "spo2_pct"),
+                columns=RAW_SAMPLE_COLUMNS["spo2"],
             )
 
         return self._cached(
@@ -403,7 +409,7 @@ class QueryService:
                 end_date,
                 where=where,
                 limit=limit,
-                columns=("timestamp", "stress_score", "level"),
+                columns=RAW_SAMPLE_COLUMNS["stress"],
             )
 
         return self._cached(
@@ -429,7 +435,7 @@ class QueryService:
                 start_date,
                 end_date,
                 limit=limit,
-                columns=("event_id", "start_at", "end_at", "duration_seconds"),
+                columns=RAW_SAMPLE_COLUMNS["abnormal_heart_beat"],
             )
 
         return self._cached(
@@ -443,18 +449,11 @@ class QueryService:
     def get_data_coverage(
         self, data_types: list[str] | None = None, *, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
-        def _compute() -> list[dict[str, Any]]:
-            coverage = self.db.get_data_coverage(self.user_id)
-            if data_types:
-                wanted = set(data_types)
-                coverage = [c for c in coverage if c["data_type"] in wanted]
-            return coverage
-
         return self._cached(
             "data_coverage",
             {"t": sorted(data_types) if data_types else None},
             None,
-            _compute,
+            lambda: self.db.get_data_coverage(self.user_id, data_types),
             force_refresh=force_refresh,
         )
 

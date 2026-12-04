@@ -119,3 +119,121 @@ def test_validate_date():
     for bad in ("2025-4-1x", "", None, "2025-13-01"):
         with pytest.raises(ValueError):
             validate_date(bad)
+
+
+def legacy_spo2_sql(name):
+    from mi_fitness_mcp.storage import TABLES
+
+    return TABLES["spo2"].ddl(name).replace("PRIMARY KEY (user_id, id)", "PRIMARY KEY (id)")
+
+
+def add_spo2(conn, table, ident, user, value):
+    conn.execute(
+        f"INSERT INTO {table} (id,provider,source_type,user_id,timestamp,spo2_pct) "
+        "VALUES (?, 'mi_fitness', 'cloud_session', ?, ?, ?)",
+        (ident, user, "2025-04-01T01:00:00+08:00", value),
+    )
+
+
+def test_legacy_copy_failure_rolls_back_schema_and_version(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from mi_fitness_mcp.storage import SCHEMA_VERSION
+
+    path = tmp_path / "interrupted.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(legacy_spo2_sql("spo2_samples"))
+        add_spo2(conn, "spo2_samples", "original", "u", 96)
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
+
+    migrate = Database._migrate_legacy_table
+
+    def interrupt(conn, table):
+        def authorizer(action, name, *_):
+            if action == sqlite3.SQLITE_INSERT and name == "spo2_samples":
+                return sqlite3.SQLITE_DENY  # ordinary copy failure, after the DDL
+            return sqlite3.SQLITE_OK
+
+        conn.set_authorizer(authorizer)
+        try:
+            migrate(conn, table)
+        finally:
+            conn.set_authorizer(None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Database, "_migrate_legacy_table", staticmethod(interrupt))
+        with pytest.raises(sqlite3.DatabaseError):
+            Database(path)
+
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
+        assert conn.execute("SELECT id, spo2_pct FROM spo2_samples").fetchall() == [("original", 96)]
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name LIKE '%_legacy_v2'").fetchall() == []
+
+    migrated = Database(path)
+    with migrated._get_connection() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+    assert migrated.count("spo2", "u", "2025-04-01", "2025-04-01") == 1
+    migrated.close()
+
+
+@pytest.mark.parametrize("already_created", [False, True])
+def test_recovers_stranded_v4_legacy_rows_without_overwriting_new_data(tmp_path, already_created):
+    from contextlib import closing
+
+    from mi_fitness_mcp.storage import SCHEMA_VERSION, TABLES
+
+    path = tmp_path / "orphaned.db"
+    backup = "spo2_samples_legacy_v2"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(legacy_spo2_sql(backup))
+        add_spo2(conn, backup, "shared", "u", 96)
+        add_spo2(conn, backup, "recovered", "u", 98)
+        if already_created:
+            conn.execute(TABLES["spo2"].ddl())
+            add_spo2(conn, "spo2_samples", "shared", "u", 99)
+            add_spo2(conn, "spo2_samples", "shared", "other", 95)
+        # Earlier releases could mark a DB complete even with a stranded table.
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
+
+    for _ in range(2):
+        db = Database(path)
+        with db._get_connection() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+            rows = [tuple(r) for r in conn.execute(
+                "SELECT user_id, id, spo2_pct FROM spo2_samples ORDER BY user_id, id"
+            )]
+            expected = [("u", "recovered", 98), ("u", "shared", 96)]
+            if already_created:
+                expected = [("other", "shared", 95), ("u", "recovered", 98), ("u", "shared", 99)]
+            assert rows == expected
+            assert conn.execute("SELECT 1 FROM sqlite_master WHERE name = ?", (backup,)).fetchone() is None
+        db.close()
+
+
+def test_two_openers_serialize_one_legacy_migration(tmp_path):
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    path = tmp_path / "two-openers.db"
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(legacy_spo2_sql("spo2_samples"))
+        add_spo2(conn, "spo2_samples", "original", "u", 96)
+        conn.commit()
+
+    wait = threading.Barrier(2)
+
+    def open_db():
+        wait.wait(timeout=4)
+        db = Database(path)
+        try:
+            return db.count("spo2", "u", "2025-04-01", "2025-04-01")
+        finally:
+            db.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        opened = [pool.submit(open_db) for _ in range(2)]
+        assert [f.result(timeout=6) for f in opened] == [1, 1]

@@ -8,8 +8,10 @@ import logging
 import os
 import uuid
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from mcp.server import Server
@@ -42,6 +44,7 @@ sync_active = False
 MAX_SYNC_TASKS = 100
 DEFAULT_SAMPLE_LIMIT = 500
 _mcp_response_cache = TTLCache("mcp_json", copy_on_read=False)
+_query_pool: ThreadPoolExecutor | None = None
 _CACHEABLE_TOOLS = frozenset(
     {
         "get_daily_summary",
@@ -138,7 +141,7 @@ class ToolSpec:
     description: str
     properties: dict[str, Any]
     required: tuple[str, ...]
-    handler: Callable[[dict], Awaitable[dict]]
+    handler: Callable[[dict], dict | Awaitable[dict]]
 
     def tool(self, name: str) -> Tool:
         schema: dict[str, Any] = {"type": "object", "properties": self.properties}
@@ -156,7 +159,7 @@ def tool(
     properties: dict[str, Any] | None = None,
     required: tuple[str, ...] = (),
 ):
-    def register(fn: Callable[[dict], Awaitable[dict]]):
+    def register(fn: Callable[[dict], dict | Awaitable[dict]]):
         TOOLS[name] = ToolSpec(description, properties or {}, required, fn)
         return fn
 
@@ -215,8 +218,15 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
         ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
 
         async def _run_and_encode() -> str:
-            result = await spec.handler(args)
-            return _serialize(result)
+            if iscoroutinefunction(spec.handler):
+                return _serialize(await spec.handler(args))
+
+            def read() -> str:
+                return _serialize(spec.handler(args))
+
+            if _query_pool is None:
+                return read()
+            return await asyncio.get_running_loop().run_in_executor(_query_pool, read)
 
         try:
             text = await _mcp_response_cache.get_or_set_async(
@@ -231,7 +241,9 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
             return [TextContent(type="text", text=_serialize({"status": "error", "error": str(exc)}))]
 
     try:
-        result = await spec.handler(args)
+        result = spec.handler(args)
+        if isinstance(result, Awaitable):
+            result = await result
     except (ValueError, KeyError) as exc:
         message = f"缺少参数 {exc}" if isinstance(exc, KeyError) else str(exc)
         result = {"status": "error", "error": message}
@@ -495,7 +507,7 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
     "每日活动汇总（步数、距离、活动卡路里）。传 date 查单日，或传 start_date+end_date 查区间。",
     {"date": DATE, **RANGE, **FORCE_REFRESH},
 )
-async def _handle_get_daily_summary(arguments: dict) -> dict:
+def _handle_get_daily_summary(arguments: dict) -> dict:
     start = arguments.get("date") or arguments.get("start_date")
     end = arguments.get("date") or arguments.get("end_date")
     if not start or not end:
@@ -519,7 +531,7 @@ async def _handle_get_daily_summary(arguments: dict) -> dict:
     },
     ("metric", "start_date", "end_date"),
 )
-async def _handle_query_metric_series(arguments: dict) -> dict:
+def _handle_query_metric_series(arguments: dict) -> dict:
     series = _need_query().get_metric_series(
         arguments["metric"],
         arguments["start_date"],
@@ -542,7 +554,7 @@ async def _handle_query_metric_series(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_query_heart_rate(arguments: dict) -> dict:
+def _handle_query_heart_rate(arguments: dict) -> dict:
     qs = _need_query()
     eff_limit, applied_default = _resolve_sample_limit(arguments.get("limit"))
     fetch_limit = eff_limit + 1 if (applied_default and eff_limit is not None) else eff_limit
@@ -598,7 +610,7 @@ async def _handle_query_heart_rate(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_query_body_measurements(arguments: dict) -> dict:
+def _handle_query_body_measurements(arguments: dict) -> dict:
     items = _need_query().get_body_measurements(
         arguments["start_date"],
         arguments["end_date"],
@@ -624,7 +636,7 @@ async def _handle_query_body_measurements(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_query_sleep(arguments: dict) -> dict:
+def _handle_query_sleep(arguments: dict) -> dict:
     sessions = _need_query().get_sleep_sessions(
         arguments["start_date"],
         arguments["end_date"],
@@ -648,7 +660,7 @@ async def _handle_query_sleep(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_query_workouts(arguments: dict) -> dict:
+def _handle_query_workouts(arguments: dict) -> dict:
     workouts = _need_query().get_workouts(
         arguments["start_date"],
         arguments["end_date"],
@@ -667,7 +679,7 @@ async def _handle_query_workouts(arguments: dict) -> dict:
     {**RANGE, **LIMIT, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
-async def _handle_query_spo2(arguments: dict) -> dict:
+def _handle_query_spo2(arguments: dict) -> dict:
     qs = _need_query()
     eff_limit, applied_default = _resolve_sample_limit(arguments.get("limit"))
     fetch_limit = eff_limit + 1 if (applied_default and eff_limit is not None) else eff_limit
@@ -704,7 +716,7 @@ async def _handle_query_spo2(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_query_stress(arguments: dict) -> dict:
+def _handle_query_stress(arguments: dict) -> dict:
     qs = _need_query()
     eff_limit, applied_default = _resolve_sample_limit(arguments.get("limit"))
     fetch_limit = eff_limit + 1 if (applied_default and eff_limit is not None) else eff_limit
@@ -739,7 +751,7 @@ async def _handle_query_stress(arguments: dict) -> dict:
     {**RANGE, **LIMIT, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
-async def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
+def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
     qs = _need_query()
     eff_limit, applied_default = _resolve_sample_limit(arguments.get("limit"))
     fetch_limit = eff_limit + 1 if (applied_default and eff_limit is not None) else eff_limit
@@ -773,7 +785,7 @@ async def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
         **FORCE_REFRESH,
     },
 )
-async def _handle_get_data_coverage(arguments: dict) -> dict:
+def _handle_get_data_coverage(arguments: dict) -> dict:
     coverage = _need_query().get_data_coverage(
         arguments.get("data_types"),
         force_refresh=bool(arguments.get("force_refresh", False)),
@@ -790,7 +802,7 @@ async def _handle_get_data_coverage(arguments: dict) -> dict:
     "以及近 7 天均值。用户问「我今天/最近怎么样」时优先用它。",
     {"date": {**DATE, "description": "快照日期，默认今天"}, **FORCE_REFRESH},
 )
-async def _handle_get_health_overview(arguments: dict) -> dict:
+def _handle_get_health_overview(arguments: dict) -> dict:
     return _ok(
         _need_query().get_overview(
             arguments.get("date"),
@@ -805,7 +817,7 @@ async def _handle_get_health_overview(arguments: dict) -> dict:
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
-async def _handle_get_period_report(arguments: dict) -> dict:
+def _handle_get_period_report(arguments: dict) -> dict:
     return _ok(
         _need_query().get_period_report(
             arguments["start_date"],
@@ -821,7 +833,7 @@ async def _handle_get_period_report(arguments: dict) -> dict:
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
-async def _handle_get_sleep_summary(arguments: dict) -> dict:
+def _handle_get_sleep_summary(arguments: dict) -> dict:
     return _ok(
         _need_query().get_sleep_summary(
             arguments["start_date"],
@@ -837,7 +849,7 @@ async def _handle_get_sleep_summary(arguments: dict) -> dict:
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
-async def _handle_get_heart_rate_summary(arguments: dict) -> dict:
+def _handle_get_heart_rate_summary(arguments: dict) -> dict:
     return _ok(
         _need_query().get_heart_rate_summary(
             arguments["start_date"],
@@ -852,7 +864,7 @@ async def _handle_get_heart_rate_summary(arguments: dict) -> dict:
     "历史个人纪录：最多步数日、最长/最远/最耗能运动、最佳睡眠评分、最低静息心率、最低体重，以及连续达成步数目标的天数。",
     {"step_goal": {"type": "integer", "default": 8000, "minimum": 1}, **FORCE_REFRESH},
 )
-async def _handle_get_personal_records(arguments: dict) -> dict:
+def _handle_get_personal_records(arguments: dict) -> dict:
     return _ok(
         _need_query().get_personal_records(
             int(arguments.get("step_goal", 8000)),
@@ -871,7 +883,7 @@ async def _handle_get_personal_records(arguments: dict) -> dict:
     },
     ("start_date", "end_date"),
 )
-async def _handle_find_data_gaps(arguments: dict) -> dict:
+def _handle_find_data_gaps(arguments: dict) -> dict:
     gaps = _need_query().find_data_gaps(
         arguments["start_date"],
         arguments["end_date"],
@@ -895,7 +907,7 @@ def configure_demo() -> None:
 
 
 async def main(demo: bool = False):
-    global config, db, adapter, sync_service, query_service
+    global config, db, adapter, sync_service, query_service, _query_pool
     from mcp.server.stdio import stdio_server
 
     from mi_fitness_mcp.config import load_config
@@ -928,10 +940,14 @@ async def main(demo: bool = False):
         query_service = AnalyticsService(
             db, (adapter.get_user_id() if adapter else None) or "unknown"
         )
+    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
+    _query_pool = pool
     try:
         async with stdio_server() as (read_stream, write_stream):
             await app.run(read_stream, write_stream, app.create_initialization_options())
     finally:
+        _query_pool = None
+        pool.shutdown(wait=True, cancel_futures=True)
         pending = [s.get("task") for s in sync_tasks.values() if s.get("task") is not None]
         for task in pending:
             if not task.done():

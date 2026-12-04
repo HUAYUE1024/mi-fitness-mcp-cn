@@ -10,6 +10,10 @@ Usage:
     python tools/benchmark.py --mode mock --save-baseline baseline.json
     python tools/benchmark.py --mode mock --compare baseline.json
     python tools/benchmark.py --mode live
+    python tools/benchmark.py --mode mock --extended --compare baseline.json
+
+For an exact release comparison, run this same script with PYTHONPATH pointing
+to the release checkout's src directory and save its extended JSON first.
 """
 
 from __future__ import annotations
@@ -626,6 +630,17 @@ def print_comparison(before: dict[str, Any], after: dict[str, Any]) -> None:
             )
 
 
+def compare_reports(before: dict[str, Any], after: dict[str, Any]) -> None:
+    if "extended" in before and "extended" in after:
+        from benchmark_extended import print_extended_comparison, verify_extended_compatibility
+
+        verify_extended_compatibility(before["extended"], after["extended"])
+        print_comparison(before, after)
+        print_extended_comparison(before["extended"], after["extended"])
+    else:
+        print_comparison(before, after)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Benchmark mi-fitness-mcp-cn performance")
     parser.add_argument("--mode", choices=["mock", "live"], default="mock")
@@ -634,7 +649,12 @@ def main() -> None:
     parser.add_argument("--rtt-ms", type=float, default=40.0, help="Simulated RTT in mock cloud mode")
     parser.add_argument("--save-baseline", type=Path, help="Save benchmark JSON report to file")
     parser.add_argument("--compare", type=Path, help="Compare current results against baseline JSON")
+    parser.add_argument("--extended", action="store_true", help="Offline full-year SQLite, crypto, real stdio and HTTP suite")
     args = parser.parse_args()
+    if args.runs < 1 or args.iterations < 1:
+        parser.error("--runs and --iterations must be positive")
+    if args.extended and args.mode != "mock":
+        parser.error("--extended is offline; use --mode mock")
 
     report: dict[str, Any] = {
         "mode": args.mode,
@@ -656,6 +676,11 @@ def main() -> None:
             if hasattr(db, "close"):
                 db.close()
         report["cloud_mock"] = asyncio.run(_benchmark_cloud_mock(rtt_ms=args.rtt_ms))
+        if args.extended:
+            from benchmark_extended import measure_extended
+
+            with tempfile.TemporaryDirectory(prefix="mi-fitness-extended-") as tmp:
+                report["extended"] = measure_extended(Path(tmp), args.runs, args.iterations)
     else:
         report.update(asyncio.run(_benchmark_live(iterations=args.iterations)))
 
@@ -667,7 +692,7 @@ def main() -> None:
 
     if args.compare:
         before = json.loads(args.compare.read_text(encoding="utf-8"))
-        print_comparison(before, report)
+        compare_reports(before, report)
 
 
 if __name__ == "__main__":

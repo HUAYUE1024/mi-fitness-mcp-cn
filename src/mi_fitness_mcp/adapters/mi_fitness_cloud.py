@@ -10,9 +10,11 @@ import random
 import struct
 import time
 from collections import defaultdict
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import cache
+from sys import getsizeof
 from typing import Any
 from urllib.parse import urlencode
 
@@ -38,6 +40,7 @@ from mi_fitness_mcp.models import (
     StressSample,
     Workout,
 )
+from mi_fitness_mcp.security import xiaomi_https_url
 
 LOGIN_PREFIX = b"&&&START&&&"
 KNOWN_REGIONS = ["ru", "cn", "de", "i2", "sg", "us"]
@@ -62,6 +65,8 @@ RATE_LIMIT_MARKERS = (
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 30.0
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
+_RC4_DROP = bytes(1024)
+_RAW_PAGE_CACHE_BYTES = 16 * 1024 * 1024
 _FORCE_REFRESH_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mi_fitness_force_refresh", default=False
 )
@@ -121,6 +126,15 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         return None
 
 
+def _login_error(exc: Exception) -> str:
+    # HTTPX errors can embed a cloud-supplied login URL with session material.
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL)):
+        return type(exc).__name__
+    return f"{type(exc).__name__}: {exc}"
+
+
 def _read_login_payload(text: str) -> dict:
     payload = text.encode()
     if not payload.startswith(LOGIN_PREFIX):
@@ -128,7 +142,7 @@ def _read_login_payload(text: str) -> dict:
     return json.loads(payload[len(LOGIN_PREFIX) :].decode())
 
 
-def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
+def _rc4_crypt_python(key: bytes, payload: bytes) -> bytes:
     s = list(range(256))
     j = 0
     key_len = len(key)
@@ -138,7 +152,7 @@ def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
 
     i = 0
     j = 0
-    for _ in range(1024):
+    for _ in range(len(_RC4_DROP)):
         i = (i + 1) & 255
         j = (j + s[i]) & 255
         si, sj = s[i], s[j]
@@ -154,10 +168,66 @@ def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
     return bytes(output)
 
 
+@cache
+def _native_arc4() -> Callable[[bytes, bytes], bytes] | None:
+    """Probe the already-installed provider only when the cloud protocol needs ARC4."""
+    try:
+        from cryptography.hazmat.primitives.ciphers import Cipher
+
+        try:
+            from cryptography.hazmat.decrepit.ciphers.algorithms import ARC4
+        except ImportError:
+            from cryptography.hazmat.primitives.ciphers.algorithms import ARC4
+
+        def crypt(key: bytes, payload: bytes) -> bytes:
+            encryptor = Cipher(ARC4(key), mode=None).encryptor()
+            encryptor.update(_RC4_DROP)
+            return encryptor.update(payload) + encryptor.finalize()
+
+        # RFC 6229 section 2, 256-bit Key 1, keystream offset 1024.
+        key = bytes(range(1, 33))
+        expected = bytes.fromhex("7fec5bfd9f9b89ce6548309092d7e958")
+        if crypt(key, bytes(16)) == _rc4_crypt_python(key, bytes(16)) == expected:
+            return crypt
+    except Exception:
+        pass  # The optional package or its legacy provider may be unavailable.
+    return None
+
+
+def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
+    native = _native_arc4()
+    if native is not None:
+        with contextlib.suppress(Exception):
+            return native(key, payload)
+    return _rc4_crypt_python(key, payload)
+
+
 async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
-    if len(payload) >= RC4_OFFLOAD_THRESHOLD:
+    if len(payload) >= RC4_OFFLOAD_THRESHOLD or not _native_arc4.cache_info().currsize:
         return await asyncio.to_thread(_rc4_crypt, key, payload)
     return _rc4_crypt(key, payload)
+
+
+def _raw_page_weight(value: Any) -> int:
+    if not isinstance(value, list):  # Health flags are not cloud pages.
+        return 0
+    # Charge JSON containers and leaves conservatively, even if they share keys
+    # or interned scalars. Don't walk the rest of a response we cannot keep.
+    total = getsizeof(value)
+    pending = [iter(value)]
+    stop = object()
+    while pending and total <= _RAW_PAGE_CACHE_BYTES:
+        item = next(pending[-1], stop)
+        if item is stop:
+            pending.pop()
+            continue
+        total += getsizeof(item)
+        if isinstance(item, dict):
+            total += sum(map(getsizeof, item))
+            pending.append(iter(item.values()))
+        elif isinstance(item, list):
+            pending.append(iter(item))
+    return total
 
 
 def _gen_nonce() -> bytes:
@@ -201,7 +271,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         self._cooldown_until = 0.0
         self._max_concurrency = max_concurrency or _env_concurrency()
         self._request_sem: tuple[int, asyncio.Semaphore] | None = None
-        self._cloud_cache = TTLCache("cloud")
+        self._cloud_cache = TTLCache("cloud", budget=(_RAW_PAGE_CACHE_BYTES, _raw_page_weight))
         self._last_health_ok_monotonic: float | None = None
         self.last_error: str | None = None
         self.last_health_check_at: datetime | None = None
@@ -268,19 +338,23 @@ class MiFitnessCloudAdapter(DataAdapter):
             if self._client is None:
                 self._client = self._build_client()
             try:
-                await self._login_with_token(self.user_id, self.pass_token)
+                async with self._reauth_lock:
+                    if not force and self.is_connected():
+                        return True
+                    await self._wait_for_cooldown()
+                    await self._login_with_token(self.user_id, self.pass_token)
+                    self._auth_epoch += 1
                 # Trust an explicitly configured region. Expensive cross-region discovery
                 # made MCP startup exceed host initialization timeouts.
                 if not self.region:
                     self.region = await self._discover_region("cn")
                 self._available_types = await self._discover_data_types()
                 self._connected = True
-                self._auth_epoch += 1
                 self.last_error = None
                 return True
             except Exception as exc:
-                self.last_error = f"{type(exc).__name__}: {exc}"
-                logger.warning("Mi Fitness connection failed: %s", self.last_error)
+                self.last_error = _login_error(exc)
+                logger.warning("Mi Fitness connection failed (%s)", type(exc).__name__)
                 self._connected = False
                 self._last_health_ok_monotonic = None
                 await self._close_client()
@@ -330,6 +404,11 @@ class MiFitnessCloudAdapter(DataAdapter):
     def is_connected(self) -> bool:
         return self._connected and self._client is not None
 
+    async def wait_for_connection(self) -> bool:
+        """Join any refresh already in progress without starting a new login."""
+        async with self._reauth_lock:
+            return self.is_connected()
+
     def get_user_id(self) -> str | None:
         return self.user_id
 
@@ -354,16 +433,17 @@ class MiFitnessCloudAdapter(DataAdapter):
                 )
                 response.raise_for_status()
                 payload = _read_login_payload(response.text)
-                self.pass_token = payload["passToken"]
-                self.user_id = str(payload["userId"])
-                self._ssecurity = base64.b64decode(payload["ssecurity"])
-
-                redirect = await self._client.get(payload["location"])
+                new_token = payload["passToken"]
+                new_user = str(payload["userId"])
+                new_security = base64.b64decode(payload["ssecurity"])
+                redirect = await self._client.get(xiaomi_https_url(payload["location"]))
                 redirect.raise_for_status()
                 cookie_parts = [
                     value.split(";", 1)[0] for value in redirect.headers.get_list("set-cookie")
                 ]
-                self._cookies = "; ".join(cookie_parts)
+                self.pass_token, self.user_id, self._ssecurity, self._cookies = (
+                    new_token, new_user, new_security, "; ".join(cookie_parts)
+                )
                 return
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc
@@ -377,31 +457,43 @@ class MiFitnessCloudAdapter(DataAdapter):
     async def _refresh_auth(self, observed_epoch: int) -> bool:
         """Coalesce concurrent 401/403 re-auth attempts under a single lock."""
         async with self._reauth_lock:
-            if self._auth_epoch != observed_epoch and self._connected:
-                return True
-            if not self.user_id or not self.pass_token:
-                self._connected = False
-                return False
+            if self._auth_epoch != observed_epoch:
+                return self.is_connected()
             self._connected = False
-            try:
-                await self._login_with_token(self.user_id, self.pass_token)
-                self._connected = True
+            self._last_health_ok_monotonic = None
+            if not self.user_id or not self.pass_token:
                 self._auth_epoch += 1
-                self._last_health_ok_monotonic = time.monotonic()
-                return True
-            except Exception as login_exc:
-                self.last_error = f"Authentication refresh failed: {login_exc}"
-                self._last_health_ok_monotonic = None
                 return False
+            try:
+                await self._wait_for_cooldown()
+                await self._login_with_token(self.user_id, self.pass_token)
+            except Exception as exc:
+                self.last_error = f"Authentication refresh failed: {_login_error(exc)}"
+            else:
+                self._connected = True
+                self._last_health_ok_monotonic = time.monotonic()
+                self.last_error = None
+            # Publish completed successes/failures, but not cancellations: a
+            # surviving request from this epoch can finish a cancelled refresh.
+            self._auth_epoch += 1
+            return self.is_connected()
 
     async def _wait_for_cooldown(self) -> None:
-        delay = self._cooldown_until - time.monotonic()
-        if delay > 0:
+        while (delay := self._cooldown_until - time.monotonic()) > 0:
             await asyncio.sleep(delay)
 
     def _record_cooldown(self, seconds: float) -> None:
         capped = max(0.0, min(MAX_RETRY_BACKOFF_SECONDS, seconds))
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + capped)
+
+    async def _wait_for_request_session(self, epoch: int) -> bool:
+        """Wait for cooldown and pending refresh before signing a new request."""
+        while True:
+            if self._reauth_lock.locked() and not await self.wait_for_connection():
+                return False
+            await self._wait_for_cooldown()
+            if not self._reauth_lock.locked():
+                return self._auth_epoch == epoch or self.is_connected()
 
     async def _request(self, base_url: str, api_path: str, payload: dict) -> dict:
         if not self._client:
@@ -410,11 +502,15 @@ class MiFitnessCloudAdapter(DataAdapter):
         last_error: Exception | None = None
         sem = self._get_semaphore()
         for attempt in range(self.request_retries):
+            epoch = self._auth_epoch
             await self._wait_for_cooldown()
-            observed_epoch = self._auth_epoch
             try:
                 async with sem:
-                    await self._wait_for_cooldown()
+                    if not await self._wait_for_request_session(epoch):
+                        last_error = MiFitnessAuthenticationError(self.last_error or "Session refresh failed")
+                        break
+                    observed_epoch = self._auth_epoch
+                    cookies = self._cookies
                     form = {"data": json.dumps(payload, separators=(",", ":"))}
                     nonce = _gen_nonce()
                     signed_nonce = _gen_signed_nonce(self._ssecurity, nonce)
@@ -434,7 +530,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                     response = await self._client.post(
                         base_url + api_path,
                         headers={
-                            "Cookie": self._cookies,
+                            "Cookie": cookies,
                             "Content-Type": "application/x-www-form-urlencoded",
                         },
                         content=urlencode(encrypted),
@@ -469,16 +565,14 @@ class MiFitnessCloudAdapter(DataAdapter):
                         retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
                     elif not authentication_error:
                         retryable = status >= 500
-                if rate_limited:
-                    retryable = True
                 if authentication_error:
-                    self._connected = False
                     if attempt < self.request_retries - 1:
                         retryable = await self._refresh_auth(observed_epoch)
                     else:
+                        if observed_epoch == self._auth_epoch:
+                            self._connected = False
+                            self._last_health_ok_monotonic = None
                         retryable = False
-                if attempt == self.request_retries - 1 or not retryable:
-                    break
                 if rate_limited:
                     base_wait = (
                         retry_after
@@ -494,9 +588,12 @@ class MiFitnessCloudAdapter(DataAdapter):
                         attempt + 1,
                         self.request_retries,
                     )
-                    await asyncio.sleep(backoff)
-                else:
-                    await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
+                    if attempt == self.request_retries - 1:
+                        break
+                    continue  # The next iteration waits on the shared deadline.
+                if attempt == self.request_retries - 1 or not retryable:
+                    break
+                await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
         if isinstance(last_error, MiFitnessAuthenticationError):
             raise last_error
         raise RuntimeError(f"Mi Fitness request failed: {last_error}") from last_error
@@ -505,6 +602,9 @@ class MiFitnessCloudAdapter(DataAdapter):
     def _base_url(region_name: str) -> str:
         if region_name in ("", "cn"):
             return "https://hlth.io.mi.com"
+        label = region_name.replace("-", "")
+        if not label.isascii() or not label.isalnum():
+            raise ValueError("无效的小米区域")
         return f"https://{region_name}.hlth.io.mi.com"
 
     def _request_timezone(self, region: str | None = None) -> timezone:
@@ -574,6 +674,18 @@ class MiFitnessCloudAdapter(DataAdapter):
             return items
 
         return await self._cloud_cache.get_or_set_async(cache_key, _load, ttl, force_refresh=force)
+
+    async def _fetch_pair(
+        self, first: str, second: str, start_date: str, end_date: str
+    ) -> tuple[list[dict], list[dict]]:
+        try:
+            async with asyncio.TaskGroup() as group:
+                left = group.create_task(self._fetch_key(first, start_date, end_date))
+                right = group.create_task(self._fetch_key(second, start_date, end_date))
+        except ExceptionGroup as exc:
+            # Preserve the existing sync error type/message after draining the peer.
+            raise exc.exceptions[0] from None
+        return left.result(), right.result()
 
     async def _discover_region(self, preferred_region: str) -> str:
         candidates = [preferred_region] + [
@@ -698,10 +810,7 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records, calorie_records = await asyncio.gather(
-            self._fetch_key("steps", start_date, end_date),
-            self._fetch_key("calories", start_date, end_date),
-        )
+        records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
         daily: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
                 "steps": 0,
@@ -923,9 +1032,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records, resting_records = await asyncio.gather(
-            self._fetch_key("heart_rate", start_date, end_date),
-            self._fetch_key("resting_heart_rate", start_date, end_date),
+        records, resting_records = await self._fetch_pair(
+            "heart_rate", "resting_heart_rate", start_date, end_date
         )
         for item in records:
             payload = self._parse_value(item)

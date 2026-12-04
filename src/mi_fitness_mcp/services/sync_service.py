@@ -7,13 +7,15 @@ import os
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, TypeVar
 
 from mi_fitness_mcp.adapters.base import DataAdapter
 from mi_fitness_mcp.storage import Database
 from mi_fitness_mcp.storage.schema import TABLES
 
 logger = logging.getLogger(__name__)
+
+_T = TypeVar("_T")
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 DEFAULT_SYNC_CONCURRENCY = 3
@@ -38,6 +40,23 @@ def _default_concurrency() -> int:
         return max(1, min(8, int(raw.strip())))
     except ValueError:
         return DEFAULT_SYNC_CONCURRENCY
+
+
+async def _finish_worker_on_cancel(work: asyncio.Future[_T]) -> _T:
+    """Drain a non-preemptible worker before the caller relinquishes its resources."""
+    try:
+        return await asyncio.shield(work)
+    except asyncio.CancelledError:
+        while not work.done():
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                continue  # A second cancellation must not release ownership early.
+            except Exception:
+                break
+        if not work.cancelled():
+            work.exception()
+        raise
 
 
 class SyncService:
@@ -119,6 +138,13 @@ class SyncService:
             raise ValueError("start_date must not be after end_date")
         return start_dt, end_dt
 
+    async def _require_connection(self) -> None:
+        if self.adapter.is_connected():
+            return
+        wait = getattr(self.adapter, "wait_for_connection", None)
+        if wait is None or not await wait():
+            raise RuntimeError("Adapter not connected")
+
     async def _sync_data_type_unlocked(
         self,
         data_type: str,
@@ -129,8 +155,7 @@ class SyncService:
     ) -> dict:
         if data_type not in TABLES:
             raise ValueError(f"Unknown data type: {data_type}")
-        if not self.adapter.is_connected():
-            raise RuntimeError("Adapter not connected")
+        await self._require_connection()
 
         start_dt, end_dt = self._resolve_range(data_type, start_date, end_date, force_full)
         start_date, end_date = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
@@ -199,6 +224,8 @@ class SyncService:
         if iterator is None:
             raise ValueError(f"Adapter does not support {data_type}")
 
+        # An earlier chunk or another type may have started a session refresh.
+        await self._require_connection()
         records_iter = iterator(start_date, end_date)
         if hasattr(records_iter, "__aiter__"):
             records = [record async for record in records_iter]
@@ -207,9 +234,10 @@ class SyncService:
 
         async with self._db_write_lock:
             if len(records) >= 50:
-                stats = await asyncio.to_thread(
-                    self._persist_chunk, data_type, records, table.cursor_attr
+                write = asyncio.get_running_loop().run_in_executor(
+                    None, self._persist_chunk, data_type, records, table.cursor_attr
                 )
+                stats = await _finish_worker_on_cancel(write)
             else:
                 stats = self._persist_chunk(data_type, records, table.cursor_attr)
 
@@ -244,16 +272,10 @@ class SyncService:
                 began = datetime.now(UTC)
                 try:
                     with self._cache_bypass_ctx(force_full):
-                        result = await asyncio.wait_for(
-                            self._sync_data_type_unlocked(
-                                data_type,
-                                start_date,
-                                end_date,
-                                force_full,
-                                on_progress=on_progress,
-                            ),
-                            timeout=timeout_seconds,
-                        )
+                        async with asyncio.timeout(timeout_seconds):
+                            result = await self._sync_data_type_unlocked(
+                                data_type, start_date, end_date, force_full, on_progress
+                            )
                 except TimeoutError:
                     return {
                         "data_type": data_type,
@@ -277,7 +299,9 @@ class SyncService:
         self._sync_active = True
         try:
             async with self._sync_lock:
-                details = list(await asyncio.gather(*(_sync_one(dt) for dt in data_types)))
+                async with asyncio.TaskGroup() as group:
+                    tasks = [group.create_task(_sync_one(dt)) for dt in data_types]
+                details = [task.result() for task in tasks]
         finally:
             self._sync_active = False
 

@@ -100,3 +100,79 @@ def test_authentication_error_detection():
     assert _is_authentication_error(0, "session expired")
     assert _is_authentication_error(-10001, "unknown")
     assert not _is_authentication_error(500, "temporary server failure")
+
+
+def test_rc4_known_vector_and_runtime_failure_falls_back(monkeypatch):
+    from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
+
+    key = bytes(range(1, 33))
+    expected = bytes.fromhex("7fec5bfd9f9b89ce6548309092d7e958")
+    assert cloud._rc4_crypt_python(key, bytes(16)) == expected
+    assert cloud._rc4_crypt(key, bytes(16)) == expected
+    native = cloud._native_arc4()
+    if native is not None:
+        payload = bytes(range(256)) * 257
+        assert native(key, payload) == cloud._rc4_crypt_python(key, payload)
+    attempted = []
+
+    def fail(*_):
+        attempted.append(1)
+        raise RuntimeError("provider unavailable")
+
+    monkeypatch.setattr(cloud, "_native_arc4", lambda: fail)
+    assert cloud._rc4_crypt(key, bytes(16)) == expected
+    assert attempted == [1]
+
+
+def test_rc4_falls_back_without_optional_package(monkeypatch):
+    import builtins
+
+    from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
+
+    original = builtins.__import__
+
+    def no_native(name, *args, **kwargs):
+        if name.startswith("cryptography"):
+            raise ImportError("fixture without optional package")
+        return original(name, *args, **kwargs)
+
+    cloud._native_arc4.cache_clear()
+    try:
+        monkeypatch.setattr(builtins, "__import__", no_native)
+        assert cloud._native_arc4() is None
+        assert cloud._rc4_crypt(bytes(range(1, 33)), bytes(16)).hex() == "7fec5bfd9f9b89ce6548309092d7e958"
+    finally:
+        cloud._native_arc4.cache_clear()
+
+
+async def test_cloud_raw_page_budget_evicts_and_never_caches_oversized_response(monkeypatch):
+    from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
+
+    monkeypatch.setattr(cloud, "_RAW_PAGE_CACHE_BYTES", 2400)
+    adapter = cloud.MiFitnessCloudAdapter(user_id="u1")
+    requests = []
+
+    async def request(_base, _path, payload):
+        k = payload["key"]
+        requests.append(k)
+        return {"data_list": [{"time": 1, "value": "a" * (4000 if k == "large" else 1500)}]}
+
+    monkeypatch.setattr(adapter, "_request", request)
+
+    async def get(key):
+        return await adapter._fetch_key(key, "2024-04-01", "2024-04-02")
+
+    out = await get("a")
+    out[0]["value"] = "modified"
+    assert (await get("a"))[0]["value"] == "a" * 1500
+    assert requests == ["a"]
+    await get("b")
+    await get("a")
+    assert requests == ["a", "b", "a"]
+    for _ in range(2):
+        assert len((await get("large"))[0]["value"]) == 4000
+    assert requests[-2:] == ["large", "large"]
+    stats = adapter.cache_stats()
+    assert 0 < stats["weight"] <= stats["max_weight"] == 2400
+    adapter.clear_cache()
+    assert adapter.cache_stats()["weight"] == 0

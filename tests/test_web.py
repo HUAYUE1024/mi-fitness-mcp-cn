@@ -64,3 +64,37 @@ def test_proxy_upstream_error_502():
     data = resp.get_json()
     assert "error" in data
     assert "Flask 代理无法访问后端" in data["error"]
+
+
+@respx.mock
+def test_export_proxy_streams_and_closes_before_reading_rest():
+    backend = "http://127.0.0.1:8321"
+    observed = []
+
+    class Slow(httpx.SyncByteStream):
+        def __iter__(self):
+            observed.append("first")
+            yield b"\xef\xbb\xbfheader\r\n"
+            observed.append("second")
+            yield b"not-read"
+
+        def close(self):
+            observed.append("close")
+
+    route = respx.get(f"{backend}/api/export").mock(
+        return_value=Response(200, headers={"Content-Type": "text/csv", "Content-Disposition": "attachment"},
+                              stream=Slow())
+    )
+    app = create_app(backend_url=backend, api_key="fixture")
+    flask = app.test_client()
+    res = flask.get("/proxy/api/export?data_type=heart_rate", buffered=False)
+    assert res.status_code == 200
+    assert res.headers["Cache-Control"] == "no-store"
+    assert res.headers["Content-Disposition"] == "attachment"
+    assert route.calls.last.request.headers["X-API-Key"] == "fixture"
+    try:
+        assert next(iter(res.response)) == b"\xef\xbb\xbfheader\r\n"
+        assert observed == ["first"]
+    finally:
+        res.close()
+    assert observed == ["first", "close"]

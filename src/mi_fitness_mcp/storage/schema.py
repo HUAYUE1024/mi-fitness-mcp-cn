@@ -57,17 +57,22 @@ class Table:
             f"({_META_DDL}, {cols}, PRIMARY KEY (user_id, id))"
         )
 
+    @property
+    def time_index(self) -> str:
+        return f"idx_{self.name}_user_{self.time_col}"
+
     def index_ddl(self) -> str:
-        return (
-            f"CREATE INDEX IF NOT EXISTS idx_{self.name}_user_{self.time_col} "
-            f"ON {self.name}(user_id, {self.time_col})"
-        )
+        return f"CREATE INDEX IF NOT EXISTS {self.time_index} ON {self.name}(user_id, {self.time_col})"
 
     def extra_index_ddls(self) -> tuple[str, ...]:
         return tuple(
             f"CREATE INDEX IF NOT EXISTS idx_{self.name}_{suffix} ON {self.name}({cols})"
             for suffix, cols in self.extra_indexes
         )
+
+    def filtered_range_index(self, column: str) -> str | None:
+        keys = f"user_id, {column}, {self.time_col}"
+        return next((f"idx_{self.name}_{suffix}" for suffix, cols in self.extra_indexes if cols == keys), None)
 
     def encode(self, record: BaseModel) -> tuple[Any, ...]:
         return tuple(_encode(getattr(record, col)) for col in self.insert_columns)

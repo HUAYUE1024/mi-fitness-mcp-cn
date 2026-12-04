@@ -6,10 +6,11 @@ import contextlib
 import os
 import sqlite3
 import threading
+import time
 import weakref
 from collections.abc import Iterable, Iterator, Sequence
-from contextlib import contextmanager
-from datetime import datetime, timedelta
+from contextlib import AbstractContextManager, contextmanager
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -20,7 +21,7 @@ if TYPE_CHECKING:
 
 UPSERT_CHUNK = 400  # 2 bound params per row for the existence probe stays far below SQLite limits
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5  # Run legacy recovery once, including v4 files marked migrated too soon.
 
 
 def _close_tracked_connections(
@@ -34,6 +35,26 @@ def _close_tracked_connections(
             conn.close()
 
 
+def _release_thread_connection(
+    conn: sqlite3.Connection, connections: set[sqlite3.Connection], lock: threading.RLock
+) -> None:
+    with lock:
+        if conn in connections:
+            connections.remove(conn)
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+
+class _ThreadConnection:
+    """The owner, unlike the tracked SQLite handle, dies with the thread-local slot."""
+
+    def __init__(
+        self, conn: sqlite3.Connection, connections: set[sqlite3.Connection], lock: threading.RLock
+    ):
+        self.conn = conn
+        weakref.finalize(self, _release_thread_connection, conn, connections, lock)
+
+
 def validate_date(value: str, name: str = "date") -> str:
     try:
         datetime.strptime(value, "%Y-%m-%d")
@@ -42,8 +63,15 @@ def validate_date(value: str, name: str = "date") -> str:
     return value
 
 
+def _after_day_prefix(day: str) -> str:
+    # A canonical ISO day ends in an ASCII digit. Its lexical successor is
+    # outside that prefix, independent of end-of-month/year or UTC conversion.
+    return day[:-1] + chr(ord(day[-1]) + 1)
+
+
 def _next_day(value: str) -> str:
-    return (datetime.strptime(value, "%Y-%m-%d") + timedelta(days=1)).strftime("%Y-%m-%d")
+    day = datetime.strptime(value, "%Y-%m-%d").date()
+    return _after_day_prefix(day.isoformat()) if day == date.max else (day + timedelta(days=1)).isoformat()
 
 
 class Database:
@@ -53,54 +81,108 @@ class Database:
         self.db_path = Path(db_path)
         self._local = threading.local()
         self._connections: set[sqlite3.Connection] = set()
-        self._conn_lock = threading.Lock()
+        self._conn_lock = threading.RLock()
+        self._leases = threading.Condition(self._conn_lock)
+        self._active_leases = 0
         self._write_lock = threading.Lock()
         self._write_seq = 0
+        self._observer: sqlite3.Connection | None = None
+        self._last_data_version: int | None = None
+        self._external_version = 0
         self._closed = False
         self._finalizer = weakref.finalize(
             self, _close_tracked_connections, self._connections, self._conn_lock
         )
-        self._init_db()
+        try:
+            self._init_db()
+        except BaseException:
+            self.close()
+            raise
+
+    def _check_open(self) -> None:
+        if self._closed:
+            raise RuntimeError("Database is closed")
 
     def _open_thread_connection(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            return conn
-        # Each connection is only queried by its owning thread via threading.local(),
-        # while check_same_thread=False allows close() / GC finalizer from any thread.
-        conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA temp_store=MEMORY")
-        conn.execute("PRAGMA cache_size=-16000")
-        conn.execute("PRAGMA busy_timeout=30000")
         with self._conn_lock:
+            self._check_open()
+            owner = getattr(self._local, "owner", None)
+            if owner is not None:
+                return owner.conn
+            # check_same_thread=False allows shutdown after all active leases have finished.
+            conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+            try:
+                conn.row_factory = sqlite3.Row
+                conn.execute("PRAGMA synchronous=NORMAL")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-16000")
+                conn.execute("PRAGMA busy_timeout=30000")
+            except BaseException:
+                conn.close()
+                raise
             self._connections.add(conn)
-        self._local.conn = conn
-        return conn
+            self._local.owner = _ThreadConnection(conn, self._connections, self._conn_lock)
+            return conn
+
+    def _release_lease(self) -> None:
+        with self._leases:
+            self._active_leases -= 1
+            if self._active_leases == 0:
+                self._leases.notify_all()
 
     @contextmanager
     def _get_connection(self) -> Iterator[sqlite3.Connection]:
-        conn = self._open_thread_connection()
+        with self._conn_lock:
+            conn = self._open_thread_connection()
+            self._active_leases += 1
+            self._local.leases = getattr(self._local, "leases", 0) + 1
         try:
             yield conn
-        except Exception:
+        except BaseException:
             if conn.in_transaction:
-                with contextlib.suppress(Exception):
+                with contextlib.suppress(sqlite3.Error):
                     conn.rollback()
             raise
+        finally:
+            self._local.leases -= 1
+            self._release_lease()
+
+    @contextmanager
+    def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        with self._get_connection() as conn:
+            own_transaction = not conn.in_transaction
+            if own_transaction:
+                conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                if own_transaction:
+                    conn.rollback()
 
     def close(self) -> None:
-        """Close all thread-local connections held by this Database instance."""
-        self._closed = True
-        self._local = threading.local()
-        _close_tracked_connections(self._connections, self._conn_lock)
+        """Stop new leases, then close the observer and surviving thread connections."""
+        if getattr(self._local, "leases", 0):
+            raise RuntimeError("Cannot close Database inside an active connection")
+        with self._leases:
+            self._closed = True
+            self._leases.wait_for(lambda: self._active_leases == 0)
+            self._finalizer()
+            self._observer = None
+            self._local = threading.local()
 
     def cache_token(self) -> tuple[int, int]:
-        """Return (in_process_write_seq, sqlite_data_version) for cross-process cache coherence."""
-        with self._get_connection() as conn:
-            data_ver = int(conn.execute("PRAGMA data_version").fetchone()[0])
-        return (self._write_seq, data_ver)
+        """Only compare PRAGMA data_version readings from the same observer connection."""
+        with self._conn_lock:
+            self._check_open()
+            if self._observer is None:
+                self._observer = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+                self._connections.add(self._observer)
+            version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
+            if self._last_data_version is not None and version != self._last_data_version:
+                # This includes commits by our own thread connections as well as other processes.
+                self._external_version += 1
+            self._last_data_version = version
+            return self._write_seq, self._external_version
 
     # ------------------------------------------------------------------ schema
 
@@ -108,11 +190,15 @@ class Database:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.db_path.exists()
         with self._get_connection() as conn:
-            if not fresh:
-                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-                if version == SCHEMA_VERSION:
-                    return
-            conn.execute("PRAGMA journal_mode=WAL")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                self._enable_wal(conn)
+            # DDL, row copy, cursor migration and schema version are one commit.
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                conn.rollback()  # Another process migrated while we waited for the writer.
+                return
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
                 conn.execute(table.ddl())
@@ -153,21 +239,45 @@ class Database:
                 os.chmod(self.db_path, 0o600)
 
     @staticmethod
+    def _enable_wal(conn: sqlite3.Connection) -> None:
+        # A rollback-journal to WAL transition can return SQLITE_BUSY without
+        # honoring busy_timeout when another opener is reading the old schema.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+
+    @staticmethod
     def _migrate_legacy_table(conn: sqlite3.Connection, table: Table) -> None:
-        """v0.2 之前主键只有 id，多账号会互相覆盖；改为 (user_id, id) 并保留全部数据。"""
+        """Migrate the old primary key or recover a table stranded by an earlier upgrade."""
         info = conn.execute(f"PRAGMA table_info({table.name})").fetchall()
-        if not info:
-            return
         pk_cols = [r["name"] for r in sorted(info, key=lambda r: r["pk"]) if r["pk"]]
-        if pk_cols == ["user_id", "id"]:
-            return
         legacy = table.name + LEGACY_TABLE_SUFFIX
-        conn.execute(f"DROP TABLE IF EXISTS {legacy}")
-        conn.execute(f"ALTER TABLE {table.name} RENAME TO {legacy}")
-        conn.execute(table.ddl())
-        cols = ", ".join((*table.insert_columns, "created_at", "updated_at"))
-        conn.execute(f"INSERT OR REPLACE INTO {table.name} ({cols}) SELECT {cols} FROM {legacy}")
-        conn.execute(f"DROP TABLE {legacy}")
+        recovery = conn.execute(f"PRAGMA table_info({legacy})").fetchone() is not None
+        if info and pk_cols != ["user_id", "id"]:
+            if recovery:
+                # Two old-format copies: do not guess which backup to overwrite.
+                raise sqlite3.DatabaseError(f"Conflicting legacy tables: {table.name} and {legacy}")
+            conn.execute(f"ALTER TABLE {table.name} RENAME TO {legacy}")
+            recovery = True
+        if recovery:
+            conn.execute(table.ddl())
+            cols = ", ".join((*table.insert_columns, "created_at", "updated_at"))
+            # A v4 app might have synced into the new table after an interrupted migration.
+            # Keep those newer rows on PK conflicts; other constraint errors roll back.
+            conn.execute(
+                f"INSERT INTO {table.name} ({cols}) SELECT {cols} FROM {legacy} "
+                "WHERE 1 ON CONFLICT(user_id, id) DO NOTHING"
+            )
+            conn.execute(f"DROP TABLE {legacy}")
 
     @staticmethod
     def _migrate_legacy_cursor(conn: sqlite3.Connection) -> None:
@@ -213,6 +323,8 @@ class Database:
         sql = self._upsert_sql(table)
         batch = list(unique.items())
         with self._write_lock, self._get_connection() as conn:
+            # The existence probe must share the writer reservation with the UPSERT.
+            conn.execute("BEGIN IMMEDIATE")
             for i in range(0, len(batch), UPSERT_CHUNK):
                 chunk = batch[i : i + UPSERT_CHUNK]
                 probe = ",".join(["(?,?)"] * len(chunk))
@@ -342,15 +454,65 @@ class Database:
         table = TABLES[data_type]
         select_cols = self._select_clause(table, columns)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
-        sql = (
-            f"SELECT {select_cols} FROM {table.name} WHERE {where_sql} "
-            f"ORDER BY {table.time_col} {'DESC' if descending else 'ASC'}"
-        )
+        order = "DESC" if descending else "ASC"
+        tail = f"WHERE {where_sql} ORDER BY {table.time_col} {order}"
         if limit is not None:
-            sql += " LIMIT ?"
+            tail += " LIMIT ?"
             params.append(max(0, int(limit)))
         with self._get_connection() as conn:
-            return [dict(row) for row in conn.execute(sql, params).fetchall()]
+            if where and len(where) == 1 and (index := table.filtered_range_index(next(iter(where)))):
+                try:
+                    cursor = conn.execute(
+                        f"SELECT {select_cols} FROM {table.name} INDEXED BY {index} {tail}", params
+                    )
+                except sqlite3.OperationalError as exc:
+                    # A copied/partially migrated database can lack an optional index.
+                    if str(exc) != f"no such index: {index}":
+                        raise
+                else:
+                    return [dict(row) for row in cursor]
+            return [dict(row) for row in conn.execute(f"SELECT {select_cols} FROM {table.name} {tail}", params)]
+
+    def export_rows(
+        self,
+        data_type: str,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        columns: Sequence[str],
+        *,
+        include_count: bool = False,
+    ) -> AbstractContextManager[tuple[int | None, sqlite3.Cursor]]:
+        """Validate before response headers, then open a dedicated, read-only snapshot."""
+        table = TABLES[data_type]
+        select = self._select_clause(table, columns)
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
+        source = f"FROM {table.name} WHERE {where_sql}"
+
+        @contextmanager
+        def snapshot() -> Iterator[tuple[int | None, sqlite3.Cursor]]:
+            # StreamingResponse can resume the generator on a different worker.
+            # This connection belongs to the stream, not to any one thread.
+            with self._conn_lock:
+                self._check_open()
+                conn = sqlite3.connect(
+                    self.db_path.resolve().as_uri() + "?mode=ro", uri=True,
+                    timeout=30, check_same_thread=False,
+                )
+                self._active_leases += 1
+            try:
+                conn.execute("BEGIN")
+                count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
+                sql = f"SELECT {select} {source} ORDER BY {table.time_col} ASC"
+                with contextlib.closing(conn.execute(sql, params)) as cursor:
+                    yield count, cursor
+            finally:
+                try:
+                    conn.close()
+                finally:
+                    self._release_lease()
+
+        return snapshot()
 
     def aggregate(
         self,
@@ -384,8 +546,96 @@ class Database:
                 f"SELECT substr({table.time_col}, 1, {span}) AS bucket, {stats} "
                 f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket"
             )
+        if group == "day" and data_type == "heart_rate" and not where:
+            return [dict(row) for row in self._daily_rows(table, params, stats, [], sql)]
         with self._get_connection() as conn:
             return [dict(row) for row in conn.execute(sql, params).fetchall()]
+
+    @staticmethod
+    def _indexed_days(
+        conn: sqlite3.Connection,
+        table: Table,
+        user_id: str,
+        lower: str | None = None,
+        upper: str | None = None,
+        *,
+        record_count: int | None = None,
+    ) -> list[str] | None:
+        """Use ordered seeks only with the time index and a sufficiently dense range."""
+        column, index = table.time_col, table.time_index
+        source = f"FROM {table.name} INDEXED BY {index} WHERE user_id = ?"
+        params = [user_id]
+        if upper is not None:
+            source += f" AND {column} < ?"
+            params.append(upper)
+        bounded_source, bounded_params = source, params
+        if lower is not None:
+            bounded_source += f" AND {column} >= ?"
+            bounded_params = [*params, lower]
+        prefix = f"SELECT substr({column}, 1, 10) {bounded_source}"
+        first_sql = prefix + f" ORDER BY {column} LIMIT 1"
+        try:
+            row = conn.execute(first_sql, bounded_params).fetchone()
+        except sqlite3.OperationalError as exc:
+            if str(exc) == f"no such index: {index}":
+                return None  # Repeated ORDER BY without this index would scan the range per day.
+            raise
+        if row is None:
+            return []
+        last = conn.execute(prefix + f" ORDER BY {column} DESC LIMIT 1", bounded_params).fetchone()[0]
+        try:
+            first_date, last_date = date.fromisoformat(row[0]), date.fromisoformat(last)
+        except (TypeError, ValueError):
+            return None
+        if first_date.isoformat() != row[0] or last_date.isoformat() != last:
+            return None
+        if row[0] == last:
+            return [last]
+        # ponytail: average density is a heuristic; bound the index probe and use
+        # the old single-scan query for sparse histories or very wide ranges.
+        needed = 32 * ((last_date - first_date).days + 1)
+        if record_count is not None:
+            if record_count < needed:
+                return None
+        elif needed > 32768 or conn.execute(
+            f"SELECT 1 {bounded_source} LIMIT 1 OFFSET ?", [*bounded_params, needed - 1]
+        ).fetchone() is None:
+            return None
+
+        # Only one lower bound: two predicates can make SQLite traverse from
+        # the original range start instead of moving the index cursor each day.
+        seek = f"SELECT substr({column}, 1, 10) {source} AND {column} >= ? ORDER BY {column} LIMIT 1"
+        days = []
+        while row is not None:
+            day = row[0]
+            try:
+                if date.fromisoformat(day).isoformat() != day:
+                    return None
+            except (TypeError, ValueError):
+                return None
+            days.append(day)
+            row = conn.execute(seek, [*params, _after_day_prefix(day)]).fetchone()
+        return days
+
+    def _daily_rows(
+        self, table: Table, params: list[Any], stats: str, bounds: list[Any], fallback: str
+    ) -> list[sqlite3.Row]:
+        """Aggregate populated days without sorting the entire sample range."""
+        user_id, lower, upper = params
+        with self._read_snapshot() as conn:
+            days = self._indexed_days(conn, table, user_id, lower, upper)
+            if days is None:
+                return conn.execute(fallback, [*bounds, *params]).fetchall()
+            col = table.time_col
+            sql = (
+                f"SELECT ? AS bucket, {stats} FROM {table.name} "
+                f"WHERE user_id = ? AND {col} >= ? AND {col} < ?"
+            )
+            return [
+                conn.execute(sql, [day, *bounds, user_id, max(lower, day),
+                                   min(upper, _after_day_prefix(day))]).fetchone()
+                for day in days
+            ]
 
     def bucket_counts(
         self,
@@ -445,17 +695,18 @@ class Database:
             for i in range(len(edges))
         )
         bounds = [bound for _, low, high in edges for bound in (low, high)]
-        sql = (
-            f"SELECT substr(timestamp, 1, 10) AS bucket, "
-            f"COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-            f"ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
-            f"MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm, "
-            f"{zone_exprs} "
-            f"FROM {table.name} WHERE {where_sql} "
-            f"GROUP BY bucket ORDER BY bucket"
+        stats = (
+            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
+            "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
         )
-        with self._get_connection() as conn:
-            raw_rows = conn.execute(sql, [*bounds, *params]).fetchall()
+        if zone_exprs:
+            stats += ", " + zone_exprs
+        fallback = (
+            f"SELECT substr(timestamp, 1, 10) AS bucket, {stats} "
+            f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket"
+        )
+        raw_rows = self._daily_rows(table, params, stats, bounds, fallback)
 
         if not raw_rows:
             return {
@@ -530,11 +781,29 @@ class Database:
             ).fetchall()
         return [(r["date"], int(r["steps"] or 0)) for r in rows]
 
-    def get_data_coverage(self, user_id: str) -> list[dict[str, Any]]:
+    def get_data_coverage(
+        self, user_id: str, data_types: Sequence[str] | None = None
+    ) -> list[dict[str, Any]]:
         """每类数据的首/末日期、有数据的天数与记录条数。"""
         results = []
-        with self._get_connection() as conn:
+        wanted = set(data_types) if data_types else None
+        with self._read_snapshot() as conn:
             for data_type, table in TABLES.items():
+                if wanted is not None and data_type not in wanted:
+                    continue
+                if data_type == "heart_rate":
+                    count = conn.execute(
+                        f"SELECT COUNT(*) FROM {table.name} WHERE user_id = ?", (user_id,)
+                    ).fetchone()[0]
+                    if not count:
+                        continue
+                    # Keep the legacy aggregate for small/sparse histories; its temp set is cheap.
+                    if count >= 4096 and (days := self._indexed_days(conn, table, user_id, record_count=count)):
+                        results.append({
+                            "data_type": data_type, "first_date": days[0], "last_date": days[-1],
+                            "days_with_data": len(days), "record_count": count,
+                        })
+                        continue
                 expr = f"substr({table.time_col}, 1, 10)"
                 row = conn.execute(
                     f"""
@@ -553,12 +822,16 @@ class Database:
     ) -> list[str]:
         table = TABLES[data_type]
         validate_date(start_date, "start_date")
-        validate_date(end_date, "end_date")
-        with self._get_connection() as conn:
+        end = _next_day(end_date)
+        with self._read_snapshot() as conn:
+            if data_type == "heart_rate":
+                days = self._indexed_days(conn, table, user_id, start_date, end)
+                if days is not None:
+                    return days
             rows = conn.execute(
                 f"SELECT DISTINCT substr({table.time_col}, 1, 10) AS d FROM {table.name} "
                 f"WHERE user_id = ? AND {table.time_col} >= ? AND {table.time_col} < ? ORDER BY d",
-                (user_id, start_date, _next_day(end_date)),
+                (user_id, start_date, end),
             ).fetchall()
         return [r["d"] for r in rows]
 

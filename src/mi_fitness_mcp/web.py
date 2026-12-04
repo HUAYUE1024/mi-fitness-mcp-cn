@@ -28,6 +28,26 @@ PACKAGE_DIR = Path(__file__).resolve().parent
 DEFAULT_ASSETS_DIR = PACKAGE_DIR / "web_assets"
 
 
+def _proxy_export(client: httpx.Client, target_url: str, headers: dict[str, str]) -> Response:
+    upstream = client.send(client.build_request("GET", target_url, headers=headers), stream=True)
+
+    def chunks():
+        try:
+            yield from upstream.iter_bytes()
+        finally:
+            upstream.close()
+
+    excluded = {"content-encoding", "content-length", "transfer-encoding", "connection"}
+    response = Response(
+        chunks(), status=upstream.status_code,
+        headers=[(k, v) for k, v in upstream.headers.items() if k.lower() not in excluded],
+        mimetype=upstream.headers.get("content-type"),
+    )
+    # Covers a WSGI client that disconnects before the generator is ever started.
+    response.call_on_close(upstream.close)
+    return response
+
+
 def create_app(
     backend_url: str | None = None,
     api_key: str | None = None,
@@ -156,6 +176,8 @@ def create_app(
 
         started = time.perf_counter()
         try:
+            if clean_subpath == "api/export" and request.method == "GET":
+                return _proxy_export(http_client, target_url, forward_headers)
             upstream_resp = http_client.request(
                 method=request.method,
                 url=target_url,

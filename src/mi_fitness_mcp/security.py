@@ -4,8 +4,7 @@
 - 浏览器中的恶意网页无法读取本地 API 的健康数据（CORS 默认仅本机来源）；
 - DNS 重绑定攻击无法绕过同源策略（Host 头白名单）；
 - 发放的 API Key 对应的 passToken 不落 SQLite 明文，存入系统 keyring
-  （Windows DPAPI / macOS Keychain / Linux Secret Service），keyring 不可用时
-  才回退到数据库列并保持兼容。
+  （Windows DPAPI / macOS Keychain / Linux Secret Service）。
 """
 
 import hashlib
@@ -14,6 +13,23 @@ import os
 SERVICE_NAME = "mi-fitness-mcp"
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
+
+
+def xiaomi_https_url(value: str) -> str:
+    """Validate cloud-supplied redirects with the same URL parser as the HTTP client."""
+    from httpx import URL, InvalidURL
+
+    try:
+        url = URL(value)
+    except (InvalidURL, TypeError) as exc:
+        raise ValueError("小米返回了无效的登录地址") from exc
+    if (
+        url.scheme != "https"
+        or url.userinfo
+        or not url.host.endswith((".xiaomi.com", ".io.mi.com"))
+    ):
+        raise ValueError("小米返回了非白名单的登录地址")
+    return value
 
 
 def default_allowed_hosts() -> set[str]:

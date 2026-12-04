@@ -124,6 +124,7 @@ def _clone(value: Any) -> Any:
 class _Entry:
     value: Any
     expires_at: float
+    weight: int = 0
 
 
 class TTLCache:
@@ -135,11 +136,14 @@ class TTLCache:
         max_entries: int | None = None,
         *,
         copy_on_read: bool = True,
+        budget: tuple[int, Callable[[Any], int]] | None = None,
     ):
         self.namespace = namespace
         self._max_entries_override = max_entries
         self.copy_on_read = copy_on_read
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
+        self._budget = budget
+        self._weight = 0
         self._lock = threading.Lock()
         # Keyed by (id(event_loop), cache_key) so cross-loop pytest runs never collide
         self._inflight: dict[tuple[int, str], asyncio.Future[Any]] = {}
@@ -159,6 +163,11 @@ class TTLCache:
     def _read_value(self, value: Any) -> Any:
         return _clone(value) if self.copy_on_read else value
 
+    def _drop(self, key: str) -> None:
+        entry = self._entries.pop(key, None)
+        if entry is not None:
+            self._weight -= entry.weight
+
     def get(self, key: str, *, force_refresh: bool = False) -> tuple[bool, Any]:
         if force_refresh or not cache_enabled():
             with self._lock:
@@ -171,7 +180,7 @@ class TTLCache:
                 self.misses += 1
                 return False, None
             if entry.expires_at <= now:
-                self._entries.pop(key, None)
+                self._drop(key)
                 self.expirations += 1
                 self.misses += 1
                 return False, None
@@ -183,14 +192,21 @@ class TTLCache:
     def set(self, key: str, value: Any, ttl_seconds: float) -> None:
         if ttl_seconds <= 0 or not cache_enabled():
             return
+        cap, weigh = self._budget or (0, None)
+        weight = weigh(value) if weigh is not None else 0
+        if weigh is not None and weight > cap:
+            self.delete(key)
+            return
         stored = _clone(value) if self.copy_on_read else value
         expires_at = time.monotonic() + ttl_seconds
         limit = self.max_entries
         with self._lock:
-            self._entries[key] = _Entry(stored, expires_at)
-            self._entries.move_to_end(key)
-            while len(self._entries) > limit:
-                self._entries.popitem(last=False)
+            self._drop(key)
+            self._entries[key] = _Entry(stored, expires_at, weight)
+            self._weight += weight
+            while len(self._entries) > limit or self._weight > cap:
+                _, evicted = self._entries.popitem(last=False)
+                self._weight -= evicted.weight
                 self.evictions += 1
 
     def get_or_set(
@@ -261,23 +277,25 @@ class TTLCache:
 
     def delete(self, key: str) -> None:
         with self._lock:
-            self._entries.pop(key, None)
+            self._drop(key)
 
     def invalidate_prefix(self, prefix: str) -> int:
         with self._lock:
             victim_keys = [k for k in self._entries if k.startswith(prefix)]
-            for k in victim_keys:
-                self._entries.pop(k, None)
+            for key in victim_keys:
+                self._drop(key)
             return len(victim_keys)
 
     def clear(self) -> None:
         with self._lock:
             self._entries.clear()
+            self._weight = 0
 
     def stats(self) -> dict[str, Any]:
         with self._lock:
             total = self.hits + self.misses
             return {
+                **({"weight": self._weight, "max_weight": self._budget[0]} if self._budget else {}),
                 "namespace": self.namespace,
                 "enabled": cache_enabled(),
                 "size": len(self._entries),
