@@ -19,9 +19,12 @@ from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
 if TYPE_CHECKING:
     from pydantic import BaseModel
 
-UPSERT_CHUNK = 400  # 2 bound params per row for the existence probe stays far below SQLite limits
+UPSERT_CHUNK = 2000
+_MULTI_USER_PROBE_CHUNK = 400  # 2 bound params per row stays far below SQLite limits
+_SQLITE_MMAP_BYTES = 134_217_728  # 128 MiB memory-mapped I/O for fast covering index scans
+_DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 5  # Run legacy recovery once, including v4 files marked migrated too soon.
+SCHEMA_VERSION = 6  # Upgrade high-frequency sample time/filtered indexes in-place to covering indexes.
 
 
 def _close_tracked_connections(
@@ -85,6 +88,7 @@ class Database:
         self._leases = threading.Condition(self._conn_lock)
         self._active_leases = 0
         self._write_lock = threading.Lock()
+        self._observer_lock = threading.Lock()
         self._write_seq = 0
         self._observer: sqlite3.Connection | None = None
         self._last_data_version: int | None = None
@@ -116,6 +120,7 @@ class Database:
                 conn.execute("PRAGMA synchronous=NORMAL")
                 conn.execute("PRAGMA temp_store=MEMORY")
                 conn.execute("PRAGMA cache_size=-16000")
+                conn.execute(f"PRAGMA mmap_size={_SQLITE_MMAP_BYTES}")
                 conn.execute("PRAGMA busy_timeout=30000")
             except BaseException:
                 conn.close()
@@ -166,17 +171,24 @@ class Database:
         with self._leases:
             self._closed = True
             self._leases.wait_for(lambda: self._active_leases == 0)
+        # Lock order matches cache_token(): _observer_lock -> _conn_lock.
+        with self._observer_lock, self._conn_lock:
             self._finalizer()
             self._observer = None
             self._local = threading.local()
 
     def cache_token(self) -> tuple[int, int]:
         """Only compare PRAGMA data_version readings from the same observer connection."""
-        with self._conn_lock:
+        with self._observer_lock:
             self._check_open()
             if self._observer is None:
-                self._observer = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
-                self._connections.add(self._observer)
+                conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+                with self._conn_lock:
+                    if self._closed:
+                        conn.close()
+                        raise RuntimeError("Database is closed")
+                    self._observer = conn
+                    self._connections.add(conn)
             version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
             if self._last_data_version is not None and version != self._last_data_version:
                 # This includes commits by our own thread connections as well as other processes.
@@ -202,9 +214,8 @@ class Database:
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
                 conn.execute(table.ddl())
-                conn.execute(table.index_ddl())
-                for extra_ddl in table.extra_index_ddls():
-                    conn.execute(extra_ddl)
+                for index_name, ddl in table.index_specs():
+                    self._ensure_index(conn, index_name, ddl)
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sync_cursor (
@@ -237,6 +248,17 @@ class Database:
             # 健康数据属于敏感文件：仅当前用户可读写（Windows 上 chmod 基本无效，忽略即可）
             with contextlib.suppress(OSError):
                 os.chmod(self.db_path, 0o600)
+
+    @staticmethod
+    def _ensure_index(conn: sqlite3.Connection, index_name: str, ddl: str) -> None:
+        """Create an index or atomically rebuild it if its column definition changed."""
+        existing = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+        ).fetchone()
+        expected = ddl.replace("CREATE INDEX IF NOT EXISTS ", "CREATE INDEX ", 1)
+        if existing is not None and existing[0] != expected:
+            conn.execute(f"DROP INDEX {index_name}")
+        conn.execute(ddl)
 
     @staticmethod
     def _enable_wal(conn: sqlite3.Connection) -> None:
@@ -320,20 +342,29 @@ class Database:
         if not unique:
             return stats
 
-        sql = self._upsert_sql(table)
+        sql = table.upsert_sql
+        encode = table.encode
         batch = list(unique.items())
+        multi_batch = table.multi_insert_batch
         with self._write_lock, self._get_connection() as conn:
             # The existence probe must share the writer reservation with the UPSERT.
             conn.execute("BEGIN IMMEDIATE")
             for i in range(0, len(batch), UPSERT_CHUNK):
                 chunk = batch[i : i + UPSERT_CHUNK]
-                probe = ",".join(["(?,?)"] * len(chunk))
-                existing = conn.execute(
-                    f"SELECT COUNT(*) FROM {table.name} WHERE (user_id, id) IN (VALUES {probe})",
-                    [part for key, _ in chunk for part in key],
-                ).fetchone()[0]
+                existing = self._count_existing(conn, table.name, chunk)
+                encoded = [encode(rec) for _, rec in chunk]
                 before = conn.total_changes
-                conn.executemany(sql, [table.encode(rec) for _, rec in chunk])
+                if existing == 0:
+                    # Under BEGIN IMMEDIATE with batch-deduplicated PKs and zero existing
+                    # rows, plain multi-row INSERT is conflict-free and avoids per-row VM step overhead.
+                    for j in range(0, len(encoded), multi_batch):
+                        sub = encoded[j : j + multi_batch]
+                        conn.execute(
+                            table.multi_insert_sql(len(sub)),
+                            [val for row in sub for val in row],
+                        )
+                else:
+                    conn.executemany(sql, encoded)
                 changed = conn.total_changes - before
                 added = len(chunk) - existing
                 updated = max(0, changed - added)
@@ -346,16 +377,31 @@ class Database:
         return stats
 
     @staticmethod
+    def _count_existing(
+        conn: sqlite3.Connection,
+        table_name: str,
+        chunk: list[tuple[tuple[str, str], Any]],
+    ) -> int:
+        first_uid = chunk[0][0][0]
+        if all(key[0] == first_uid for key, _ in chunk):
+            placeholders = ",".join("?" * len(chunk))
+            return conn.execute(
+                f"SELECT COUNT(*) FROM {table_name} WHERE user_id = ? AND id IN ({placeholders})",
+                [first_uid, *(key[1] for key, _ in chunk)],
+            ).fetchone()[0]
+        existing = 0
+        for j in range(0, len(chunk), _MULTI_USER_PROBE_CHUNK):
+            sub = chunk[j : j + _MULTI_USER_PROBE_CHUNK]
+            probe = ",".join(["(?,?)"] * len(sub))
+            existing += conn.execute(
+                f"SELECT COUNT(*) FROM {table_name} WHERE (user_id, id) IN (VALUES {probe})",
+                [part for key, _ in sub for part in key],
+            ).fetchone()[0]
+        return existing
+
+    @staticmethod
     def _upsert_sql(table: Table) -> str:
-        cols = table.insert_columns
-        mutable = [c for c in cols if c not in ("id", "user_id")]
-        return (
-            f"INSERT INTO {table.name} ({', '.join(cols)}) "
-            f"VALUES ({', '.join('?' * len(cols))}) "
-            f"ON CONFLICT(user_id, id) DO UPDATE SET "
-            f"{', '.join(f'{c} = excluded.{c}' for c in mutable)}, updated_at = CURRENT_TIMESTAMP "
-            f"WHERE ({', '.join(mutable)}) IS NOT ({', '.join(f'excluded.{c}' for c in mutable)})"
-        )
+        return table.upsert_sql
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None
@@ -482,10 +528,15 @@ class Database:
         columns: Sequence[str],
         *,
         include_count: bool = False,
+        as_json: bool = False,
     ) -> AbstractContextManager[tuple[int | None, sqlite3.Cursor]]:
         """Validate before response headers, then open a dedicated, read-only snapshot."""
         table = TABLES[data_type]
         select = self._select_clause(table, columns)
+        if as_json:
+            # Columns are already allowlisted against table.all_columns above.
+            json_args = ", ".join(f"'{col}', {col}" for col in columns)
+            select = f"json_object({json_args})"
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         source = f"FROM {table.name} WHERE {where_sql}"
 
@@ -546,7 +597,7 @@ class Database:
                 f"SELECT substr({table.time_col}, 1, {span}) AS bucket, {stats} "
                 f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket"
             )
-        if group == "day" and data_type == "heart_rate" and not where:
+        if group == "day" and data_type in _DENSE_SKIP_TABLES and not where:
             return [dict(row) for row in self._daily_rows(table, params, stats, [], sql)]
         with self._get_connection() as conn:
             return [dict(row) for row in conn.execute(sql, params).fetchall()]
@@ -591,16 +642,47 @@ class Database:
             return None
         if row[0] == last:
             return [last]
-        # ponytail: average density is a heuristic; bound the index probe and use
-        # the old single-scan query for sparse histories or very wide ranges.
-        needed = 32 * ((last_date - first_date).days + 1)
+        # Average density heuristic: exact offset probe up to 1,024 days (~2.8 years),
+        # and three O(1) 32-day window probes (head/mid/tail) beyond that so multi-year
+        # dense histories keep skip-scans while wide sparse histories fall back cleanly.
+        span = (last_date - first_date).days + 1
+        needed = 32 * span
         if record_count is not None:
             if record_count < needed:
                 return None
-        elif needed > 32768 or conn.execute(
-            f"SELECT 1 {bounded_source} LIMIT 1 OFFSET ?", [*bounded_params, needed - 1]
-        ).fetchone() is None:
-            return None
+        elif span <= 1024:
+            if (
+                conn.execute(
+                    f"SELECT 1 {bounded_source} LIMIT 1 OFFSET ?",
+                    [*bounded_params, needed - 1],
+                ).fetchone()
+                is None
+            ):
+                return None
+        else:
+            head_end = _after_day_prefix((first_date + timedelta(days=31)).isoformat())
+            mid_date = first_date + timedelta(days=span // 2)
+            mid_start = (mid_date - timedelta(days=15)).isoformat()
+            mid_end = _after_day_prefix((mid_date + timedelta(days=16)).isoformat())
+            tail_start = (last_date - timedelta(days=31)).isoformat()
+            if (
+                conn.execute(
+                    f"SELECT 1 {bounded_source} AND {column} < ? LIMIT 1 OFFSET 1023",
+                    [*bounded_params, head_end],
+                ).fetchone()
+                is None
+                or conn.execute(
+                    f"SELECT 1 {bounded_source} AND {column} >= ? AND {column} < ? LIMIT 1 OFFSET 1023",
+                    [*bounded_params, mid_start, mid_end],
+                ).fetchone()
+                is None
+                or conn.execute(
+                    f"SELECT 1 {bounded_source} AND {column} >= ? LIMIT 1 OFFSET 1023",
+                    [*bounded_params, tail_start],
+                ).fetchone()
+                is None
+            ):
+                return None
 
         # Only one lower bound: two predicates can make SQLite traverse from
         # the original range start instead of moving the index cursor each day.
@@ -687,38 +769,143 @@ class Database:
         end_date: str,
         edges: tuple[tuple[str, float, float], ...],
     ) -> dict[str, Any]:
-        """Single-scan daily + resting + overall + zone aggregation over heart_rate_samples."""
+        """Single-snapshot daily + resting + overall + zone aggregation over heart_rate_samples."""
         table = TABLES["heart_rate"]
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
-        zone_exprs = ", ".join(
-            f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
-            for i in range(len(edges))
-        )
+        uid, lower, upper = params
         bounds = [bound for _, low, high in edges for bound in (low, high)]
-        stats = (
-            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
-            "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
-        )
-        if zone_exprs:
-            stats += ", " + zone_exprs
-        fallback = (
-            f"SELECT substr(timestamp, 1, 10) AS bucket, {stats} "
-            f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket"
-        )
-        raw_rows = self._daily_rows(table, params, stats, bounds, fallback)
+        type_index = table.filtered_range_index("sample_type")
 
+        with self._read_snapshot() as conn:
+            days_list = self._indexed_days(conn, table, uid, lower, upper)
+            if days_list is None:
+                zone_exprs = ", ".join(
+                    f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
+                    for i in range(len(edges))
+                )
+                stats = (
+                    "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+                    "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
+                    "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
+                )
+                if zone_exprs:
+                    stats += ", " + zone_exprs
+                raw_rows = conn.execute(
+                    f"SELECT substr(timestamp, 1, 10) AS bucket, {stats} "
+                    f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket",
+                    [*bounds, *params],
+                ).fetchall()
+                return self._format_heart_rate_summary(raw_rows, edges)
+
+            if not days_list:
+                return self._format_heart_rate_summary([], edges)
+
+            # Fast path: isolate rare resting/non-passive rows via the covering (user_id, sample_type,
+            # timestamp, bpm) index so the dense per-day loop evaluates zero sample_type comparisons.
+            if type_index:
+                try:
+                    resting_by_day = {
+                        r[0]: r[1]
+                        for r in conn.execute(
+                            f"SELECT substr(timestamp, 1, 10) AS bucket, MIN(bpm) "
+                            f"FROM {table.name} INDEXED BY {type_index} "
+                            f"WHERE user_id = ? AND sample_type = 'resting' "
+                            f"AND timestamp >= ? AND timestamp < ? GROUP BY bucket",
+                            params,
+                        ).fetchall()
+                    }
+                    non_passive_zones = [0] * len(edges)
+                    if edges:
+                        all_zone_exprs = ", ".join(
+                            f"SUM(CASE WHEN bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
+                            for i in range(len(edges))
+                        )
+                        for op in ("<", ">"):
+                            np_row = conn.execute(
+                                f"SELECT {all_zone_exprs} FROM {table.name} INDEXED BY {type_index} "
+                                f"WHERE user_id = ? AND sample_type {op} 'passive' "
+                                f"AND timestamp >= ? AND timestamp < ?",
+                                [*bounds, *params],
+                            ).fetchone()
+                            if np_row is not None:
+                                for idx in range(len(edges)):
+                                    non_passive_zones[idx] += int(np_row[idx] or 0)
+                        day_stats = (
+                            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+                            f"ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, {all_zone_exprs}"
+                        )
+                    else:
+                        day_stats = (
+                            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+                            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max"
+                        )
+                    day_sql = (
+                        f"SELECT ? AS bucket, {day_stats} FROM {table.name} "
+                        f"WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+                    )
+                    raw_rows = [
+                        conn.execute(
+                            day_sql,
+                            [day, *bounds, uid, max(lower, day), min(upper, _after_day_prefix(day))],
+                        ).fetchone()
+                        for day in days_list
+                    ]
+                    return self._format_heart_rate_summary(
+                        raw_rows,
+                        edges,
+                        resting_by_day=resting_by_day,
+                        non_passive_zones=non_passive_zones,
+                    )
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != f"no such index: {type_index}":
+                        raise
+
+            zone_exprs = ", ".join(
+                f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
+                for i in range(len(edges))
+            )
+            stats = (
+                "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+                "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
+                "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
+            )
+            if zone_exprs:
+                stats += ", " + zone_exprs
+            day_sql = (
+                f"SELECT ? AS bucket, {stats} FROM {table.name} "
+                f"WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+            )
+            raw_rows = [
+                conn.execute(
+                    day_sql,
+                    [day, *bounds, uid, max(lower, day), min(upper, _after_day_prefix(day))],
+                ).fetchone()
+                for day in days_list
+            ]
+            return self._format_heart_rate_summary(raw_rows, edges)
+
+    @staticmethod
+    def _format_heart_rate_summary(
+        raw_rows: list[sqlite3.Row],
+        edges: tuple[tuple[str, float, float], ...],
+        *,
+        resting_by_day: dict[str, int | None] | None = None,
+        non_passive_zones: list[int] | None = None,
+    ) -> dict[str, Any]:
         if not raw_rows:
             return {
                 "days": [],
                 "overall": {"count": 0, "sum": None, "min": None, "avg": None, "max": None},
                 "zone_samples": {name: 0 for name, _, _ in edges},
             }
-
         days = [
             {
                 "date": r["bucket"],
-                "resting_bpm": r["resting_bpm"],
+                "resting_bpm": (
+                    resting_by_day.get(r["bucket"])
+                    if resting_by_day is not None
+                    else r["resting_bpm"]
+                ),
                 "min_bpm": r["min"],
                 "avg_bpm": r["avg"],
                 "max_bpm": r["max"],
@@ -736,7 +923,11 @@ class Database:
             "max": max(r["max"] for r in raw_rows),
         }
         zone_samples = {
-            name: sum(int(r[f"z_{i}"] or 0) for r in raw_rows)
+            name: max(
+                0,
+                sum(int(r[f"z_{i}"] or 0) for r in raw_rows)
+                - (non_passive_zones[i] if non_passive_zones is not None else 0),
+            )
             for i, (name, _, _) in enumerate(edges)
         }
         return {"days": days, "overall": overall, "zone_samples": zone_samples}
@@ -744,16 +935,33 @@ class Database:
     def period_heart_rate_stats(
         self, user_id: str, start_date: str, end_date: str
     ) -> tuple[float | None, float | None]:
-        """Single-scan overall avg bpm and resting avg bpm for period reports."""
+        """Single-snapshot overall avg bpm and resting avg bpm for period reports."""
         table = TABLES["heart_rate"]
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
-        sql = (
-            f"SELECT ROUND(AVG(bpm), 1) AS avg_bpm, "
-            f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1) AS resting_avg "
-            f"FROM {table.name} WHERE {where_sql}"
-        )
-        with self._get_connection() as conn:
-            row = conn.execute(sql, params).fetchone()
+        type_index = table.filtered_range_index("sample_type")
+        with self._read_snapshot() as conn:
+            if type_index:
+                try:
+                    resting_avg = conn.execute(
+                        f"SELECT ROUND(AVG(bpm), 1) FROM {table.name} INDEXED BY {type_index} "
+                        f"WHERE user_id = ? AND sample_type = 'resting' "
+                        f"AND timestamp >= ? AND timestamp < ?",
+                        params,
+                    ).fetchone()[0]
+                    avg_bpm = conn.execute(
+                        f"SELECT ROUND(AVG(bpm), 1) FROM {table.name} WHERE {where_sql}",
+                        params,
+                    ).fetchone()[0]
+                    return avg_bpm, resting_avg
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != f"no such index: {type_index}":
+                        raise
+            row = conn.execute(
+                f"SELECT ROUND(AVG(bpm), 1) AS avg_bpm, "
+                f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1) AS resting_avg "
+                f"FROM {table.name} WHERE {where_sql}",
+                params,
+            ).fetchone()
         return (row["avg_bpm"], row["resting_avg"]) if row else (None, None)
 
     def period_workout_stats(
@@ -791,7 +999,7 @@ class Database:
             for data_type, table in TABLES.items():
                 if wanted is not None and data_type not in wanted:
                     continue
-                if data_type == "heart_rate":
+                if data_type in _DENSE_SKIP_TABLES:
                     count = conn.execute(
                         f"SELECT COUNT(*) FROM {table.name} WHERE user_id = ?", (user_id,)
                     ).fetchone()[0]
@@ -824,7 +1032,7 @@ class Database:
         validate_date(start_date, "start_date")
         end = _next_day(end_date)
         with self._read_snapshot() as conn:
-            if data_type == "heart_rate":
+            if data_type in _DENSE_SKIP_TABLES:
                 days = self._indexed_days(conn, table, user_id, start_date, end)
                 if days is not None:
                     return days

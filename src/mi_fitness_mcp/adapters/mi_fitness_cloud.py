@@ -67,10 +67,28 @@ MAX_RETRY_BACKOFF_SECONDS = 30.0
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
 _RC4_DROP = bytes(1024)
 _RAW_PAGE_CACHE_BYTES = 16 * 1024 * 1024
+_JSON_DECODE = json.JSONDecoder().decode
 _FORCE_REFRESH_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mi_fitness_force_refresh", default=False
 )
+_READONLY_FETCH_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "mi_fitness_readonly_fetch", default=False
+)
 logger = logging.getLogger(__name__)
+
+
+@contextlib.contextmanager
+def _readonly_fetch() -> Iterator[None]:
+    token = _READONLY_FETCH_CTX.set(True)
+    try:
+        yield
+    finally:
+        _READONLY_FETCH_CTX.reset(token)
+
+
+@cache
+def _tz_for_offset(seconds: int) -> timezone:
+    return timezone(timedelta(seconds=seconds))
 
 
 class MiFitnessAuthenticationError(RuntimeError):
@@ -208,26 +226,44 @@ async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
     return _rc4_crypt(key, payload)
 
 
+def _object_weight(obj: Any, budget: int) -> int:
+    total = getsizeof(obj)
+    if isinstance(obj, dict):
+        total += sum(map(getsizeof, obj))
+        for val in obj.values():
+            total += _object_weight(val, budget - total) if isinstance(val, (dict, list)) else getsizeof(val)
+            if total > budget:
+                return total
+    elif isinstance(obj, list):
+        for item in obj:
+            total += _object_weight(item, budget - total) if isinstance(item, (dict, list)) else getsizeof(item)
+            if total > budget:
+                return total
+    return total
+
+
 def _raw_page_weight(value: Any) -> int:
     if not isinstance(value, list):  # Health flags are not cloud pages.
         return 0
-    # Charge JSON containers and leaves conservatively, even if they share keys
-    # or interned scalars. Don't walk the rest of a response we cannot keep.
+    # Charge JSON containers and leaves conservatively. Walk small lists exactly
+    # and estimate large homogeneous pages in O(1) via 16 evenly spaced samples.
     total = getsizeof(value)
-    pending = [iter(value)]
-    stop = object()
-    while pending and total <= _RAW_PAGE_CACHE_BYTES:
-        item = next(pending[-1], stop)
-        if item is stop:
-            pending.pop()
-            continue
-        total += getsizeof(item)
-        if isinstance(item, dict):
-            total += sum(map(getsizeof, item))
-            pending.append(iter(item.values()))
-        elif isinstance(item, list):
-            pending.append(iter(item))
-    return total
+    n = len(value)
+    if n == 0:
+        return total
+    if n <= 32:
+        for item in value:
+            total += _object_weight(item, _RAW_PAGE_CACHE_BYTES - total)
+            if total > _RAW_PAGE_CACHE_BYTES:
+                return total
+        return total
+    sample_count = 16
+    step = (n - 1) / (sample_count - 1)
+    sample_total = sum(
+        _object_weight(value[round(i * step)], _RAW_PAGE_CACHE_BYTES)
+        for i in range(sample_count)
+    )
+    return total + (sample_total * n) // sample_count
 
 
 def _gen_nonce() -> bytes:
@@ -503,6 +539,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         sem = self._get_semaphore()
         for attempt in range(self.request_retries):
             epoch = self._auth_epoch
+            observed_epoch = epoch
             await self._wait_for_cooldown()
             try:
                 async with sem:
@@ -673,7 +710,13 @@ class MiFitnessCloudAdapter(DataAdapter):
 
             return items
 
-        return await self._cloud_cache.get_or_set_async(cache_key, _load, ttl, force_refresh=force)
+        return await self._cloud_cache.get_or_set_async(
+            cache_key,
+            _load,
+            ttl,
+            force_refresh=force,
+            copy=not _READONLY_FETCH_CTX.get(),
+        )
 
     async def _fetch_pair(
         self, first: str, second: str, start_date: str, end_date: str
@@ -709,18 +752,16 @@ class MiFitnessCloudAdapter(DataAdapter):
     def _record_datetime(self, item: dict) -> datetime:
         timestamp = int(item.get("time", 0))
         zone_offset = int(item.get("zone_offset", 0) or 0)
-        tz = timezone(timedelta(seconds=zone_offset))
-        return datetime.fromtimestamp(timestamp, tz=tz)
+        return datetime.fromtimestamp(timestamp, tz=_tz_for_offset(zone_offset))
 
     def _parse_value(self, item: dict) -> dict[str, Any]:
         raw = item.get("value", "{}")
         if isinstance(raw, dict):
             return raw
-        return json.loads(raw)
+        return _JSON_DECODE(raw)
 
     def _timestamp_to_datetime(self, timestamp: Any, zone_offset: int = 0) -> datetime:
-        tz = timezone(timedelta(seconds=int(zone_offset or 0)))
-        return datetime.fromtimestamp(int(timestamp), tz=tz)
+        return datetime.fromtimestamp(int(timestamp), tz=_tz_for_offset(int(zone_offset or 0)))
 
     async def _fetch_sport_records_by_time(
         self, start_date: str, end_date: str, region: str | None = None
@@ -774,7 +815,13 @@ class MiFitnessCloudAdapter(DataAdapter):
 
             return items
 
-        return await self._cloud_cache.get_or_set_async(cache_key, _load, ttl, force_refresh=force)
+        return await self._cloud_cache.get_or_set_async(
+            cache_key,
+            _load,
+            ttl,
+            force_refresh=force,
+            copy=not _READONLY_FETCH_CTX.get(),
+        )
 
     def _sleep_stage_name(self, state: Any) -> str:
         mapping = {
@@ -810,7 +857,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
+        with _readonly_fetch():
+            records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
         daily: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
                 "steps": 0,
@@ -873,7 +921,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("sleep", start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_key("sleep", start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
             zone_offset = int(item.get("zone_offset", 0) or 0)
@@ -945,7 +994,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_sport_records_by_time(start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_sport_records_by_time(start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
             zone_offset = int(item.get("zone_offset", 0) or 0)
@@ -1002,7 +1052,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("weight", start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_key("weight", start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
             measured_at = self._record_datetime(item)
@@ -1032,42 +1083,60 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records, resting_records = await self._fetch_pair(
-            "heart_rate", "resting_heart_rate", start_date, end_date
-        )
+        with _readonly_fetch():
+            records, resting_records = await self._fetch_pair(
+                "heart_rate", "resting_heart_rate", start_date, end_date
+            )
+        now = datetime.now(UTC).replace(tzinfo=None)
+        uid = self.user_id or "unknown"
+        fromtimestamp = datetime.fromtimestamp
+        tz_for_offset = _tz_for_offset
+        json_decode = _JSON_DECODE
         for item in records:
-            payload = self._parse_value(item)
+            raw = item.get("value", "{}")
+            payload = raw if isinstance(raw, dict) else json_decode(raw)
             sample_type = "passive" if int(payload.get("type", 0)) == 0 else "active"
-            dt = self._record_datetime(item)
+            raw_time = item.get("time", "")
+            ts = int(raw_time or 0)
+            dt = fromtimestamp(ts, tz=tz_for_offset(int(item.get("zone_offset", 0) or 0)))
             yield HeartRateSample(
-                id=f"mi_fitness_hr_{int(item.get('time', 0))}",
+                id=f"mi_fitness_hr_{ts}",
                 provider="mi_fitness",
                 source_type="cloud_session",
-                source_record_id=str(item.get("time", "")) or None,
-                user_id=self.user_id or "unknown",
+                source_record_id=str(raw_time) or None,
+                user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
                 collected_at=dt,
                 timestamp=dt,
                 bpm=int(payload.get("bpm", 0)),
                 sample_type=sample_type,
+                created_at=now,
+                updated_at=now,
             )
 
         for item in resting_records:
-            payload = self._parse_value(item)
+            raw = item.get("value", "{}")
+            payload = raw if isinstance(raw, dict) else json_decode(raw)
+            raw_time = item.get("time", "")
             timestamp = payload.get("date_time") or item.get("time")
+            tz = tz_for_offset(int(item.get("zone_offset", 0) or 0))
+            rec_ts = int(raw_time or 0)
+            ts = int(timestamp or rec_ts)
+            collected_at = fromtimestamp(rec_ts, tz=tz)
+            measured_at = collected_at if ts == rec_ts else fromtimestamp(ts, tz=tz)
             yield HeartRateSample(
-                id=f"mi_fitness_resting_hr_{int(timestamp or item.get('time', 0))}",
+                id=f"mi_fitness_resting_hr_{ts}",
                 provider="mi_fitness",
                 source_type="cloud_session",
-                source_record_id=str(item.get("time", "")) or None,
-                user_id=self.user_id or "unknown",
+                source_record_id=str(raw_time) or None,
+                user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
-                timestamp=self._timestamp_to_datetime(
-                    timestamp or item.get("time"), int(item.get("zone_offset", 0) or 0)
-                ),
+                collected_at=collected_at,
+                timestamp=measured_at,
                 bpm=int(payload.get("bpm", 0)),
                 sample_type="resting",
+                created_at=now,
+                updated_at=now,
             )
 
     def _stress_level(self, score: int) -> str:
@@ -1086,7 +1155,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("spo2", start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_key("spo2", start_date, end_date)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        uid = self.user_id or "unknown"
         for item in records:
             payload = self._parse_value(item)
             timestamp = payload.get("time") or item.get("time")
@@ -1098,13 +1170,15 @@ class MiFitnessCloudAdapter(DataAdapter):
                 provider="mi_fitness",
                 source_type="cloud_session",
                 source_record_id=str(item.get("time", "")) or None,
-                user_id=self.user_id or "unknown",
+                user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
                 collected_at=self._record_datetime(item),
                 timestamp=self._timestamp_to_datetime(
                     timestamp, int(item.get("zone_offset", 0) or 0)
                 ),
                 spo2_pct=int(float(spo2)),
+                created_at=now,
+                updated_at=now,
             )
 
     async def iter_stress(
@@ -1116,7 +1190,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("stress", start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_key("stress", start_date, end_date)
+        now = datetime.now(UTC).replace(tzinfo=None)
+        uid = self.user_id or "unknown"
         for item in records:
             payload = self._parse_value(item)
             timestamp = payload.get("time") or item.get("time")
@@ -1129,7 +1206,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 provider="mi_fitness",
                 source_type="cloud_session",
                 source_record_id=str(item.get("time", "")) or None,
-                user_id=self.user_id or "unknown",
+                user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
                 collected_at=self._record_datetime(item),
                 timestamp=self._timestamp_to_datetime(
@@ -1137,6 +1214,8 @@ class MiFitnessCloudAdapter(DataAdapter):
                 ),
                 stress_score=score,
                 level=self._stress_level(score),
+                created_at=now,
+                updated_at=now,
             )
 
     async def iter_abnormal_heart_beat(
@@ -1148,7 +1227,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        records = await self._fetch_key("abnormal_heart_beat", start_date, end_date)
+        with _readonly_fetch():
+            records = await self._fetch_key("abnormal_heart_beat", start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
             zone_offset = int(item.get("zone_offset", 0) or 0)

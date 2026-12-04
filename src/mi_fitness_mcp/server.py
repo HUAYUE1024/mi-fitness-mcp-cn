@@ -947,13 +947,13 @@ async def main(demo: bool = False):
             await app.run(read_stream, write_stream, app.create_initialization_options())
     finally:
         _query_pool = None
-        pool.shutdown(wait=True, cancel_futures=True)
         pending = [s.get("task") for s in sync_tasks.values() if s.get("task") is not None]
         for task in pending:
             if not task.done():
                 task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
         if adapter:
             await adapter.close()
         if db and hasattr(db, "close"):

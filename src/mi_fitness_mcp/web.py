@@ -10,6 +10,7 @@ Provides a modern dashboard interface and reverse proxy to the backend FastAPI s
 
 import os
 import time
+import weakref
 from pathlib import Path
 
 import httpx
@@ -75,6 +76,7 @@ def create_app(
 
     # Persistent HTTP client with 300s timeout (trust_env=False avoids proxy interference on localhost)
     http_client = httpx.Client(trust_env=False, timeout=300.0, follow_redirects=True)
+    weakref.finalize(app, http_client.close)
 
     @app.before_request
     def _check_host():

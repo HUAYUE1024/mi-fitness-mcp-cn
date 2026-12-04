@@ -107,13 +107,18 @@ def make_cache_key(
     return f"{namespace}:{user_id}:v{version}:{operation}:{param_token}"
 
 
+_PRIMITIVES = (str, int, float, bool, bytes)
+
+
 def _clone(value: Any) -> Any:
     """Fast recursive copy for JSON-like containers to prevent caller mutation of cached data."""
-    if value is None or isinstance(value, (str, int, float, bool, bytes)):
+    if value is None or isinstance(value, _PRIMITIVES):
         return value
     if isinstance(value, list):
         return [_clone(item) for item in value]
     if isinstance(value, dict):
+        if all(v is None or isinstance(v, _PRIMITIVES) for v in value.values()):
+            return value.copy()
         return {k: _clone(v) for k, v in value.items()}
     if isinstance(value, tuple):
         return tuple(_clone(item) for item in value)
@@ -145,8 +150,9 @@ class TTLCache:
         self._budget = budget
         self._weight = 0
         self._lock = threading.Lock()
-        # Keyed by (id(event_loop), cache_key) so cross-loop pytest runs never collide
-        self._inflight: dict[tuple[int, str], asyncio.Future[Any]] = {}
+        # Keyed by (id(event_loop), cache_key) so cross-loop pytest runs never collide.
+        # Value is [future, follower_count] so leaders only isolate followers when needed.
+        self._inflight: dict[tuple[int, str], list[Any]] = {}
 
         # Observability counters
         self.hits = 0
@@ -160,15 +166,18 @@ class TTLCache:
     def max_entries(self) -> int:
         return self._max_entries_override or default_max_entries()
 
-    def _read_value(self, value: Any) -> Any:
-        return _clone(value) if self.copy_on_read else value
+    def _read_value(self, value: Any, *, copy: bool | None = None) -> Any:
+        should_copy = self.copy_on_read if copy is None else copy
+        return _clone(value) if should_copy else value
 
     def _drop(self, key: str) -> None:
         entry = self._entries.pop(key, None)
         if entry is not None:
             self._weight -= entry.weight
 
-    def get(self, key: str, *, force_refresh: bool = False) -> tuple[bool, Any]:
+    def get(
+        self, key: str, *, force_refresh: bool = False, copy: bool | None = None
+    ) -> tuple[bool, Any]:
         if force_refresh or not cache_enabled():
             with self._lock:
                 self.bypasses += 1
@@ -187,27 +196,38 @@ class TTLCache:
             self._entries.move_to_end(key)
             self.hits += 1
             val = entry.value
-        return True, self._read_value(val)
+        return True, self._read_value(val, copy=copy)
 
-    def set(self, key: str, value: Any, ttl_seconds: float) -> None:
+    def _store(
+        self, key: str, value: Any, ttl_seconds: float, *, copy: bool | None = None
+    ) -> Any:
         if ttl_seconds <= 0 or not cache_enabled():
-            return
+            return value
         cap, weigh = self._budget or (0, None)
         weight = weigh(value) if weigh is not None else 0
         if weigh is not None and weight > cap:
             self.delete(key)
-            return
-        stored = _clone(value) if self.copy_on_read else value
+            return value
+        should_copy = self.copy_on_read if copy is None else copy
+        stored = _clone(value) if should_copy else value
         expires_at = time.monotonic() + ttl_seconds
         limit = self.max_entries
         with self._lock:
             self._drop(key)
             self._entries[key] = _Entry(stored, expires_at, weight)
             self._weight += weight
-            while len(self._entries) > limit or self._weight > cap:
+            while self._entries and (
+                len(self._entries) > limit or (weigh is not None and self._weight > cap)
+            ):
                 _, evicted = self._entries.popitem(last=False)
                 self._weight -= evicted.weight
                 self.evictions += 1
+        return stored
+
+    def set(
+        self, key: str, value: Any, ttl_seconds: float, *, copy: bool | None = None
+    ) -> None:
+        self._store(key, value, ttl_seconds, copy=copy)
 
     def get_or_set(
         self,
@@ -232,11 +252,13 @@ class TTLCache:
         ttl_seconds: float,
         *,
         force_refresh: bool = False,
+        copy: bool | None = None,
     ) -> T:
         """Async lookup with Singleflight coalescing for concurrent misses on the same key."""
+        should_copy = self.copy_on_read if copy is None else copy
         use_cache = cache_enabled()
         if not force_refresh and use_cache:
-            hit, cached = self.get(key)
+            hit, cached = self.get(key, copy=should_copy)
             if hit:
                 return cached
         elif force_refresh:
@@ -248,23 +270,30 @@ class TTLCache:
 
         if not force_refresh:
             existing = self._inflight.get(flight_key)
-            if existing is not None and not existing.done():
+            if existing is not None and not existing[0].done():
+                existing[1] += 1
                 with self._lock:
                     self.coalesced += 1
-                result = await asyncio.shield(existing)
-                return self._read_value(result)
+                result = await asyncio.shield(existing[0])
+                return self._read_value(result, copy=should_copy)
 
         future: asyncio.Future[Any] = loop.create_future()
+        flight = [future, 0]
         if not force_refresh:
-            self._inflight[flight_key] = future
+            self._inflight[flight_key] = flight
 
         try:
             result = await factory()
-            if use_cache and ttl_seconds > 0:
-                self.set(key, result, ttl_seconds)
+            stored = (
+                self._store(key, result, ttl_seconds, copy=should_copy)
+                if (use_cache and ttl_seconds > 0)
+                else result
+            )
             if not future.done():
-                future.set_result(result)
-            return self._read_value(result)
+                # Isolate followers if leader may mutate result and _store did not already clone it.
+                shared = _clone(result) if (flight[1] > 0 and should_copy and stored is result) else stored
+                future.set_result(shared)
+            return result
         except BaseException as exc:
             if not future.done():
                 future.set_exception(exc)
@@ -272,7 +301,7 @@ class TTLCache:
                 future.exception()
             raise
         finally:
-            if self._inflight.get(flight_key) is future:
+            if self._inflight.get(flight_key) is flight:
                 self._inflight.pop(flight_key, None)
 
     def delete(self, key: str) -> None:

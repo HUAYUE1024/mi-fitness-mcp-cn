@@ -15,6 +15,9 @@ SERVICE_NAME = "mi-fitness-mcp"
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 
 
+_XIAOMI_DOMAINS = ("xiaomi.com", "io.mi.com")
+
+
 def xiaomi_https_url(value: str) -> str:
     """Validate cloud-supplied redirects with the same URL parser as the HTTP client."""
     from httpx import URL, InvalidURL
@@ -23,10 +26,11 @@ def xiaomi_https_url(value: str) -> str:
         url = URL(value)
     except (InvalidURL, TypeError) as exc:
         raise ValueError("小米返回了无效的登录地址") from exc
+    host = (url.host or "").lower()
     if (
         url.scheme != "https"
         or url.userinfo
-        or not url.host.endswith((".xiaomi.com", ".io.mi.com"))
+        or not any(host == domain or host.endswith("." + domain) for domain in _XIAOMI_DOMAINS)
     ):
         raise ValueError("小米返回了非白名单的登录地址")
     return value

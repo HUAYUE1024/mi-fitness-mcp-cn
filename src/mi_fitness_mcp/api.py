@@ -103,7 +103,8 @@ def _build_context(db: Database, config, user_id: str, pass_token: str, region: 
 
 def _migrate_key_secrets(db: Database) -> None:
     """历史版本把 passToken 明文存在 api_keys 表：移入系统 keyring 并清空列，已吊销的一并清理。"""
-    with db._get_connection() as conn:
+    with db._write_lock, db._get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
             if store_api_key_secret(row["key"], row["pass_token"]):
                 conn.execute("UPDATE api_keys SET pass_token = '' WHERE key = ?", (row["key"],))
@@ -325,7 +326,8 @@ def _create_key_record(
     if not store_api_key_secret(key, pass_token):
         raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
     try:
-        with db._get_connection() as conn:
+        with db._write_lock, db._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
                 "VALUES (?,?,?,'',?,?)",
@@ -420,14 +422,18 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
     _require_admin(request)
     if len(key_prefix) < 12:
         raise HTTPException(status_code=400, detail="前缀至少 12 位（mif_sk_ 之后再取几位）")
-    with request.app.state.db._get_connection() as conn:
+    db = request.app.state.db
+    with db._write_lock, db._get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         matches = [
             r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 0").fetchall()
             if r["key"].startswith(key_prefix)
         ]
         if not matches:
+            conn.rollback()
             raise HTTPException(status_code=404, detail="没有匹配的 Key")
         if len(matches) > 1:
+            conn.rollback()
             raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
         conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (matches[0],))
         conn.commit()
@@ -881,7 +887,9 @@ class _ExportStream(StreamingResponse):
 def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, format: str, headers: dict) -> Response:
     columns = RAW_SAMPLE_COLUMNS[data_type]
     is_json = format == "json"
-    snapshot = qs.db.export_rows(data_type, qs.user_id, start, end, columns, include_count=is_json)
+    snapshot = qs.db.export_rows(
+        data_type, qs.user_id, start, end, columns, include_count=is_json, as_json=is_json
+    )
 
     def chunks() -> Generator[bytes, None, None]:
         with snapshot as (count, cursor):
@@ -890,11 +898,7 @@ def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, 
                 yield f'{{"status":"ok","count":{count},"data":['.encode()
                 separator = ""
                 while rows := cursor.fetchmany(batch_size):
-                    body = json.dumps(
-                        [dict(zip(columns, row, strict=True)) for row in rows],
-                        ensure_ascii=False, separators=(",", ":"), allow_nan=False,
-                    )
-                    yield (separator + body[1:-1]).encode()
+                    yield (separator + ",".join(row[0] for row in rows)).encode()
                     separator = ","
                 yield b"]}"
             else:

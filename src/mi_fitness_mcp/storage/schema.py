@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
-from dataclasses import dataclass
+import operator
+from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Any
 
@@ -29,6 +31,50 @@ _META_DDL = (
 )
 
 
+def _encode(value: Any) -> Any:
+    if isinstance(value, datetime):
+        return value.isoformat()
+    if isinstance(value, list):
+        return json.dumps(
+            [v.model_dump() if hasattr(v, "model_dump") else v for v in value]
+        )
+    return value
+
+
+def _build_encoder(
+    insert_columns: tuple[str, ...],
+    dt_indices: tuple[int, ...],
+    list_indices: tuple[int, ...],
+) -> Callable[[BaseModel], tuple[Any, ...]]:
+    getter = operator.attrgetter(*insert_columns)
+    # Fast path for the 4 high-frequency sample tables (collected_at=7, timestamp=8, no lists).
+    if not list_indices and dt_indices == (7, 8):
+        def _encode_sample(record: BaseModel) -> tuple[Any, ...]:
+            vals = getter(record)
+            c7, c8 = vals[7], vals[8]
+            s7 = c7.isoformat() if isinstance(c7, datetime) else c7
+            s8 = s7 if c8 is c7 else (c8.isoformat() if isinstance(c8, datetime) else c8)
+            return (*vals[:7], s7, s8, *vals[9:])
+
+        return _encode_sample
+
+    def _encode_generic(record: BaseModel) -> tuple[Any, ...]:
+        out = list(getter(record))
+        for idx in dt_indices:
+            val = out[idx]
+            if isinstance(val, datetime):
+                out[idx] = val.isoformat()
+        for idx in list_indices:
+            val = out[idx]
+            if isinstance(val, list):
+                out[idx] = json.dumps(
+                    [v.model_dump() if hasattr(v, "model_dump") else v for v in val]
+                )
+        return tuple(out)
+
+    return _encode_generic
+
+
 @dataclass(frozen=True)
 class Table:
     data_type: str
@@ -37,18 +83,81 @@ class Table:
     time_col: str  # column the date-range filter and coverage use
     cursor_attr: str  # model attribute holding the record's own time (sync cursor)
     extra_indexes: tuple[tuple[str, str], ...] = ()
+    time_index_extra_cols: tuple[str, ...] = ()
+
+    _field_names: tuple[str, ...] = field(init=False, repr=False, compare=False)
+    _all_columns: frozenset[str] = field(init=False, repr=False, compare=False)
+    _insert_columns: tuple[str, ...] = field(init=False, repr=False, compare=False)
+    _upsert_sql: str = field(init=False, repr=False, compare=False)
+    _insert_prefix: str = field(init=False, repr=False, compare=False)
+    _row_placeholders: str = field(init=False, repr=False, compare=False)
+    _multi_insert_batch: int = field(init=False, repr=False, compare=False)
+    _full_multi_insert_sql: str = field(init=False, repr=False, compare=False)
+    _encode_fn: Callable[[BaseModel], tuple[Any, ...]] = field(
+        init=False, repr=False, compare=False
+    )
+
+    def __post_init__(self) -> None:
+        field_names = tuple(name for name, _ in self.fields)
+        insert_cols = COMMON_COLUMNS + field_names
+        all_cols = frozenset(insert_cols + ("created_at", "updated_at"))
+        mutable = [c for c in insert_cols if c not in ("id", "user_id")]
+        row_ph = "(" + ", ".join("?" * len(insert_cols)) + ")"
+        insert_prefix = f"INSERT INTO {self.name} ({', '.join(insert_cols)}) VALUES "
+        upsert_sql = (
+            f"{insert_prefix}{row_ph} "
+            f"ON CONFLICT(user_id, id) DO UPDATE SET "
+            f"{', '.join(f'{c} = excluded.{c}' for c in mutable)}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE ({', '.join(mutable)}) IS NOT ({', '.join(f'excluded.{c}' for c in mutable)})"
+        )
+        # Keep multi-row INSERT parameter counts safely below SQLite's 32766 bound-variable limit.
+        multi_batch = min(500, 30_000 // len(insert_cols))
+        full_multi_sql = insert_prefix + ", ".join([row_ph] * multi_batch)
+
+        field_types = dict(self.fields)
+        dt_indices = tuple(
+            i
+            for i, col in enumerate(insert_cols)
+            if col == "collected_at" or field_types.get(col, "").upper().startswith("TIMESTAMP")
+        )
+        list_indices = tuple(i for i, col in enumerate(insert_cols) if col == "stages")
+
+        object.__setattr__(self, "_field_names", field_names)
+        object.__setattr__(self, "_all_columns", all_cols)
+        object.__setattr__(self, "_insert_columns", insert_cols)
+        object.__setattr__(self, "_upsert_sql", upsert_sql)
+        object.__setattr__(self, "_insert_prefix", insert_prefix)
+        object.__setattr__(self, "_row_placeholders", row_ph)
+        object.__setattr__(self, "_multi_insert_batch", multi_batch)
+        object.__setattr__(self, "_full_multi_insert_sql", full_multi_sql)
+        object.__setattr__(
+            self, "_encode_fn", _build_encoder(insert_cols, dt_indices, list_indices)
+        )
 
     @property
     def field_names(self) -> tuple[str, ...]:
-        return tuple(name for name, _ in self.fields)
+        return self._field_names
 
     @property
     def all_columns(self) -> frozenset[str]:
-        return frozenset(COMMON_COLUMNS + self.field_names + ("created_at", "updated_at"))
+        return self._all_columns
 
     @property
     def insert_columns(self) -> tuple[str, ...]:
-        return COMMON_COLUMNS + self.field_names
+        return self._insert_columns
+
+    @property
+    def upsert_sql(self) -> str:
+        return self._upsert_sql
+
+    @property
+    def multi_insert_batch(self) -> int:
+        return self._multi_insert_batch
+
+    def multi_insert_sql(self, row_count: int) -> str:
+        if row_count == self._multi_insert_batch:
+            return self._full_multi_insert_sql
+        return self._insert_prefix + ", ".join([self._row_placeholders] * row_count)
 
     def ddl(self, name: str | None = None) -> str:
         cols = ", ".join(f"{n} {t}" for n, t in self.fields)
@@ -62,7 +171,8 @@ class Table:
         return f"idx_{self.name}_user_{self.time_col}"
 
     def index_ddl(self) -> str:
-        return f"CREATE INDEX IF NOT EXISTS {self.time_index} ON {self.name}(user_id, {self.time_col})"
+        cols = ", ".join(("user_id", self.time_col, *self.time_index_extra_cols))
+        return f"CREATE INDEX IF NOT EXISTS {self.time_index} ON {self.name}({cols})"
 
     def extra_index_ddls(self) -> tuple[str, ...]:
         return tuple(
@@ -70,22 +180,31 @@ class Table:
             for suffix, cols in self.extra_indexes
         )
 
+    def index_specs(self) -> tuple[tuple[str, str], ...]:
+        return (
+            (self.time_index, self.index_ddl()),
+            *(
+                (
+                    f"idx_{self.name}_{suffix}",
+                    f"CREATE INDEX IF NOT EXISTS idx_{self.name}_{suffix} ON {self.name}({cols})",
+                )
+                for suffix, cols in self.extra_indexes
+            ),
+        )
+
     def filtered_range_index(self, column: str) -> str | None:
         keys = f"user_id, {column}, {self.time_col}"
-        return next((f"idx_{self.name}_{suffix}" for suffix, cols in self.extra_indexes if cols == keys), None)
+        return next(
+            (
+                f"idx_{self.name}_{suffix}"
+                for suffix, cols in self.extra_indexes
+                if cols == keys or cols.startswith(keys + ",")
+            ),
+            None,
+        )
 
     def encode(self, record: BaseModel) -> tuple[Any, ...]:
-        return tuple(_encode(getattr(record, col)) for col in self.insert_columns)
-
-
-def _encode(value: Any) -> Any:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if isinstance(value, list):
-        return json.dumps(
-            [v.model_dump() if hasattr(v, "model_dump") else v for v in value]
-        )
-    return value
+        return self._encode_fn(record)
 
 
 def _table(
@@ -95,9 +214,12 @@ def _table(
     time_col: str,
     cursor_attr: str,
     extra_indexes: tuple[tuple[str, str], ...] = (),
+    time_index_extra_cols: tuple[str, ...] = (),
 ) -> Table:
     pairs = tuple(tuple(f.split(" ", 1)) for f in fields.split(", "))
-    return Table(data_type, name, pairs, time_col, cursor_attr, extra_indexes)  # type: ignore[arg-type]
+    return Table(
+        data_type, name, pairs, time_col, cursor_attr, extra_indexes, time_index_extra_cols  # type: ignore[arg-type]
+    )
 
 
 _TABLES = (
@@ -150,9 +272,10 @@ _TABLES = (
         "timestamp",
         "timestamp",
         extra_indexes=(
-            ("user_type_ts", "user_id, sample_type, timestamp"),
+            ("user_type_ts", "user_id, sample_type, timestamp, bpm"),
             ("user_type_bpm", "user_id, sample_type, bpm"),
         ),
+        time_index_extra_cols=("sample_type", "bpm"),
     ),
     _table(
         "spo2",
@@ -160,6 +283,7 @@ _TABLES = (
         "timestamp TIMESTAMP NOT NULL, spo2_pct INTEGER NOT NULL",
         "timestamp",
         "timestamp",
+        time_index_extra_cols=("spo2_pct",),
     ),
     _table(
         "stress",
@@ -167,7 +291,8 @@ _TABLES = (
         "timestamp TIMESTAMP NOT NULL, stress_score INTEGER NOT NULL, level TEXT NOT NULL",
         "timestamp",
         "timestamp",
-        extra_indexes=(("user_level_ts", "user_id, level, timestamp"),),
+        extra_indexes=(("user_level_ts", "user_id, level, timestamp, stress_score"),),
+        time_index_extra_cols=("stress_score", "level"),
     ),
     _table(
         "abnormal_heart_beat",
