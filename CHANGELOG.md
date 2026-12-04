@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.5.0（全链路性能优化）
+
+**存储与查询优化**
+
+- SQLite 改为线程局部持久连接（`threading.local` + `PRAGMA cache_size=-16000` / `temp_store=MEMORY`），消除每次查询反复建连与关闭；启动引入 `PRAGMA user_version` 快路径，跳过已初始化库的 28+ 条重复 DDL 检查
+- 新增复合索引（`heart_rate_samples(user_id, sample_type, timestamp)` / `(user_id, sample_type, bpm)`、`sleep_sessions(user_id, is_nap, end_at)`、`stress_samples(user_id, level, timestamp)`、`daily_activity(user_id, steps)`、`body_measurements(user_id, weight_kg)`），老库升级时自动补建
+- `Database.query` 支持列投影消除无用 `SELECT *`；`get_heart_rate_summary` 4 遍扫描合并为 1 条 SQL；`get_period_report` 复用当期睡眠查询且上期跳过 `stages` JSON 解析；`get_health_overview` 去除重复日查询并聚合昨晚睡眠分期；`get_body_measurements(latest_only=True)` 下推为 SQL `DESC LIMIT 1`；`get_connection_status` 一次批量读取全部同步游标
+
+**分层缓存与 Singleflight**
+
+- 新增 `cache.py`：提供可观测 LRU + TTL 缓存与跨事件循环安全的异步 Singleflight（请求合并）
+- 按数据可变性自动分档 TTL：历史不可变区间（`end_date < today`）默认 `3600s`，当天准实时区间默认 `120s`，云端健康探活默认 `60s`
+- `QueryService`/`AnalyticsService` 与 MCP JSON 响应缓存绑定 `Database.cache_token()`（进程内写入序号 + SQLite `PRAGMA data_version`），写入及跨进程同步后即时失效
+- 支持环境变量 `MI_FITNESS_CACHE_ENABLED=0` 全局关闭与各工具可选 `force_refresh=true` 手动绕过；暴露 `clear_caches()` / `get_cache_stats()`
+
+**云端同步、鉴权与风控退避**
+
+- `SyncService.sync_many` 跨类型同步及 `iter_daily_activity` / `iter_heart_rate` 双 key 拉取改为 `asyncio.Semaphore` 受控异步并发（默认上限 `3`，`MI_FITNESS_SYNC_CONCURRENCY` 可调），单类型内分块仍按时间顺序推进游标；批量入库卸载至 `asyncio.to_thread`
+- `httpx.AsyncClient` 显式配置连接池与细分超时（connect/read/write/pool）；`connect()` 补齐 Double-Checked Locking，401/403 刷新经 `_reauth_lock` + `_auth_epoch` 合并去重，杜绝并发重登风暴
+- 解析 HTTP `Retry-After` 与小米业务级限流文案，触发限流时通过全局共享冷却闸门（Shared Cooldown）协同退避；`_rc4_crypt` 内联去闭包并在载荷 ≥ 32 KB 时卸载出事件循环
+- REST API 合并 `_gate` 与 `_resolve_context` 重复查库、为 API Key 密钥加 300s 内存缓存（吊销即时驱逐）、`last_used_at` 改为 60s 节流写、扫码复用持久化 HTTP 连接池并在发放 Key 后复用已认证会话
+
+**MCP Payload 精简与冷启动瘦身**
+
+- MCP 响应采用紧凑 JSON（`separators=(",", ":")`）并裁剪空值与大批量成功 `chunks` 明细；`query_sleep` 默认合并零碎分期片段（可传 `raw_stages=true` 获取原始段；REST `/api/sleep` 保持原始片段以兼容仪表盘睡眠分期图）
+- 高频样本工具（`query_heart_rate` / `query_spo2` / `query_stress` / `query_abnormal_heart_beat`）未传 `limit` 时默认安全上限 `500` 条（`MI_FITNESS_DEFAULT_SAMPLE_LIMIT` 可配），截断时返回 `truncated` 与 `total_available`，防止上下文爆窗
+- 拆分零依赖 `constants.py`，对 CLI、MCP Server、Keyring 与存储层的重型依赖实施 Lazy Import；`demo_database()` 增加当日新鲜度快路径，重复启动跳过 15,000 条样本重建
+
+**基准实测与测试**
+
+- 新增独立基准脚本 `tools/benchmark.py`（支持 `--mode mock` / `--mode live` 及基线对比）：CLI 导入耗时 `-68.3%`，Demo 二次启动 `-77.5%`，复合分析工具冷查询 P95 `-84%~-94%`、热缓存 `-99%+`，`query_sleep` 体积 `-81.2%`，`get_health_overview` 体积 `-65.0%`，14 天全量同步耗时 `-72.4%`、重复同步 HTTP 请求降至 `0`
+- **测试**：168 → 181 个，新增缓存、Singleflight、并发限流、风控退避、Payload 安全截断专项测试
+
 ## 0.4.0（仪表盘重做 + 数据模型修复）
 
 **重做**

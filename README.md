@@ -3,7 +3,7 @@
 [![CI](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg)](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.4.0-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.5.0-orange.svg)](CHANGELOG.md)
 
 **让 AI 读懂你的小米手环数据。** 把小米运动健康（Mi Fitness）里你自己的数据同步到本机 SQLite，再通过 **MCP / REST API / 命令行 / Web 仪表盘** 随时查询、分析、导出。数据不出本机。
 
@@ -65,7 +65,8 @@ mi-fitness-mcp report --demo         # 周报，并与上一周对比
 | **健康分析** | 周报/月报（自动对比上一期）、睡眠规律度、心率区间、个人纪录与连续达标、数据缺口检测 |
 | **四种入口** | MCP（20 个工具）· 命令行 · REST API · Web 仪表盘 |
 | **Web 仪表盘** | 总览 · 趋势 · 睡眠 · 洞察 · 数据 · 同步 · 接入；响应式，暗色/亮色自动跟随系统 |
-| **可靠同步** | 按 7 天分块、增量游标、批量事务写入、幂等；中途失败不会跳过未入库的数据 |
+| **可靠同步** | 按 7 天分块、受控并发（Semaphore 防风控）、增量游标、批量事务写入、幂等；中途失败不会跳过未入库的数据 |
+| **低延迟缓存** | 持久 SQLite 连接 + 复合索引 + 分层 TTL 缓存（历史不可变长 TTL / 当天短 TTL）+ Singleflight 防击穿 |
 | **多账号隔离** | 数据按账号分库存放，API Key 绑定独立账号上下文 |
 | **本地优先** | 数据与凭据只在本机（SQLite + 系统 keyring），除小米官方服务器外零第三方请求 |
 | **中国区适配** | `--region cn`，同时支持 de / i2 / ru / sg / us |
@@ -136,7 +137,7 @@ mi-fitness-mcp status                            # 看本地库里各类型有�
 | 趋势 | `query_metric_series`（14 个指标，按日/周/月聚合） |
 | 分析 | `get_health_overview` · `get_period_report` · `get_sleep_summary` · `get_heart_rate_summary` · `get_personal_records` · `find_data_gaps` |
 
-原始心率是逐分钟量级，工具说明里已提示模型优先用分析类工具，避免把几万条样本塞进上下文。
+原始心率/血氧/压力等高频样本工具在未传 `limit` 时默认安全上限 500 条（附带 `truncated` 与总数提示，防爆上下文）；`query_sleep` 默认按阶段汇总分期压缩体积（可传 `raw_stages=true` 取原始片段）；所有查询与状态工具支持可选 `force_refresh=true` 绕过内存缓存。
 
 </details>
 
@@ -206,21 +207,23 @@ flowchart LR
 
 ```text
 src/mi_fitness_mcp/
-├── main.py              # CLI 入口
-├── server.py            # MCP 工具注册表（装饰器声明，一处定义 schema 与处理函数）
+├── main.py              # CLI 入口（按子命令 Lazy Import）
+├── constants.py         # 零依赖领域常量（数据类型、指标定义）
+├── cache.py             # 可观测 LRU+TTL 分层缓存与异步 Singleflight
+├── server.py            # MCP 工具注册表、紧凑序列化、样本安全上限与响应缓存
 ├── api.py               # FastAPI：数据/分析端点、Key 体系、扫码登录
 ├── web.py               # Flask 仪表盘与反向代理；前端资源在 web_assets/
 │   ├── static/js/         # 手写 ES Module：lib/ 基础库 + views/ 七个页面
 │   └── static/css/        # 设计令牌 + 布局 + 组件 + 图表样式
-├── demo.py              # 合成演示数据，走真实存储链路
-├── adapters/            # 小米云协议：登录、RC4、签名、分页、解析
+├── demo.py              # 合成演示数据，走真实存储链路（当日新鲜度快路径）
+├── adapters/            # 小米云协议：连接池、DCL 重登锁、风控退避、RC4、分页
 ├── services/
-│   ├── sync_service.py  # 分块增量同步
-│   ├── query_service.py # 读取与时间序列
+│   ├── sync_service.py  # 受控并发 + 分块增量同步
+│   ├── query_service.py # 列投影读取、单扫聚合与时间序列
 │   └── analytics.py     # 周报、睡眠规律、个人纪录、缺口
 └── storage/
-    ├── schema.py        # 8 张表的声明式定义（DDL、写入、过滤都由它生成）
-    └── __init__.py      # SQLite 读写、迁移、聚合
+    ├── schema.py        # 8 张表的声明式定义与复合索引（DDL、写入、过滤）
+    └── __init__.py      # 线程局部持久 SQLite 连接、user_version 快路径、迁移与聚合
 ```
 
 数据库与配置在系统用户目录（Linux `~/.local/share/mi-fitness-mcp/`，Windows `%LOCALAPPDATA%\mi-fitness-mcp\`），凭据在系统 keyring，都不在仓库里。从旧版本升级时，数据库会自动迁移，无需手动处理。
@@ -248,7 +251,7 @@ MCP SDK 2.x 移除了该 API，本项目固定 `mcp>=1.0.0,<2`。从旧版本升
 <details>
 <summary><b>同步要多久？会重复入库吗？</b></summary>
 
-首次全量按 7 天分块串行拉取，数月数据通常几分钟（逐分钟心率占大头）；之后增量同步只拉最近几天。写入是幂等 UPSERT，重复同步安全，同步结果会如实区分「新增 / 更新 / 未变」。
+首次全量按 7 天分块并受控并发（默认并发度 `3`，`MI_FITNESS_SYNC_CONCURRENCY` 可调，兼顾速度与小米风控退避）拉取，之后增量同步只拉最近几天。写入是幂等 UPSERT，重复同步安全且受云端缓存加速，同步结果会如实区分「新增 / 更新 / 未变」。
 </details>
 
 ## 安全与隐私
@@ -262,16 +265,31 @@ MCP SDK 2.x 移除了该 API，本项目固定 `mcp>=1.0.0,<2`。从旧版本升
 - 密钥比较使用恒定时间算法；按前缀吊销 Key 要求至少 12 位且唯一匹配
 - 扫码登录端点允许扫码者把账号登录到你的服务器，务必保持管理鉴权开启
 
+## 性能与调优（v0.5.0）
+
+- **全链路优化**：线程局部 SQLite 持久连接 + 复合索引 + 单扫 SQL 聚合；历史不可变区间（默认 3600s）/ 当天准实时（默认 120s）/ 云端探活（默认 60s）分层缓存与异步 Singleflight；`Semaphore` 受控并发同步与 `Retry-After` 全局冷却退避；MCP 紧凑 JSON、睡眠分期汇总与高频样本默认 500 条保护。
+- **常用调优环境变量**（详见 [.env.example](.env.example)）：
+  - `MI_FITNESS_SYNC_CONCURRENCY`：云端并发上限（默认 `3`，范围 `1~8`）
+  - `MI_FITNESS_CACHE_ENABLED`：缓存总开关（默认 `1`，设为 `0` 关闭）
+  - `MI_FITNESS_HISTORY_CACHE_TTL` / `MI_FITNESS_TODAY_CACHE_TTL` / `MI_FITNESS_HEALTH_CHECK_TTL`：三档缓存 TTL（秒）
+  - `MI_FITNESS_DEFAULT_SAMPLE_LIMIT`：高频原始样本工具默认上限（默认 `500`，设为 `0` 不限）
+- **复现基准测试**：
+
+```bash
+python tools/benchmark.py --mode mock   # 离线 Mock 模式（冷启动 / 冷热延迟 / HTTP 次数 / Payload 体积）
+python tools/benchmark.py --mode live   # 真实账号模式（需已完成 mi-fitness-mcp setup）
+```
+
 ## 开发
 
 ```bash
 pip install -e '.[all,dev]'
 ruff check src tests     # 代码规范（CI 同款）
-pytest -q                # 115 个测试，全部离线运行
+pytest -q                # 181 个测试，全部离线运行
 python -m build
 ```
 
-贡献前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。`tools/probe_mifitness.py` 是协议探测脚本，用来排查小米接口变化。
+贡献前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。`tools/probe_mifitness.py` 是协议探测脚本，`tools/benchmark.py` 是性能基准脚本。
 
 ## 免责声明
 
