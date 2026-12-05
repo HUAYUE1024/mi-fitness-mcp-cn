@@ -18,6 +18,9 @@ from mi_fitness_mcp.storage.schema import TABLES
 
 DEFAULT_GAP_TYPES = ("daily_activity", "heart_rate", "sleep", "spo2", "stress")
 ALL_TIME = ("1970-01-01", "2100-01-01")
+_ACTIVITY_METRICS = {
+    "total_steps", "avg_daily_steps", "total_distance_km", "total_active_kcal", "days_with_activity",
+}
 
 
 def _minutes_of_day(iso: str) -> int:
@@ -96,12 +99,16 @@ class AnalyticsService(QueryService):
             prev_end = start - timedelta(days=1)
             prev_start = prev_end - timedelta(days=length - 1)
             current_sleeps = self.get_sleep_sessions(start_date, end_date, include_naps=False)
-            current = self._period_metrics(start_date, end_date, sleeps=current_sleeps)
-            previous = self._period_metrics(_day(prev_start), _day(prev_end))
+            current, current_coverage = self._period_metrics(start_date, end_date, sleeps=current_sleeps)
+            previous, previous_coverage = self._period_metrics(_day(prev_start), _day(prev_end))
+            activity_comparable = min(
+                current_coverage["activity_days"], previous_coverage["activity_days"]
+            ) == length
             changes = {
                 key: _pct_change(value, previous.get(key))
                 for key, value in current.items()
                 if isinstance(value, (int, float)) and not key.endswith("_change")
+                and (activity_comparable or key not in _ACTIVITY_METRICS)
             }
             return {
                 "period": {"start_date": start_date, "end_date": end_date, "days": length},
@@ -109,6 +116,11 @@ class AnalyticsService(QueryService):
                 "metrics": current,
                 "previous_metrics": previous,
                 "change_pct": {k: v for k, v in changes.items() if v is not None},
+                "coverage": {
+                    "current": current_coverage,
+                    "previous": previous_coverage,
+                    "activity_comparable": activity_comparable,
+                },
                 "sleep": self._summarize_sleep_sessions(current_sleeps),
             }
 
@@ -126,7 +138,7 @@ class AnalyticsService(QueryService):
         end_date: str,
         *,
         sleeps: list[dict[str, Any]] | None = None,
-    ) -> dict[str, Any]:
+    ) -> tuple[dict[str, Any], dict[str, int]]:
         uid = self.user_id
         activity = self.get_daily_summaries(start_date, end_date)
         active_days = [d for d in activity if d["steps"] > 0]
@@ -137,19 +149,21 @@ class AnalyticsService(QueryService):
         workout_count, workout_minutes, workout_kcal = self.db.period_workout_stats(
             uid, start_date, end_date
         )
-        avg_hr, avg_resting_hr = self.db.period_heart_rate_stats(uid, start_date, end_date)
+        avg_hr, avg_resting_hr, hr_count, resting_count = self.db.period_heart_rate_stats(
+            uid, start_date, end_date
+        )
         spo2 = self.db.aggregate("spo2", uid, start_date, end_date, "spo2_pct")[0]
         stress = self.db.aggregate("stress", uid, start_date, end_date, "stress_score")[0]
         weights = self.db.query(
             "body_measurements", uid, start_date, end_date, columns=("weight_kg",)
         )
-        return {
-            "total_steps": sum(d["steps"] for d in activity),
+        metrics = {
+            "total_steps": sum(d["steps"] for d in activity) if activity else None,
             "avg_daily_steps": (
-                round(statistics.fmean(d["steps"] for d in active_days)) if active_days else None
+                round(statistics.fmean(d["steps"] for d in activity)) if activity else None
             ),
-            "total_distance_km": round(sum(d["distance_m"] for d in activity) / 1000, 2),
-            "total_active_kcal": round(sum(d["active_kcal"] for d in activity)),
+            "total_distance_km": round(sum(d["distance_m"] for d in activity) / 1000, 2) if activity else None,
+            "total_active_kcal": round(sum(d["active_kcal"] for d in activity)) if activity else None,
             "days_with_activity": len(active_days),
             "avg_sleep_minutes": (
                 round(statistics.fmean(s["time_asleep_minutes"] for s in sleeps))
@@ -171,6 +185,15 @@ class AnalyticsService(QueryService):
                 else None
             ),
         }
+        coverage = {
+            "activity_days": len({day["date"] for day in activity}),
+            "sleep_days": len({session["end_at"][:10] for session in sleeps}),
+            "heart_rate_samples": hr_count,
+            "resting_heart_rate_samples": resting_count,
+            "spo2_samples": spo2["count"],
+            "stress_samples": stress["count"],
+        }
+        return metrics, coverage
 
     def get_overview(
         self, as_of: str | None = None, *, force_refresh: bool = False

@@ -1,5 +1,11 @@
 """REST API: auth gate, key lifecycle guards, analytics endpoints (demo database, no network)."""
 
+import asyncio
+import threading
+import time
+from types import SimpleNamespace
+
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -93,6 +99,120 @@ def test_revoke_requires_a_unique_long_prefix(client):
     assert resp.status_code == 200 and len(resp.json()["revoked"]) == 1
     remaining = [k for k in client.get("/api/auth/keys").json()["data"] if not k["revoked"]]
     assert len(remaining) == 1
+
+
+async def test_revoke_uses_a_worker_for_writer_reservation(tmp_path, monkeypatch):
+    db = Database(tmp_path / "revoke.db")
+    callers = []
+    lock = db._write_lock
+
+    class ObservedLock:
+        def __enter__(self):
+            callers.append(threading.get_ident())
+            lock.acquire()
+
+        def __exit__(self, *_):
+            lock.release()
+
+    monkeypatch.setattr(db, "_write_lock", ObservedLock())
+    monkeypatch.setattr(api_module.app.state, "db", db, raising=False)
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
+        ) as http:
+            response = await http.delete("/api/auth/keys/missing-fixture")
+        assert response.status_code == 404
+        assert len(callers) == 1 and callers[0] != threading.get_ident()
+    finally:
+        db.close()
+
+
+async def test_background_sync_reports_progress_for_its_account_only(monkeypatch):
+    started, finish = asyncio.Event(), asyncio.Event()
+    date_range = {"start_date": "2026-04-01", "end_date": "2026-04-07"}
+
+    async def sync_many(data_types, start_date, end_date, force_full, *, sync_id, on_progress, **_):
+        assert (data_types, start_date, end_date, force_full) == (
+            ["heart_rate"], date_range["start_date"], date_range["end_date"], True,
+        )
+        on_progress({"data_type": "heart_rate", "status": "ok", **date_range})
+        started.set()
+        await finish.wait()
+        return {"status": "ok", "sync_id": sync_id, "results": []}
+
+    ctx = api_module.UserContext(
+        "u1", "cn",
+        adapter=SimpleNamespace(is_connected=lambda: True),
+        sync_service=SimpleNamespace(sync_many=sync_many),
+    )
+    other = api_module.UserContext("u2", "cn")
+    state = api_module.app.state
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
+    monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
+    monkeypatch.setattr(api_module, "_resolve_context", lambda req: other if "X-Other" in req.headers else ctx)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
+    ) as http:
+        accepted = await http.post("/api/sync", json={
+            "data_types": ["heart_rate"], "background": True, "force_full_sync": True, **date_range,
+        })
+        sync_id = accepted.json()["sync_id"]
+        task = state.sync_tasks[sync_id]["task"]
+        url = f"/api/sync/{sync_id}"
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            assert (await http.get(url, headers={"X-Other": "1"})).status_code == 404
+            status = (await http.get(url)).json()
+            assert status["status"] == "running"
+            assert status["progress"]["heart_rate"] == {
+                "data_type": "heart_rate", "status": "ok", "completed_chunks": 1, **date_range,
+            }
+            assert "owner" not in status and "task" not in status
+        finally:
+            finish.set()
+            await asyncio.wait_for(task, 3)
+        assert (await http.get(url)).json()["status"] == "ok"
+
+
+async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
+    issued, release = threading.Event(), threading.Event()
+    calls = []
+
+    async def get(*_, **__):
+        return httpx.Response(200, json={"code": 0, "userId": "fixture", "passToken": "fixture"})
+
+    def create(*_):
+        calls.append(1)
+        issued.set()
+        assert release.wait(3)
+        return "fixture-key"
+
+    state = api_module.app.state
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setattr(state, "db", object(), raising=False)
+    monkeypatch.setattr(state, "qr_sessions", {"fixture": {
+        "status": "waiting", "created_at": time.time(), "expires_in": 60, "lp": "", "region": "cn",
+    }}, raising=False)
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(api_module, "_create_key_record", create)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
+    ) as http:
+        path = "/api/auth/qr/poll?token=fixture"
+        first = asyncio.create_task(http.get(path))
+        try:
+            assert await asyncio.to_thread(issued.wait, 3)
+            assert (await http.get(path)).json() == {"status": "waiting"}
+        finally:
+            release.set()
+            response = await asyncio.wait_for(first, 3)
+        assert response.json()["api_key"] == "fixture-key"
+        assert (await http.get(path)).json()["api_key"] is None
+        assert len(calls) == 1
 
 
 def test_list_keys_exposes_prefix_for_the_dashboard(client):

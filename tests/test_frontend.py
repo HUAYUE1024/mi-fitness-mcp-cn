@@ -71,6 +71,79 @@ def test_templating_escapes_untrusted_values():
     assert done.returncode == 0, done.stderr
 
 
+def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        const saved = new Map();
+        globalThis.sessionStorage = {
+          getItem: (k) => saved.get(k), setItem: (k, v) => saved.set(k, v),
+          removeItem: (k) => saved.delete(k),
+        };
+        const element = () => ({ dataset: {}, setAttribute() {}, append() {} });
+        globalThis.document = { createElement: element, body: { appendChild: (el) => el } };
+        globalThis.setTimeout = () => 1;
+        const failed = { start_date: '2026-04-01', end_date: '2026-04-07', status: 'error' };
+        let checks = 0, finished = false;
+        const posts = [];
+        globalThis.fetch = async (url, request) => {
+          let data;
+          if (url === '/proxy/api/sync') {
+            posts.push(JSON.parse(request.body));
+            data = { sync_id: String(posts.length), status: 'accepted' };
+          } else if (url.startsWith('/proxy/api/sync/')) {
+            checks++;
+            data = finished ? { status: 'partial', results: [{ data_type: 'heart_rate',
+              status: 'partial', error: 'fixture', chunks: [failed] }] } : { status: 'running' };
+          } else {
+            data = url.startsWith('/proxy/api/status') ? { mode: 'mi_fitness_cloud' } : { data: [] };
+          }
+          return { status: 200, text: async () => JSON.stringify(data) };
+        };
+        const { default: sync, startSync } = await import('./js/views/sync.js');
+        const { state } = await import('./js/state.js');
+        const root = () => {
+          const clicks = [], job = {};
+          return { clicks, job, isConnected: true, contains: () => true,
+            addEventListener(type, fn) { if (type === 'click') clicks.push(fn); },
+            querySelector: () => job };
+        };
+        const settle = async () => { for (let i = 0; i < 25; i++) await Promise.resolve(); };
+        state.view = 'sync';
+        await startSync({ data_types: ['heart_rate', 'sleep'] });
+        await sync.load(root());
+        await settle();
+        assert.equal(checks, 1);
+        // A fresh module represents a page reload. Only sessionStorage retains the ID.
+        finished = true;
+        const { default: reloaded } = await import('./js/views/sync.js?reload');
+        const next = root();
+        reloaded.init(next);
+        await reloaded.load(next);
+        await settle();
+        assert.equal(checks, 2);
+        assert.match(next.job.innerHTML, /data-retry="heart_rate"/);
+        finished = false;
+        const retry = { dataset: { retry: 'heart_rate', start: failed.start_date, end: failed.end_date },
+          classList: { add() {}, remove() {} },
+          closest(selector) { return selector === '[data-retry]' ? this : null; } };
+        next.clicks.forEach((fn) => fn({ target: retry }));
+        await settle();
+        assert.deepEqual(posts[1], { data_types: ['heart_rate'], start_date: failed.start_date,
+          end_date: failed.end_date, force_full_sync: true, background: true });
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
 @pytest.fixture
 def client():
     app = create_app(backend_url="http://backend.invalid")

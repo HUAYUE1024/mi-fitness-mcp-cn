@@ -246,6 +246,11 @@ def cmd_report(args):
     m, c, sleep = report["metrics"], report["change_pct"], report["sleep"]
     p = report["period"]
     print(f"📊 {p['start_date']} ~ {p['end_date']}（{p['days']} 天，{source}）\n   对比上一期 {report['previous_period']['start_date']} ~ {report['previous_period']['end_date']}\n{'=' * 50}")
+    coverage = report["coverage"]
+    current, previous = coverage["current"], coverage["previous"]
+    print(f"活动记录：本期 {current['activity_days']}/{p['days']} 天，上期 {previous['activity_days']}/{p['days']} 天")
+    if not coverage["activity_comparable"]:
+        print("活动记录未覆盖两个完整周期，不显示活动指标的变化百分比。")
     rows = [
         ("总步数", m["total_steps"], "", "total_steps"),
         ("日均步数", m["avg_daily_steps"], "", "avg_daily_steps"),

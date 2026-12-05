@@ -5,7 +5,7 @@ from datetime import date, timedelta
 import pytest
 
 from mi_fitness_mcp.demo import DEMO_USER_ID, generate_demo_data
-from mi_fitness_mcp.models import DATA_TYPES
+from mi_fitness_mcp.models import DATA_TYPES, DailyActivity
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.query_service import SERIES_METRICS
 from mi_fitness_mcp.storage import Database
@@ -74,8 +74,36 @@ def test_period_report_compares_with_previous_equal_window(svc):
     assert report["previous_period"]["end_date"] == (END - timedelta(days=7)).isoformat()
     assert report["metrics"]["total_steps"] > 0
     assert "total_steps" in report["change_pct"]
+    assert report["coverage"]["current"]["heart_rate_samples"] > 0
     with pytest.raises(ValueError):
         svc.get_period_report(LAST, week_start)
+
+
+def test_report_does_not_compare_partial_activity_periods(tmp_path):
+    db = Database(tmp_path / "report.db")
+    try:
+        def row(day, steps):
+            return DailyActivity(
+                id=day, user_id="u", provider="mi_fitness", source_type="cloud_session",
+                date=day, steps=steps, distance_m=0, active_kcal=0,
+            )
+
+        svc = AnalyticsService(db, "u")
+        assert svc.get_period_report("2026-04-03", "2026-04-04")["metrics"]["total_steps"] is None
+        db.upsert("daily_activity", [row("2026-04-01", 4000), row("2026-04-02", 5000), row("2026-04-03", 0)])
+        report = svc.get_period_report("2026-04-03", "2026-04-04")
+        assert report["coverage"]["current"]["activity_days"] == 1  # A recorded zero isn't missing.
+        assert report["coverage"]["previous"]["activity_days"] == 2
+        assert report["metrics"]["total_steps"] == 0
+        assert report["metrics"]["avg_daily_steps"] == 0
+        assert report["coverage"]["activity_comparable"] is False
+        assert "total_steps" not in report["change_pct"]
+        db.upsert("daily_activity", [row("2026-04-04", 2000)])
+        complete = svc.get_period_report("2026-04-03", "2026-04-04")
+        assert complete["coverage"]["activity_comparable"] is True
+        assert complete["change_pct"]["total_steps"] == pytest.approx(-77.8, abs=0.05)
+    finally:
+        db.close()
 
 
 def test_sleep_summary_handles_midnight_bedtimes(svc):

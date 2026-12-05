@@ -1,10 +1,10 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { chart, heatStrip } from '../lib/charts.js';
 import { get } from '../lib/api.js';
-import { num, duration, mean, mdLabel, sportName, addDays, daysBetween, shortDate } from '../lib/format.js';
-import { empty, delta, seg, on } from '../lib/ui.js';
+import { num, sportName, daysBetween, shortDate } from '../lib/format.js';
+import { busy, empty, delta, on } from '../lib/ui.js';
 import { state } from '../state.js';
+import { startSync } from './sync.js';
 
 const ZONES = [['rest', '静息', '低于 60', 'var(--c-oxygen)'], ['light', '轻度', '60 至 99', 'var(--c-body)'], ['moderate', '中等', '100 至 139', 'var(--c-stress)'], ['vigorous', '高强度', '140 以上', 'var(--c-heart)']];
 const ROWS = [
@@ -24,6 +24,12 @@ export default {
 
   init(root) {
     root.addEventListener('change', (e) => { if (e.target.id === 'goal') { ui.goal = Math.max(1, Number(e.target.value) || 8000); this.load(root); } });
+    on(root, 'click', '[data-fill-gap]', (e, b) => busy(b, async () => {
+      const { fillGap, start, end } = b.dataset;
+      if (await startSync({ data_types: [fillGap], start_date: start, end_date: end, force_full_sync: true })) {
+        location.hash = 'sync';
+      }
+    }));
   },
 
   async load(root) {
@@ -35,14 +41,23 @@ export default {
       get('/api/heart-rate-summary', { start_date: start, end_date: end }),
     ]);
     const r = rep.data, k = rec.data, g = gaps.data || [], h = hr.data;
+    const coverage = r?.coverage;
     const zoneTotal = h ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
     root.innerHTML = String(html`
       <section class="card">
         <div class="card-head"><div><h2>区间报告</h2><p>${r ? `${r.period.start_date} 至 ${r.period.end_date}，对比 ${r.previous_period.start_date} 至 ${r.previous_period.end_date}` : ''}</p></div></div>
         ${r ? html`<div>
+          ${coverage ? html`<p class="muted" style="margin-top:0">
+            活动记录：本期 ${num(coverage.current.activity_days)}/${r.period.days} 天，上期 ${num(coverage.previous.activity_days)}/${r.period.days} 天。
+            <br>本期 / 上期：睡眠 ${num(coverage.current.sleep_days)} / ${num(coverage.previous.sleep_days)} 天，
+            心率 ${num(coverage.current.heart_rate_samples)} / ${num(coverage.previous.heart_rate_samples)} 条，
+            血氧 ${num(coverage.current.spo2_samples)} / ${num(coverage.previous.spo2_samples)} 条，
+            压力 ${num(coverage.current.stress_samples)} / ${num(coverage.previous.stress_samples)} 条。
+            ${!coverage.activity_comparable ? html`<br><strong>活动记录未覆盖两个完整周期，不显示活动指标的变化百分比。</strong>` : ''}
+          </p>` : ''}
           <div class="compare"><span class="h">指标</span><span class="h">本期</span><span class="h">上期</span><span class="h">变化</span></div>
-          ${ROWS.map(([key, label, unit, lowerIsBetter]) => html`<div class="compare"><span class="muted">${label}</span><b>${num(r.metrics[key])}${r.metrics[key] != null ? unit : ''}</b><span class="prev num">${num(r.previous_metrics[key])}${r.previous_metrics[key] != null ? unit : ''}</span>${delta(r.metrics[key], r.previous_metrics[key], { invert: lowerIsBetter })}</div>`)}
+          ${ROWS.map(([key, label, unit, lowerIsBetter]) => html`<div class="compare"><span class="muted">${label}</span><b>${num(r.metrics[key])}${r.metrics[key] != null ? unit : ''}</b><span class="prev num">${num(r.previous_metrics[key])}${r.previous_metrics[key] != null ? unit : ''}</span>${delta(r.metrics[key], key in (r.change_pct || {}) ? r.previous_metrics[key] : null, { invert: lowerIsBetter })}</div>`)}
         </div>` : empty('无法生成报告', rep.error, 'alert')}
       </section>
 
@@ -84,7 +99,9 @@ export default {
             <div style="display:flex;justify-content:space-between;gap:12px;margin-bottom:10px"><b style="font-weight:600">${GAP_NAMES[item.data_type] || item.data_type}</b>
               <span class="${item.missing_days ? 'down' : 'up'}" style="font-size:12.5px;font-weight:550">${item.missing_days ? `缺 ${item.missing_days} 天` : '完整'}<span class="faint" style="font-weight:400"> / ${present} of ${total}</span></span></div>
             <div class="gap-bar">${item.gaps.map((x) => html`<i title="${x.start_date} 至 ${x.end_date}" style="left:${(daysBetween(start, x.start_date) / total) * 100}%;width:${(x.days / total) * 100}%"></i>`)}</div>
-            ${item.gaps.length ? html`<p class="faint" style="margin-top:8px;font-size:12px">${item.gaps.slice(0, 4).map((x) => (x.days === 1 ? shortDate(x.start_date) : `${shortDate(x.start_date)} 至 ${shortDate(x.end_date)}`)).join('、')}${item.gaps.length > 4 ? `，另 ${item.gaps.length - 4} 段` : ''}</p>` : ''}
+            ${item.gaps.length ? html`<div class="rows" style="margin-top:8px">${item.gaps.slice(0, 4).map((x) => html`<div><span>${x.days === 1 ? shortDate(x.start_date) : `${shortDate(x.start_date)} 至 ${shortDate(x.end_date)}`}</span>
+              ${state.status?.mode === 'demo' ? '' : html`<button type="button" class="btn btn-sm" data-fill-gap="${item.data_type}" data-start="${x.start_date}" data-end="${x.end_date}" aria-label="补拉${GAP_NAMES[item.data_type] || item.data_type} ${x.start_date} 至 ${x.end_date}">补拉此段</button>`}</div>`)}
+              ${item.gaps.length > 4 ? html`<p class="faint">另有 ${item.gaps.length - 4} 段，请缩小日期范围查看。</p>` : ''}</div>` : ''}
           </div>`;
         })}</div>` : empty('无法检测缺口', gaps.error, 'alert')}
       </section>

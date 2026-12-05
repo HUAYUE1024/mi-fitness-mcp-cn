@@ -226,44 +226,26 @@ async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
     return _rc4_crypt(key, payload)
 
 
-def _object_weight(obj: Any, budget: int) -> int:
-    total = getsizeof(obj)
-    if isinstance(obj, dict):
-        total += sum(map(getsizeof, obj))
-        for val in obj.values():
-            total += _object_weight(val, budget - total) if isinstance(val, (dict, list)) else getsizeof(val)
-            if total > budget:
-                return total
-    elif isinstance(obj, list):
-        for item in obj:
-            total += _object_weight(item, budget - total) if isinstance(item, (dict, list)) else getsizeof(item)
-            if total > budget:
-                return total
-    return total
-
-
 def _raw_page_weight(value: Any) -> int:
     if not isinstance(value, list):  # Health flags are not cloud pages.
         return 0
-    # Charge JSON containers and leaves conservatively. Walk small lists exactly
-    # and estimate large homogeneous pages in O(1) via 16 evenly spaced samples.
+    # Charge containers and leaves conservatively, even if the keys or values
+    # are shared. Stop as soon as we know the page won't fit.
     total = getsizeof(value)
-    n = len(value)
-    if n == 0:
-        return total
-    if n <= 32:
-        for item in value:
-            total += _object_weight(item, _RAW_PAGE_CACHE_BYTES - total)
-            if total > _RAW_PAGE_CACHE_BYTES:
-                return total
-        return total
-    sample_count = 16
-    step = (n - 1) / (sample_count - 1)
-    sample_total = sum(
-        _object_weight(value[round(i * step)], _RAW_PAGE_CACHE_BYTES)
-        for i in range(sample_count)
-    )
-    return total + (sample_total * n) // sample_count
+    pending = [iter(value)]
+    stop = object()
+    while pending and total <= _RAW_PAGE_CACHE_BYTES:
+        item = next(pending[-1], stop)
+        if item is stop:
+            pending.pop()
+            continue
+        total += getsizeof(item)
+        if isinstance(item, dict):
+            total += sum(map(getsizeof, item))
+            pending.append(iter(item.values()))
+        elif isinstance(item, list):
+            pending.append(iter(item))
+    return total
 
 
 def _gen_nonce() -> bytes:

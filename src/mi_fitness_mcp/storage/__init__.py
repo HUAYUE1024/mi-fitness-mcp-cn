@@ -345,16 +345,18 @@ class Database:
         sql = table.upsert_sql
         encode = table.encode
         batch = list(unique.items())
-        multi_batch = table.multi_insert_batch
         with self._write_lock, self._get_connection() as conn:
             # The existence probe must share the writer reservation with the UPSERT.
             conn.execute("BEGIN IMMEDIATE")
-            for i in range(0, len(batch), UPSERT_CHUNK):
-                chunk = batch[i : i + UPSERT_CHUNK]
-                existing = self._count_existing(conn, table.name, chunk)
+            variable_limit = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            probe_batch = max(1, min(UPSERT_CHUNK, variable_limit - 1))
+            multi_batch = min(table.multi_insert_batch, variable_limit // len(table.insert_columns))
+            for i in range(0, len(batch), probe_batch):
+                chunk = batch[i : i + probe_batch]
+                existing = self._count_existing(conn, table.name, chunk, variable_limit)
                 encoded = [encode(rec) for _, rec in chunk]
                 before = conn.total_changes
-                if existing == 0:
+                if existing == 0 and multi_batch > 1:
                     # Under BEGIN IMMEDIATE with batch-deduplicated PKs and zero existing
                     # rows, plain multi-row INSERT is conflict-free and avoids per-row VM step overhead.
                     for j in range(0, len(encoded), multi_batch):
@@ -381,6 +383,7 @@ class Database:
         conn: sqlite3.Connection,
         table_name: str,
         chunk: list[tuple[tuple[str, str], Any]],
+        variable_limit: int,
     ) -> int:
         first_uid = chunk[0][0][0]
         if all(key[0] == first_uid for key, _ in chunk):
@@ -390,8 +393,9 @@ class Database:
                 [first_uid, *(key[1] for key, _ in chunk)],
             ).fetchone()[0]
         existing = 0
-        for j in range(0, len(chunk), _MULTI_USER_PROBE_CHUNK):
-            sub = chunk[j : j + _MULTI_USER_PROBE_CHUNK]
+        probe_batch = max(1, min(_MULTI_USER_PROBE_CHUNK, variable_limit // 2))
+        for j in range(0, len(chunk), probe_batch):
+            sub = chunk[j : j + probe_batch]
             probe = ",".join(["(?,?)"] * len(sub))
             existing += conn.execute(
                 f"SELECT COUNT(*) FROM {table_name} WHERE (user_id, id) IN (VALUES {probe})",
@@ -501,7 +505,7 @@ class Database:
         select_cols = self._select_clause(table, columns)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
         order = "DESC" if descending else "ASC"
-        tail = f"WHERE {where_sql} ORDER BY {table.time_col} {order}"
+        tail = f"WHERE {where_sql} ORDER BY {table.time_col} {order}, rowid {order}"
         if limit is not None:
             tail += " LIMIT ?"
             params.append(max(0, int(limit)))
@@ -554,7 +558,7 @@ class Database:
             try:
                 conn.execute("BEGIN")
                 count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
-                sql = f"SELECT {select} {source} ORDER BY {table.time_col} ASC"
+                sql = f"SELECT {select} {source} ORDER BY {table.time_col} ASC, rowid ASC"
                 with contextlib.closing(conn.execute(sql, params)) as cursor:
                     yield count, cursor
             finally:
@@ -820,16 +824,26 @@ class Database:
                             f"SUM(CASE WHEN bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
                             for i in range(len(edges))
                         )
-                        for op in ("<", ">"):
-                            np_row = conn.execute(
-                                f"SELECT {all_zone_exprs} FROM {table.name} INDEXED BY {type_index} "
-                                f"WHERE user_id = ? AND sample_type {op} 'passive' "
-                                f"AND timestamp >= ? AND timestamp < ?",
-                                [*bounds, *params],
-                            ).fetchone()
-                            if np_row is not None:
-                                for idx in range(len(edges)):
-                                    non_passive_zones[idx] += int(np_row[idx] or 0)
+                        # Seek to each distinct type, including values from older imports.
+                        # An equality on type lets the same index bound timestamp as well.
+                        np_row = conn.execute(
+                            f"""
+                            WITH RECURSIVE types(kind) AS (
+                                SELECT MIN(sample_type) FROM {table.name} INDEXED BY {type_index}
+                                WHERE user_id = ?
+                                UNION ALL
+                                SELECT (SELECT MIN(sample_type)
+                                        FROM {table.name} INDEXED BY {type_index}
+                                        WHERE user_id = ? AND sample_type > kind)
+                                FROM types WHERE kind IS NOT NULL
+                            )
+                            SELECT {all_zone_exprs} FROM {table.name} INDEXED BY {type_index}
+                            WHERE user_id = ? AND timestamp >= ? AND timestamp < ?
+                            AND sample_type IN (SELECT kind FROM types WHERE kind != 'passive')
+                            """,
+                            [uid, uid, *bounds, *params],
+                        ).fetchone()
+                        non_passive_zones = [int(n or 0) for n in np_row]
                         day_stats = (
                             "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
                             f"ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, {all_zone_exprs}"
@@ -934,35 +948,36 @@ class Database:
 
     def period_heart_rate_stats(
         self, user_id: str, start_date: str, end_date: str
-    ) -> tuple[float | None, float | None]:
-        """Single-snapshot overall avg bpm and resting avg bpm for period reports."""
+    ) -> tuple[float | None, float | None, int, int]:
+        """Single-snapshot averages and sample counts, overall and resting."""
         table = TABLES["heart_rate"]
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         type_index = table.filtered_range_index("sample_type")
         with self._read_snapshot() as conn:
             if type_index:
                 try:
-                    resting_avg = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1) FROM {table.name} INDEXED BY {type_index} "
+                    resting = conn.execute(
+                        f"SELECT ROUND(AVG(bpm), 1), COUNT(bpm) FROM {table.name} INDEXED BY {type_index} "
                         f"WHERE user_id = ? AND sample_type = 'resting' "
                         f"AND timestamp >= ? AND timestamp < ?",
                         params,
-                    ).fetchone()[0]
-                    avg_bpm = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1) FROM {table.name} WHERE {where_sql}",
+                    ).fetchone()
+                    overall = conn.execute(
+                        f"SELECT ROUND(AVG(bpm), 1), COUNT(bpm) FROM {table.name} WHERE {where_sql}",
                         params,
-                    ).fetchone()[0]
-                    return avg_bpm, resting_avg
+                    ).fetchone()
+                    return overall[0], resting[0], overall[1], resting[1]
                 except sqlite3.OperationalError as exc:
                     if str(exc) != f"no such index: {type_index}":
                         raise
             row = conn.execute(
-                f"SELECT ROUND(AVG(bpm), 1) AS avg_bpm, "
-                f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1) AS resting_avg "
+                f"SELECT ROUND(AVG(bpm), 1), "
+                f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1), "
+                f"COUNT(bpm), COUNT(CASE WHEN sample_type = 'resting' THEN bpm END) "
                 f"FROM {table.name} WHERE {where_sql}",
                 params,
             ).fetchone()
-        return (row["avg_bpm"], row["resting_avg"]) if row else (None, None)
+        return row[0], row[1], row[2], row[3]
 
     def period_workout_stats(
         self, user_id: str, start_date: str, end_date: str

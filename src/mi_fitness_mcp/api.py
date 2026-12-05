@@ -60,7 +60,11 @@ from mi_fitness_mcp.services.query_service import (
     RAW_SAMPLE_COLUMNS,
     SERIES_METRICS,
 )
-from mi_fitness_mcp.services.sync_service import SyncService, _finish_worker_on_cancel
+from mi_fitness_mcp.services.sync_service import (
+    ProgressCallback,
+    SyncService,
+    _finish_worker_on_cancel,
+)
 from mi_fitness_mcp.storage import Database, validate_date
 
 STRESS_LEVELS = ["low", "medium", "high"]
@@ -362,7 +366,9 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
         await adapter.close()
         raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
     try:
-        key = _create_key_record(state.db, body.user_id, body.pass_token, region, body.label)
+        key = await anyio.to_thread.run_sync(
+            _create_key_record, state.db, body.user_id, body.pass_token, region, body.label
+        )
     except Exception:
         await adapter.close()
         raise
@@ -417,7 +423,7 @@ async def list_keys(request: Request) -> dict:
 
 
 @app.delete("/api/auth/keys/{key_prefix}")
-async def revoke_key(key_prefix: str, request: Request) -> dict:
+def revoke_key(key_prefix: str, request: Request) -> dict:
     """按前缀吊销。前缀至少 12 位，且必须唯一匹配，避免 `mif_` 一次吊销全部 Key。"""
     _require_admin(request)
     if len(key_prefix) < 12:
@@ -532,6 +538,8 @@ async def qr_poll(token: str, request: Request) -> dict:
     if sess["status"] == "confirmed":
         # Key 只在确认那一次返回，之后再轮询不会重复泄露
         return {"status": "confirmed", "user_id": sess.get("user_id"), "api_key": None}
+    if sess["status"] == "issuing":
+        return {"status": "waiting"}
     if time.time() - sess["created_at"] > sess["expires_in"] + 10:
         sess["status"] = "expired"
         return {"status": "expired"}
@@ -544,6 +552,11 @@ async def qr_poll(token: str, request: Request) -> dict:
         return {"status": "waiting"}
     if not (body.get("code") == 0 and body.get("userId")):
         return {"status": "waiting"}
+    # Another poll may have issued (or started issuing) a key during the network await.
+    if sess["status"] == "confirmed":
+        return {"status": "confirmed", "user_id": sess.get("user_id"), "api_key": None}
+    if sess["status"] == "issuing":
+        return {"status": "waiting"}
 
     user_id, pass_token = str(body["userId"]), body.get("passToken", "")
     if not pass_token:
@@ -554,7 +567,14 @@ async def qr_poll(token: str, request: Request) -> dict:
             "api_key": None,
             "note": "小米未在扫码结果中返回 passToken，请改用 POST /api/auth/keys 手动发放",
         }
-    key = _create_key_record(state.db, user_id, pass_token, sess["region"], "qr-login")
+    sess["status"] = "issuing"
+    try:
+        key = await anyio.to_thread.run_sync(
+            _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
+        )
+    except BaseException:
+        sess["status"] = "waiting"
+        raise
     sess.update(status="confirmed", user_id=user_id)
     sess.pop("png", None)
     return {"status": "confirmed", "api_key": key, "user_id": user_id}
@@ -614,7 +634,9 @@ class SyncRequest(BaseModel):
     background: bool = False
 
 
-async def _run_sync(ctx: UserContext, config, arguments: dict) -> dict:
+async def _run_sync(
+    ctx: UserContext, config, arguments: dict, on_progress: ProgressCallback | None = None
+) -> dict:
     if ctx.sync_service is None or ctx.adapter is None:
         raise HTTPException(status_code=503, detail="Sync service not initialized")
     if not ctx.adapter.is_connected() and not await ctx.adapter.connect():
@@ -628,14 +650,24 @@ async def _run_sync(ctx: UserContext, config, arguments: dict) -> dict:
         arguments.get("force_full_sync", False),
         timeout_seconds=config.sync_type_timeout_seconds,
         sync_id=arguments["sync_id"],
+        on_progress=on_progress,
     )
 
 
 async def _background_sync(app: FastAPI, sync_id: str, ctx: UserContext, arguments: dict) -> None:
     entry = app.state.sync_tasks[sync_id]
     entry["status"] = "running"
+    progress = entry["progress"] = {}
+
+    def on_progress(chunk: dict) -> None:
+        data_type = chunk["data_type"]
+        completed = progress.get(data_type, {}).get("completed_chunks", 0)
+        progress[data_type] = {
+            **chunk, "completed_chunks": completed + (chunk["status"] == "ok"),
+        }
+
     try:
-        entry.update(await _run_sync(ctx, app.state.config, {**arguments, "sync_id": sync_id}))
+        entry.update(await _run_sync(ctx, app.state.config, {**arguments, "sync_id": sync_id}, on_progress))
     except HTTPException as exc:
         entry.update({"status": "error", "error": exc.detail})
     except asyncio.CancelledError:
@@ -651,7 +683,7 @@ async def _background_sync(app: FastAPI, sync_id: str, ctx: UserContext, argumen
 @app.post("/api/sync")
 async def post_sync(req: SyncRequest, request: Request) -> dict:
     """触发一次同步。不传日期则按增量游标/最近30天回溯；长任务建议 background=true。"""
-    ctx = _resolve_context(request)
+    ctx = await anyio.to_thread.run_sync(_resolve_context, request)
     if ctx.sync_service is None:
         raise HTTPException(status_code=503, detail="Sync service not initialized")
     if ctx.sync_running:
@@ -667,7 +699,9 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
             tasks.pop(old, None)
         sync_id = str(uuid.uuid4())
         task = asyncio.create_task(_background_sync(request.app, sync_id, ctx, arguments))
-        tasks[sync_id] = {"sync_id": sync_id, "status": "queued", "task": task}
+        tasks[sync_id] = {
+            "sync_id": sync_id, "status": "queued", "owner": (ctx.user_id, ctx.region), "task": task,
+        }
         return {"status": "accepted", "sync_id": sync_id}
     try:
         return await _run_sync(ctx, request.app.state.config, {**arguments, "sync_id": str(uuid.uuid4())})
@@ -680,7 +714,10 @@ async def get_sync_status(sync_id: str, request: Request) -> dict:
     entry = request.app.state.sync_tasks.get(sync_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="Unknown sync_id")
-    return {key: value for key, value in entry.items() if key != "task"}
+    ctx = await anyio.to_thread.run_sync(_resolve_context, request)
+    if entry["owner"] != (ctx.user_id, ctx.region):
+        raise HTTPException(status_code=404, detail="Unknown sync_id")
+    return {key: value for key, value in entry.items() if key not in ("owner", "task")}
 
 
 # ---------------------------------------------------------------- 数据接口

@@ -76,10 +76,11 @@ def test_schema_v5_to_v6_upgrades_covering_indexes_atomically(tmp_path):
             "CREATE INDEX idx_stress_samples_user_level_ts "
             "ON stress_samples(user_id, level, timestamp)"
         )
-        conn.execute(
+        conn.executemany(
             "INSERT INTO heart_rate_samples "
             "(id, provider, source_type, user_id, timestamp, bpm, sample_type) "
-            "VALUES ('hr1', 'mi_fitness', 'cloud_session', 'u1', '2026-04-01T08:00:00+08:00', 70, 'passive')"
+            "VALUES (?, 'mi_fitness', 'cloud_session', 'u1', '2026-04-01T08:00:00+08:00', ?, ?)",
+            [("hr1", 52, "resting"), ("hr2", 79, "passive"), ("hr3", 70, "passive")],
         )
         conn.execute("PRAGMA user_version = 5")
         conn.commit()
@@ -139,7 +140,14 @@ def test_schema_v5_to_v6_upgrades_covering_indexes_atomically(tmp_path):
             ]
             assert any("USING COVERING INDEX" in step for step in plan_stress), plan_stress
 
-        assert db.count("heart_rate", "u1", "2026-04-01", "2026-04-01") == 1
+        args = ("heart_rate", "u1", "2026-04-01", "2026-04-01")
+        assert [r["bpm"] for r in db.query(*args)] == [52, 79, 70]
+        assert db.query(*args, descending=True, limit=1)[0]["bpm"] == 70
+        assert db.query(*args, where={"sample_type": "passive"}, limit=1)[0]["bpm"] == 79
+        with db.export_rows(*args, ("bpm",), as_json=True) as (_, rows):
+            assert [json.loads(row[0])["bpm"] for row in rows] == [52, 79, 70]
+        with db.export_rows(*args, ("bpm",)) as (_, rows):
+            assert [row[0] for row in rows] == [52, 79, 70]
     finally:
         db.close()
 
@@ -159,6 +167,12 @@ def test_heart_rate_summary_and_period_stats_exact_with_and_without_type_index(t
             samples.append(_hr(f"a-{d}", (day_dt + timedelta(hours=8)).isoformat(), bpm=142, sample_type="active"))
             samples.append(_hr(f"w-{d}", (day_dt + timedelta(hours=9)).isoformat(), bpm=165, sample_type="workout"))
         db.upsert("heart_rate", samples)
+        # A type preserved from a local import is not one of the current model literals.
+        with db._get_connection() as conn:
+            conn.execute(
+                "UPDATE heart_rate_samples SET sample_type='legacy' WHERE id='a-0'"
+            )
+            conn.commit()
 
         fast_summary = db.heart_rate_summary_data("u1", "2026-03-01", "2026-03-03", HEART_RATE_ZONES)
         fast_period = db.period_heart_rate_stats("u1", "2026-03-01", "2026-03-03")
@@ -174,6 +188,43 @@ def test_heart_rate_summary_and_period_stats_exact_with_and_without_type_index(t
         fallback_period = db.period_heart_rate_stats("u1", "2026-03-01", "2026-03-03")
         assert fast_summary == fallback_summary
         assert fast_period == fallback_period
+    finally:
+        db.close()
+
+
+def test_heart_rate_summary_short_window_skips_old_non_passive_rows(tmp_path):
+    db = Database(tmp_path / "short-window.db")
+    try:
+        db.upsert("heart_rate", [_hr("today", "2026-04-01T08:00:00")])
+        with db._get_connection() as conn:
+            conn.executemany(
+                "INSERT INTO heart_rate_samples (id, provider, source_type, user_id, timestamp, bpm, sample_type)"
+                " VALUES (?, 'mi_fitness', 'cloud_session', 'u1', '2025-01-01T08:00:00', 67, 'active')",
+                [(str(i),) for i in range(5000)],
+            )
+            conn.commit()
+            # Set an instruction ceiling instead of asserting a flaky wall-clock time.
+            conn.set_progress_handler(lambda: 1, 3000)
+            try:
+                result = db.heart_rate_summary_data("u1", "2026-04-01", "2026-04-01", HEART_RATE_ZONES)
+            finally:
+                conn.set_progress_handler(None, 0)
+        assert result["overall"]["count"] == sum(result["zone_samples"].values()) == 1
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("variable_limit", [999, 49])
+def test_upsert_honors_connection_variable_limit(tmp_path, variable_limit):
+    db = Database(tmp_path / "vars.db")
+    try:
+        with db._get_connection() as conn:
+            conn.setlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER, variable_limit)
+        single = [_hr(str(i), "2026-04-01T08:00:00") for i in range(1200)]
+        mixed = [_hr(str(i), "2026-04-01T08:00:00", user_id=f"u{2 + i % 2}") for i in range(100)]
+        assert db.upsert("heart_rate", single)["added"] == 1200
+        assert db.upsert("heart_rate", mixed)["added"] == 100
+        assert db.upsert("heart_rate", mixed) == {"added": 0, "updated": 0, "skipped": 100}
     finally:
         db.close()
 
@@ -402,7 +453,7 @@ async def test_cache_singleflight_mutation_isolation_and_readonly_zero_clone():
     v3[0]["bpm"] = 123
     assert original == [{"bpm": 60}]
 
-    # 4. _raw_page_weight sampled estimate on >32 items scales proportionally and stops on oversized.
+    # 4. _raw_page_weight charges actual values and stops on oversized pages.
     small = [{"time": i, "value": '{"bpm":72}'} for i in range(10)]
     large = [{"time": i, "value": '{"bpm":72}'} for i in range(1000)]
     w_small = _raw_page_weight(small)
@@ -411,6 +462,17 @@ async def test_cache_singleflight_mutation_isolation_and_readonly_zero_clone():
     assert 50 * w_small < w_large < 200 * w_small
     huge = [{"value": "x" * (_RAW_PAGE_CACHE_BYTES // 10)} for _ in range(40)]
     assert _raw_page_weight(huge) > _RAW_PAGE_CACHE_BYTES
+
+
+def test_cache_budget_counts_large_item_between_small_items(monkeypatch):
+    from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
+
+    monkeypatch.setattr(cloud, "_RAW_PAGE_CACHE_BYTES", 65_536)
+    cache = cloud.MiFitnessCloudAdapter()._cloud_cache
+    page = [{"value": "short"} for _ in range(64)]
+    page[1]["value"] = "x" * 65_537
+    cache.set("oversized", page, 60)
+    assert cache.stats()["size"] == 0
 
 
 def test_export_rows_as_json_matches_python_dumps_byte_for_byte(tmp_path):

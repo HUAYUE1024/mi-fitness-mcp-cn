@@ -167,6 +167,7 @@ def _storage(db, iterations):
         "get_data_coverage": lambda force: q.get_data_coverage(force_refresh=force),
         "coverage_sleep_only": lambda force: q.get_data_coverage(["sleep"], force_refresh=force),
         "get_heart_rate_summary": lambda force: q.get_heart_rate_summary(START, STOP, force_refresh=force),
+        "heart_rate_summary_recent_day": lambda force: q.get_heart_rate_summary(STOP, STOP, force_refresh=force),
         "get_period_report": lambda force: q.get_period_report(START, STOP, force_refresh=force),
         "get_personal_records": lambda force: q.get_personal_records(force_refresh=force),
         "find_heart_rate_gaps": lambda force: q.find_data_gaps(START, STOP, ["heart_rate"], force_refresh=force),
@@ -185,7 +186,7 @@ def _storage(db, iterations):
             statements = {}
 
             def trace(sql, statements=statements):
-                if sql.lstrip().upper().startswith("SELECT"):
+                if sql.lstrip().upper().startswith(("SELECT", "WITH")):
                     signature = re.sub(r"'(?:[^']|'')*'", "?", sql)
                     statements.setdefault(signature, sql)
 

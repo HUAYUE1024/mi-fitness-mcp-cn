@@ -74,7 +74,7 @@ export default {
       </section>
 
       <div class="grid g-4">
-        ${card('steps', `${m.days_with_activity ?? 0} 天有记录`, num(m.avg_daily_steps), spark(vals(steps), METRICS.steps.color), delta(m.avg_daily_steps, prevOf(r, 'avg_daily_steps')))}
+        ${card('steps', `${r?.coverage?.current.activity_days ?? m.days_with_activity ?? 0} 天有记录`, num(m.avg_daily_steps), spark(vals(steps), METRICS.steps.color), delta(m.avg_daily_steps, prevOf(r, 'avg_daily_steps')))}
         ${card('resting_heart_rate', `最近 ${num(o.latest_heart_rate)} bpm`, num(o.resting_heart_rate), spark(vals(rhr), METRICS.resting_heart_rate.color), delta(m.avg_resting_heart_rate, prevOf(r, 'avg_resting_heart_rate'), { invert: true }))}
         ${card('sleep_minutes', asleep ? `昨晚 ${duration(asleep)}` : '昨晚无记录', asleep ? (asleep / 60).toFixed(1) : '—', spark(vals(sleepS), METRICS.sleep_minutes.color), delta(m.avg_sleep_minutes, prevOf(r, 'avg_sleep_minutes')))}
         ${card('spo2', `区间最低 ${num(m.min_spo2)}%`, num(o.latest_spo2), spark(vals(spo2), METRICS.spo2.color), delta(m.avg_spo2, prevOf(r, 'avg_spo2')))}
@@ -108,7 +108,7 @@ export default {
   },
 };
 
-function prevOf(r, key) { return r?.previous_metrics?.[key]; }
+function prevOf(r, key) { return key in (r?.change_pct || {}) ? r.previous_metrics[key] : null; }
 
 function heroLine(t, goal, night) {
   if (!t || !t.steps) return '这一天还没有活动记录';
