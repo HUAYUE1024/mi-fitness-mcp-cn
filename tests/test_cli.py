@@ -1,11 +1,17 @@
 """CLI smoke tests on demo data: every read-only command runs end to end and prints sensible output."""
 
 import json
+import sys
+from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
 from mi_fitness_mcp import demo as demo_module
+from mi_fitness_mcp import main as cli_module
 from mi_fitness_mcp.main import build_parser, main
+from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.export import EXPORT_SOURCES, _to_csv
 from mi_fitness_mcp.storage import Database
 
 
@@ -54,6 +60,62 @@ def test_export_csv_to_file(tmp_path, capsys):
     main(["export", "--demo", "--type", "daily_activity", "-o", str(target)])
     text = target.read_text(encoding="utf-8")
     assert text.startswith("﻿") and "steps" in text.splitlines()[0]
+
+
+@pytest.mark.parametrize("format", ["csv", "json"])
+@pytest.mark.parametrize("empty", [False, True])
+def test_sample_export_matches_previous_format(tmp_path, monkeypatch, capsys, format, empty):
+    db = demo_module.demo_database()
+    service = AnalyticsService(db, demo_module.DEMO_USER_ID)
+    try:
+        start, end = ("2000-01-01", "2000-01-01") if empty else ("2000-01-01", "2100-01-01")
+        rows = service.get_heart_rate_samples(start, end)
+        assert len(rows) == 0 if empty else len(rows) > 1024
+        expected = _to_csv(rows) if format == "csv" else json.dumps(
+            rows, ensure_ascii=False, indent=2, default=str,
+        )
+        # The raw export must use the snapshot, not the materializing query.
+        monkeypatch.setattr(cli_module, "_open_service", lambda _: (service, "fixture"))
+        monkeypatch.setitem(EXPORT_SOURCES, "heart_rate", lambda *_: pytest.fail("materialized raw samples"))
+        monkeypatch.setitem(sys.modules, "mi_fitness_mcp.api", None)
+        target = tmp_path / f"out.{format}"
+        main(["export", "--demo", "--type", "heart_rate", "--format", format,
+              "--start-date", start, "--end-date", end, "-o", str(target)])
+        assert target.read_bytes() == expected.encode()
+        assert f"已导出 {len(rows)} 条" in capsys.readouterr().err
+    finally:
+        db.close()
+
+
+def test_interrupted_export_keeps_existing_file(tmp_path, monkeypatch):
+    class BrokenCursor:
+        def __init__(self):
+            self.calls = 0
+
+        def fetchmany(self, _):
+            self.calls += 1
+            if self.calls == 1:
+                return [("2026-01-01", 60, "resting")]
+            raise OSError("fixture read stopped")
+
+    closed = []
+
+    @contextmanager
+    def snapshot(*_, **__):
+        try:
+            yield 2, BrokenCursor()
+        finally:
+            closed.append(True)
+
+    service = SimpleNamespace(db=SimpleNamespace(export_rows=snapshot), user_id="fixture")
+    monkeypatch.setattr(cli_module, "_open_service", lambda _: (service, None))
+    target = tmp_path / "out.csv"
+    target.write_bytes(b"previous export")
+    with pytest.raises(OSError, match="fixture read stopped"):
+        main(["export", "--type", "heart_rate", "-o", str(target)])
+    assert target.read_bytes() == b"previous export"
+    assert list(tmp_path.iterdir()) == [target]
+    assert closed == [True]
 
 
 def test_bad_date_exits_with_message_not_traceback(capsys):

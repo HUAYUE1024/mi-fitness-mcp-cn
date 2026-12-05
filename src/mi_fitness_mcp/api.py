@@ -15,9 +15,7 @@ POST /api/auth/qr/start 生成二维码 → 扫码确认 → GET /api/auth/qr/po
 """
 
 import asyncio
-import csv
 import hmac
-import io
 import json
 import os
 import secrets
@@ -54,6 +52,7 @@ from mi_fitness_mcp.security import (
     xiaomi_https_url,
 )
 from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv, iter_sample_csv
 from mi_fitness_mcp.services.query_service import (
     AGGREGATIONS,
     GRANULARITIES,
@@ -856,36 +855,6 @@ def get_gaps(
 # ---------------------------------------------------------------- 导出
 
 
-def _to_csv(rows: list[dict[str, Any]]) -> str:
-    """把查询结果扁平化为 CSV（嵌套结构转 JSON 字符串，加 BOM 便于 Excel 打开中文）。"""
-    fieldnames: list[str] = []
-    for row in rows:
-        fieldnames.extend(name for name in row if name not in fieldnames)
-    buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
-    writer.writeheader()
-    for row in rows:
-        writer.writerow(
-            {
-                k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v)
-                for k, v in row.items()
-            }
-        )
-    return "\ufeff" + buf.getvalue()
-
-
-EXPORT_SOURCES = {
-    "daily_activity": AnalyticsService.get_daily_summaries,
-    "heart_rate": AnalyticsService.get_heart_rate_samples,
-    "sleep": AnalyticsService.get_sleep_sessions,
-    "workouts": AnalyticsService.get_workouts,
-    "body_measurements": AnalyticsService.get_body_measurements,
-    "spo2": AnalyticsService.get_spo2_samples,
-    "stress": AnalyticsService.get_stress_samples,
-    "abnormal_heart_beat": AnalyticsService.get_abnormal_heart_beat_events,
-}
-
-
 class _ExportStream(StreamingResponse):
     """Explicitly close the SQLite snapshot even when ASGI stops iterating."""
 
@@ -930,26 +899,15 @@ def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, 
 
     def chunks() -> Generator[bytes, None, None]:
         with snapshot as (count, cursor):
-            batch_size = 1024
             if is_json:
                 yield f'{{"status":"ok","count":{count},"data":['.encode()
                 separator = ""
-                while rows := cursor.fetchmany(batch_size):
+                while rows := cursor.fetchmany(SAMPLE_BATCH):
                     yield (separator + ",".join(row[0] for row in rows)).encode()
                     separator = ","
                 yield b"]}"
             else:
-                buf = io.StringIO()
-                writer = csv.writer(buf)
-                rows = cursor.fetchmany(batch_size)
-                writer.writerow(columns if rows else ())
-                yield ("\ufeff" + buf.getvalue()).encode()
-                while rows:
-                    buf.seek(0)
-                    buf.truncate(0)
-                    writer.writerows(rows)
-                    yield buf.getvalue().encode()
-                    rows = cursor.fetchmany(batch_size)
+                yield from (chunk.encode() for chunk in iter_sample_csv(cursor, columns))
 
     media_type = "application/json" if is_json else "text/csv; charset=utf-8"
     return _ExportStream(chunks(), media_type=media_type, headers=headers)

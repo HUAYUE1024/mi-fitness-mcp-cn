@@ -144,6 +144,75 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
     assert done.returncode == 0, done.stderr
 
 
+def test_export_download_stream_and_fallback(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copyfile(STATIC / "js" / "lib" / "api.js", tmp_path / "api.mjs")
+    script = """
+        import assert from 'node:assert/strict';
+        import { downloadFile } from './api.mjs';
+        let requests = 0, selected = false, closed = false, aborted = false;
+        const writes = [];
+        const file = 'heart-rate.csv';
+        const path = '/api/export';
+        const params = { data_type: 'heart_rate', format: 'csv' };
+        const headers = { 'X-API-Key': 'fixture-key' };
+        globalThis.localStorage = { getItem: () => headers['X-API-Key'] };
+        const picker = async ({ suggestedName }) => {
+          assert.equal(suggestedName, file);
+          selected = true;
+          return { createWritable: async () => new WritableStream({
+            write: (chunk) => writes.push(chunk),
+            close: () => { closed = true; },
+            abort: () => { aborted = true; },
+          }) };
+        };
+        globalThis.window = { showSaveFilePicker: picker };
+        let interrupted = false;
+        globalThis.fetch = async (url, opts) => {
+          requests++;
+          assert.equal(url, '/proxy/api/export?data_type=heart_rate&format=csv');
+          assert.deepEqual(opts.headers, headers);
+          assert.equal(selected, true);
+          return { ok: true, body: new ReadableStream({
+            start(ctrl) {
+              ctrl.enqueue('first');
+              ctrl.enqueue('second');
+              if (interrupted) ctrl.error(new Error('fixture interrupted')); else ctrl.close();
+            },
+          }), blob: () => assert.fail('buffered a stream-capable export') };
+        };
+        assert.equal(await downloadFile(path, params, file), true);
+        assert.deepEqual(writes, ['first', 'second']);
+        assert.equal(closed, true);
+        interrupted = true;
+        closed = false;
+        await assert.rejects(downloadFile(path, params, file), /interrupted/);
+        assert.equal(aborted, true);
+        assert.equal(closed, false);
+
+        window.showSaveFilePicker = async () => { throw new DOMException('fixture', 'AbortError'); };
+        assert.equal(await downloadFile(path, params, file), false);
+        assert.equal(requests, 2);
+
+        delete window.showSaveFilePicker;
+        let clicked = '';
+        globalThis.document = { body: { append() {} }, createElement: () => ({
+          click() { clicked = this.download; }, remove() {},
+        }) };
+        globalThis.setTimeout = (fn) => { fn(); };
+        globalThis.fetch = async () => ({ ok: true, blob: async () => new Blob(['fallback']) });
+        assert.equal(await downloadFile(path, params, file), true);
+        assert.equal(clicked, file);
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
 @pytest.fixture
 def client():
     app = create_app(backend_url="http://backend.invalid")

@@ -307,19 +307,53 @@ def cmd_gaps(args):
             print(f"    … 另有 {len(item['gaps']) - 8} 段")
 
 
+def _write_export(chunks, output):
+    if not output:
+        sys.stdout.reconfigure(encoding="utf-8", newline="")
+        sys.stdout.writelines(chunks)
+        return
+
+    from tempfile import NamedTemporaryFile
+
+    target = Path(output).resolve()
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            dir=target.parent, prefix=".mi-fitness-export-", suffix=".tmp", delete=False,
+            mode="w", encoding="utf-8", newline="",
+        ) as stream:
+            temporary = Path(stream.name)
+            stream.writelines(chunks)
+        temporary.replace(target)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 def cmd_export(args):
-    from mi_fitness_mcp.api import EXPORT_SOURCES, _to_csv
+    from mi_fitness_mcp.services.export import (
+        EXPORT_SOURCES,
+        _to_csv,
+        iter_sample_csv,
+        iter_sample_json,
+    )
+    from mi_fitness_mcp.services.query_service import RAW_SAMPLE_COLUMNS
 
     service, _ = _open_service(args)
     start, end = args.start_date or _days_ago(29), args.end_date or _today()
-    rows = EXPORT_SOURCES[args.type](service, start, end)
-    text = _to_csv(rows) if args.format == "csv" else json.dumps(rows, ensure_ascii=False, indent=2, default=str)
-    if args.output:
-        Path(args.output).write_text(text, encoding="utf-8", newline="")
-        print(f"✅ 已导出 {len(rows)} 条 → {args.output}", file=sys.stderr)
+    if columns := RAW_SAMPLE_COLUMNS.get(args.type):
+        with service.db.export_rows(
+            args.type, service.user_id, start, end, columns, include_count=bool(args.output),
+        ) as (count, cursor):
+            serialize = iter_sample_csv if args.format == "csv" else iter_sample_json
+            _write_export(serialize(cursor, columns), args.output)
     else:
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stdout.write(text)
+        rows = EXPORT_SOURCES[args.type](service, start, end)
+        count = len(rows)
+        text = _to_csv(rows) if args.format == "csv" else json.dumps(rows, ensure_ascii=False, indent=2, default=str)
+        _write_export((text,), args.output)
+    if args.output:
+        print(f"✅ 已导出 {count} 条 → {args.output}", file=sys.stderr)
 
 
 # ------------------------------------------------------------------ servers

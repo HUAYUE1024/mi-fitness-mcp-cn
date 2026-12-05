@@ -3,7 +3,7 @@
 [![CI](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg)](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.1-orange.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-0.6.5-orange.svg)](CHANGELOG.md)
 
 **让 AI 读懂你的小米手环数据。** 把小米运动健康（Mi Fitness）里你自己的数据同步到本机 SQLite，再通过 **MCP / REST API / 命令行 / Web 仪表盘** 随时查询、分析、导出。数据不出本机。
 
@@ -188,8 +188,13 @@ mi-fitness-mcp api               # http://127.0.0.1:8321 ，交互式文档 /doc
 curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07" -H "X-API-Key: mif_sk_..."
 ```
 
-心率、血氧、压力和异常心跳的大范围导出，可以让 REST 流式响应直接写入文件，
-不用等浏览器完整接收后再保存：
+心率、血氧、压力和异常心跳的大范围导出可用 CLI 分批写盘，无需启动 REST 服务。例如：
+
+```bash
+mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 --end-date 2026-11-30 -o heart-rate.csv
+```
+
+仪表盘在浏览器支持[原生文件选择器](https://developer.mozilla.org/en-US/docs/Web/API/Window/showSaveFilePicker)时，也能边下载边写入，其他浏览器仍可常规下载。需要用 REST 流式响应直接写文件时：
 
 ```bash
 curl --fail "http://127.0.0.1:8321/api/export?data_type=heart_rate&start_date=2026-01-01&end_date=2026-11-30&format=csv" -H "X-API-Key: mif_sk_..." --output heart-rate.csv
@@ -273,6 +278,8 @@ MCP SDK 2.x 移除了该 API，本项目固定 `mcp>=1.0.0,<2`。从旧版本升
 - 扫码登录端点允许扫码者把账号登录到你的服务器，务必保持管理鉴权开启
 
 ## 性能与调优
+
+v0.6.5 将高频样本的流式导出扩展到 CLI 与支持原生保存的浏览器。CLI JSON 导出 25 万条合成心率时，峰值进程内存从 364 MiB 降到 47 MiB，输出与 v0.6.1 一致。
 
 v0.6.1 在覆盖索引、批量写入和 SQLite 流式导出的基础上，修复同一时间戳的记录顺序、SQLite 参数上限和云端缓存计重；历史库里的短时段心率查询不再扫描无关旧记录。详见 [更新日志](CHANGELOG.md)。
 

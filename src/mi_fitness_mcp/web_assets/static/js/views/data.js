@@ -1,5 +1,5 @@
 import { html, raw } from '../lib/dom.js';
-import { get, blob } from '../lib/api.js';
+import { get, downloadFile } from '../lib/api.js';
 import { num, duration, hm, sportName, pace } from '../lib/format.js';
 import { empty, seg, on, toast, busy } from '../lib/ui.js';
 import { icon } from '../lib/icons.js';
@@ -20,12 +20,6 @@ const SETS = {
 };
 const ui = { type: 'daily_activity' };
 
-function download(blobData, name) {
-  const a = Object.assign(document.createElement('a'), { href: URL.createObjectURL(blobData), download: name });
-  document.body.append(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
-}
-
 export default {
   id: 'data',
   title: '数据',
@@ -37,8 +31,8 @@ export default {
     on(root, 'click', '[data-export]', (e, b) => busy(b, async () => {
       const { start, end } = state.range, fmt = b.dataset.export;
       try {
-        download(await blob('/api/export', { data_type: ui.type, start_date: start, end_date: end, format: fmt }), `mi_fitness_${ui.type}_${start}_${end}.${fmt}`);
-        toast('文件已生成', 'ok', '导出完成');
+        const saved = await downloadFile('/api/export', { data_type: ui.type, start_date: start, end_date: end, format: fmt }, `mi_fitness_${ui.type}_${start}_${end}.${fmt}`);
+        if (saved) toast('文件已生成', 'ok', '导出完成');
       } catch (err) { toast(String(err.message || err), 'error', '导出失败'); }
     }));
   },
@@ -56,6 +50,7 @@ export default {
           <div class="seg-scroll">${seg(Object.entries(SETS).map(([k, v]) => [k, v.label]), ui.type)}</div>
           <div style="display:flex;gap:8px"><button class="btn btn-sm" data-export="csv">${raw(icon('download'))}导出 CSV</button><button class="btn btn-sm" data-export="json">${raw(icon('code'))}JSON</button></div>
         </div>
+        <p class="muted" style="font-size:12.5px">支持文件选择器的浏览器可边下载边写入；大范围导出也可使用命令行。</p>
         ${rows.length ? html`
           <p class="muted" style="font-size:12.5px;margin-bottom:6px">共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : ''}</p>
           <div class="table-wrap"><table class="table"><thead><tr>${set.cols.map((c) => html`<th class="${c[3] || ''}">${c[1]}</th>`)}</tr></thead>

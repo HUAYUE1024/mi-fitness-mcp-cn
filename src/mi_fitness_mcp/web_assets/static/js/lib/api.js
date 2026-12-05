@@ -70,9 +70,48 @@ export const get = (path, params) => request('GET', path, { params });
 export const post = (path, body, params) => request('POST', path, { body: body ?? {}, params });
 export const del = (path) => request('DELETE', path);
 
-export async function blob(path, params) {
-  const headers = getKey() ? { 'X-API-Key': getKey() } : {};
+async function fetchFile(path, params) {
+  const key = getKey();
+  const headers = key ? { 'X-API-Key': key } : {};
   const res = await fetch('/proxy' + path + qs(params), { headers });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
-  return res.blob();
+  return res;
+}
+
+export async function blob(path, params) {
+  return (await fetchFile(path, params)).blob();
+}
+
+export async function downloadFile(path, params, filename) {
+  let file;
+  if (typeof window.showSaveFilePicker === 'function') {
+    try {
+      // Ask before fetch: the picker needs the activation from the export button.
+      file = await window.showSaveFilePicker({ suggestedName: filename });
+    } catch (err) {
+      if (err.name === 'AbortError') return false;
+      if (err.name !== 'SecurityError') throw err;
+    }
+  }
+
+  const res = await fetchFile(path, params);
+  if (file) {
+    if (!res.body) throw new Error('导出响应没有可读内容');
+    let writable;
+    try {
+      writable = await file.createWritable();
+    } catch (err) {
+      await res.body.cancel().catch(() => {});
+      throw err;
+    }
+    await res.body.pipeTo(writable);
+  } else {
+    const href = URL.createObjectURL(await res.blob());
+    const anchor = Object.assign(document.createElement('a'), { href, download: filename });
+    document.body.append(anchor);
+    anchor.click();
+    anchor.remove();
+    setTimeout(() => URL.revokeObjectURL(href), 2000);
+  }
+  return true;
 }
