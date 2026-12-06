@@ -70,6 +70,133 @@ async def test_iter_daily_activity_aggregates_steps_and_calories(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_iter_daily_activity_deduplicates_multi_sid_half_hour_buckets(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    adapter._connected = True
+    adapter._client = object()
+
+    async def fake_fetch(key, start_date, end_date, region=None):
+        if key == "steps":
+            return [
+                # Bucket 1: band only (100 steps)
+                {"sid": "band", "time": 1743465600, "zone_offset": 0, "value": '{"steps": 100, "distance": 70, "calories": 4}'},
+                # Bucket 2: band (200) and phone (180) overlap -> pick 200
+                {"sid": "band", "time": 1743467400, "zone_offset": 0, "value": '{"steps": 120, "distance": 80, "calories": 5}'},
+                {"sid": "band", "time": 1743467460, "zone_offset": 0, "value": '{"steps": 80, "distance": 50, "calories": 3}'},
+                {"sid": "hlth.gen_1", "time": 1743467400, "zone_offset": 0, "value": '{"steps": 180, "distance": 110, "calories": 7}'},
+                # Bucket 3: phone only (300 steps)
+                {"sid": "hlth.gen_1", "time": 1743469200, "zone_offset": 0, "value": '{"steps": 300, "distance": 190, "calories": 12}'},
+            ]
+        if key == "calories":
+            return [
+                {"sid": "band", "time": 1743465600, "zone_offset": 0, "value": '{"calories": 10}'},
+                {"sid": "band", "time": 1743467400, "zone_offset": 0, "value": '{"calories": 25}'},
+                {"sid": "hlth.gen_1", "time": 1743467400, "zone_offset": 0, "value": '{"calories": 20}'},
+                {"sid": "hlth.gen_1", "time": 1743469200, "zone_offset": 0, "value": '{"calories": 15}'},
+            ]
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fake_fetch)
+    items = await _collect(adapter.iter_daily_activity("2025-04-01", "2025-04-01"))
+
+    assert len(items) == 1
+    assert items[0].steps == 600
+    assert items[0].distance_m == 390
+    assert items[0].active_kcal == 50
+
+
+@pytest.mark.asyncio
+async def test_iter_sleep_sessions_maps_stages_net_duration_and_naps(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    adapter._connected = True
+    adapter._client = object()
+
+    night_start = 1743465600
+    night_end = night_start + 540 * 60
+    nap_start = night_end + 3 * 3600
+    nap_end = nap_start + 28 * 60
+    legacy_start = night_end + 14 * 3600
+    legacy_end = legacy_start + 480 * 60
+
+    async def fake_fetch(key, start_date, end_date, region=None):
+        if key == "sleep":
+            return [
+                {
+                    "sid": "band_1",
+                    "time": night_end,
+                    "zone_offset": 28800,
+                    "zone_name": "Asia/Shanghai",
+                    "value": {
+                        "bedtime": night_start,
+                        "wake_up_time": night_end,
+                        "duration": 512,
+                        "sleep_deep_duration": 88,
+                        "sleep_light_duration": 285,
+                        "sleep_rem_duration": 139,
+                        "sleep_awake_duration": 28,
+                        "items": [
+                            {"state": 2, "start_time": night_start, "end_time": night_start + 88 * 60},
+                            {"state": 3, "start_time": night_start + 88 * 60, "end_time": night_start + 373 * 60},
+                            {"state": 4, "start_time": night_start + 373 * 60, "end_time": night_start + 512 * 60},
+                            {"state": 5, "start_time": night_start + 512 * 60, "end_time": night_end},
+                        ],
+                    },
+                },
+                {
+                    "sid": "band_1",
+                    "time": nap_end,
+                    "zone_offset": 28800,
+                    "zone_name": "Asia/Shanghai",
+                    "value": {
+                        "bedtime": nap_start,
+                        "wake_up_time": nap_end,
+                        "duration": 28,
+                        "sleep_deep_duration": 0,
+                        "sleep_light_duration": 0,
+                        "sleep_awake_duration": 0,
+                    },
+                },
+                {
+                    "sid": "band_1",
+                    "time": legacy_end,
+                    "zone_offset": 0,
+                    "zone_name": "UTC",
+                    "value": {
+                        "bedtime": legacy_start,
+                        "wake_up_time": legacy_end,
+                        "duration": 480,
+                        "awake_duration": 30,
+                    },
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fake_fetch)
+    items = await _collect(adapter.iter_sleep_sessions("2025-04-01", "2025-04-02"))
+
+    assert len(items) == 3
+    night, nap, legacy = items
+    assert night.is_nap is False
+    assert night.time_asleep_minutes == 512
+    assert night.time_awake_minutes == 28
+    assert night.duration_minutes == 540
+    assert [(s.stage, s.minutes) for s in night.stages] == [
+        ("deep", 88),
+        ("light", 285),
+        ("rem", 139),
+        ("awake", 28),
+    ]
+    assert nap.is_nap is True
+    assert nap.time_asleep_minutes == 28
+    assert nap.duration_minutes == 28
+    # Legacy payload where duration equals total span (not net asleep)
+    assert legacy.is_nap is False
+    assert legacy.duration_minutes == 480
+    assert legacy.time_asleep_minutes == 450
+    assert legacy.time_awake_minutes == 30
+
+
+@pytest.mark.asyncio
 async def test_fetch_key_rejects_repeated_pagination_cursor(monkeypatch):
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
     adapter._client = object()

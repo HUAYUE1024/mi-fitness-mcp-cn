@@ -806,12 +806,14 @@ class MiFitnessCloudAdapter(DataAdapter):
         )
 
     def _sleep_stage_name(self, state: Any) -> str:
+        # Verified against Mi Fitness CN cloud top-level sleep_deep/light/rem/awake
+        # durations: 2=deep, 3=light, 4=rem, 5=awake (see also PR #1).
         mapping = {
-            1: "deep",
-            2: "light",
+            1: "light",
+            2: "deep",
             3: "light",
-            4: "awake",
-            5: "rem",
+            4: "rem",
+            5: "awake",
         }
         try:
             return mapping.get(int(state), "light")
@@ -841,57 +843,85 @@ class MiFitnessCloudAdapter(DataAdapter):
 
         with _readonly_fetch():
             records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
-        daily: dict[str, dict[str, Any]] = defaultdict(
+        # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per 30-minute
+        # bucket to match Mi Fitness App's half-hour aggregation without double counting.
+        bucket_seconds = 1800
+        daily_meta: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
-                "steps": 0,
-                "distance_m": 0.0,
-                "active_kcal": 0.0,
                 "timezone": "UTC",
                 "collected_at": None,
             }
+        )
+        step_buckets: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0.0]))
         )
         for item in records:
             payload = self._parse_value(item)
             collected_at = self._record_datetime(item)
             date_str = collected_at.strftime("%Y-%m-%d")
-            daily[date_str]["steps"] += int(payload.get("steps", 0))
-            daily[date_str]["distance_m"] += float(payload.get("distance", 0))
-            daily[date_str]["active_kcal"] += float(payload.get("calories", 0))
-            daily[date_str]["timezone"] = item.get("zone_name") or daily[date_str]["timezone"]
+            raw_ts = int(payload.get("time") or item.get("time") or 0)
+            zone_offset = int(item.get("zone_offset", 0) or 0)
+            bucket = (raw_ts + zone_offset) // bucket_seconds
+            sid = str(item.get("sid") or "")
+            acc = step_buckets[date_str][bucket][sid]
+            acc[0] += int(payload.get("steps", 0))
+            acc[1] += float(payload.get("distance", 0))
+            acc[2] += float(payload.get("calories", 0))
+            daily_meta[date_str]["timezone"] = item.get("zone_name") or daily_meta[date_str]["timezone"]
             if (
-                daily[date_str]["collected_at"] is None
-                or collected_at > daily[date_str]["collected_at"]
+                daily_meta[date_str]["collected_at"] is None
+                or collected_at > daily_meta[date_str]["collected_at"]
             ):
-                daily[date_str]["collected_at"] = collected_at
+                daily_meta[date_str]["collected_at"] = collected_at
 
-        calorie_totals: dict[str, float] = defaultdict(float)
+        calorie_buckets: dict[str, dict[int, dict[str, float]]] = defaultdict(
+            lambda: defaultdict(lambda: defaultdict(float))
+        )
         for item in calorie_records:
             payload = self._parse_value(item)
             collected_at = self._record_datetime(item)
             date_str = collected_at.strftime("%Y-%m-%d")
-            calorie_totals[date_str] += float(payload.get("calories", 0))
-            daily[date_str]["timezone"] = item.get("zone_name") or daily[date_str]["timezone"]
+            raw_ts = int(payload.get("time") or item.get("time") or 0)
+            zone_offset = int(item.get("zone_offset", 0) or 0)
+            bucket = (raw_ts + zone_offset) // bucket_seconds
+            sid = str(item.get("sid") or "")
+            calorie_buckets[date_str][bucket][sid] += float(payload.get("calories", 0))
+            daily_meta[date_str]["timezone"] = item.get("zone_name") or daily_meta[date_str]["timezone"]
             if (
-                daily[date_str]["collected_at"] is None
-                or collected_at > daily[date_str]["collected_at"]
+                daily_meta[date_str]["collected_at"] is None
+                or collected_at > daily_meta[date_str]["collected_at"]
             ):
-                daily[date_str]["collected_at"] = collected_at
+                daily_meta[date_str]["collected_at"] = collected_at
 
-        for date_str, total in calorie_totals.items():
-            daily[date_str]["active_kcal"] = total
+        all_dates = sorted(set(daily_meta.keys()))
+        for date_str in all_dates:
+            steps_total = 0
+            distance_total = 0.0
+            step_kcal_total = 0.0
+            for sids in step_buckets.get(date_str, {}).values():
+                winner = max(sids.values(), key=lambda vals: (vals[0], vals[1]))
+                steps_total += int(winner[0])
+                distance_total += float(winner[1])
+                step_kcal_total += float(winner[2])
 
-        for date_str, values in sorted(daily.items()):
+            cal_date_buckets = calorie_buckets.get(date_str)
+            if cal_date_buckets:
+                active_kcal_total = sum(max(sids.values()) for sids in cal_date_buckets.values())
+            else:
+                active_kcal_total = step_kcal_total
+
+            meta = daily_meta[date_str]
             yield DailyActivity(
                 id=f"mi_fitness_activity_{date_str}",
                 provider="mi_fitness",
                 source_type="cloud_session",
                 user_id=self.user_id or "unknown",
-                timezone=str(values["timezone"]),
-                collected_at=values["collected_at"],
+                timezone=str(meta["timezone"]),
+                collected_at=meta["collected_at"],
                 date=date_str,
-                steps=int(values["steps"]),
-                distance_m=float(values["distance_m"]),
-                active_kcal=float(values["active_kcal"]),
+                steps=steps_total,
+                distance_m=distance_total,
+                active_kcal=active_kcal_total,
             )
 
     async def iter_sleep_sessions(
@@ -924,13 +954,28 @@ class MiFitnessCloudAdapter(DataAdapter):
 
             start_at = self._timestamp_to_datetime(sleep_start, zone_offset)
             end_at = self._timestamp_to_datetime(sleep_end, zone_offset)
-            duration_minutes = int(
-                payload.get("duration") or max(0, (int(sleep_end) - int(sleep_start)) // 60)
-            )
+            span_minutes = max(0, (int(sleep_end) - int(sleep_start)) // 60)
             awake_minutes = int(
                 payload.get("awake_duration") or payload.get("sleep_awake_duration") or 0
             )
-            asleep_minutes = max(0, duration_minutes - awake_minutes)
+            raw_duration = payload.get("duration")
+            if raw_duration is not None:
+                raw_duration_int = int(raw_duration)
+                has_stage_totals = any(
+                    payload.get(k) is not None
+                    for k in ("sleep_deep_duration", "sleep_light_duration", "sleep_rem_duration")
+                )
+                if has_stage_totals or (
+                    awake_minutes > 0 and span_minutes >= raw_duration_int + awake_minutes
+                ):
+                    asleep_minutes = raw_duration_int
+                    duration_minutes = max(span_minutes, asleep_minutes + awake_minutes)
+                else:
+                    duration_minutes = raw_duration_int
+                    asleep_minutes = max(0, duration_minutes - awake_minutes)
+            else:
+                duration_minutes = span_minutes
+                asleep_minutes = max(0, duration_minutes - awake_minutes)
 
             stages: list[SleepStage] = []
             for segment in payload.get("items", []) or []:
@@ -946,6 +991,18 @@ class MiFitnessCloudAdapter(DataAdapter):
                         )
                 except Exception:
                     continue
+
+            explicit_nap = payload.get("is_nap")
+            if explicit_nap is not None:
+                is_nap = bool(explicit_nap)
+            else:
+                is_nap = (
+                    not stages
+                    and asleep_minutes < 180
+                    and int(payload.get("sleep_deep_duration") or 0) == 0
+                    and int(payload.get("sleep_light_duration") or 0) == 0
+                    and int(payload.get("sleep_rem_duration") or 0) == 0
+                )
 
             sleep_id = f"{item.get('sid', self.user_id)}_{item.get('time', int(sleep_end))}"
             yield SleepSession(
@@ -963,7 +1020,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 time_asleep_minutes=asleep_minutes,
                 time_awake_minutes=awake_minutes,
                 sleep_score=self._optional_int(payload.get("score") or payload.get("sleep_score")),
-                is_nap=bool(payload.get("is_nap", False)),
+                is_nap=is_nap,
                 stages=stages,
             )
 
