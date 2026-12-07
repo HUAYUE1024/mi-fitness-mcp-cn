@@ -58,7 +58,7 @@ export async function request(method, path, { body, params } = {}) {
     ok, status, error, method, path: url, body,
     ms: Math.round(performance.now() - t0),
     raw: json ?? text,
-    data: json && json.data !== undefined ? json.data : json,
+    data: ok ? (json && json.data !== undefined ? json.data : json) : null,
   };
   log.last = out;
   listeners.forEach((fn) => fn(out));

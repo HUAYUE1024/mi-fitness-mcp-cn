@@ -14,7 +14,7 @@ const ROWS = [
   ['workout_count', '运动次数', ' 次', false], ['workout_minutes', '运动时长', ' 分钟', false],
 ];
 const GAP_NAMES = { daily_activity: '每日活动', heart_rate: '心率', sleep: '睡眠', spo2: '血氧', stress: '压力' };
-const ui = { goal: 8000 };
+const ui = { goal: 8000, seq: 0 };
 
 export default {
   id: 'insights',
@@ -33,6 +33,7 @@ export default {
   },
 
   async load(root) {
+    const seq = ++ui.seq;
     const { start, end } = state.range;
     const [rep, rec, gaps, hr] = await Promise.all([
       get('/api/report', { start_date: start, end_date: end }),
@@ -40,9 +41,10 @@ export default {
       get('/api/gaps', { start_date: start, end_date: end }),
       get('/api/heart-rate-summary', { start_date: start, end_date: end }),
     ]);
-    const r = rep.data, k = rec.data, g = gaps.data || [], h = hr.data;
+    if (!root.isConnected || seq !== ui.seq) return;
+    const r = rep.data, k = rec.data, g = Array.isArray(gaps.data) ? gaps.data : [], h = hr.data;
     const coverage = r?.coverage;
-    const zoneTotal = h ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
+    const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
     root.innerHTML = String(html`
       <section class="card">
@@ -86,7 +88,7 @@ export default {
             return html`<div style="display:grid;grid-template-columns:64px minmax(0,1fr) 58px;gap:12px;align-items:center;border:0;padding:10px 0"><span><b style="font-weight:600">${name}</b><br><small class="faint">${range}</small></span>
               <div style="height:8px;border-radius:4px;background:var(--surface-3);overflow:hidden"><i style="display:block;height:100%;width:${p}%;background:${raw(color)};border-radius:4px"></i></div><b class="num" style="text-align:right">${p.toFixed(1)}%</b></div>`;
           })}</div>
-          ${h.overall?.count ? html`<p class="muted" style="margin-top:14px;font-size:12.5px">共 ${num(h.overall.count)} 个样本，区间最低 ${h.overall.min}，平均 ${h.overall.avg}，最高 ${h.overall.max} bpm。</p>` : ''}` : empty('没有心率样本', '', 'heart')}
+          ${h.overall?.count ? html`<p class="muted" style="margin-top:14px;font-size:12.5px">共 ${num(h.overall.count)} 个样本，区间最低 ${h.overall.min}，平均 ${h.overall.avg}，最高 ${h.overall.max} bpm。</p>` : ''}` : empty(hr.ok ? '没有心率样本' : '无法读取心率', hr.ok ? '' : hr.error, hr.ok ? 'heart' : 'alert')}
         </section>
       </div>
 

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.7.3（仪表盘鉴权与资源回收加固、扫码长轮询串行化与 API 状态/日期边界修复）
+
+### 修复
+
+- **前端错误响应空值隔离与页面防崩溃（`api.js`、`insights.js`、`overview.js`）**：非 2xx 响应（如 `401` 未授权、`503` 未配置）不再把 `{detail: "..."}` 误塞入 `res.data`，统一返回 `data: null`，彻底消除洞察页与概览页在鉴权失败或未配置时抛出 `TypeError` 崩溃的问题；同时移除概览页冗余的 `/api/heart-rate-summary` 请求。
+- **Chart.js 实例与 `ResizeObserver` 生命周期回收（`charts.js`、`app.js`）**：新增 `destroyChartsIn(root)` 与断连节点自动清理，在视图切换销毁旧 DOM 前同步销毁所有图表实例并移除主题重绘监听，杜绝长时间使用仪表盘时的 Canvas / 内存泄漏。
+- **扫码登录长轮询串行化与资源释放（`access.js`、`api.py`）**：
+  - 将前端扫码轮询由重叠 `setInterval(2500)` 改为等待单次 15 秒长轮询返回后再调度的串行 `setTimeout`，在确认、过期、`401`/`404` 或切页/关窗时立即停止并调用 `URL.revokeObjectURL()` 释放二维码 Blob。
+  - 修复 `GET /api/auth/qr/{token}.png` 在扫码确认/过期清除 PNG 后触发 `KeyError` 返回 HTTP 500 的问题（现返回 `404`）；`qr_start` 下载二维码增加 `raise_for_status()` 校验。
+- **未配置账号状态准确回显与事件循环非阻塞（`api.py`）**：修复无默认凭据时 `GET /api/status` 返回 `503` 导致仪表盘误报“后端离线”的问题，现准确返回 `200 {"mode": "not_configured"}`；将 `GET /api/auth/keys` 改为同步端点交由线程池执行，避免 SQLite 读取阻塞 FastAPI 事件循环。
+- **前端异步竞态与后端日期边界校验（`views/*.js`、`analytics.py`、`storage/__init__.py`）**：为趋势、睡眠、洞察、数据、接入页补齐单调请求序号与 `root.isConnected` 守卫，防止快速切换筛选或切页时旧响应覆盖新内容；`get_sleep_summary`、`find_data_gaps` 显式拒绝 `start_date > end_date`（返回 `400`），`Database.distinct_dates` 补齐 `end_date` 校验。
+- **测试**：新增 6 项后端与 Node.js 前端回归测试，测试套件扩充至 **281** 项并全部离线通过。
+
 ## 0.7.2（代理容错、Docker 健康检查与 `--host 0.0.0.0` 白名单及云端字段健壮性修复）
 
 ### 修复

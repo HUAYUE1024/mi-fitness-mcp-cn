@@ -13,7 +13,7 @@ const COLORS = {
   awake: 'var(--c-workout)',
 };
 const NAMES = { deep: '深睡', rem: 'REM', light: '浅睡', awake: '清醒' };
-const ui = { selected: null };
+const ui = { selected: null, seq: 0 };
 
 const nightDate = (s) => s.end_at.slice(0, 10);
 
@@ -28,12 +28,14 @@ export default {
   },
 
   async load(root) {
+    const seq = ++ui.seq;
     const { start, end } = state.range;
     const [list, sum] = await Promise.all([
       get('/api/sleep', { start_date: start, end_date: end, include_naps: false }),
       get('/api/sleep-summary', { start_date: start, end_date: end }),
     ]);
-    const nights = list.ok ? list.data : [];
+    if (!root.isConnected || seq !== ui.seq) return;
+    const nights = list.ok && Array.isArray(list.data) ? list.data : [];
     if (!nights.length) {
       root.innerHTML = String(html`<section class="card">${empty(list.ok ? '这段时间没有睡眠记录' : '读取失败', list.ok ? '手环需要在睡眠时佩戴，并在小米运动健康里开启睡眠监测。' : list.error, 'moon')}</section>`);
       return;

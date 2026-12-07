@@ -1072,6 +1072,7 @@ class Database:
     ) -> list[str]:
         table = TABLES[data_type]
         validate_date(start_date, "start_date")
+        validate_date(end_date, "end_date")
         end = _next_day(end_date)
         with self._read_snapshot() as conn:
             if data_type in _DENSE_SKIP_TABLES:

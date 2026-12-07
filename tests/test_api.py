@@ -443,3 +443,41 @@ def test_healthz_is_exempt_from_api_key_gate_for_docker_healthcheck(client, monk
     assert client.get("/healthz").status_code == 200
     assert client.get("/healthz").json() == {"status": "ok"}
     assert client.get("/api/info").status_code == 401
+
+
+def test_status_returns_not_configured_when_default_context_missing(client, monkeypatch):
+    monkeypatch.setattr(client.app.state, "demo", False)
+    monkeypatch.setattr(client.app.state, "default_context", None)
+
+    resp = client.get("/api/status", params={"deep": False})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["mode"] == "not_configured"
+    assert body["connected"] is False
+    assert body["sync_in_progress"] is False
+
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "s3cret")
+    assert client.get("/api/status", params={"deep": False}).status_code == 401
+    authed = client.get("/api/status", params={"deep": False}, headers={"X-API-Key": "s3cret"})
+    assert authed.status_code == 200 and authed.json()["mode"] == "not_configured"
+
+
+def test_qr_png_returns_404_after_confirmation_pops_png(client):
+    client.app.state.qr_sessions["confirmed-tok"] = {
+        "status": "confirmed",
+        "created_at": time.time(),
+        "expires_in": 60,
+        "lp": "",
+        "region": "cn",
+    }
+    resp = client.get("/api/auth/qr/confirmed-tok.png")
+    assert resp.status_code == 404
+
+
+def test_reversed_date_range_rejected_and_distinct_dates_validates_end_date(client):
+    reversed_range = {"start_date": "2026-04-10", "end_date": "2026-04-01"}
+    assert client.get("/api/gaps", params=reversed_range).status_code == 400
+    assert client.get("/api/sleep-summary", params=reversed_range).status_code == 400
+
+    with pytest.raises(ValueError, match="end_date"):
+        client.app.state.db.distinct_dates("daily_activity", "demo", "2026-02-01", "2026-02-30")

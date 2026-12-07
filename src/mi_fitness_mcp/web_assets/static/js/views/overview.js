@@ -6,7 +6,7 @@ import { raw } from '../lib/dom.js';
 const spark = (v, c) => raw(sparkRaw(v, c));
 const ring = (o) => raw(ringRaw(o));
 import { get } from '../lib/api.js';
-import { num, duration, mean, addDays, weekdayShort, mdLabel, todayStr } from '../lib/format.js';
+import { num, duration, mdLabel } from '../lib/format.js';
 import { empty, delta } from '../lib/ui.js';
 import { state } from '../state.js';
 
@@ -37,8 +37,7 @@ export default {
   subtitle: (r) => `${r.start} 至 ${r.end}`,
   async load(root) {
     const { start, end } = state.range;
-    const week = addDays(end, -6);
-    const [ov, rep, steps, rhr, sleepS, spo2, stress, hr] = await Promise.all([
+    const [ov, rep, steps, rhr, sleepS, spo2, stress] = await Promise.all([
       get('/api/overview', { date: end }),
       get('/api/report', { start_date: start, end_date: end }),
       get('/api/metric-series', { metric: 'steps', start_date: start, end_date: end }),
@@ -46,11 +45,11 @@ export default {
       get('/api/metric-series', { metric: 'sleep_minutes', start_date: start, end_date: end }),
       get('/api/metric-series', { metric: 'spo2', start_date: start, end_date: end }),
       get('/api/metric-series', { metric: 'stress', start_date: start, end_date: end }),
-      get('/api/heart-rate-summary', { start_date: week, end_date: end }),
     ]);
+    if (!root.isConnected) return;
     if (!ov.ok) { root.innerHTML = String(empty('无法读取数据', ov.error, 'alert')); return; }
     const o = ov.data, r = rep.data, m = r?.metrics || {}, c = r?.change_pct || {};
-    const vals = (res) => (res.data || []).map((d) => d.value);
+    const vals = (res) => (Array.isArray(res.data) ? res.data : []).map((d) => d.value);
     const t = o.today;
     const night = o.sleep_last_night;
     const asleep = night?.time_asleep_minutes;

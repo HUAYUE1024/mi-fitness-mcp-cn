@@ -1,4 +1,5 @@
 import { html, raw, mount } from './lib/dom.js';
+import { destroyChartsIn } from './lib/charts.js';
 import { icon, LOGO } from './lib/icons.js';
 import { get } from './lib/api.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
@@ -66,8 +67,10 @@ async function paintStatus() {
 }
 
 async function show(id) {
+  const prevView = current;
   const view = BY_ID[id] || overview;
   const mine = ++token;
+  prevView?.cleanup?.();
   current = view;
   state.view = view.id;
   document.title = `${view.title} · Mi Fitness`;
@@ -76,8 +79,9 @@ async function show(id) {
   document.querySelectorAll('[data-nav]').forEach((a) => (a.dataset.nav === view.id ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
   renderTools(view);
 
-  // 每次切换换一个全新的容器：旧页面的事件监听随旧节点一起丢弃，不会叠加
+  // 每次切换换一个全新的容器：先销毁旧图表实例并释放监听，避免内存泄漏
   const old = $('#view');
+  destroyChartsIn(old);
   const fresh = old.cloneNode(false);
   old.replaceWith(fresh);
   mount(fresh, html`<div class="grid g-4">${[1, 2, 3, 4].map(() => skeleton(132))}</div>${skeleton(300)}`);

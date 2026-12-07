@@ -260,3 +260,213 @@ def test_vendored_chartjs_is_local_and_csp_safe():
 def test_page_makes_no_third_party_requests(client):
     page = client.get("/", headers={"Accept": "text/html"}).text
     assert not re.search(r'(?:src|href)="https?://', page), "页面不应引用任何外部资源"
+
+
+def test_api_error_sets_data_null_and_insights_handles_401_and_503(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+        globalThis.document = {
+          dispatchEvent() {},
+          addEventListener() {},
+          createElement: () => ({ dataset: {}, setAttribute() {}, append() {} }),
+          body: { appendChild: (el) => el },
+        };
+        globalThis.CustomEvent = class CustomEvent { constructor(type) { this.type = type; } };
+        let status = 401, detail = 'Invalid API key';
+        globalThis.fetch = async () => ({
+          status,
+          text: async () => JSON.stringify({ detail }),
+        });
+        const { get } = await import('./js/lib/api.js');
+        const res401 = await get('/api/report', { start_date: '2026-04-01', end_date: '2026-04-07' });
+        assert.equal(res401.ok, false);
+        assert.equal(res401.status, 401);
+        assert.equal(res401.data, null);
+        assert.equal(res401.error, 'Invalid API key');
+
+        const { default: insights } = await import('./js/views/insights.js');
+        const root = { isConnected: true, innerHTML: '' };
+        await insights.load(root);
+        assert.match(root.innerHTML, /无法生成报告/);
+        assert.match(root.innerHTML, /无法读取纪录/);
+        assert.match(root.innerHTML, /无法读取心率/);
+        assert.match(root.innerHTML, /无法检测缺口/);
+        assert.match(root.innerHTML, /Invalid API key/);
+
+        status = 503;
+        detail = 'Server not configured';
+        await insights.load(root);
+        assert.match(root.innerHTML, /Server not configured/);
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_charts_destroy_on_view_switch_and_prune_disconnected(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        const listeners = new Map();
+        globalThis.document = {
+          documentElement: {},
+          body: { appendChild() {} },
+          createElement: () => ({ style: {} }),
+          addEventListener(type, fn) { listeners.set(type, fn); },
+        };
+        globalThis.getComputedStyle = () => ({ color: '', getPropertyValue: () => '' });
+        let created = 0, destroyed = 0;
+        globalThis.Chart = class FakeChart {
+          constructor() { created++; }
+          destroy() { destroyed++; }
+        };
+        const { chart, destroyChartsIn } = await import('./js/lib/charts.js');
+        const makeEl = () => ({
+          isConnected: true,
+          innerHTML: '',
+          querySelector: () => ({ getContext: () => ({}) }),
+        });
+        const el1 = makeEl(), el2 = makeEl();
+        const root = { contains: (node) => node === el1 || node === el2 };
+        const pts = [{ date: '2026-04-01', value: 100 }, { date: '2026-04-02', value: 200 }];
+        chart(el1, pts);
+        chart(el2, pts);
+        assert.equal(created, 2);
+        assert.equal(destroyed, 0);
+
+        destroyChartsIn(root);
+        assert.equal(destroyed, 2);
+        assert.equal(el1._chart, null);
+        assert.equal(el2._chart, null);
+
+        // Theme switch must not recreate destroyed view charts.
+        listeners.get('theme-changed')();
+        assert.equal(created, 2);
+
+        // Disconnected elements are pruned automatically when drawing a new chart.
+        const el3 = makeEl(), el4 = makeEl();
+        chart(el3, pts);
+        assert.equal(created, 3);
+        el3.isConnected = false;
+        chart(el4, pts);
+        assert.equal(created, 4);
+        assert.equal(destroyed, 3);
+        assert.equal(el3._chart, null);
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        const revoked = [];
+        globalThis.URL = {
+          createObjectURL: () => 'blob:qr-fixture',
+          revokeObjectURL: (u) => revoked.push(u),
+        };
+        const modalEl = {
+          isConnected: true,
+          className: '',
+          innerHTML: '',
+          querySelector(sel) {
+            if (sel === '#qr-img') return (this._img ??= { src: '' });
+            if (sel === '#qr-msg') return (this._msg ??= { textContent: '' });
+            if (sel === '#qr-left') return (this._left ??= { textContent: '' });
+            if (sel === '[data-copy-url]') return { addEventListener() {} };
+            return null;
+          },
+          addEventListener() {},
+          remove() { this.isConnected = false; },
+        };
+        globalThis.document = {
+          createElement: () => ({
+            firstChild: modalEl,
+            addEventListener() {},
+            remove() { modalEl.isConnected = false; },
+          }),
+          body: { append() {}, appendChild: (el) => el },
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() {},
+        };
+        globalThis.CustomEvent = class CustomEvent { constructor(type) { this.type = type; } };
+        const scheduled = [];
+        let clearedTimeouts = 0;
+        globalThis.setTimeout = (fn) => { scheduled.push(fn); return scheduled.length; };
+        globalThis.clearTimeout = () => { clearedTimeouts++; };
+        globalThis.setInterval = () => 99;
+        globalThis.clearInterval = () => {};
+
+        let inFlight = 0, maxInFlight = 0, pollCount = 0;
+        let releaseFirstPoll;
+        globalThis.fetch = async (url) => {
+          if (url.startsWith('/api/auth/qr/start')) {
+            return { status: 200, text: async () => JSON.stringify({ qr_token: 'tok1', expires_in: 120, login_url: 'https://account.xiaomi.com/qr' }) };
+          }
+          if (url === '/api/auth/qr/tok1.png') {
+            return { ok: true, blob: async () => new Blob(['png']) };
+          }
+          if (url.startsWith('/api/auth/qr/poll')) {
+            pollCount++;
+            inFlight++;
+            maxInFlight = Math.max(maxInFlight, inFlight);
+            if (pollCount === 1) {
+              await new Promise((resolve) => { releaseFirstPoll = resolve; });
+              inFlight--;
+              return { status: 200, text: async () => JSON.stringify({ status: 'waiting' }) };
+            }
+            inFlight--;
+            return { status: 200, text: async () => JSON.stringify({ status: 'expired' }) };
+          }
+          return { status: 200, text: async () => JSON.stringify({ data: [] }) };
+        };
+
+        const { default: access } = await import('./js/views/access.js');
+        const root = { isConnected: true };
+        await access.startQr(root);
+        assert.equal(modalEl._img.src, 'blob:qr-fixture');
+        assert.equal(scheduled.length, 1);
+
+        // Start first poll: no second timer is scheduled until first poll settles.
+        const firstRun = scheduled.shift()();
+        assert.equal(scheduled.length, 0);
+        releaseFirstPoll();
+        await firstRun;
+        assert.equal(maxInFlight, 1);
+        assert.equal(scheduled.length, 1);
+
+        // Second poll gets expired: polling stops and object URL is revoked.
+        await scheduled.shift()();
+        assert.equal(scheduled.length, 0);
+        assert.deepEqual(revoked, ['blob:qr-fixture']);
+        assert.match(modalEl._msg.textContent, /已过期/);
+        assert.ok(clearedTimeouts >= 1);
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr

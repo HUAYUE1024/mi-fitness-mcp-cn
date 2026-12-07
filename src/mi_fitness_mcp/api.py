@@ -539,7 +539,7 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
 
 
 @app.get("/api/auth/keys")
-async def list_keys(request: Request) -> dict:
+def list_keys(request: Request) -> dict:
     _require_admin(request)
     with request.app.state.db._get_connection() as conn:
         rows = conn.execute(
@@ -635,7 +635,9 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         login_url = data.get("loginUrl", "") or ""
         if login_url:
             xiaomi_https_url(login_url)
-        png = (await client.get(xiaomi_https_url(data["qr"]))).content
+        qr_resp = await client.get(xiaomi_https_url(data["qr"]))
+        qr_resp.raise_for_status()
+        png = qr_resp.content
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="请求小米登录服务失败") from exc
     except ValueError as exc:
@@ -664,9 +666,10 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
 async def qr_png(token: str, request: Request) -> Response:
     _require_admin(request)
     sess = request.app.state.qr_sessions.get(token)
-    if sess is None:
+    png = sess.get("png") if sess is not None else None
+    if png is None:
         raise HTTPException(status_code=404, detail="二维码不存在或已过期")
-    return Response(content=sess["png"], media_type="image/png")
+    return Response(content=png, media_type="image/png")
 
 
 @app.get("/api/auth/qr/poll")
@@ -683,6 +686,7 @@ async def qr_poll(token: str, request: Request) -> dict:
         return {"status": "waiting"}
     if time.time() - sess["created_at"] > sess["expires_in"] + 10:
         sess["status"] = "expired"
+        sess.pop("png", None)
         return {"status": "expired"}
 
     try:
@@ -764,14 +768,30 @@ async def api_info() -> dict[str, Any]:
 @app.get("/api/status")
 async def get_status(request: Request, deep: bool = True) -> dict:
     """连接状态。deep=true 时真实请求小米云做健康检查。"""
-    ctx = await _resolve_context_async(request)
-    config = request.app.state.config
-    if request.app.state.demo:
+    state = request.app.state
+    if state.demo:
         return {"mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
                 "message": "演示模式：合成数据，未连接小米云", "sync_in_progress": False}
+    header = request.headers.get("x-api-key")
+    if state.default_context is None and (
+        not header or _secret_equals(header, os.environ.get("MI_FITNESS_API_KEY"))
+    ):
+        return {
+            "mode": "not_configured",
+            "connected": False,
+            "message": "Server not configured.",
+            "sync_in_progress": False,
+        }
+    ctx = await _resolve_context_async(request)
+    config = state.config
     adapter = ctx.adapter
     if adapter is None:
-        return {"mode": "not_configured", "connected": False, "message": "Server not configured."}
+        return {
+            "mode": "not_configured",
+            "connected": False,
+            "message": "Server not configured.",
+            "sync_in_progress": False,
+        }
     syncing = bool(ctx.sync_service and ctx.sync_service.sync_in_progress)
     if syncing or not deep:
         connected = adapter.is_connected()

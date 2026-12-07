@@ -9,7 +9,7 @@ const ENDPOINTS = [
   ['GET', '/api/sleep-summary', '睡眠规律与分期占比'], ['GET', '/api/heart-rate-summary', '逐日心率与区间分布'], ['GET', '/api/records', '个人纪录与连续达标'],
   ['GET', '/api/gaps', '缺数据的日期'], ['GET', '/api/export', '导出 CSV / JSON'], ['POST', '/api/sync', '同步（可后台运行）'],
 ];
-const ui = { qr: null, timer: null, tick: null };
+const ui = { qr: null, timer: null, tick: null, qrUrl: null, qrRun: 0, seq: 0 };
 const when = (v, fallback = '从未') => (v ? v.slice(0, 16).replace('T', ' ') : fallback);
 
 export default {
@@ -54,7 +54,9 @@ export default {
 
   async startQr(root) {
     this.stopQr();
+    const runId = ++ui.qrRun;
     const res = await post('/api/auth/qr/start', {}, { region: 'cn' });
+    if (runId !== ui.qrRun || !root.isConnected) return;
     if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
     const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
     let left = ttl;
@@ -65,24 +67,73 @@ export default {
       <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => this.stopQr() });
     try {
       const { blob } = await import('../lib/api.js');
-      m.el.querySelector('#qr-img').src = URL.createObjectURL(await blob(`/api/auth/qr/${token}.png`));
-    } catch { toast('二维码图片加载失败', 'error'); }
+      const objUrl = URL.createObjectURL(await blob(`/api/auth/qr/${token}.png`));
+      if (runId !== ui.qrRun || !m.el.isConnected) {
+        URL.revokeObjectURL(objUrl);
+        return;
+      }
+      ui.qrUrl = objUrl;
+      m.el.querySelector('#qr-img').src = objUrl;
+    } catch {
+      if (runId === ui.qrRun && m.el.isConnected) toast('二维码图片加载失败', 'error');
+    }
+    if (runId !== ui.qrRun || !m.el.isConnected) return;
     m.el.querySelector('[data-copy-url]').addEventListener('click', () => copy(url, '登录链接已复制'));
     const paint = () => { const el = m.el.querySelector('#qr-left'); if (el) el.textContent = `有效期剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; };
     paint();
-    ui.tick = setInterval(() => { left -= 1; paint(); if (left <= 0) { this.stopQr(); m.el.querySelector('#qr-msg').textContent = '二维码已过期，请关闭后重新生成。'; } }, 1000);
-    ui.timer = setInterval(async () => {
+    ui.tick = setInterval(() => {
+      left -= 1;
+      paint();
+      if (left <= 0) {
+        this.stopQr();
+        const msg = m.el.querySelector('#qr-msg');
+        if (msg) msg.textContent = '二维码已过期，请关闭后重新生成。';
+      }
+    }, 1000);
+    // 串行长轮询：等当前请求返回后再发起下一次，避免与后端 15s 长轮询重叠堆积
+    const pollNext = async () => {
+      if (runId !== ui.qrRun || !m.el.isConnected) return;
       const r = await get('/api/auth/qr/poll', { token });
-      if (r.raw?.status !== 'confirmed') return;
-      this.stopQr(); m.close();
-      if (r.raw.api_key) { this.reveal(root, r.raw.api_key); } else { toast(r.raw.note || '已确认，但没有拿到凭据', 'info', '扫码完成'); this.load(root); }
-    }, 2500);
+      if (runId !== ui.qrRun || !m.el.isConnected) return;
+      if (r.raw?.status === 'confirmed') {
+        this.stopQr();
+        m.close();
+        if (r.raw.api_key) {
+          this.reveal(root, r.raw.api_key);
+        } else {
+          toast(r.raw.note || '已确认，但没有拿到凭据', 'info', '扫码完成');
+          this.load(root);
+        }
+        return;
+      }
+      if (r.raw?.status === 'expired' || r.status === 404 || r.status === 401) {
+        this.stopQr();
+        const msg = m.el.querySelector('#qr-msg');
+        if (msg) msg.textContent = '二维码已过期，请关闭后重新生成。';
+        return;
+      }
+      ui.timer = setTimeout(pollNext, 1000);
+    };
+    ui.timer = setTimeout(pollNext, 1000);
   },
 
-  stopQr() { clearInterval(ui.timer); clearInterval(ui.tick); ui.timer = ui.tick = null; },
+  stopQr() {
+    ui.qrRun += 1;
+    clearTimeout(ui.timer);
+    clearInterval(ui.tick);
+    ui.timer = ui.tick = null;
+    if (ui.qrUrl) {
+      URL.revokeObjectURL(ui.qrUrl);
+      ui.qrUrl = null;
+    }
+  },
+
+  cleanup() { this.stopQr(); },
 
   async load(root) {
+    const seq = ++ui.seq;
     const res = await get('/api/auth/keys');
+    if (!root.isConnected || seq !== ui.seq) return;
     const keys = res.ok ? res.data : [];
     const demo = state.status?.mode === 'demo';
     root.innerHTML = String(html`

@@ -75,6 +75,8 @@ class AnalyticsService(QueryService):
         """睡眠均值、各阶段占比与作息规律（入睡时间的离散程度越小越规律）。"""
         validate_date(start_date, "start_date")
         validate_date(end_date, "end_date")
+        if start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
         return self._cached(
             "sleep_summary",
             {"s": start_date, "e": end_date},
@@ -362,6 +364,8 @@ class AnalyticsService(QueryService):
             raise ValueError(f"未知数据类型: {', '.join(unknown)}")
         validate_date(start_date, "start_date")
         validate_date(end_date, "end_date")
+        if start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
 
         def _compute() -> list[dict[str, Any]]:
             all_days = _days_between(start_date, end_date)

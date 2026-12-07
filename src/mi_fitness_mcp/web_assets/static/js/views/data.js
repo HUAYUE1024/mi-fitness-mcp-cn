@@ -18,7 +18,7 @@ const SETS = {
   stress: { label: '压力', path: '/api/stress', limit: 400, cols: [['timestamp', '时间', T], ['stress_score', '压力分', (v) => v, 'r'], ['level', '等级', (v) => lvl[v] || v]] },
   abnormal_heart_beat: { label: '异常心跳', path: '/api/abnormal-heart-beat', cols: [['start_at', '开始', T], ['end_at', '结束', (v) => hm(v)], ['duration_seconds', '持续', (v) => `${v} 秒`, 'r']] },
 };
-const ui = { type: 'daily_activity' };
+const ui = { type: 'daily_activity', seq: 0 };
 
 export default {
   id: 'data',
@@ -38,11 +38,14 @@ export default {
   },
 
   async load(root) {
-    const set = SETS[ui.type];
+    const seq = ++ui.seq;
+    const type = ui.type;
+    const set = SETS[type];
     const { start, end } = state.range;
     const res = await get(set.path, { start_date: start, end_date: end, limit: set.limit });
-    const rows = res.ok ? res.data : [];
-    const shown = rows.slice(ui.type === 'heart_rate' || ui.type === 'spo2' || ui.type === 'stress' ? -set.limit : 0);
+    if (!root.isConnected || seq !== ui.seq) return;
+    const rows = res.ok && Array.isArray(res.data) ? res.data : [];
+    const shown = rows.slice(type === 'heart_rate' || type === 'spo2' || type === 'stress' ? -set.limit : 0);
 
     root.innerHTML = String(html`
       <section class="card">

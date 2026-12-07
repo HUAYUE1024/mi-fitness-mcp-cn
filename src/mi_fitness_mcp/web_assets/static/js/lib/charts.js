@@ -110,6 +110,20 @@ function cleanupEl(el) {
   }
 }
 
+function pruneDisconnectedCharts() {
+  for (const handle of [...activeCharts]) {
+    if (!handle.el.isConnected) cleanupEl(handle.el);
+  }
+}
+
+export function destroyChartsIn(root) {
+  for (const handle of [...activeCharts]) {
+    if (!handle.el.isConnected || (root && root.contains(handle.el))) {
+      cleanupEl(handle.el);
+    }
+  }
+}
+
 if (typeof document !== 'undefined') {
   document.addEventListener('theme-changed', () => {
     for (const redraw of [...activeCharts]) {
@@ -150,6 +164,7 @@ export function chart(el, series, opt = {}) {
     fmt = (v) => `${compact(v)}${unit}`,
   } = opt;
   const data = series.filter((d) => d.value != null);
+  pruneDisconnectedCharts();
   cleanupEl(el);
   if (!data.length) {
     el.innerHTML = '';
@@ -349,6 +364,7 @@ export function hypnogram(el, stages, colors) {
   const lanes = ['awake', 'rem', 'light', 'deep'];
   const labels = { awake: '清醒', rem: 'REM', light: '浅睡', deep: '深睡' };
   const total = stages.reduce((a, s) => a + s.minutes, 0) || 1;
+  pruneDisconnectedCharts();
   cleanupEl(el);
 
   const render = () => {

@@ -13,7 +13,7 @@ const GROUPS = [
 ];
 const FLAT = Object.fromEntries(GROUPS.flatMap(([, items]) => items.map((m) => [m[0], m])));
 const GRAN = [['day', '按日'], ['week', '按周'], ['month', '按月']];
-const ui = { metric: 'steps', gran: 'day' };
+const ui = { metric: 'steps', gran: 'day', seq: 0 };
 
 export default {
   id: 'trends',
@@ -29,9 +29,13 @@ export default {
   },
 
   async load(root) {
-    const [, label, unit, color, kind] = FLAT[ui.metric];
-    const res = await get('/api/metric-series', { metric: ui.metric, granularity: ui.gran, start_date: state.range.start, end_date: state.range.end });
-    const data = res.ok ? res.data : [];
+    const seq = ++ui.seq;
+    const metric = ui.metric;
+    const gran = ui.gran;
+    const [, label, unit, color, kind] = FLAT[metric];
+    const res = await get('/api/metric-series', { metric, granularity: gran, start_date: state.range.start, end_date: state.range.end });
+    if (!root.isConnected || seq !== ui.seq) return;
+    const data = res.ok && Array.isArray(res.data) ? res.data : [];
     const vals = data.map((d) => d.value);
     const digits = ['weight_kg', 'bmi', 'body_fat_pct'].includes(ui.metric) ? 1 : 0;
     const fmt = (v) => `${num(v, digits)}${unit ? ` ${unit}` : ''}`;
