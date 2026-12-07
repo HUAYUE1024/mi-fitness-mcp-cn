@@ -15,11 +15,15 @@ import base64
 import contextlib
 import hashlib
 import json
+import logging
 import os
 import tempfile
 import threading
 from collections import OrderedDict
 from pathlib import Path
+from typing import Any
+
+logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "mi-fitness-mcp"
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
@@ -80,6 +84,22 @@ def cors_origins_from_env(default_regex: str) -> dict:
         if origins:
             return {"allow_origins": origins}
     return {"allow_origin_regex": default_regex}
+
+
+def build_async_http_client(**kwargs: Any):
+    """Build an httpx.AsyncClient, falling back to trust_env=False on malformed proxy/NO_PROXY env."""
+    import httpx
+
+    try:
+        return httpx.AsyncClient(**kwargs)
+    except (httpx.InvalidURL, ValueError) as exc:
+        if kwargs.get("trust_env") is False:
+            raise
+        logger.warning(
+            "Ignoring malformed proxy/NO_PROXY environment setting (%s); falling back to direct connection",
+            exc,
+        )
+        return httpx.AsyncClient(**kwargs, trust_env=False)
 
 
 # ------------------------------------------------------- Encrypted local vault

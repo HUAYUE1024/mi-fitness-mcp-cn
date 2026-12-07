@@ -47,6 +47,7 @@ from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
 from mi_fitness_mcp.security import (
+    build_async_http_client,
     cors_origins_from_env,
     default_allowed_hosts,
     delete_api_key_secret,
@@ -202,7 +203,7 @@ async def lifespan(app: FastAPI):
 def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
     client = getattr(state, "qr_http_client", None)
     if client is None:
-        client = httpx.AsyncClient(
+        client = build_async_http_client(
             follow_redirects=False,
             timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
             limits=httpx.Limits(max_keepalive_connections=5, max_connections=10, keepalive_expiry=60.0),
@@ -217,9 +218,9 @@ def _secret_equals(provided: str | None, expected: str | None) -> bool:
 
 async def _gate(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性并缓存到 request.state。"""
-    # 浏览器打开仪表盘壳页面本身不含健康数据，放行以便在 UI 内输入 API Key
+    # 浏览器打开仪表盘壳页面与容器 liveness 探针本身不含健康数据，放行以便在 UI 内输入 API Key 或供 Docker HEALTHCHECK 使用
     if request.method == "GET" and (
-        request.url.path == "/dashboard"
+        request.url.path in ("/dashboard", "/healthz")
         or (request.url.path == "/" and _wants_html(request))
     ):
         return
@@ -746,6 +747,12 @@ async def root(request: Request) -> Response | dict[str, Any]:
 async def dashboard_page() -> HTMLResponse:
     """始终返回 Web 仪表盘页面。"""
     return _dashboard_html()
+
+
+@app.get("/healthz", include_in_schema=False)
+async def healthz() -> dict[str, str]:
+    """轻量存活探针（供 Docker HEALTHCHECK 使用，不暴露健康或账号信息）。"""
+    return {"status": "ok"}
 
 
 @app.get("/api/info")

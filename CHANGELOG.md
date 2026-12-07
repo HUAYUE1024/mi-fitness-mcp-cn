@@ -1,9 +1,22 @@
 # Changelog
 
+## 0.7.2（代理容错、Docker 健康检查与 `--host 0.0.0.0` 白名单及云端字段健壮性修复）
+
+### 修复
+
+- **代理 / `NO_PROXY=[::1]` 环境容错**：新增 `build_async_http_client()`（同时覆盖云端适配器与扫码登录客户端），当环境变量含 `[::1]` 等 `httpx` 无法解析的代理写法时自动记录警告并降级为直连（合法代理继续生效），并将 `_build_client()` 移入 `connect()` 的 `try` 块内，彻底杜绝代理环境登录直接崩溃。
+- **Docker `docker run` / `--host 0.0.0.0` Host 白名单修复**：修复绑定 `0.0.0.0` / `::` 时误将 `MI_FITNESS_ALLOWED_HOSTS` 设为 `"0.0.0.0"` 导致 `127.0.0.1` / `localhost` 返回 HTTP 403 的问题；绑定指定局域网 IP 时同时保留回环地址。
+- **Docker `HEALTHCHECK` 兼容静态 API Key 与代理环境**：新增无敏感数据的纯存活探针 `GET /healthz`（免 `X-API-Key` 鉴权），`Dockerfile` 健康检查改用 `/healthz` 且显式绕过环境代理，解决开启 `MI_FITNESS_API_KEY` 后容器恒定 `unhealthy` 的问题。
+- **云端字段解析健壮性**：
+  - `iter_sleep_sessions` 的 `is_nap` 改为安全布尔解析（避免字符串 `"false"`/`"0"` 被 `bool()` 误转为 `True`）；`_sleep_stage_name` 对未验证/未知分期码（如 `1`）按码去重记录一次 `warning` 日志。
+  - `iter_body_measurements` 跳过非法 `weight <= 0` 记录，并对 `bmi` 使用 `_optional_float`（解决基础体脂秤返回 `bmi: 0` 触发 `gt=0` 校验崩溃）；`_optional_float` / `_optional_int` 安全处理空串 `""`；心率构建兼容 `null` 数值字段。
+- **CLI `report --period month --end-date` 修复**：当显式指定历史 `--end-date` 时，月报起始日期按 `end_date - 29 天` 计算而非按今天倒推。
+- **文档与测试**：`README.md` / `README.en.md` 版本徽章升级为 PyPI 动态徽章；新增 7 项回归测试，测试套件扩充至 **275** 项并全部离线通过。
+
 ## 0.7.1（云端步数去重、睡眠分期映射、净睡眠时长与午睡识别修复）
 
 > 感谢社区贡献者 [@DuanZGit](https://github.com/DuanZGit)（PR #1）与 [@codinglemom](https://github.com/codinglemom)（PR #2）基于真实国服小米运动健康云端响应与 App 界面逐项验证并提交修复！
-> 老用户升级后建议重拉一次活动与睡眠以原地覆盖历史 SQLite 数据：`mi-fitness-mcp sync --type daily_activity --full` 与 `mi-fitness-mcp sync --type sleep --full`（如需更早历史可加 `--start-date YYYY-MM-DD`）。
+> 老用户升级后建议重拉一次活动与睡眠以原地覆盖历史 SQLite 数据：`mi-fitness-mcp sync --type daily_activity --full` 与 `mi-fitness-mcp sync --type sleep --full`（如需更早历史可加 `--start-date YYYY-MM-DD`）。测试套件扩充至 **268** 项。
 
 ### 修复
 

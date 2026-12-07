@@ -237,9 +237,10 @@ def _arrow(change):
 def cmd_report(args):
     service, source = _open_service(args)
     end = args.end_date or _today()
+    span_days = 29 if args.period == "month" else 6
     start = args.start_date or (
-        _days_ago(29) if args.period == "month" else (datetime.strptime(end, "%Y-%m-%d") - timedelta(days=6)).strftime("%Y-%m-%d")
-    )
+        datetime.strptime(end, "%Y-%m-%d") - timedelta(days=span_days)
+    ).strftime("%Y-%m-%d")
     report = service.get_period_report(start, end)
     if args.json:
         return _print_json(report)
@@ -365,17 +366,23 @@ def cmd_serve(args):
     asyncio.run(server_main(demo=args.demo))
 
 
+def _ensure_allowed_hosts_for_bind(host: str) -> None:
+    """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
+    if host in LOOPBACK:
+        return
+    if host not in ("0.0.0.0", "::"):
+        os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", f"127.0.0.1,localhost,::1,[::1],{host}")
+    if not os.environ.get("MI_FITNESS_API_KEY"):
+        print("⚠️  绑定到非本机地址但未设置 MI_FITNESS_API_KEY，健康数据将暴露给局域网。")
+        print("    建议先设置环境变量 MI_FITNESS_API_KEY 再启动。")
+
+
 def cmd_api(args):
     import uvicorn
 
     if args.demo:
         os.environ["MI_FITNESS_DEMO"] = "1"
-    if args.host not in LOOPBACK:
-        # 非回环绑定：Host 白名单放行该地址（默认仅本机域名，见 security.py）
-        os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", args.host)
-        if not os.environ.get("MI_FITNESS_API_KEY"):
-            print("⚠️  绑定到非本机地址但未设置 MI_FITNESS_API_KEY，健康数据将暴露给局域网。")
-            print("    建议先设置环境变量 MI_FITNESS_API_KEY 再启动。")
+    _ensure_allowed_hosts_for_bind(args.host)
     # 关闭访问日志：查询串中的日期等参数不再落入终端/日志
     uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False)
 
@@ -399,11 +406,7 @@ def cmd_dashboard(args):
     if getattr(args, "demo", False):
         os.environ["MI_FITNESS_DEMO"] = "1"
     host = getattr(args, "host", "127.0.0.1")
-    if host not in LOOPBACK:
-        os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", host)
-        if not os.environ.get("MI_FITNESS_API_KEY"):
-            print("⚠️  绑定到非本机地址但未设置 MI_FITNESS_API_KEY，健康数据将暴露给局域网。")
-            print("    建议先设置环境变量 MI_FITNESS_API_KEY 再启动。")
+    _ensure_allowed_hosts_for_bind(host)
     browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
     url = f"http://{browse_host}:{args.port}/"
     print(f"📊 仪表盘 & API：{url}  （{'演示数据' if getattr(args, 'demo', False) else '本机数据'}，Ctrl+C 退出）")

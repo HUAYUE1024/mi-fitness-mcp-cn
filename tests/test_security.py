@@ -197,3 +197,55 @@ def test_encrypted_vault_snapshot_caches_reads_and_detects_in_place_tamper(tmp_p
     raw[idx] = ord("A") if raw[idx] != ord("A") else ord("B")
     vault_file.write_bytes(bytes(raw))
     assert load_mi_fitness_token() == (None, None)
+
+
+def test_ensure_allowed_hosts_for_bind_preserves_loopback(monkeypatch):
+    from mi_fitness_mcp.main import _ensure_allowed_hosts_for_bind
+
+    monkeypatch.delenv("MI_FITNESS_ALLOWED_HOSTS", raising=False)
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "k")
+
+    # Wildcard 0.0.0.0 (e.g. Docker CMD) must NOT replace default loopback allowlist with "0.0.0.0".
+    _ensure_allowed_hosts_for_bind("0.0.0.0")
+    allowed = default_allowed_hosts()
+    assert host_allowed("127.0.0.1:8321", allowed)
+    assert host_allowed("localhost:8321", allowed)
+
+    # Specific LAN bind must allow BOTH loopback and the LAN IP.
+    monkeypatch.delenv("MI_FITNESS_ALLOWED_HOSTS", raising=False)
+    _ensure_allowed_hosts_for_bind("192.168.1.50")
+    allowed_lan = default_allowed_hosts()
+    assert host_allowed("127.0.0.1:8321", allowed_lan)
+    assert host_allowed("192.168.1.50:8321", allowed_lan)
+    assert not host_allowed("evil.example.com", allowed_lan)
+
+
+def test_cli_report_month_anchors_to_explicit_end_date(monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp import main as cli_main
+
+    captured = {}
+
+    class FakeService:
+        def get_period_report(self, start, end):
+            captured["range"] = (start, end)
+            return {
+                "period": {"start_date": start, "end_date": end, "days": 30},
+                "previous_period": {"start_date": "2025-05-02", "end_date": "2025-05-31"},
+                "metrics": {},
+                "previous_metrics": {},
+                "change_pct": {},
+                "coverage": {
+                    "current": {"activity_days": 0},
+                    "previous": {"activity_days": 0},
+                    "activity_comparable": False,
+                },
+                "sleep": {},
+            }
+
+    monkeypatch.setattr(cli_main, "_open_service", lambda _args: (FakeService(), "test"))
+    cli_main.cmd_report(
+        SimpleNamespace(period="month", start_date=None, end_date="2025-06-30", json=True, demo=True)
+    )
+    assert captured["range"] == ("2025-06-01", "2025-06-30")

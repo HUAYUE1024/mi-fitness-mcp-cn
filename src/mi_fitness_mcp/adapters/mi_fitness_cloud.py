@@ -40,7 +40,7 @@ from mi_fitness_mcp.models import (
     StressSample,
     Workout,
 )
-from mi_fitness_mcp.security import xiaomi_https_url
+from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
 
 LOGIN_PREFIX = b"&&&START&&&"
 KNOWN_REGIONS = ["ru", "cn", "de", "i2", "sg", "us"]
@@ -427,7 +427,7 @@ class MiFitnessCloudAdapter(DataAdapter):
             max_connections=16,
             keepalive_expiry=60.0,
         )
-        return httpx.AsyncClient(
+        return build_async_http_client(
             timeout=timeout,
             limits=limits,
             follow_redirects=False,
@@ -450,9 +450,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                 self.last_error = "Missing Mi Fitness credentials"
                 self._connected = False
                 return False
-            if self._client is None:
-                self._client = self._build_client()
             try:
+                if self._client is None:
+                    self._client = self._build_client()
                 async with self._reauth_lock:
                     if not force and self.is_connected():
                         return True
@@ -899,31 +899,49 @@ class MiFitnessCloudAdapter(DataAdapter):
             copy=not _READONLY_FETCH_CTX.get(),
         )
 
+    _UNVERIFIED_SLEEP_STAGE_WARNED: set[str] = set()
+
     def _sleep_stage_name(self, state: Any) -> str:
         # Verified against Mi Fitness CN cloud top-level sleep_deep/light/rem/awake
         # durations: 2=deep, 3=light, 4=rem, 5=awake (unobserved 1 falls back to light).
-        mapping = {
-            1: "light",
+        verified = {
             2: "deep",
             3: "light",
             4: "rem",
             5: "awake",
         }
         try:
-            return mapping.get(int(state), "light")
+            code = int(state)
         except Exception:
             return "light"
+        name = verified.get(code)
+        if name is not None:
+            return name
+        key = str(code)
+        if key not in self._UNVERIFIED_SLEEP_STAGE_WARNED:
+            self._UNVERIFIED_SLEEP_STAGE_WARNED.add(key)
+            logger.warning(
+                "Observed unverified Mi Fitness sleep stage code %s; falling back to 'light'",
+                key,
+            )
+        return "light"
 
     def _optional_float(self, value: Any) -> float | None:
-        if value is None:
+        if value is None or value == "":
             return None
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except (TypeError, ValueError):
+            return None
         return None if parsed == 0 else parsed
 
     def _optional_int(self, value: Any) -> int | None:
-        if value is None:
+        if value is None or value == "":
             return None
-        parsed = int(float(value))
+        try:
+            parsed = int(float(value))
+        except (TypeError, ValueError):
+            return None
         return None if parsed == 0 else parsed
 
     @staticmethod
@@ -935,6 +953,23 @@ class MiFitnessCloudAdapter(DataAdapter):
         except (TypeError, ValueError):
             return None
         return parsed if parsed >= 0 else None
+
+    @staticmethod
+    def _parse_optional_bool(value: Any) -> bool | None:
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        if isinstance(value, str):
+            norm = value.strip().lower()
+            if norm in {"true", "1", "yes"}:
+                return True
+            if norm in {"false", "0", "no"}:
+                return False
+            return None
+        return bool(value)
 
     async def iter_daily_activity(
         self,
@@ -948,7 +983,12 @@ class MiFitnessCloudAdapter(DataAdapter):
         with _readonly_fetch():
             records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
         # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per local
-        # 30-minute bucket to match Mi Fitness App's half-hour aggregation without double counting.
+        # 30-minute bucket to match Mi Fitness App's half-hour bar aggregation:
+        # - Records without `sid` share the "" bucket so single-source streams still sum normally.
+        # - `steps` and `calories` streams are deduplicated independently because workout/basal
+        #   calorie `sid`s do not always coincide 1:1 with step `sid`s.
+        # - Within a 30-minute bucket, picking the winning source assumes overlapping wear/phone
+        #   tracking of the same period (matching the mobile app's bar chart).
         bucket_seconds = 1800
         daily_meta: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
@@ -1111,9 +1151,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                 except Exception:
                     continue
 
-            explicit_nap = payload.get("is_nap")
+            explicit_nap = self._parse_optional_bool(payload.get("is_nap"))
             if explicit_nap is not None:
-                is_nap = bool(explicit_nap)
+                is_nap = explicit_nap
             else:
                 # Mi Fitness CN omits `is_nap` on daytime naps (< 3h) and sends empty `items`
                 # with explicitly zeroed `sleep_*_duration` totals. Require `has_stage_totals`
@@ -1216,15 +1256,19 @@ class MiFitnessCloudAdapter(DataAdapter):
             records = await self._fetch_key("weight", start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
+            weight_kg = self._optional_float(payload.get("weight"))
+            if weight_kg is None or weight_kg <= 0:
+                continue
             measured_at = self._record_datetime(item)
+            bmi = self._optional_float(payload.get("bmi"))
             yield BodyMeasurement(
                 id=f"mi_fitness_weight_{int(item.get('time', 0))}",
                 provider="mi_fitness",
                 source_type="cloud_session",
                 user_id=self.user_id or "unknown",
                 timestamp=measured_at,
-                weight_kg=float(payload.get("weight", 0)),
-                bmi=float(payload["bmi"]) if payload.get("bmi") is not None else None,
+                weight_kg=weight_kg,
+                bmi=bmi if (bmi is not None and bmi > 0) else None,
                 body_fat_pct=self._optional_float(payload.get("body_fat_rate")),
                 muscle_mass_kg=self._optional_float(payload.get("muscle_rate")),
                 water_pct=self._optional_float(payload.get("moisture_rate")),
@@ -1247,7 +1291,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         if records:
             payloads = _parse_values_batch(records)
             for item, payload in zip(records, payloads, strict=True):
-                sample_type = "passive" if int(payload.get("type", 0)) == 0 else "active"
+                sample_type = "passive" if int(payload.get("type") or 0) == 0 else "active"
                 raw_time = item.get("time", "")
                 ts = int(raw_time or 0)
                 dt = fromtimestamp(ts, tz=tz_for_offset(int(item.get("zone_offset", 0) or 0)))
@@ -1261,7 +1305,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                         timezone=item.get("zone_name") or "UTC",
                         collected_at=dt,
                         timestamp=dt,
-                        bpm=int(payload.get("bpm", 0)),
+                        bpm=max(0, int(payload.get("bpm") or 0)),
                         sample_type=sample_type,
                         created_at=now,
                         updated_at=now,
@@ -1288,7 +1332,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                         timezone=item.get("zone_name") or "UTC",
                         collected_at=collected_at,
                         timestamp=measured_at,
-                        bpm=int(payload.get("bpm", 0)),
+                        bpm=max(0, int(payload.get("bpm") or 0)),
                         sample_type="resting",
                         created_at=now,
                         updated_at=now,

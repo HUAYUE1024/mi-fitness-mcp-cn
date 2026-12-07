@@ -431,3 +431,107 @@ async def test_iter_sleep_sessions_edge_cases_zero_empty_duration_and_legacy_sho
 
     assert explicit_false.is_nap is False
     assert explicit_false.time_asleep_minutes == 45
+
+
+@pytest.mark.asyncio
+async def test_connect_handles_malformed_no_proxy_and_client_build_error(monkeypatch):
+    monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,[::1]")
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
+    client = adapter._build_client()
+    try:
+        assert client._trust_env is False
+    finally:
+        await client.aclose()
+
+    def boom():
+        raise RuntimeError("proxy init exploded")
+
+    adapter2 = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
+    monkeypatch.setattr(adapter2, "_build_client", boom)
+    assert await adapter2.connect() is False
+    assert adapter2.last_error and "proxy init exploded" in adapter2.last_error
+
+
+def test_sleep_stage_unverified_code_logs_warning_once(caplog):
+    import logging
+
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    MiFitnessCloudAdapter._UNVERIFIED_SLEEP_STAGE_WARNED.discard("1")
+    with caplog.at_level(logging.WARNING, logger="mi_fitness_mcp.adapters.mi_fitness_cloud"):
+        assert adapter._sleep_stage_name(1) == "light"
+        assert adapter._sleep_stage_name(1) == "light"
+    warnings = [r for r in caplog.records if "stage code 1" in r.message]
+    assert len(warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_iter_sleep_sessions_parses_string_is_nap_safely(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    adapter._connected = True
+    adapter._client = object()
+
+    t0 = 1743465600
+    t1 = t0 + 40 * 60
+    t2 = t1 + 3600
+    t3 = t2 + 40 * 60
+
+    async def fake_fetch(key, start_date, end_date, region=None):
+        if key == "sleep":
+            return [
+                {
+                    "sid": "band_1",
+                    "time": t1,
+                    "zone_offset": 28800,
+                    "value": {
+                        "bedtime": t0,
+                        "wake_up_time": t1,
+                        "duration": 40,
+                        "sleep_deep_duration": 0,
+                        "sleep_light_duration": 0,
+                        "is_nap": "false",
+                    },
+                },
+                {
+                    "sid": "band_1",
+                    "time": t3,
+                    "zone_offset": 28800,
+                    "value": {
+                        "bedtime": t2,
+                        "wake_up_time": t3,
+                        "duration": 40,
+                        "is_nap": "true",
+                    },
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fake_fetch)
+    items = await _collect(adapter.iter_sleep_sessions("2025-04-01", "2025-04-02"))
+    assert [s.is_nap for s in items] == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_iter_body_measurements_skips_zero_weight_and_tolerates_zero_bmi(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    adapter._connected = True
+    adapter._client = object()
+
+    async def fake_fetch(key, start_date, end_date, region=None):
+        if key == "weight":
+            return [
+                {"time": 1743465600, "zone_offset": 0, "value": '{"weight": 0, "bmi": 0}'},
+                {
+                    "time": 1743469200,
+                    "zone_offset": 0,
+                    "value": '{"weight": 68.5, "bmi": 0, "body_fat_rate": "", "visceral_fat": ""}',
+                },
+            ]
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fake_fetch)
+    items = await _collect(adapter.iter_body_measurements("2025-04-01", "2025-04-01"))
+    assert len(items) == 1
+    assert items[0].weight_kg == 68.5
+    assert items[0].bmi is None
+    assert items[0].body_fat_pct is None
+    assert items[0].visceral_fat_score is None

@@ -436,3 +436,10 @@ def test_vendor_static_asset_is_cacheable_and_api_is_no_store(client):
     api_resp = client.get("/api/coverage")
     assert api_resp.status_code == 200
     assert api_resp.headers.get("cache-control") == "no-store"
+
+
+def test_healthz_is_exempt_from_api_key_gate_for_docker_healthcheck(client, monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "s3cret")
+    assert client.get("/healthz").status_code == 200
+    assert client.get("/healthz").json() == {"status": "ok"}
+    assert client.get("/api/info").status_code == 401
