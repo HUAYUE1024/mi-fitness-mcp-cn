@@ -47,7 +47,8 @@ def db(tmp_path):
 @pytest.mark.asyncio
 async def test_incremental_sync_after_same_day_record_does_not_crash(db):
     """回归：游标落在今天时，旧实现 start=游标时刻 > end=今天 00:00，抛 start_date > end_date。"""
-    now = datetime.now(TZ).replace(hour=13, minute=45, second=0, microsecond=0)
+    today = datetime.now().date()
+    now = datetime(today.year, today.month, today.day, 13, 45, tzinfo=TZ)
     stub = CloudStub([sample(now)])
     service = SyncService(stub, db)
 
@@ -63,7 +64,8 @@ async def test_incremental_sync_after_same_day_record_does_not_crash(db):
 
 @pytest.mark.asyncio
 async def test_incremental_sync_starts_from_cursor_day(db):
-    now = datetime.now(TZ)
+    today = datetime.now().date()
+    now = datetime(today.year, today.month, today.day, 12, 0, tzinfo=TZ)
     day = now - timedelta(days=3)
     stub = CloudStub([sample(day)])
     service = SyncService(stub, db, default_lookback_days=30, chunk_days=30)
