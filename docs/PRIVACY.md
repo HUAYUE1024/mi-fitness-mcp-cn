@@ -35,13 +35,12 @@
 | `https://account.xiaomi.com/longPolling/loginUrl` | 扫码登录：生成二维码会话 | 请求小米 |
 | `https://hlth.io.mi.com` / `https://{region}.hlth.io.mi.com` | 健康数据分页拉取 | 请求小米 |
 | `https://sts.api.io.mi.com/sts` | 仅作为扫码接口的 callback **参数**（小米校验用），本项目不请求它 | — |
-| `https://127.0.0.1:8321` | Web 仪表盘反代到本机 API | 仅本机 |
 
 扫码登录流程中由**小米动态下发**的跳转地址（`c3.account.xiaomi.com`、`c3.lp.account.xiaomi.com` 等）也全部位于 `*.xiaomi.com` 小米域名下。
 
 **不存在**：遥测(telemetry)、统计(analytics)、Sentry/PostHog/Mixpanel 等上报 SDK、GitHub star 上报、版本检查回传、任何第三方域名。
 
-**浏览器端同样零外链**：Web 仪表盘与测试页不引用任何 CDN（无 Google Fonts/图表库外链），字体全部使用系统字体栈——打开页面不会向任何第三方发出请求，离线也能完整渲染。
+**浏览器端同样零外链**：Web 仪表盘不引用任何外部 CDN（图表库 `Chart.js` 已完整打包在本地 `web_assets/static/vendor/` 目录内，字体全部使用系统字体栈）——打开页面不会向任何第三方发出请求，断网也能完整渲染。
 
 **最小化出站请求头**：发往小米的请求不携带脚本指纹（覆盖默认 `python-httpx/*` User-Agent 为浏览器 UA，与 Cookie 登录来源一致），请求体只含协议必需字段。可用以下命令自行复核：
 
@@ -55,8 +54,8 @@ grep -rniE "telemetry|analytics|sentry|posthog|mixpanel" src/      # 应无结�
 | 数据 | 位置 | 保护 |
 |---|---|---|
 | 健康数据（8 类） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
-| 小米 passToken（setup 凭据） | 系统 keyring（Windows: DPAPI 加密 / macOS: Keychain / Linux: Secret Service） | OS 级加密 |
-| API Key 对应的 passToken | 系统 keyring（v0.2.1 起；旧版本曾存 SQLite 明文，启动时自动迁移并清空） | OS 级加密 |
+| 小米 passToken（setup 凭据） | 桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无 keyring 的 Linux/Docker 通过 `MI_FITNESS_SECRET_KEY(_FILE)` 存入本地 `secrets.enc` | OS 级加密或 AES-256-GCM（Scrypt 派生，`0600` 权限，永不明文落盘） |
+| API Key 对应的 passToken | 同上（桌面端系统 keyring，无头 Linux/Docker 走本地 AES-256-GCM 加密库；旧版 SQLite 明文启动时自动迁移并清空） | OS 级加密或 AES-256-GCM |
 | `mif_sk_*` Key 本身、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 无秘密性要求（可吊销） |
 | 配置 | `<用户配置目录>/mi-fitness-mcp/config.json` | 不含凭据 |
 | 仓库内 | 无任何上述文件（`.gitignore` 排除 `.venv/ *.db .env config.json` 等） | — |
@@ -68,7 +67,7 @@ grep -rniE "telemetry|analytics|sentry|posthog|mixpanel" src/      # 应无结�
 | 威胁 | 场景 | 防护 |
 |---|---|---|
 | 恶意网页跨站读取 | 你浏览器里开着的任意网页用 JS 请求 `http://127.0.0.1:8321` 并读取响应 | CORS 默认只允许 `localhost/127.0.0.1/[::1]` 来源（正则限定，任意端口），其他域名一律无 CORS 头，浏览器阻止读取 |
-| DNS 重绑定 | 攻击者域名解析到 127.0.0.1 绕过同源策略 | **Host 头白名单中间件**（FastAPI 与 Flask 双侧）：Host 非本机域名直接 403 |
+| DNS 重绑定 | 攻击者域名解析到 127.0.0.1 绕过同源策略 | **Host 头白名单中间件**（统一 FastAPI 服务）：Host 非本机域名直接 403 |
 | 本机其他进程读取 | 同机运行的任何程序请求本地 API | 设置环境变量 `MI_FITNESS_API_KEY` 强制鉴权；管理端点默认仅本机且可设 `MI_FITNESS_ADMIN_KEY` |
 | 凭据落盘明文 | SQLite 被复制/同步盘上传 | passToken 全部走系统 keyring；`api_keys` 表启动时自动迁移历史明文并清空 |
 | 日志泄密 | 终端/日志文件留下查询参数（日期等） | `api` 命令默认关闭 uvicorn 访问日志 |
@@ -80,7 +79,7 @@ grep -rniE "telemetry|analytics|sentry|posthog|mixpanel" src/      # 应无结�
 
 1. **断网测试**：拔网线后所有查询端点、`/api/export`、Web 仪表盘图表照常工作（同步/扫码会失败，属预期）——证明查询链路纯本地。
 2. **抓包**：`netstat`/Wireshark 观察进程外联，目标应只有 `*.xiaomi.com` / `*.io.mi.com`。
-3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py`、`api.py`（扫码）、`web.py`（本机反代）。
+3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py` 与 `api.py`（扫码）。
 4. **仓库审计**：`git ls-files | grep -iE "\.db|\.sqlite|config\.json|\.env$"` 应无结果。
 
 ## 6. 明确不做的事

@@ -15,7 +15,7 @@ from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from mcp.server import Server
-from mcp.types import TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.cache import (
@@ -31,7 +31,20 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-app = Server("mi-fitness-mcp")
+async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
+    return ListToolsResult(tools=await list_tools())
+
+
+async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
+    return CallToolResult(content=await call_tool(params.name, params.arguments))
+
+
+app = Server(
+    "mi-fitness-mcp",
+    version=__version__,
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)
 
 config = None
 db = None
@@ -147,7 +160,7 @@ class ToolSpec:
         schema: dict[str, Any] = {"type": "object", "properties": self.properties}
         if self.required:
             schema["required"] = list(self.required)
-        return Tool(name=name, description=self.description, inputSchema=schema)
+        return Tool(name=name, description=self.description, input_schema=schema)
 
 
 TOOLS: dict[str, ToolSpec] = {}
@@ -167,18 +180,23 @@ def tool(
 
 
 DATE = {"type": "string", "description": "YYYY-MM-DD"}
-START = {"start_date": {**DATE, "description": "起始日期（含），YYYY-MM-DD"}}
-RANGE = {**START, "end_date": {**DATE, "description": "结束日期（含），YYYY-MM-DD"}}
-LIMIT = {"limit": {"type": "integer", "minimum": 0, "description": "最多返回条数，按时间从早到晚"}}
+START = {"start_date": {**DATE, "description": "Start date (YYYY-MM-DD)"}}
+RANGE = {**START, "end_date": {**DATE, "description": "End date (YYYY-MM-DD)"}}
+LIMIT = {
+    "limit": {
+        "type": "integer",
+        "minimum": 0,
+        "description": "Max records (chronological)",
+    }
+}
 FORCE_REFRESH = {
     "force_refresh": {
         "type": "boolean",
-        "description": "设为 true 可跳过内存缓存，强制重新查询/探活",
+        "description": "Bypass cache",
     }
 }
 
 
-@app.list_tools()
 async def list_tools() -> list[Tool]:
     return [spec.tool(name) for name, spec in TOOLS.items()]
 
@@ -195,7 +213,6 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
     return arguments.get("end_date") or arguments.get("date")
 
 
-@app.call_tool()
 async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
     spec = TOOLS.get(name)
     args = arguments or {}
@@ -205,13 +222,14 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
     force_refresh = bool(args.get("force_refresh", False))
     if name in _CACHEABLE_TOOLS and query_service is not None:
         qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
+        clear_epoch = getattr(query_service, "_clear_epoch", 0)
         cache_params = {k: v for k, v in args.items() if k != "force_refresh"}
         if name in {"get_health_overview", "get_personal_records"} and "date" not in cache_params:
             cache_params["_today"] = local_today_str()
         cache_key = make_cache_key(
             "mcp_json",
             f"{id(query_service)}:{getattr(query_service, 'user_id', 'unknown')}",
-            qs_ver,
+            f"{qs_ver}.{clear_epoch}",
             name,
             cache_params,
         )
@@ -234,7 +252,7 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
             )
             return [TextContent(type="text", text=text)]
         except (ValueError, KeyError) as exc:
-            message = f"缺少参数 {exc}" if isinstance(exc, KeyError) else str(exc)
+            message = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
             return [TextContent(type="text", text=_serialize({"status": "error", "error": message}))]
         except Exception as exc:
             logger.exception("Mi Fitness tool error")
@@ -245,7 +263,7 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
         if isinstance(result, Awaitable):
             result = await result
     except (ValueError, KeyError) as exc:
-        message = f"缺少参数 {exc}" if isinstance(exc, KeyError) else str(exc)
+        message = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
         result = {"status": "error", "error": message}
     except Exception as exc:
         logger.exception("Mi Fitness tool error")
@@ -303,7 +321,7 @@ def _apply_sample_cap(
 
 @tool(
     "get_connection_status",
-    "检查小米云连接状态、区域、上次同步时间以及是否正在同步。先调用它判断数据新不新。",
+    "Check Mi Fitness cloud connection, region, last sync time, and active sync state.",
     {**FORCE_REFRESH},
 )
 async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
@@ -398,13 +416,23 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
 
 @tool(
     "sync_data",
-    "从小米云同步数据到本地库。不传日期时从上次断点增量续传（首次为最近 30 天）；"
-    "大范围同步建议 background=true，再用 get_sync_status 轮询。其它查询工具只读本地库，需先同步。",
+    "Sync Mi Fitness cloud data into local SQLite (incremental by default; last 30 days on first run). Set background=true for wide ranges and poll get_sync_status.",
     {
-        "data_types": {"type": "array", "items": {"type": "string", "enum": list(DATA_TYPES)}},
+        "data_types": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(DATA_TYPES)},
+            "description": "Types to sync (default: all)",
+        },
         **RANGE,
-        "force_full_sync": {"type": "boolean", "description": "忽略增量游标，按给定/默认区间重拉"},
-        "background": {"type": "boolean", "default": False},
+        "force_full_sync": {
+            "type": "boolean",
+            "description": "Ignore cursor; re-fetch range",
+        },
+        "background": {
+            "type": "boolean",
+            "default": False,
+            "description": "Run async and return sync_id",
+        },
         **FORCE_REFRESH,
     },
 )
@@ -447,8 +475,8 @@ def _handle_get_sync_status(arguments: dict) -> dict:
 
 @tool(
     "get_sync_status",
-    "查询后台同步任务进度与结果。",
-    {"sync_id": {"type": "string"}},
+    "Get progress and result of a background sync job.",
+    {"sync_id": {"type": "string", "description": "Job ID from sync_data"}},
     ("sync_id",),
 )
 async def _get_sync_status_tool(arguments: dict) -> dict:
@@ -478,7 +506,7 @@ async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
         return {"status": "error", "error": str(exc)}
 
 
-@tool("get_profile", "当前账号的基本信息（账号 ID、时区）。")
+@tool("get_profile", "Get account user ID and configured timezone.")
 async def _handle_get_profile(_: dict | None = None) -> dict:
     if demo_mode:
         return _ok({"profile": {"user_id": "demo", "timezone": "Asia/Shanghai", "devices": []}})
@@ -504,7 +532,7 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
 
 @tool(
     "get_daily_summary",
-    "每日活动汇总（步数、距离、活动卡路里）。传 date 查单日，或传 start_date+end_date 查区间。",
+    "Get daily steps, distance, and calories for a date or start_date..end_date.",
     {"date": DATE, **RANGE, **FORCE_REFRESH},
 )
 def _handle_get_daily_summary(arguments: dict) -> dict:
@@ -520,13 +548,25 @@ def _handle_get_daily_summary(arguments: dict) -> dict:
 
 @tool(
     "query_metric_series",
-    "任意指标的时间序列，用于画趋势图或做同比分析。aggregation 缺省时按指标自然方式聚合"
-    "（步数求和、心率取平均）。可用指标：" + "、".join(SERIES_METRICS) + "。",
+    "Query a time series for any metric (uses natural default aggregation, e.g. sum for steps, avg for HR).",
     {
-        "metric": {"type": "string", "enum": list(SERIES_METRICS)},
+        "metric": {
+            "type": "string",
+            "enum": list(SERIES_METRICS),
+            "description": "Metric name",
+        },
         **RANGE,
-        "granularity": {"type": "string", "enum": list(GRANULARITIES), "default": "day"},
-        "aggregation": {"type": "string", "enum": list(AGGREGATIONS)},
+        "granularity": {
+            "type": "string",
+            "enum": list(GRANULARITIES),
+            "default": "day",
+            "description": "Bucket size",
+        },
+        "aggregation": {
+            "type": "string",
+            "enum": list(AGGREGATIONS),
+            "description": "Override default aggregation",
+        },
         **FORCE_REFRESH,
     },
     ("metric", "start_date", "end_date"),
@@ -545,10 +585,14 @@ def _handle_query_metric_series(arguments: dict) -> dict:
 
 @tool(
     "query_heart_rate",
-    "原始心率样本（逐分钟量级，未传 limit 时默认最多返回 500 条；要看趋势请用 get_heart_rate_summary）。",
+    "Query raw heart rate samples (default cap 500; prefer get_heart_rate_summary for daily stats).",
     {
         **RANGE,
-        "sample_type": {"type": "string", "enum": ["resting", "active", "passive", "workout"]},
+        "sample_type": {
+            "type": "string",
+            "enum": ["resting", "active", "passive", "workout"],
+            "description": "Sample type filter",
+        },
         **LIMIT,
         **FORCE_REFRESH,
     },
@@ -574,7 +618,7 @@ def _handle_query_heart_rate(arguments: dict) -> dict:
         total_fn=lambda: qs.db.count(
             "heart_rate", qs.user_id, arguments["start_date"], arguments["end_date"], where=where
         ),
-        hint="已按默认安全上限截断，如需更多样本请显式传 limit，或改用 get_heart_rate_summary。",
+        hint="Truncated to default safety limit. Pass an explicit limit or use get_heart_rate_summary for aggregated stats.",
     )
     body: dict[str, Any] = {"samples": packed["items"], "count": packed["count"]}
     for extra in ("truncated", "limit_applied", "total_available", "hint"):
@@ -585,7 +629,7 @@ def _handle_query_heart_rate(arguments: dict) -> dict:
 
 @tool(
     "query_body_measurements",
-    "体重/体成分记录（需体脂秤）。latest_only=true 只取区间内最近一次。",
+    "Query weight and body composition measurements.",
     {
         **RANGE,
         "metrics": {
@@ -604,8 +648,12 @@ def _handle_query_heart_rate(arguments: dict) -> dict:
                     "metabolic_age",
                 ],
             },
+            "description": "Fields to include",
         },
-        "latest_only": {"type": "boolean"},
+        "latest_only": {
+            "type": "boolean",
+            "description": "Latest entry only",
+        },
         **FORCE_REFRESH,
     },
     ("start_date", "end_date"),
@@ -623,14 +671,18 @@ def _handle_query_body_measurements(arguments: dict) -> dict:
 
 @tool(
     "query_sleep",
-    "睡眠记录（时长、入睡/醒来时间、评分、深/浅/REM 分期）。要看均值与作息规律请用 get_sleep_summary。",
+    "Query sleep sessions (duration, times, score, stages; prefer get_sleep_summary for trends).",
     {
         **RANGE,
-        "include_naps": {"type": "boolean", "default": True},
+        "include_naps": {
+            "type": "boolean",
+            "default": True,
+            "description": "Include naps",
+        },
         "raw_stages": {
             "type": "boolean",
             "default": False,
-            "description": "设为 true 返回逐段原始分期片段；默认按深/浅/REM/清醒合并以压缩体积",
+            "description": "Raw segments instead of stage totals",
         },
         **FORCE_REFRESH,
     },
@@ -650,12 +702,16 @@ def _handle_query_sleep(arguments: dict) -> dict:
 
 @tool(
     "query_workouts",
-    "运动记录，可按类型/最短时长/最短距离过滤。",
+    "Query workouts filtered by activity type, duration, or distance.",
     {
         **RANGE,
-        "activity_types": {"type": "array", "items": {"type": "string"}},
-        "min_duration": {"type": "integer", "description": "最短时长（分钟）"},
-        "min_distance_km": {"type": "number"},
+        "activity_types": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Activity type filter (case-insensitive)",
+        },
+        "min_duration": {"type": "integer", "description": "Min duration (minutes)"},
+        "min_distance_km": {"type": "number", "description": "Min distance (km)"},
         **FORCE_REFRESH,
     },
     ("start_date", "end_date"),
@@ -675,7 +731,7 @@ def _handle_query_workouts(arguments: dict) -> dict:
 
 @tool(
     "query_spo2",
-    "血氧（SpO₂）原始样本（未传 limit 时默认最多返回 500 条）。",
+    "Query raw SpO2 samples (default cap 500).",
     {**RANGE, **LIMIT, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
@@ -696,7 +752,7 @@ def _handle_query_spo2(arguments: dict) -> dict:
         total_fn=lambda: qs.db.count(
             "spo2", qs.user_id, arguments["start_date"], arguments["end_date"]
         ),
-        hint="已按默认安全上限截断，如需更多样本请显式传 limit，或改用 query_metric_series(metric='spo2')。",
+        hint="Truncated to default safety limit. Pass an explicit limit or use query_metric_series(metric='spo2').",
     )
     body: dict[str, Any] = {"samples": packed["items"], "count": packed["count"]}
     for extra in ("truncated", "limit_applied", "total_available", "hint"):
@@ -707,10 +763,14 @@ def _handle_query_spo2(arguments: dict) -> dict:
 
 @tool(
     "query_stress",
-    "压力原始样本（0-100 分与低/中/高等级；未传 limit 时默认最多返回 500 条）。",
+    "Query raw stress samples (0-100, default cap 500).",
     {
         **RANGE,
-        "level": {"type": "string", "enum": ["low", "medium", "high"]},
+        "level": {
+            "type": "string",
+            "enum": ["low", "medium", "high"],
+            "description": "Stress level filter",
+        },
         **LIMIT,
         **FORCE_REFRESH,
     },
@@ -736,7 +796,7 @@ def _handle_query_stress(arguments: dict) -> dict:
         total_fn=lambda: qs.db.count(
             "stress", qs.user_id, arguments["start_date"], arguments["end_date"], where=where
         ),
-        hint="已按默认安全上限截断，如需更多样本请显式传 limit，或改用 query_metric_series(metric='stress')。",
+        hint="Truncated to default safety limit. Pass an explicit limit or use query_metric_series(metric='stress').",
     )
     body: dict[str, Any] = {"samples": packed["items"], "count": packed["count"]}
     for extra in ("truncated", "limit_applied", "total_available", "hint"):
@@ -747,7 +807,7 @@ def _handle_query_stress(arguments: dict) -> dict:
 
 @tool(
     "query_abnormal_heart_beat",
-    "异常心跳事件（起止时间与时长）。",
+    "Query abnormal heart beat events.",
     {**RANGE, **LIMIT, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
@@ -768,7 +828,7 @@ def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
         total_fn=lambda: qs.db.count(
             "abnormal_heart_beat", qs.user_id, arguments["start_date"], arguments["end_date"]
         ),
-        hint="已按默认安全上限截断，如需更多事件请显式传 limit。",
+        hint="Truncated to default safety limit. Pass an explicit limit to retrieve more events.",
     )
     body: dict[str, Any] = {"events": packed["items"], "count": packed["count"]}
     for extra in ("truncated", "limit_applied", "total_available", "hint"):
@@ -779,9 +839,13 @@ def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
 
 @tool(
     "get_data_coverage",
-    "本地库里每类数据的首末日期、有数据天数与记录数。判断「能查多久以前的数据」时用。",
+    "Get local SQLite date range, day count, and row count per data type.",
     {
-        "data_types": {"type": "array", "items": {"type": "string", "enum": list(DATA_TYPES)}},
+        "data_types": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(DATA_TYPES)},
+            "description": "Types to inspect (default: all)",
+        },
         **FORCE_REFRESH,
     },
 )
@@ -798,9 +862,8 @@ def _handle_get_data_coverage(arguments: dict) -> dict:
 
 @tool(
     "get_health_overview",
-    "一次拿到某天（默认今天）的健康快照：当日步数、昨晚睡眠、静息心率、最新血氧/压力/体重，"
-    "以及近 7 天均值。用户问「我今天/最近怎么样」时优先用它。",
-    {"date": {**DATE, "description": "快照日期，默认今天"}, **FORCE_REFRESH},
+    "Single-day health snapshot (default today): steps, last night's sleep, resting HR, latest SpO2/stress/weight, and 7-day averages.",
+    {"date": {**DATE, "description": "YYYY-MM-DD (default today)"}, **FORCE_REFRESH},
 )
 def _handle_get_health_overview(arguments: dict) -> dict:
     return _ok(
@@ -813,7 +876,7 @@ def _handle_get_health_overview(arguments: dict) -> dict:
 
 @tool(
     "get_period_report",
-    "周报/月报：指定区间的活动、睡眠、心率、血氧、压力、运动与体重汇总，并与紧邻的等长上一区间对比（change_pct）。",
+    "Period health report (activity, sleep, HR, SpO2, stress, workouts, weight) with change_pct vs prior period.",
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
@@ -829,7 +892,7 @@ def _handle_get_period_report(arguments: dict) -> dict:
 
 @tool(
     "get_sleep_summary",
-    "睡眠分析：平均时长/评分、平均入睡与起床时间、入睡时间波动（越小越规律）、深浅 REM 占比、不足 6 小时的夜数。",
+    "Sleep analysis: avg duration/score, bedtime/wake times, regularity, stage shares, and nights <6h.",
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
@@ -845,7 +908,7 @@ def _handle_get_sleep_summary(arguments: dict) -> dict:
 
 @tool(
     "get_heart_rate_summary",
-    "心率分析：逐日静息/最低/平均/最高心率，以及整段时间落在各心率区间（rest/light/moderate/vigorous）的样本数。",
+    "Heart rate analysis: daily resting/min/avg/max BPM and sample counts per intensity zone.",
     {**RANGE, **FORCE_REFRESH},
     ("start_date", "end_date"),
 )
@@ -861,8 +924,16 @@ def _handle_get_heart_rate_summary(arguments: dict) -> dict:
 
 @tool(
     "get_personal_records",
-    "历史个人纪录：最多步数日、最长/最远/最耗能运动、最佳睡眠评分、最低静息心率、最低体重，以及连续达成步数目标的天数。",
-    {"step_goal": {"type": "integer", "default": 8000, "minimum": 1}, **FORCE_REFRESH},
+    "All-time personal records (steps, workouts, sleep, resting HR, weight) and step-goal streaks.",
+    {
+        "step_goal": {
+            "type": "integer",
+            "default": 8000,
+            "minimum": 1,
+            "description": "Daily step target for streaks",
+        },
+        **FORCE_REFRESH,
+    },
 )
 def _handle_get_personal_records(arguments: dict) -> dict:
     return _ok(
@@ -875,10 +946,14 @@ def _handle_get_personal_records(arguments: dict) -> dict:
 
 @tool(
     "find_data_gaps",
-    "找出区间内缺失数据的日期（合并为连续区间）。用来判断是没戴手环、没开监测还是没同步，避免把「没数据」误读为「数值为 0」。",
+    "Find missing-data dates merged into ranges.",
     {
         **RANGE,
-        "data_types": {"type": "array", "items": {"type": "string", "enum": list(DATA_TYPES)}},
+        "data_types": {
+            "type": "array",
+            "items": {"type": "string", "enum": list(DATA_TYPES)},
+            "description": "Types to check (default: core 5)",
+        },
         **FORCE_REFRESH,
     },
     ("start_date", "end_date"),

@@ -381,39 +381,35 @@ def cmd_api(args):
 
 
 def cmd_web(args):
-    from mi_fitness_mcp.web import run_server
-
-    if args.host not in LOOPBACK:
-        os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", args.host)
-    run_server(host=args.host, port=args.port, backend_url=args.backend_url, debug=args.debug)
+    if args.backend_url and args.backend_url != "http://127.0.0.1:8321":
+        print(
+            "提示：v0.7.0 起仪表盘已整合进 FastAPI 单进程（默认端口 8321），不再需要反向代理。",
+            file=sys.stderr,
+        )
+    cmd_dashboard(args)
 
 
 def cmd_dashboard(args):
-    """一条命令起 API + Web 仪表盘（同一进程），并打开浏览器。"""
+    """单进程启动 FastAPI（同时提供 Web 仪表盘 + REST API），并按需打开浏览器。"""
     import threading
     import webbrowser
 
     import uvicorn
 
-    from mi_fitness_mcp.web import create_app
-
-    if args.demo:
+    if getattr(args, "demo", False):
         os.environ["MI_FITNESS_DEMO"] = "1"
-    api_port = args.port + 1
-    config = uvicorn.Config(
-        "mi_fitness_mcp.api:app", host="127.0.0.1", port=api_port, access_log=False, log_level="warning"
-    )
-    server = uvicorn.Server(config)
-    threading.Thread(target=server.run, daemon=True).start()
-    web = create_app(backend_url=f"http://127.0.0.1:{api_port}")
-    url = f"http://127.0.0.1:{args.port}/"
-    print(f"📊 仪表盘 {url}  （{'演示数据' if args.demo else '本机数据'}，Ctrl+C 退出）")
-    if not args.no_browser:
-        threading.Timer(1.2, webbrowser.open, args=(url,)).start()
-    try:
-        web.run(host="127.0.0.1", port=args.port)
-    finally:
-        server.should_exit = True
+    host = getattr(args, "host", "127.0.0.1")
+    if host not in LOOPBACK:
+        os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", host)
+        if not os.environ.get("MI_FITNESS_API_KEY"):
+            print("⚠️  绑定到非本机地址但未设置 MI_FITNESS_API_KEY，健康数据将暴露给局域网。")
+            print("    建议先设置环境变量 MI_FITNESS_API_KEY 再启动。")
+    browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    url = f"http://{browse_host}:{args.port}/"
+    print(f"📊 仪表盘 & API：{url}  （{'演示数据' if getattr(args, 'demo', False) else '本机数据'}，Ctrl+C 退出）")
+    if not getattr(args, "no_browser", False):
+        threading.Timer(1.0, webbrowser.open, args=(url,)).start()
+    uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False)
 
 
 # ------------------------------------------------------------------ parser
@@ -493,16 +489,19 @@ def build_parser() -> argparse.ArgumentParser:
     api.add_argument("--demo", action="store_true", help="使用合成演示数据")
     api.set_defaults(func=cmd_api)
 
-    for name, help_text in (("web", "启动 Web 仪表盘（反向代理到 API）"), ("webui", "web 的别名")):
+    for name, help_text in (("web", "启动 Web 仪表盘 + REST API（dashboard 的别名）"), ("webui", "dashboard 的别名")):
         web = sub.add_parser(name, help=help_text)
         web.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
-        web.add_argument("--port", type=int, default=8322, help="监听端口（默认 8322）")
-        web.add_argument("--backend-url", default="http://127.0.0.1:8321", help="API 地址")
-        web.add_argument("--debug", action="store_true", help="开启 Flask 调试模式")
+        web.add_argument("--port", type=int, default=8321, help="监听端口（默认 8321）")
+        web.add_argument("--demo", action="store_true", help="使用合成演示数据，无需小米账号")
+        web.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
+        web.add_argument("--backend-url", default=None, help=argparse.SUPPRESS)
+        web.add_argument("--debug", action="store_true", help=argparse.SUPPRESS)
         web.set_defaults(func=cmd_web)
 
-    dash = sub.add_parser("dashboard", help="一条命令启动 API + 仪表盘并打开浏览器")
-    dash.add_argument("--port", type=int, default=8322, help="仪表盘端口（API 使用 端口+1）")
+    dash = sub.add_parser("dashboard", help="单进程启动 Web 仪表盘 + REST API（端口 8321）并打开浏览器")
+    dash.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    dash.add_argument("--port", type=int, default=8321, help="监听端口（默认 8321，API 与仪表盘同端口）")
     dash.add_argument("--demo", action="store_true", help="使用合成演示数据，无需小米账号")
     dash.add_argument("--no-browser", action="store_true", help="不自动打开浏览器")
     dash.set_defaults(func=cmd_dashboard)

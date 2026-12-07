@@ -335,15 +335,22 @@ class Database:
         table = TABLES[data_type]
         unique: dict[tuple[str, str], BaseModel] = {}
         total = 0
+        first_uid: str | None = None
+        single_user = True
         for record in records:
             total += 1
-            unique[(record.user_id, record.id)] = record
+            uid = record.user_id
+            if first_uid is None:
+                first_uid = uid
+            elif uid != first_uid:
+                single_user = False
+            unique[(uid, record.id)] = record
         stats = {"added": 0, "updated": 0, "skipped": total - len(unique)}
         if not unique:
             return stats
 
         sql = table.upsert_sql
-        encode = table.encode
+        encode = table._encode_fn
         batch = list(unique.items())
         with self._write_lock, self._get_connection() as conn:
             # The existence probe must share the writer reservation with the UPSERT.
@@ -353,7 +360,7 @@ class Database:
             multi_batch = min(table.multi_insert_batch, variable_limit // len(table.insert_columns))
             for i in range(0, len(batch), probe_batch):
                 chunk = batch[i : i + probe_batch]
-                existing = self._count_existing(conn, table.name, chunk, variable_limit)
+                existing = self._count_existing(conn, table.name, chunk, variable_limit, single_user)
                 encoded = [encode(rec) for _, rec in chunk]
                 before = conn.total_changes
                 if existing == 0 and multi_batch > 1:
@@ -384,9 +391,12 @@ class Database:
         table_name: str,
         chunk: list[tuple[tuple[str, str], Any]],
         variable_limit: int,
+        single_user: bool | None = None,
     ) -> int:
         first_uid = chunk[0][0][0]
-        if all(key[0] == first_uid for key, _ in chunk):
+        if single_user is None:
+            single_user = all(key[0] == first_uid for key, _ in chunk)
+        if single_user:
             placeholders = ",".join("?" * len(chunk))
             return conn.execute(
                 f"SELECT COUNT(*) FROM {table_name} WHERE user_id = ? AND id IN ({placeholders})",
@@ -533,14 +543,31 @@ class Database:
         *,
         include_count: bool = False,
         as_json: bool = False,
+        as_csv: bool = False,
     ) -> AbstractContextManager[tuple[int | None, sqlite3.Cursor]]:
         """Validate before response headers, then open a dedicated, read-only snapshot."""
+        if as_json and as_csv:
+            raise ValueError("as_json and as_csv are mutually exclusive")
         table = TABLES[data_type]
         select = self._select_clause(table, columns)
         if as_json:
             # Columns are already allowlisted against table.all_columns above.
             json_args = ", ".join(f"'{col}', {col}" for col in columns)
             select = f"json_object({json_args})"
+        elif as_csv:
+            numeric = table._numeric_columns
+            parts = [
+                f"coalesce({col},'')"
+                if col in numeric
+                else (
+                    f"CASE WHEN {col} IS NULL THEN '' "
+                    f"WHEN instr({col},',') OR instr({col},'\"') "
+                    f"OR instr({col},char(10)) OR instr({col},char(13)) "
+                    f"THEN '\"'||replace({col},'\"','\"\"')||'\"' ELSE {col} END"
+                )
+                for col in columns
+            ]
+            select = "||','||".join(parts)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         source = f"FROM {table.name} WHERE {where_sql}"
 
@@ -957,13 +984,13 @@ class Database:
             if type_index:
                 try:
                     resting = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1), COUNT(bpm) FROM {table.name} INDEXED BY {type_index} "
+                        f"SELECT ROUND(AVG(bpm), 1), COUNT(*) FROM {table.name} INDEXED BY {type_index} "
                         f"WHERE user_id = ? AND sample_type = 'resting' "
                         f"AND timestamp >= ? AND timestamp < ?",
                         params,
                     ).fetchone()
                     overall = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1), COUNT(bpm) FROM {table.name} WHERE {where_sql}",
+                        f"SELECT ROUND(AVG(bpm), 1), COUNT(*) FROM {table.name} WHERE {where_sql}",
                         params,
                     ).fetchone()
                     return overall[0], resting[0], overall[1], resting[1]

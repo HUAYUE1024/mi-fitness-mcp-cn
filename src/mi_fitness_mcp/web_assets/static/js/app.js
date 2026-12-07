@@ -100,6 +100,7 @@ function bind() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     localStorage.setItem('mi_fitness_theme', next);
+    document.dispatchEvent(new CustomEvent('theme-changed'));
   });
   on($('#tools'), 'click', '[data-preset]', (e, b) => {
     const p = b.dataset.preset;

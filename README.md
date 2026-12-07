@@ -1,317 +1,221 @@
-# Mi Fitness MCP CN
+<p align="center">
+  <img src="docs/images/logo.svg" alt="Mi Fitness MCP Logo" width="84" height="84">
+</p>
 
-[![CI](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg)](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/downloads/)
-[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-0.6.5-orange.svg)](CHANGELOG.md)
-
-**让 AI 读懂你的小米手环数据。** 把小米运动健康（Mi Fitness）里你自己的数据同步到本机 SQLite，再通过 **MCP / REST API / 命令行 / Web 仪表盘** 随时查询、分析、导出。数据不出本机。
-
-> Local-first Mi Fitness (Xiaomi Band / Watch) data hub. Sync your own health data to SQLite, then ask Claude about it over MCP, or use the CLI, REST API and web dashboard.
+<h1 align="center">Mi Fitness MCP</h1>
 
 <p align="center">
-  <img src="docs/images/dashboard-overview.jpg" alt="Web 仪表盘总览（演示数据）" width="760">
+  <strong>把小米手环 / 手表的健康数据留在自己电脑里，用自然语言问 AI，或在本地仪表盘随时查看与导出。</strong><br>
+  中文文档 · <a href="README.en.md">English Documentation</a>
 </p>
 
 <p align="center">
-  <img src="docs/images/dashboard-sleep.jpg" alt="睡眠分析" width="380">
-  <img src="docs/images/dashboard-insights.jpg" alt="健康洞察" width="380">
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml"><img src="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.7.0-orange.svg" alt="Version 0.7.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
-## 10 秒体验（不需要小米账号）
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Mi Fitness 本地 Web 仪表盘动态演示" width="820">
+</p>
+
+> **项目定位**：由 [@HUAYUE1024](https://github.com/HUAYUE1024) 持续独立演进的本地优先健康数据中枢（早期源自上游 [kubulashvili/mi-fitness-mcp](https://github.com/kubulashvili/mi-fitness-mcp)，现已完整重写存储层、健康分析引擎、单栈 FastAPI 仪表盘、加密凭据库与 MCP SDK v2 服务端）。支持中国大陆（`cn`）及海外全区域。
+
+---
+
+## 10 秒零配置体验（不需要小米账号）
+
+用合成演示数据立刻打开本地 Web 仪表盘，不联网、不写真实库：
+
+**方式 1：一行 `uvx`（推荐，无需 `git clone` 和虚拟环境）**
 
 ```bash
+uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
+```
+
+**方式 2：一行 Docker（Self-hosted 首选）**
+
+```bash
+docker run --rm -p 8321:8321 -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
+```
+
+浏览器访问 **http://127.0.0.1:8321** 即可浏览总览、趋势、睡眠分期与健康洞察。
+
+---
+
+## 你能直接问 AI 什么？
+
+接入 Claude Desktop、Cursor 或任何 MCP 客户端后，直接用中文（或英文）提问：
+
+- **「我今天状态怎么样？昨晚睡得好吗？」** → 汇总当日步数、昨晚睡眠时长与深/浅/REM 占比、静息心率、血氧、压力和近 7 天均值
+- **「帮我写这周的健康周报，和上周对比有哪些变化？」** → 自动按等长周期对比步数、睡眠、静息心率、运动量与体重变化
+- **「我最近一个月入睡规律吗？哪几天睡得不到 6 小时？」** → 统计平均入睡/起床时间、作息波动（分钟）与短睡眠夜数
+- **「这半年的静息心率和睡眠时长趋势怎么走？」** → 按日 / 周 / 月输出 14 项健康指标的时间序列
+- **「这个月哪几天没数据？是没戴手环还是没同步？」** → 区分真实 0 值与缺失日期区间，避免 AI 误读
+- **「我历史步数最高是哪天？连续达标 8000 步最长几天？」** → 汇总个人纪录与连续达标天数
+
+---
+
+## 数据永远属于你（不惧云端接口变动）
+
+小米云端接口属非官方私有协议，随时可能调整。本项目从设计之初就围绕**「本地留存 + 随时逃生」**构建：
+
+1. **本地 SQLite 永久落盘，断网可用**：同步下来的全部 8 类健康数据（步数、逐分钟心率、睡眠分期、运动、体重体成分、血氧、压力、异常心跳）保存在你本机的 `mi_fitness.db`。哪怕小米未来改版导致云端拉取暂时失效，所有历史数据的 **MCP 问答、仪表盘图表、命令行分析和 REST API 全部离线照常工作**。
+2. **大文件流式一键导出（CSV / JSON）**：随时把任意时间范围（含全年 50 万+ 逐分钟心率）导出为标准 CSV（带 UTF-8 BOM，Excel 直接打开不乱码）或 JSON，零锁定：
+   ```bash
+   mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 -o heart_rate.csv
+   mi-fitness-mcp export --type sleep --format json -o sleep.json
+   ```
+   也可在仪表盘「数据」页直接流式落盘导出，浏览器不卡顿、内存不暴涨。
+3. **社区接口变更快速响应**：若遇到某个区域登录或接口异常，可通过 [小米接口变更模板](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/new?template=api_change.yml) 提交脱敏信息。
+
+---
+
+## 接入你自己的小米账号
+
+### 第一步：安装
+
+```bash
+# 方式 A：pipx / uv tool 全局安装（推荐）
+uv tool install "mi-fitness-mcp[all]"
+
+# 方式 B：pip 安装
+pip install "mi-fitness-mcp[all]"
+
+# 方式 C：源码开发安装
 git clone https://github.com/HUAYUE1024/mi-fitness-mcp-cn.git
-cd mi-fitness-mcp-cn
-pip install -e '.[all]'
-mi-fitness-mcp dashboard --demo      # 自动打开浏览器，里面是 90 天合成的演示数据
+cd mi-fitness-mcp-cn && pip install -e ".[all]"
 ```
 
-演示数据写在单独的 `demo.db`，不会碰你的真实数据。命令行同样支持 `--demo`：
+> 仅使用 MCP + 命令行可省去 `[all]`：`uv tool install mi-fitness-mcp`。要求 Python ≥ 3.11。
 
-```bash
-mi-fitness-mcp overview --demo       # 今天的健康快照
-mi-fitness-mcp report --demo         # 周报，并与上一周对比
-```
+### 第二步：登录并同步
 
-```text
-📅 2026-11-15 健康快照（演示数据）
-==================================================
-👣 步数      7,100   距离 4.83 km   活动消耗 293 kcal
-😴 昨晚睡眠  7h39m   评分 96
-❤️  心率      静息 56 bpm   最近 58 bpm
-🫁 血氧 96%   🧠 压力 24
-⚖️  体重      73.32 kg   BMI 23.7   体脂 20.9%
-
-近 7 天：日均 7,407 步，最佳 11,205 步，7 天有数据，运动 5 次
-```
-
-## 能问 AI 什么
-
-接入 MCP 后，直接用自然语言问 Claude（或任何支持 MCP 的客户端）：
-
-- 「我今天状态怎么样？」→ `get_health_overview`
-- 「帮我写这周的周报，和上周比有什么变化？」→ `get_period_report`
-- 「我最近睡得规律吗？入睡时间波动多大？」→ `get_sleep_summary`
-- 「这个月哪几天没数据？是没戴手环还是没同步？」→ `find_data_gaps`
-- 「我的步数最高纪录是哪天？连续几天达标 8000 步？」→ `get_personal_records`
-- 「画一下最近三个月的静息心率趋势」→ `query_metric_series`
-
-## 功能
-
-| | |
-|---|---|
-| **八类数据** | 每日活动、逐分钟心率与静息心率、睡眠（深/浅/REM/清醒分期）、运动、体重与体成分、血氧、压力、异常心跳 |
-| **健康分析** | 周报/月报（对比上一期并标注数据覆盖）、睡眠规律度、心率区间、个人纪录与连续达标、数据缺口检测 |
-| **四种入口** | MCP（20 个工具）· 命令行 · REST API · Web 仪表盘 |
-| **Web 仪表盘** | 总览 · 趋势 · 睡眠 · 洞察 · 数据 · 同步 · 接入；响应式，暗色/亮色自动跟随系统 |
-| **可靠同步** | 按 7 天分块、受控并发、增量游标、幂等事务；仪表盘刷新可接续查看进度，也可只重试失败段或补拉缺口 |
-| **低延迟缓存** | 持久 SQLite 连接 + 复合索引 + 分层 TTL 缓存（历史不可变长 TTL / 当天短 TTL）+ Singleflight 防击穿 |
-| **多账号隔离** | 数据按账号分库存放，API Key 绑定独立账号上下文 |
-| **本地优先** | 数据与凭据只在本机（SQLite + 系统 keyring），除小米官方服务器外零第三方请求 |
-| **中国区适配** | `--region cn`，同时支持 de / i2 / ru / sg / us |
-
-> ⚠️ 非小米官方项目。云端接口为社区逆向所得，仅用于读取和分析**你自己的**健康数据，请遵守小米用户协议。接口可能因小米改版而失效。
-
-## 安装
-
-```bash
-git clone https://github.com/HUAYUE1024/mi-fitness-mcp-cn.git
-cd mi-fitness-mcp-cn
-python -m venv .venv
-source .venv/bin/activate      # Windows: .venv\Scripts\activate
-pip install -e '.[all]'        # 全功能；只要 MCP + 命令行：pip install -e .
-```
-
-> 不想配环境？`pip install -e . && mi-fitness-mcp dashboard --demo`，浏览器打开的是合成数据演示界面，不连小米。
-
-要求 Python ≥ 3.11。Linux 没有系统 keyring 时可 `pip install keyrings.alt`（会明文存储凭据，仅限无其它办法时）。
-
-## 连接你自己的账号
-
-**方式 A：扫码登录（推荐，无需浏览器 F12）**
+**方式 A：扫码登录（推荐，不用开浏览器 F12）**
 
 ```bash
 mi-fitness-mcp dashboard
 ```
 
-浏览器里点右上角「扫码登录」，用小米运动健康 / 米家 / 小米账号 App 扫码确认，即可自动发放 API Key。
+打开 **http://127.0.0.1:8321** → 进入「接入」页点**扫码登录**，用小米运动健康 / 米家 / 小米账号 App 扫码确认即可。
 
-**方式 B：手动配置 passToken**
+**方式 B：命令行配置 `passToken`**
 
-浏览器登录 [account.xiaomi.com](https://account.xiaomi.com)，从 Cookie 取 `userId` 与 `passToken`：
-
-```bash
-mi-fitness-mcp setup           # 交互式，passToken 输入不回显
-mi-fitness-mcp doctor          # 验证连通性
-```
-
-**同步数据**
+在浏览器登录 [account.xiaomi.com](https://account.xiaomi.com)，从 Cookie 读取 `userId` 和 `passToken` 后运行：
 
 ```bash
-mi-fitness-mcp sync --start-date 2026-01-01      # 首次：拉取历史
-mi-fitness-mcp sync                              # 之后：从上次断点增量续传
-mi-fitness-mcp sync --type sleep -v              # 只同步睡眠，逐块显示进度
-mi-fitness-mcp status                            # 看本地库里各类型有多少数据
+mi-fitness-mcp setup           # 交互式输入（passToken 不回显，存入系统密钥环）
+mi-fitness-mcp doctor          # 检查连接状态
+mi-fitness-mcp sync --start-date 2026-01-01 -v   # 首次拉取历史
+mi-fitness-mcp sync            # 日常从上次断点增量同步
 ```
 
-## 接入 MCP（Claude Desktop 等）
+---
+
+## 接入 Claude Desktop / Cursor（零 PATH 坑）
+
+Claude Desktop 等桌面应用通常不会继承终端的虚拟环境 `PATH`。**请优先使用 `uvx`，或填写可执行文件的绝对路径**（切勿裸写 `"command": "mi-fitness-mcp"` 除非已装进系统全局 PATH）：
+
+**推荐配置（`uvx`，跨 macOS / Windows / Linux 直接可用）：**
 
 ```json
 {
   "mcpServers": {
-    "mi-fitness": { "command": "mi-fitness-mcp", "args": ["serve"] }
+    "mi-fitness": {
+      "command": "uvx",
+      "args": ["mi-fitness-mcp", "serve"]
+    }
   }
 }
 ```
 
-想先试试效果？把 `args` 改成 `["serve", "--demo"]`，AI 会读到合成的演示数据。
+> 想先用演示数据试试 MCP 效果？把 `args` 改成 `["mi-fitness-mcp", "serve", "--demo"]` 即可。
 
-<details>
-<summary><b>20 个 MCP 工具</b></summary>
+**虚拟环境绝对路径配置（未使用 `uv` 时）：**
 
-| 类别 | 工具 |
+```json
+{
+  "mcpServers": {
+    "mi-fitness": {
+      "command": "/绝对路径/.venv/bin/mi-fitness-mcp",
+      "args": ["serve"]
+    }
+  }
+}
+```
+
+Windows 下将 `command` 替换为 `C:\\path\\to\\.venv\\Scripts\\mi-fitness-mcp.exe`。完整示例见 [mcp-server-config.example.json](mcp-server-config.example.json)。
+
+---
+
+## 统一单端口 Web 仪表盘与 REST API（`8321`）
+
+`dashboard` 与 `api` 统一运行在**同一个 FastAPI 进程与同一端口 `8321`**（不再需要双框架或额外反代端口）：
+
+```bash
+mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏览器
+```
+
+| 入口 | 地址 |
 |---|---|
-| 连接与同步 | `get_connection_status` · `sync_data` · `get_sync_status` · `get_profile` |
-| 原始数据 | `get_daily_summary` · `query_heart_rate` · `query_sleep` · `query_workouts` · `query_body_measurements` · `query_spo2` · `query_stress` · `query_abnormal_heart_beat` · `get_data_coverage` |
-| 趋势 | `query_metric_series`（14 个指标，按日/周/月聚合） |
-| 分析 | `get_health_overview` · `get_period_report` · `get_sleep_summary` · `get_heart_rate_summary` · `get_personal_records` · `find_data_gaps` |
-
-原始心率/血氧/压力等高频样本工具在未传 `limit` 时默认安全上限 500 条（附带 `truncated` 与总数提示，防爆上下文）；`query_sleep` 默认按阶段汇总分期压缩体积（可传 `raw_stages=true` 取原始片段）；所有查询与状态工具支持可选 `force_refresh=true` 绕过内存缓存。
-
-</details>
-
-## 命令行
-
-所有只读命令都不联网，并支持 `--json` 与 `--demo`。
-
-| 命令 | 作用 |
-|---|---|
-| `status` | 本地库每类数据的记录数与覆盖范围 |
-| `overview [--date]` | 某天的健康快照 |
-| `report [--period week\|month]` | 周报/月报，并与上一期对比 |
-| `records [--step-goal 8000]` | 历史个人纪录与连续达标天数 |
-| `gaps [--type sleep]` | 找出缺数据的日期（没戴手环 / 没开监测 / 没同步） |
-| `export --type sleep -o sleep.csv` | 导出 CSV（带 BOM，Excel 直接打开）或 JSON |
-| `sync` · `setup` · `doctor` | 同步、配置凭据、诊断 |
-| `serve` · `api` · `web` · `dashboard` | 启动 MCP、REST API、仪表盘，或一条命令全部启动 |
-
-```text
-$ mi-fitness-mcp report --demo
-📊 2026-11-08 ~ 2026-11-14（7 天，演示数据）
-   对比上一期 2026-11-01 ~ 2026-11-07
-==================================================
-总步数               51,120  (▼13.8%)
-日均步数               7,303  (▼13.8%)
-平均睡眠              452 分钟  (▲3.4%)
-平均静息心率          56.7 bpm  (▼3.2%)
-运动次数                 3 次  (＝0.0%)
-
-😴 平均 23:23 入睡 / 07:14 起床，入睡时间波动 ±14 分钟，0 晚睡不足 6 小时
-```
-
-## REST API
+| Web 仪表盘（内置本地打包 `Chart.js`，断网可用） | `http://127.0.0.1:8321/` |
+| REST API（直连本地 SQLite，无代理跳转） | `http://127.0.0.1:8321/api/overview` 等 |
+| 交互式 OpenAPI 文档 | `http://127.0.0.1:8321/docs` |
 
 ```bash
-mi-fitness-mcp api               # http://127.0.0.1:8321 ，交互式文档 /docs
+# 直接调用 REST API（与仪表盘同一端口 8321）
+curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07"
 ```
 
-| 分类 | 端点 |
-|---|---|
-| 原始数据 | `/api/summary` `/api/heart-rate` `/api/sleep` `/api/workouts` `/api/body-measurements` `/api/spo2` `/api/stress` `/api/abnormal-heart-beat` `/api/coverage` |
-| 趋势 | `/api/metric-series?metric=resting_heart_rate&granularity=week` |
-| 分析 | `/api/overview` `/api/report` `/api/sleep-summary` `/api/heart-rate-summary` `/api/records` `/api/gaps` |
-| 同步与导出 | `POST /api/sync`（`background=true` 后台执行）· `GET /api/sync/{id}` · `/api/export?format=csv` |
-| 鉴权 | `/api/auth/keys`（发放/列出/吊销）· `/api/auth/qr/*`（扫码登录）· `/api/status` |
+<p align="center">
+  <img src="docs/images/dashboard-overview.jpg" alt="总览" width="265">
+  <img src="docs/images/dashboard-sleep.jpg" alt="睡眠分期" width="265">
+  <img src="docs/images/dashboard-insights.jpg" alt="健康洞察" width="265">
+</p>
+
+---
+
+## Docker / Linux 服务器部署
+
+无桌面环境（无系统 keyring）的 Linux 服务器与 Docker 容器，通过环境变量提供主密钥即可启用 **AES-256-GCM 本地加密凭据库**（`secrets.enc`，`0600` 权限，绝不明文落盘）：
 
 ```bash
-curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07" -H "X-API-Key: mif_sk_..."
+# 1. 创建 .env（或使用 docker-compose.yml）
+cat <<'EOF' > .env
+MI_FITNESS_SECRET_KEY=请替换为高强度随机主密钥
+MI_FITNESS_API_KEY=请替换为访问密钥
+MI_FITNESS_ADMIN_KEY=请替换为管理密钥
+EOF
+
+# 2. 启动（数据与加密凭据持久化在独立卷 /data）
+docker compose up -d
 ```
 
-心率、血氧、压力和异常心跳的大范围导出可用 CLI 分批写盘，无需启动 REST 服务。例如：
+详见 [docker-compose.yml](docker-compose.yml) 与 [.env.example](.env.example)。
 
-```bash
-mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 --end-date 2026-11-30 -o heart-rate.csv
-```
+---
 
-仪表盘在浏览器支持[原生文件选择器](https://developer.mozilla.org/en-US/docs/Web/API/Window/showSaveFilePicker)时，也能边下载边写入，其他浏览器仍可常规下载。需要用 REST 流式响应直接写文件时：
+## 隐私与安全
 
-```bash
-curl --fail "http://127.0.0.1:8321/api/export?data_type=heart_rate&start_date=2026-01-01&end_date=2026-11-30&format=csv" -H "X-API-Key: mif_sk_..." --output heart-rate.csv
-```
+- **数据只进不出**：除向小米官方服务器拉取你自己的数据外，零第三方外联、零遥测、零 CDN（图表库已完整本地打包，详见 [docs/PRIVACY.md](docs/PRIVACY.md)）。
+- **凭据加密存储**：桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无头 Linux / Docker 走 AES-256-GCM + Scrypt 加密库，不提供明文兜底。
+- **默认仅本机回环**：绑定 `127.0.0.1`，开启 Host 头白名单（防 DNS 重绑定）、本机 CORS、严格 CSP（`script-src 'self'`）。
+- 发现安全漏洞请通过 [SECURITY.md](SECURITY.md) 中的私密通道报告，切勿在公开 Issue 贴出 `passToken`。
 
-鉴权分层：不带 Key 时用本机 `setup` 的凭据（仅建议本机）；设置 `MI_FITNESS_API_KEY` 后所有请求必须带 `X-API-Key`；管理端点（发放/吊销 Key、扫码登录）要求 `X-Admin-Key`（`MI_FITNESS_ADMIN_KEY`），未设置时只接受 127.0.0.1 调用。
+---
 
-## 架构
+## 开发者文档
 
-```mermaid
-flowchart LR
-    A[小米手环/手表] -->|蓝牙| B[小米运动健康 App]
-    B --> C[小米健康云]
-    C -->|RC4 + 签名<br/>逆向协议| D[SyncService<br/>分块 · 增量游标]
-    D -->|批量 UPSERT| E[(本地 SQLite<br/>WAL)]
-    E --> F[AnalyticsService<br/>报告 · 纪录 · 缺口]
-    F --> G[MCP Server]
-    F --> H[REST API]
-    F --> I[CLI]
-    H <--> J[Web 仪表盘]
-```
+- 架构设计、20 个 MCP 工具清单、缓存与性能基准复现：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 隐私与出站请求审计：[docs/PRIVACY.md](docs/PRIVACY.md)
+- 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
+- 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)
 
-```text
-src/mi_fitness_mcp/
-├── main.py              # CLI 入口（按子命令 Lazy Import）
-├── constants.py         # 零依赖领域常量（数据类型、指标定义）
-├── cache.py             # 可观测 LRU+TTL 分层缓存与异步 Singleflight
-├── server.py            # MCP 工具注册表、紧凑序列化、样本安全上限与响应缓存
-├── api.py               # FastAPI：数据/分析端点、Key 体系、扫码登录
-├── web.py               # Flask 仪表盘与反向代理；前端资源在 web_assets/
-│   ├── static/js/         # 手写 ES Module：lib/ 基础库 + views/ 七个页面
-│   └── static/css/        # 设计令牌 + 布局 + 组件 + 图表样式
-├── demo.py              # 合成演示数据，走真实存储链路（当日新鲜度快路径）
-├── adapters/            # 小米云协议：连接池、DCL 重登锁、风控退避、RC4、分页
-├── services/
-│   ├── sync_service.py  # 受控并发 + 分块增量同步
-│   ├── query_service.py # 列投影读取、单扫聚合与时间序列
-│   └── analytics.py     # 周报、睡眠规律、个人纪录、缺口
-└── storage/
-    ├── schema.py        # 8 张表的声明式定义与复合索引（DDL、写入、过滤）
-    └── __init__.py      # 线程局部持久 SQLite 连接、user_version 快路径、迁移与聚合
-```
+## 免责声明与许可
 
-数据库与配置在系统用户目录（Linux `~/.local/share/mi-fitness-mcp/`，Windows `%LOCALAPPDATA%\mi-fitness-mcp\`），凭据在系统 keyring，都不在仓库里。从旧版本升级时，数据库会自动迁移，无需手动处理。
+本项目与小米公司无关，云端拉取接口为社区逆向成果，请仅用于读取和分析你自己的个人健康数据。
 
-## 常见问题
-
-<details>
-<summary><b>心率/血氧/压力同步不到最新数据？</b></summary>
-
-链路是「手环 → 手机 App → 小米云 → 本项目」。步数实时性最好；心率、血氧、压力的连续监测需要在小米运动健康 App 里开启（如「全天心率监测」），手环要保持佩戴。云端没有的数据本项目无法生成。可以用 `mi-fitness-mcp gaps` 看看是哪几天缺。
-</details>
-
-<details>
-<summary><b>passToken 过期 / 同步报 401？</b></summary>
-
-退出登录、改密码、在账号安全中心踢出设备都会让 passToken 失效。重新扫码登录，或重新运行 `setup`。
-</details>
-
-<details>
-<summary><b>启动报错 <code>'Server' object has no attribute 'list_tools'</code>？</b></summary>
-
-MCP SDK 2.x 移除了该 API，本项目固定 `mcp>=1.0.0,<2`。从旧版本升级后重新 `pip install -e .` 即可。
-</details>
-
-<details>
-<summary><b>同步要多久？会重复入库吗？</b></summary>
-
-首次全量按 7 天分块并受控并发（默认并发度 `3`，`MI_FITNESS_SYNC_CONCURRENCY` 可调，兼顾速度与小米风控退避）拉取，之后增量同步只拉最近几天。写入是幂等 UPSERT，重复同步安全且受云端缓存加速，同步结果会如实区分「新增 / 更新 / 未变」。
-</details>
-
-## 安全与隐私
-
-**数据只进不出**：从小米云拉取你自己的数据到本地，除小米官方服务器外不与任何第三方通信，无遥测、无统计、无崩溃上报，所有查询断网可用。完整审计见 [docs/PRIVACY.md](docs/PRIVACY.md)。
-
-- `passToken` 等同小米账号登录态，**切勿提交或泄露**；泄露后请到小米账号安全中心退出设备并重新登录
-- 凭据与 API Key 密钥存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）
-- 数据库文件创建时权限收紧为仅当前用户可读写（类 Unix 系统）
-- 服务默认只绑定 `127.0.0.1`，启用 CORS 本机限制与 Host 白名单，防恶意网页跨站读取和 DNS 重绑定。向局域网开放前务必设置 `MI_FITNESS_API_KEY` 与 `MI_FITNESS_ADMIN_KEY`
-- 密钥比较使用恒定时间算法；按前缀吊销 Key 要求至少 12 位且唯一匹配
-- 扫码登录端点允许扫码者把账号登录到你的服务器，务必保持管理鉴权开启
-
-## 性能与调优
-
-v0.6.5 将高频样本的流式导出扩展到 CLI 与支持原生保存的浏览器。CLI JSON 导出 25 万条合成心率时，峰值进程内存从 364 MiB 降到 47 MiB，输出与 v0.6.1 一致。
-
-v0.6.1 在覆盖索引、批量写入和 SQLite 流式导出的基础上，修复同一时间戳的记录顺序、SQLite 参数上限和云端缓存计重；历史库里的短时段心率查询不再扫描无关旧记录。详见 [更新日志](CHANGELOG.md)。
-
-- **全链路优化**：线程局部 SQLite 持久连接 + 复合索引 + 单扫 SQL 聚合；历史不可变区间（默认 3600s）/ 当天准实时（默认 120s）/ 云端探活（默认 60s）分层缓存与异步 Singleflight；`Semaphore` 受控并发同步与 `Retry-After` 全局冷却退避；MCP 紧凑 JSON、睡眠分期汇总与高频样本默认 500 条保护。
-- **常用调优环境变量**（详见 [.env.example](.env.example)）：
-  - `MI_FITNESS_SYNC_CONCURRENCY`：云端并发上限（默认 `3`，范围 `1~8`）
-  - `MI_FITNESS_CACHE_ENABLED`：缓存总开关（默认 `1`，设为 `0` 关闭）
-  - `MI_FITNESS_HISTORY_CACHE_TTL` / `MI_FITNESS_TODAY_CACHE_TTL` / `MI_FITNESS_HEALTH_CHECK_TTL`：三档缓存 TTL（秒）
-  - `MI_FITNESS_DEFAULT_SAMPLE_LIMIT`：高频原始样本工具默认上限（默认 `500`，设为 `0` 不限）
-- **复现基准测试**：
-
-```bash
-python tools/benchmark.py --mode mock   # 离线 Mock 模式（冷启动 / 冷热延迟 / HTTP 次数 / Payload 体积）
-python tools/benchmark.py --mode mock --extended  # 全年数据、MCP stdio、REST/代理流式导出
-python tools/benchmark.py --mode live   # 真实账号模式（需已完成 mi-fitness-mcp setup）
-```
-
-## 开发
-
-```bash
-pip install -e '.[all,dev]'
-ruff check src tests     # 代码规范（CI 同款）
-pytest -q                # 全部离线运行
-python -m build
-```
-
-贡献前请看 [CONTRIBUTING.md](CONTRIBUTING.md)。`tools/probe_mifitness.py` 是协议探测脚本，`tools/benchmark.py` 是性能基准脚本。
-
-## 免责声明
-
-本项目与小米公司无关，接口为社区逆向成果，不保证持续可用。请仅用于读取和分析您自己的个人健康数据。
-
-## License
-
-[MIT](LICENSE) · 源自上游项目 [kubulashvili/mi-fitness-mcp](https://github.com/kubulashvili/mi-fitness-mcp)
+[MIT License](LICENSE) · 早期源自 [kubulashvili/mi-fitness-mcp](https://github.com/kubulashvili/mi-fitness-mcp)，现由 [@HUAYUE1024](https://github.com/HUAYUE1024) 维护。

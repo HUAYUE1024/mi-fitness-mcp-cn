@@ -39,7 +39,7 @@ async def test_every_tool_is_registered_with_a_valid_schema():
     assert {t.name for t in tools} == EXPECTED_TOOLS
     for t in tools:
         assert t.description and len(t.description) >= 8, f"{t.name} 缺少有用的描述"
-        schema = t.inputSchema
+        schema = t.input_schema
         assert schema["type"] == "object"
         assert set(schema.get("required", [])) <= set(schema["properties"]), t.name
 
@@ -49,7 +49,7 @@ async def test_metric_enum_matches_what_the_service_supports():
     from mi_fitness_mcp.services.query_service import SERIES_METRICS
 
     spec = next(t for t in await server.list_tools() if t.name == "query_metric_series")
-    assert spec.inputSchema["properties"]["metric"]["enum"] == list(SERIES_METRICS)
+    assert spec.input_schema["properties"]["metric"]["enum"] == list(SERIES_METRICS)
 
 
 @pytest.mark.asyncio
@@ -136,3 +136,15 @@ async def test_mcp_cold_reads_use_two_workers_and_hot_hit_does_not_submit(monkey
         cached = await server.call_tool("get_heart_rate_summary", args)
         assert cached[0].text in [r[0].text for r in outcomes] and len(calls) == 4
     server.clear_caches()
+
+
+@pytest.mark.asyncio
+async def test_mcp_v2_version_and_english_tool_schemas():
+    from mi_fitness_mcp import __version__
+
+    assert server.app.server_info.version == __version__
+    for t in await server.list_tools():
+        assert not any("\u4e00" <= ch <= "\u9fff" for ch in (t.description or "")), t.name
+        for prop_name, prop in t.input_schema["properties"].items():
+            desc = prop.get("description", "")
+            assert not any("\u4e00" <= ch <= "\u9fff" for ch in desc), f"{t.name}.{prop_name}"

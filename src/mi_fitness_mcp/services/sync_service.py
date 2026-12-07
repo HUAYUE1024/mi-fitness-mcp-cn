@@ -7,9 +7,11 @@ import os
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from operator import attrgetter
 from typing import Any, TypeVar
 
 from mi_fitness_mcp.adapters.base import DataAdapter
+from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.storage import Database
 from mi_fitness_mcp.storage.schema import TABLES
 
@@ -212,10 +214,16 @@ class SyncService:
 
     def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str) -> dict[str, int]:
         stats = self.db.upsert(data_type, records)
-        times = [t for r in records if (t := getattr(r, cursor_attr, None)) is not None]
-        if times:
+        latest = None
+        if records:
+            get_time = attrgetter(cursor_attr)
+            for rec in records:
+                t = get_time(rec)
+                if t is not None and (latest is None or t > latest):
+                    latest = t
+        if latest is not None:
             # 一个分块整体入库成功后才推进游标，中途失败不会跳过未入库的数据
-            self.db.update_sync_state(self.user_id, data_type, max(times))
+            self.db.update_sync_state(self.user_id, data_type, latest)
         return stats
 
     async def _sync_range(self, data_type: str, start_date: str, end_date: str) -> dict:
@@ -226,11 +234,19 @@ class SyncService:
 
         # An earlier chunk or another type may have started a session refresh.
         await self._require_connection()
-        records_iter = iterator(start_date, end_date)
-        if hasattr(records_iter, "__aiter__"):
-            records = [record async for record in records_iter]
+        if (
+            data_type == "heart_rate"
+            and isinstance(self.adapter, MiFitnessCloudAdapter)
+            and type(self.adapter).iter_heart_rate is MiFitnessCloudAdapter.iter_heart_rate
+            and "iter_heart_rate" not in self.adapter.__dict__
+        ):
+            records = await self.adapter.fetch_heart_rate_batch(start_date, end_date)
         else:
-            records = list(records_iter)
+            records_iter = iterator(start_date, end_date)
+            if hasattr(records_iter, "__aiter__"):
+                records = [record async for record in records_iter]
+            else:
+                records = list(records_iter)
 
         async with self._db_write_lock:
             if len(records) >= 50:

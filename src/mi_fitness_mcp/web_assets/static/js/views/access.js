@@ -19,7 +19,7 @@ export default {
 
   init(root) {
     on(root, 'click', '[data-qr]', () => this.startQr(root));
-    on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/proxy/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
+    on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
     on(root, 'click', '[data-clear-key]', () => { setKey(''); toast('已清除浏览器中保存的 Key', 'ok'); this.load(root); });
     on(root, 'click', '[data-revoke]', async (e, b) => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
@@ -89,7 +89,7 @@ export default {
       <div class="grid g-main">
         <section class="card">
           <div class="card-head"><div><h2>API Key</h2><p>为程序或脚本发放独立的访问凭据，可随时吊销</p></div><button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>
-          ${res.status === 403 || res.status === 401 ? empty('需要管理员权限', '设置环境变量 MI_FITNESS_ADMIN_KEY 后，由代理自动附带；未设置时仅本机可访问。', 'key')
+          ${res.status === 403 || res.status === 401 ? empty('需要管理员权限', '管理端点在未设置 MI_FITNESS_ADMIN_KEY 时仅允许本机（127.0.0.1）访问；设置后请在请求头携带 X-Admin-Key。', 'key')
             : keys.length ? html`<div class="table-wrap"><table class="table"><thead><tr><th>标签</th><th>Key</th><th>账号</th><th>最近使用</th><th></th></tr></thead>
               <tbody>${keys.map((k) => html`<tr><td>${k.label || '未命名'}${k.revoked ? html` <span class="chip" style="margin-left:6px">已吊销</span>` : ''}</td><td class="mono">${k.key_masked}</td><td class="mono">${k.user_id}</td><td class="faint">${when(k.last_used_at)}</td>
                 <td class="r">${k.revoked ? '' : html`<button class="btn btn-ghost btn-sm btn-danger" data-revoke="${k.prefix}">${raw(icon('trash'))}吊销</button>`}</td></tr>`)}</tbody></table></div>`

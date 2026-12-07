@@ -136,9 +136,11 @@ class QueryService:
         self.db = db
         self.user_id = user_id
         self._cache = TTLCache("query")
+        self._clear_epoch = 0
 
     def clear_cache(self) -> None:
         self._cache.clear()
+        self._clear_epoch += 1
 
     def cache_stats(self) -> dict[str, Any]:
         return self._cache.stats()

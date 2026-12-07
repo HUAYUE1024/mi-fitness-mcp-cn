@@ -1,0 +1,145 @@
+<p align="center">
+  <img src="docs/images/logo.svg" alt="Mi Fitness MCP Logo" width="84" height="84">
+</p>
+
+<h1 align="center">Mi Fitness MCP</h1>
+
+<p align="center">
+  <strong>Local-first Xiaomi Band & Watch health data hub: sync to SQLite, ask AI via MCP, explore in a local dashboard, and export anytime.</strong><br>
+  <a href="README.md">中文文档</a> · English Documentation
+</p>
+
+<p align="center">
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml"><img src="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
+  <a href="CHANGELOG.md"><img src="https://img.shields.io/badge/version-0.7.0-orange.svg" alt="Version 0.7.0"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
+</p>
+
+<p align="center">
+  <img src="docs/images/demo.gif" alt="Mi Fitness Local Dashboard Demo" width="820">
+</p>
+
+> **Project Identity:** Independently evolved and actively maintained by [@HUAYUE1024](https://github.com/HUAYUE1024) (originally forked from [kubulashvili/mi-fitness-mcp](https://github.com/kubulashvili/mi-fitness-mcp), rewritten with a covering-index SQLite engine, analytics suite, single-stack FastAPI dashboard, AES-256-GCM encrypted vault, and MCP Python SDK v2 server). Supports China (`cn`) and all global regions (`de`, `i2`, `ru`, `sg`, `us`).
+
+---
+
+## Try in 10 Seconds (No Xiaomi Account Required)
+
+Launch the local web dashboard with synthetic demo health data — zero network calls, zero setup:
+
+**Option 1: One-line `uvx` (no `git clone`, no virtualenv)**
+
+```bash
+uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
+```
+
+**Option 2: One-line Docker**
+
+```bash
+docker run --rm -p 8321:8321 -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
+```
+
+Open **http://127.0.0.1:8321** to explore overview cards, Chart.js trends, sleep stage hypnograms, and period comparisons.
+
+---
+
+## What Can You Ask Your AI?
+
+Once connected to Claude Desktop, Cursor, or any MCP client (20 tools with full English schemas):
+
+- *"How am I doing today, and how did I sleep last night?"* → `get_health_overview`
+- *"Write my weekly health report and compare it with last week."* → `get_period_report`
+- *"How consistent is my bedtime this month, and how many nights were under 6 hours?"* → `get_sleep_summary`
+- *"Plot my resting heart rate and sleep duration over the past 90 days."* → `query_metric_series`
+- *"Which days are missing data this month — did I skip wearing my band or skip syncing?"* → `find_data_gaps`
+- *"What are my all-time personal records and longest 8,000-step streak?"* → `get_personal_records`
+
+---
+
+## Own Your Data Permanently (Built for Resilience)
+
+Xiaomi's cloud protocol is unofficial and can change without notice. This project is architected so **your history never disappears**:
+
+1. **Permanent local SQLite archive:** All 8 data categories (daily activity, per-minute heart rate, sleep stages, workouts, body composition, SpO2, stress, abnormal heart beats) are stored locally in `mi_fitness.db`. Every MCP tool, CLI report, REST endpoint, and dashboard chart works **100% offline**.
+2. **Streaming CSV / JSON export anytime:** Back up an entire year of per-minute heart rate (500k+ rows) with constant memory via CLI or directly to disk from the dashboard:
+   ```bash
+   mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 -o heart_rate.csv
+   mi-fitness-mcp export --type sleep --format json -o sleep.json
+   ```
+3. **Rapid breakage reporting:** Use the dedicated [Xiaomi Cloud API Change template](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/new?template=api_change.yml) to report regional endpoint changes safely.
+
+---
+
+## Quick Setup (Your Own Account)
+
+```bash
+uv tool install "mi-fitness-mcp[all]"   # or: pip install "mi-fitness-mcp[all]"
+mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
+```
+
+Or configure via CLI:
+
+```bash
+mi-fitness-mcp setup --region cn        # Stores passToken in OS keyring (or AES-256-GCM vault)
+mi-fitness-mcp doctor                   # Verify connectivity
+mi-fitness-mcp sync --start-date 2026-01-01 -v
+```
+
+---
+
+## Connect to Claude Desktop / Cursor (Zero PATH Issues)
+
+GUI MCP clients often do not inherit your shell virtualenv `PATH`. Prefer **`uvx`** (recommended) or an explicit absolute path to the binary:
+
+```json
+{
+  "mcpServers": {
+    "mi-fitness": {
+      "command": "uvx",
+      "args": ["mi-fitness-mcp", "serve"]
+    }
+  }
+}
+```
+
+Use `["mi-fitness-mcp", "serve", "--demo"]` to try MCP immediately with synthetic data. See [mcp-server-config.example.json](mcp-server-config.example.json) for absolute-path examples.
+
+---
+
+## Unified Single-Port Dashboard & REST API (`8321`)
+
+Both the web dashboard (powered by locally vendored `Chart.js`, zero external CDN) and the REST API run in **one FastAPI process on port `8321`**:
+
+- Dashboard UI: `http://127.0.0.1:8321/`
+- REST API: `http://127.0.0.1:8321/api/overview`, `/api/report`, `/api/export`, `/api/sync`, etc.
+- Interactive OpenAPI docs: `http://127.0.0.1:8321/docs`
+
+---
+
+## Self-Hosted Docker & Headless Linux
+
+On headless Linux servers without an OS keyring, set `MI_FITNESS_SECRET_KEY` or `MI_FITNESS_SECRET_KEY_FILE` (Docker secret) to enable the built-in **AES-256-GCM + Scrypt encrypted vault** (`secrets.enc`, mode `0600`) — credentials are never stored in plaintext.
+
+```bash
+docker compose up -d
+```
+
+See [docker-compose.yml](docker-compose.yml) and [.env.example](.env.example).
+
+---
+
+## Security, Privacy & Technical Docs
+
+- **Zero third-party outbound requests:** Outbound traffic contacts only official Xiaomi domains (`*.xiaomi.com`, `*.io.mi.com`) to pull your own data; zero telemetry, zero external fonts/CDNs. See [docs/PRIVACY.md](docs/PRIVACY.md).
+- **Vulnerability reporting:** See [SECURITY.md](SECURITY.md) (GitHub Private Vulnerability Reporting).
+- **Architecture, 20 MCP tools & benchmarks:** See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+- **Release history:** See [CHANGELOG.md](CHANGELOG.md).
+
+## Disclaimer & License
+
+Not affiliated with Xiaomi Corporation. Cloud APIs are community reverse-engineered; use only to access and analyze your own personal health data.
+
+[MIT License](LICENSE) · Originally derived from [kubulashvili/mi-fitness-mcp](https://github.com/kubulashvili/mi-fitness-mcp); actively maintained by [@HUAYUE1024](https://github.com/HUAYUE1024).

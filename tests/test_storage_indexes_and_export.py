@@ -1,17 +1,14 @@
-"""Regression tests for Round 3 performance optimizations and code-review fixes."""
+"""Regression tests for covering indexes, multi-row upsert, cache isolation, and streaming export."""
 
 from __future__ import annotations
 
 import asyncio
-import gc
 import json
 import sqlite3
 import threading
-import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta
 
-import httpx
 import pytest
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import _RAW_PAGE_CACHE_BYTES, _raw_page_weight
@@ -567,32 +564,6 @@ def test_security_xiaomi_https_url_allows_apex_and_rejects_spoofs():
             xiaomi_https_url(bad)
 
 
-def test_web_create_app_registers_http_client_finalizer(tmp_path):
-    """create_app() must close its httpx.Client when the Flask app is garbage-collected."""
-    from mi_fitness_mcp import web
-
-    closed = False
-    original_client = httpx.Client
-
-    class TrackedClient(original_client):
-        def close(self) -> None:
-            nonlocal closed
-            closed = True
-            super().close()
-
-    monkey = pytest.MonkeyPatch()
-    monkey.setattr(web.httpx, "Client", TrackedClient)
-    try:
-        app = web.create_app(backend_url="http://127.0.0.1:8321", assets_dir=tmp_path)
-        ref = weakref.ref(app)
-        del app
-        gc.collect()
-        assert ref() is None
-        assert closed
-    finally:
-        monkey.undo()
-
-
 @pytest.mark.asyncio
 async def test_server_main_drains_sync_tasks_before_pool_shutdown(monkeypatch):
     """server.main() shutdown must cancel/gather sync_tasks before pool.shutdown() and db.close()."""
@@ -661,3 +632,41 @@ async def test_server_main_drains_sync_tasks_before_pool_shutdown(monkeypatch):
         ) = prev
         server.sync_tasks.clear()
         server.sync_tasks.update(old_tasks)
+
+
+def test_export_rows_as_csv_matches_csv_writer_byte_for_byte(tmp_path):
+    """SQLite RFC 4180 CSV projection must match Python csv.writer on quotes, commas, newlines, CJK."""
+    import csv
+    import io
+
+    db = Database(tmp_path / "exp_csv.db")
+    try:
+        db.upsert("heart_rate", [_hr("h1", "2026-04-01T08:00:00+08:00", 72, "passive")])
+        edge_values = [
+            ('h2', '2026-04-01T08:01:00+08:00', 80, 'a,b'),
+            ('h3', '2026-04-01T08:02:00+08:00', 81, 'say "hi"'),
+            ('h4', '2026-04-01T08:03:00+08:00', 82, 'line1\nline2'),
+            ('h5', '2026-04-01T08:04:00+08:00', 83, 'cr\r\n中,文"测试"'),
+            ('h6', '2026-04-01T08:05:00+08:00', 84, ''),
+        ]
+        with db._get_connection() as conn:
+            conn.executemany(
+                "INSERT INTO heart_rate_samples "
+                "(id, provider, source_type, user_id, timestamp, bpm, sample_type) "
+                "VALUES (?, 'mi_fitness', 'cloud_session', 'u1', ?, ?, ?)",
+                edge_values,
+            )
+            conn.commit()
+        cols = ("timestamp", "bpm", "sample_type")
+        with db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", cols, as_csv=True) as (_, cur):
+            sql_csv = "\ufeff" + ",".join(cols) + "\r\n" + "\r\n".join(r[0] for r in cur.fetchall()) + "\r\n"
+        with db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", cols) as (_, cur):
+            buf = io.StringIO()
+            buf.write("\ufeff")
+            w = csv.writer(buf)
+            w.writerow(cols)
+            w.writerows(cur.fetchall())
+            py_csv = buf.getvalue()
+        assert sql_csv == py_csv
+    finally:
+        db.close()

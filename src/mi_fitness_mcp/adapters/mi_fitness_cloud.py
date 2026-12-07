@@ -226,26 +226,123 @@ async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
     return _rc4_crypt(key, payload)
 
 
+_SCALAR_TYPES = (str, int, float, bool, bytes)
+_INT_SIZE = getsizeof(0)
+_FLOAT_SIZE = getsizeof(0.0)
+_NONE_SIZE = getsizeof(None)
+_SMALL_DICT_SIZE = getsizeof({"a": 1, "b": 2, "c": 3, "d": 4})
+_ASCII_STR_BASE = getsizeof("a") - 1
+
+
+def _nested_weight(obj: Any, remaining: int) -> int:
+    sizeof = getsizeof
+    total = sizeof(obj)
+    if total > remaining:
+        return total
+    if type(obj) is dict:
+        for k, v in obj.items():
+            total += sizeof(k)
+            tv = type(v)
+            total += sizeof(v) if (v is None or tv in _SCALAR_TYPES) else _nested_weight(v, remaining - total)
+            if total > remaining:
+                return total
+    elif type(obj) is list:
+        for item in obj:
+            ti = type(item)
+            total += sizeof(item) if (item is None or ti in _SCALAR_TYPES) else _nested_weight(item, remaining - total)
+            if total > remaining:
+                return total
+    return total
+
+
 def _raw_page_weight(value: Any) -> int:
     if not isinstance(value, list):  # Health flags are not cloud pages.
         return 0
-    # Charge containers and leaves conservatively, even if the keys or values
-    # are shared. Stop as soon as we know the page won't fit.
-    total = getsizeof(value)
-    pending = [iter(value)]
-    stop = object()
-    while pending and total <= _RAW_PAGE_CACHE_BYTES:
-        item = next(pending[-1], stop)
-        if item is stop:
-            pending.pop()
-            continue
-        total += getsizeof(item)
-        if isinstance(item, dict):
-            total += sum(map(getsizeof, item))
-            pending.append(iter(item.values()))
-        elif isinstance(item, list):
-            pending.append(iter(item))
+    # Charge every item conservatively (exact full-page walk, zero sampling)
+    # while caching repeated dict key sizes and scalar sizes to avoid millions of getsizeof calls.
+    cap = _RAW_PAGE_CACHE_BYTES
+    sizeof = getsizeof
+    total = sizeof(value)
+    dict_t, str_t, int_t, float_t, bool_t = dict, str, int, float, bool
+    int_sz, float_sz, none_sz = _INT_SIZE, _FLOAT_SIZE, _NONE_SIZE
+    small_dict_sz, str_base = _SMALL_DICT_SIZE, _ASCII_STR_BASE
+    key_sizes: dict[Any, int] = {}
+    for item in value:
+        if type(item) is dict_t:
+            total += small_dict_sz if len(item) <= 5 else sizeof(item)
+            for k, v in item.items():
+                ks = key_sizes.get(k)
+                if ks is None:
+                    ks = sizeof(k)
+                    key_sizes[k] = ks
+                total += ks
+                tv = type(v)
+                if tv is str_t:
+                    total += (str_base + len(v)) if v.isascii() else sizeof(v)
+                elif tv is int_t or tv is bool_t:
+                    total += int_sz
+                elif v is None:
+                    total += none_sz
+                elif tv is float_t:
+                    total += float_sz
+                else:
+                    total += _nested_weight(v, cap - total)
+        elif item is None or type(item) in _SCALAR_TYPES:
+            total += sizeof(item)
+        else:
+            total += _nested_weight(item, cap - total)
+        if total > cap:
+            return total
     return total
+
+
+def _parse_values_batch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Batch-parse JSON ``value`` strings in one C decode call, with per-item fallback."""
+    if not records:
+        return []
+    str_vals: list[str] = []
+    str_indices: list[int] = []
+    out: list[Any] = [None] * len(records)
+    dict_t, str_t = dict, str
+    for i, item in enumerate(records):
+        raw = item.get("value", "{}")
+        tr = type(raw)
+        if tr is str_t:
+            str_vals.append(raw)
+            str_indices.append(i)
+        elif tr is dict_t or isinstance(raw, dict_t):
+            out[i] = raw
+        else:
+            out[i] = _JSON_DECODE(raw)
+    if str_vals:
+        try:
+            decoded = _JSON_DECODE("[" + ",".join(str_vals) + "]")
+            if len(decoded) == len(str_vals):
+                for idx, val in zip(str_indices, decoded, strict=True):
+                    out[idx] = val
+                return out
+        except Exception:
+            pass
+        for idx, raw in zip(str_indices, str_vals, strict=True):
+            out[idx] = _JSON_DECODE(raw)
+    return out
+
+
+_DEFAULT_RC4_CRYPT_ASYNC = _rc4_crypt_async
+
+
+def _decrypt_and_parse_json(key: bytes, encoded_text: str) -> dict:
+    plaintext = _rc4_crypt(key, base64.b64decode(encoded_text))
+    return json.loads(plaintext)
+
+
+async def _decrypt_and_parse_json_async(key: bytes, encoded_text: str) -> dict:
+    if _rc4_crypt_async is not _DEFAULT_RC4_CRYPT_ASYNC:
+        plaintext = await _rc4_crypt_async(key, base64.b64decode(encoded_text))
+        return json.loads(plaintext)
+    if len(encoded_text) >= RC4_OFFLOAD_THRESHOLD or not _native_arc4.cache_info().currsize:
+        return await asyncio.to_thread(_decrypt_and_parse_json, key, encoded_text)
+    return _decrypt_and_parse_json(key, encoded_text)
 
 
 def _gen_nonce() -> bytes:
@@ -555,10 +652,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                         content=urlencode(encrypted),
                     )
                     response.raise_for_status()
-                    plaintext = await _rc4_crypt_async(
-                        signed_nonce, base64.b64decode(response.text)
-                    )
-                body = json.loads(plaintext)
+                    body = await _decrypt_and_parse_json_async(signed_nonce, response.text)
                 if body.get("code") != 0:
                     message = str(body.get("message", "unknown mi fitness error"))
                     if _is_authentication_error(body.get("code"), message):
@@ -1056,6 +1150,81 @@ class MiFitnessCloudAdapter(DataAdapter):
                 metabolic_age=self._optional_int(payload.get("body_age")),
             )
 
+    def _build_heart_rate_samples(
+        self, records: list[dict[str, Any]], resting_records: list[dict[str, Any]]
+    ) -> list[HeartRateSample]:
+        now = datetime.now(UTC).replace(tzinfo=None)
+        uid = self.user_id or "unknown"
+        fromtimestamp = datetime.fromtimestamp
+        tz_for_offset = _tz_for_offset
+        samples: list[HeartRateSample] = []
+        append = samples.append
+
+        if records:
+            payloads = _parse_values_batch(records)
+            for item, payload in zip(records, payloads, strict=True):
+                sample_type = "passive" if int(payload.get("type", 0)) == 0 else "active"
+                raw_time = item.get("time", "")
+                ts = int(raw_time or 0)
+                dt = fromtimestamp(ts, tz=tz_for_offset(int(item.get("zone_offset", 0) or 0)))
+                append(
+                    HeartRateSample(
+                        id=f"mi_fitness_hr_{ts}",
+                        provider="mi_fitness",
+                        source_type="cloud_session",
+                        source_record_id=str(raw_time) or None,
+                        user_id=uid,
+                        timezone=item.get("zone_name") or "UTC",
+                        collected_at=dt,
+                        timestamp=dt,
+                        bpm=int(payload.get("bpm", 0)),
+                        sample_type=sample_type,
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+
+        if resting_records:
+            resting_payloads = _parse_values_batch(resting_records)
+            for item, payload in zip(resting_records, resting_payloads, strict=True):
+                raw_time = item.get("time", "")
+                timestamp = payload.get("date_time") or item.get("time")
+                tz = tz_for_offset(int(item.get("zone_offset", 0) or 0))
+                rec_ts = int(raw_time or 0)
+                ts = int(timestamp or rec_ts)
+                collected_at = fromtimestamp(rec_ts, tz=tz)
+                measured_at = collected_at if ts == rec_ts else fromtimestamp(ts, tz=tz)
+                append(
+                    HeartRateSample(
+                        id=f"mi_fitness_resting_hr_{ts}",
+                        provider="mi_fitness",
+                        source_type="cloud_session",
+                        source_record_id=str(raw_time) or None,
+                        user_id=uid,
+                        timezone=item.get("zone_name") or "UTC",
+                        collected_at=collected_at,
+                        timestamp=measured_at,
+                        bpm=int(payload.get("bpm", 0)),
+                        sample_type="resting",
+                        created_at=now,
+                        updated_at=now,
+                    )
+                )
+        return samples
+
+    async def fetch_heart_rate_batch(
+        self,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> list[HeartRateSample]:
+        if not self.is_connected() or not start_date or not end_date:
+            return []
+        with _readonly_fetch():
+            records, resting_records = await self._fetch_pair(
+                "heart_rate", "resting_heart_rate", start_date, end_date
+            )
+        return self._build_heart_rate_samples(records, resting_records)
+
     async def iter_heart_rate(
         self,
         start_date: str | None = None,
@@ -1065,61 +1234,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        with _readonly_fetch():
-            records, resting_records = await self._fetch_pair(
-                "heart_rate", "resting_heart_rate", start_date, end_date
-            )
-        now = datetime.now(UTC).replace(tzinfo=None)
-        uid = self.user_id or "unknown"
-        fromtimestamp = datetime.fromtimestamp
-        tz_for_offset = _tz_for_offset
-        json_decode = _JSON_DECODE
-        for item in records:
-            raw = item.get("value", "{}")
-            payload = raw if isinstance(raw, dict) else json_decode(raw)
-            sample_type = "passive" if int(payload.get("type", 0)) == 0 else "active"
-            raw_time = item.get("time", "")
-            ts = int(raw_time or 0)
-            dt = fromtimestamp(ts, tz=tz_for_offset(int(item.get("zone_offset", 0) or 0)))
-            yield HeartRateSample(
-                id=f"mi_fitness_hr_{ts}",
-                provider="mi_fitness",
-                source_type="cloud_session",
-                source_record_id=str(raw_time) or None,
-                user_id=uid,
-                timezone=item.get("zone_name") or "UTC",
-                collected_at=dt,
-                timestamp=dt,
-                bpm=int(payload.get("bpm", 0)),
-                sample_type=sample_type,
-                created_at=now,
-                updated_at=now,
-            )
-
-        for item in resting_records:
-            raw = item.get("value", "{}")
-            payload = raw if isinstance(raw, dict) else json_decode(raw)
-            raw_time = item.get("time", "")
-            timestamp = payload.get("date_time") or item.get("time")
-            tz = tz_for_offset(int(item.get("zone_offset", 0) or 0))
-            rec_ts = int(raw_time or 0)
-            ts = int(timestamp or rec_ts)
-            collected_at = fromtimestamp(rec_ts, tz=tz)
-            measured_at = collected_at if ts == rec_ts else fromtimestamp(ts, tz=tz)
-            yield HeartRateSample(
-                id=f"mi_fitness_resting_hr_{ts}",
-                provider="mi_fitness",
-                source_type="cloud_session",
-                source_record_id=str(raw_time) or None,
-                user_id=uid,
-                timezone=item.get("zone_name") or "UTC",
-                collected_at=collected_at,
-                timestamp=measured_at,
-                bpm=int(payload.get("bpm", 0)),
-                sample_type="resting",
-                created_at=now,
-                updated_at=now,
-            )
+        for sample in await self.fetch_heart_rate_batch(start_date, end_date):
+            yield sample
 
     def _stress_level(self, score: int) -> str:
         if score < 30:
@@ -1141,8 +1257,7 @@ class MiFitnessCloudAdapter(DataAdapter):
             records = await self._fetch_key("spo2", start_date, end_date)
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
-        for item in records:
-            payload = self._parse_value(item)
+        for item, payload in zip(records, _parse_values_batch(records), strict=True):
             timestamp = payload.get("time") or item.get("time")
             spo2 = payload.get("spo2") or payload.get("value")
             if timestamp is None or spo2 is None:
@@ -1176,8 +1291,7 @@ class MiFitnessCloudAdapter(DataAdapter):
             records = await self._fetch_key("stress", start_date, end_date)
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
-        for item in records:
-            payload = self._parse_value(item)
+        for item, payload in zip(records, _parse_values_batch(records), strict=True):
             timestamp = payload.get("time") or item.get("time")
             stress = payload.get("stress") or payload.get("score") or payload.get("value")
             if timestamp is None or stress is None:

@@ -22,23 +22,27 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Generator
+from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from functools import cache
+from operator import itemgetter
+from pathlib import Path
 from typing import Annotated, Any
 
 import anyio
 import httpx
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.auth import load_mi_fitness_token
-from mi_fitness_mcp.cache import TTLCache
+from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
 from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
@@ -52,7 +56,7 @@ from mi_fitness_mcp.security import (
     xiaomi_https_url,
 )
 from mi_fitness_mcp.services.analytics import AnalyticsService
-from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv, iter_sample_csv
+from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv
 from mi_fitness_mcp.services.query_service import (
     AGGREGATIONS,
     GRANULARITIES,
@@ -74,6 +78,36 @@ QR_FAILURE_PAUSE = 2.0
 MAX_SYNC_TASKS = 100
 API_KEY_SECRET_TTL_SECONDS = 300.0
 LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
+PACKAGE_DIR = Path(__file__).resolve().parent
+WEB_ASSETS_DIR = PACKAGE_DIR / "web_assets"
+DASHBOARD_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "
+    "base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
+_DASHBOARD_CSP_BYTES = DASHBOARD_CSP.encode("ascii")
+_BASE_SECURITY_HEADERS = (
+    (b"x-content-type-options", b"nosniff"),
+    (b"referrer-policy", b"no-referrer"),
+    (b"x-frame-options", b"DENY"),
+)
+
+
+def _wants_html(request: Request) -> bool:
+    accept = request.headers.get("accept", "")
+    return "text/html" in accept.lower()
+
+
+@cache
+def _dashboard_html_bytes() -> bytes:
+    template = WEB_ASSETS_DIR / "templates" / "index.html"
+    if template.is_file():
+        return template.read_bytes()
+    return b"<h1>Mi Fitness Dashboard</h1>"
+
+
+def _dashboard_html() -> HTMLResponse:
+    return HTMLResponse(content=_dashboard_html_bytes())
 
 # ---------------------------------------------------------------- 用户上下文
 
@@ -142,6 +176,7 @@ async def lifespan(app: FastAPI):
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
+    app.state.response_cache = TTLCache("api_json", copy_on_read=False)
     app.state.key_last_touched = {}
     app.state.qr_http_client = None
     try:
@@ -182,6 +217,12 @@ def _secret_equals(provided: str | None, expected: str | None) -> bool:
 
 async def _gate(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性并缓存到 request.state。"""
+    # 浏览器打开仪表盘壳页面本身不含健康数据，放行以便在 UI 内输入 API Key
+    if request.method == "GET" and (
+        request.url.path == "/dashboard"
+        or (request.url.path == "/" and _wants_html(request))
+    ):
+        return
     env_key = os.environ.get("MI_FITNESS_API_KEY")
     if x_api_key is None:
         if env_key:
@@ -189,7 +230,7 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
         return
     if _secret_equals(x_api_key, env_key):
         return
-    row = request.app.state.db.api_key_row(x_api_key)
+    row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, x_api_key)
     if row is None or row["revoked"]:
         raise HTTPException(status_code=401, detail="Invalid API key")
     request.state._api_key_row = dict(row)
@@ -210,27 +251,63 @@ app.add_middleware(
 )
 
 
-class HostAllowlistMiddleware:
-    """Host 头白名单（防 DNS 重绑定）：拒绝非本机域名直连本地端口读取数据。"""
+class LocalSecurityMiddleware:
+    """Single-pass Host allowlist (DNS rebinding guard) + strict CSP & security headers."""
 
     def __init__(self, app, allowed_hosts: set[str] | None = None):
         self.app = app
         self.allowed_hosts = allowed_hosts if allowed_hosts is not None else default_allowed_hosts()
 
     async def __call__(self, scope, receive, send):
-        if scope["type"] == "http":
-            host = next(
-                (v.decode("latin-1") for k, v in scope.get("headers", []) if k == b"host"), ""
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        host = ""
+        for k, v in scope.get("headers", ()):
+            if k == b"host":
+                host = v.decode("latin-1")
+                break
+        if not host_allowed(host, self.allowed_hosts):
+            await JSONResponse({"detail": "Host not allowed"}, status_code=403)(
+                scope, receive, send
             )
-            if not host_allowed(host, self.allowed_hosts):
-                await JSONResponse({"detail": "Host not allowed"}, status_code=403)(
-                    scope, receive, send
-                )
+            return
+
+        path = scope.get("path", "")
+        is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
+        no_store = path in ("/", "/dashboard") or path.startswith("/api/")
+        immutable_vendor = not no_store and path.startswith("/static/vendor/")
+
+        async def send_with_headers(message):
+            if message["type"] != "http.response.start":
+                await send(message)
                 return
-        await self.app(scope, receive, send)
+            headers = list(message.get("headers", ()))
+            present = {k.lower() for k, _ in headers}
+            for name, value in _BASE_SECURITY_HEADERS:
+                if name not in present:
+                    headers.append((name, value))
+                    present.add(name)
+            if not is_docs and b"content-security-policy" not in present:
+                headers.append((b"content-security-policy", _DASHBOARD_CSP_BYTES))
+            if no_store:
+                if b"cache-control" in present:
+                    headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
+                headers.append((b"cache-control", b"no-store"))
+            elif immutable_vendor and b"cache-control" not in present:
+                headers.append((b"cache-control", b"public, max-age=86400"))
+            await send({**message, "headers": headers})
+
+        await self.app(scope, receive, send_with_headers)
 
 
-app.add_middleware(HostAllowlistMiddleware)
+HostAllowlistMiddleware = LocalSecurityMiddleware
+
+app.add_middleware(LocalSecurityMiddleware)
+
+_STATIC_DIR = WEB_ASSETS_DIR / "static"
+if _STATIC_DIR.is_dir():
+    app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 
 
 @app.exception_handler(ValueError)
@@ -300,6 +377,70 @@ def _require_admin(request: Request) -> None:
 
 def _qs(request: Request) -> AnalyticsService:
     return _resolve_context(request).query_service
+
+
+async def _resolve_context_async(request: Request) -> UserContext:
+    if request.headers.get("x-api-key"):
+        return await anyio.to_thread.run_sync(_resolve_context, request)
+    return _resolve_context(request)
+
+
+def _response_cache(request: Request) -> TTLCache:
+    cache_obj: TTLCache | None = getattr(request.app.state, "response_cache", None)
+    if cache_obj is None:
+        cache_obj = TTLCache("api_json", copy_on_read=False)
+        request.app.state.response_cache = cache_obj
+    return cache_obj
+
+
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _json_bytes(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        default=_json_default,
+    ).encode("utf-8")
+
+
+async def _cached_json(
+    request: Request,
+    op: str,
+    params: dict[str, Any],
+    end_date: str | None,
+    compute: Callable[[AnalyticsService], dict[str, Any]],
+) -> Response:
+    """Serve pre-serialized JSON bytes from TTL/Singleflight cache; offload misses to a worker."""
+    ctx = await _resolve_context_async(request)
+    qs = ctx.query_service
+    if qs is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
+    qs_ver = qs._cache_version() if hasattr(qs, "_cache_version") else "0"
+    clear_epoch = getattr(qs, "_clear_epoch", 0)
+    cache_key = make_cache_key(
+        "api_json",
+        f"{id(qs)}:{qs.user_id}",
+        f"{qs_ver}.{clear_epoch}",
+        op,
+        params,
+    )
+    ttl = ttl_for_date_range(end_date)
+    cache_obj = _response_cache(request)
+
+    def _build_bytes() -> bytes:
+        return _json_bytes(compute(qs))
+
+    async def _produce() -> bytes:
+        return await anyio.to_thread.run_sync(_build_bytes)
+
+    payload = await cache_obj.get_or_set_async(cache_key, _produce, ttl)
+    return Response(content=payload, media_type="application/json")
 
 
 def _listing(data: list) -> dict:
@@ -582,21 +723,41 @@ async def qr_poll(token: str, request: Request) -> dict:
 # ---------------------------------------------------------------- 状态与同步
 
 
-@app.get("/")
-async def root() -> dict:
+def _service_info() -> dict[str, Any]:
     return {
         "service": "mi-fitness-api",
         "version": __version__,
         "docs": "/docs",
+        "dashboard": "/",
         "data_types": list(DATA_TYPES),
         "metrics": list(SERIES_METRICS),
     }
 
 
+@app.get("/", response_model=None)
+async def root(request: Request) -> Response | dict[str, Any]:
+    """浏览器访问返回 Web 仪表盘，API/curl 客户端返回服务元数据 JSON。"""
+    if _wants_html(request):
+        return _dashboard_html()
+    return _service_info()
+
+
+@app.get("/dashboard", include_in_schema=False)
+async def dashboard_page() -> HTMLResponse:
+    """始终返回 Web 仪表盘页面。"""
+    return _dashboard_html()
+
+
+@app.get("/api/info")
+async def api_info() -> dict[str, Any]:
+    """服务元数据（与 JSON 访问 / 一致）。"""
+    return _service_info()
+
+
 @app.get("/api/status")
 async def get_status(request: Request, deep: bool = True) -> dict:
     """连接状态。deep=true 时真实请求小米云做健康检查。"""
-    ctx = _resolve_context(request)
+    ctx = await _resolve_context_async(request)
     config = request.app.state.config
     if request.app.state.demo:
         return {"mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
@@ -725,131 +886,244 @@ Date = Annotated[str, Query(description="YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{
 
 
 @app.get("/api/summary")
-def get_summary(request: Request, start_date: Date, end_date: Date) -> dict:
-    return _listing(_qs(request).get_daily_summaries(start_date, end_date))
+async def get_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: _listing(qs.get_daily_summaries(start_date, end_date)),
+    )
 
 
 @app.get("/api/metric-series")
-def get_metric_series(
+async def get_metric_series(
     request: Request,
     metric: str,
     start_date: Date,
     end_date: Date,
     granularity: str = "day",
     aggregation: str | None = None,
-) -> dict:
+) -> Response:
     if metric not in SERIES_METRICS:
         raise HTTPException(status_code=400, detail=f"metric 必须是 {list(SERIES_METRICS)} 之一")
     if granularity not in GRANULARITIES:
         raise HTTPException(status_code=400, detail=f"granularity 必须是 {list(GRANULARITIES)} 之一")
     if aggregation is not None and aggregation not in AGGREGATIONS:
         raise HTTPException(status_code=400, detail=f"aggregation 必须是 {list(AGGREGATIONS)} 之一")
-    return _listing(_qs(request).get_metric_series(metric, start_date, end_date, granularity, aggregation))
+    return await _cached_json(
+        request,
+        "metric_series",
+        {
+            "metric": metric,
+            "start_date": start_date,
+            "end_date": end_date,
+            "granularity": granularity,
+            "aggregation": aggregation,
+        },
+        end_date,
+        lambda qs: _listing(qs.get_metric_series(metric, start_date, end_date, granularity, aggregation)),
+    )
 
 
 @app.get("/api/heart-rate")
-def get_heart_rate(
+async def get_heart_rate(
     request: Request, start_date: Date, end_date: Date, sample_type: str | None = None, limit: int | None = None
-) -> dict:
-    return _listing(_qs(request).get_heart_rate_samples(start_date, end_date, sample_type, _check_limit(limit)))
+) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "heart_rate",
+        {"start_date": start_date, "end_date": end_date, "sample_type": sample_type, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_heart_rate_samples(start_date, end_date, sample_type, checked_limit)),
+    )
 
 
 @app.get("/api/sleep")
-def get_sleep(request: Request, start_date: Date, end_date: Date, include_naps: bool = True) -> dict:
-    return _listing(_qs(request).get_sleep_sessions(start_date, end_date, include_naps))
+async def get_sleep(request: Request, start_date: Date, end_date: Date, include_naps: bool = True) -> Response:
+    return await _cached_json(
+        request,
+        "sleep",
+        {"start_date": start_date, "end_date": end_date, "include_naps": include_naps},
+        end_date,
+        lambda qs: _listing(qs.get_sleep_sessions(start_date, end_date, include_naps)),
+    )
 
 
 @app.get("/api/workouts")
-def get_workouts(
+async def get_workouts(
     request: Request,
     start_date: Date,
     end_date: Date,
     activity_types: Annotated[list[str] | None, Query()] = None,
     min_duration: int | None = None,
     min_distance_km: float | None = None,
-) -> dict:
-    return _listing(
-        _qs(request).get_workouts(start_date, end_date, activity_types, min_duration, min_distance_km)
+) -> Response:
+    return await _cached_json(
+        request,
+        "workouts",
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "activity_types": activity_types,
+            "min_duration": min_duration,
+            "min_distance_km": min_distance_km,
+        },
+        end_date,
+        lambda qs: _listing(
+            qs.get_workouts(start_date, end_date, activity_types, min_duration, min_distance_km)
+        ),
     )
 
 
 @app.get("/api/body-measurements")
-def get_body_measurements(
+async def get_body_measurements(
     request: Request,
     start_date: Date,
     end_date: Date,
     metrics: Annotated[list[str] | None, Query()] = None,
     latest_only: bool = False,
-) -> dict:
-    return _listing(_qs(request).get_body_measurements(start_date, end_date, metrics, latest_only))
+) -> Response:
+    return await _cached_json(
+        request,
+        "body_measurements",
+        {"start_date": start_date, "end_date": end_date, "metrics": metrics, "latest_only": latest_only},
+        end_date,
+        lambda qs: _listing(qs.get_body_measurements(start_date, end_date, metrics, latest_only)),
+    )
 
 
 @app.get("/api/spo2")
-def get_spo2(request: Request, start_date: Date, end_date: Date, limit: int | None = None) -> dict:
-    return _listing(_qs(request).get_spo2_samples(start_date, end_date, _check_limit(limit)))
+async def get_spo2(request: Request, start_date: Date, end_date: Date, limit: int | None = None) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "spo2",
+        {"start_date": start_date, "end_date": end_date, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_spo2_samples(start_date, end_date, checked_limit)),
+    )
 
 
 @app.get("/api/stress")
-def get_stress(
+async def get_stress(
     request: Request, start_date: Date, end_date: Date, level: str | None = None, limit: int | None = None
-) -> dict:
+) -> Response:
     if level and level not in STRESS_LEVELS:
         raise HTTPException(status_code=400, detail=f"level 必须是 {STRESS_LEVELS} 之一")
-    return _listing(_qs(request).get_stress_samples(start_date, end_date, level, _check_limit(limit)))
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "stress",
+        {"start_date": start_date, "end_date": end_date, "level": level, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_stress_samples(start_date, end_date, level, checked_limit)),
+    )
 
 
 @app.get("/api/abnormal-heart-beat")
-def get_abnormal_heart_beat(
+async def get_abnormal_heart_beat(
     request: Request, start_date: Date, end_date: Date, limit: int | None = None
-) -> dict:
-    return _listing(_qs(request).get_abnormal_heart_beat_events(start_date, end_date, _check_limit(limit)))
+) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "abnormal_heart_beat",
+        {"start_date": start_date, "end_date": end_date, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_abnormal_heart_beat_events(start_date, end_date, checked_limit)),
+    )
 
 
 @app.get("/api/coverage")
-def get_coverage(request: Request, data_types: Annotated[list[str] | None, Query()] = None) -> dict:
-    return _listing(_qs(request).get_data_coverage(data_types))
+async def get_coverage(request: Request, data_types: Annotated[list[str] | None, Query()] = None) -> Response:
+    return await _cached_json(
+        request,
+        "coverage",
+        {"data_types": data_types},
+        None,
+        lambda qs: _listing(qs.get_data_coverage(data_types)),
+    )
 
 
 # ---------------------------------------------------------------- 分析接口
 
 
 @app.get("/api/overview")
-def get_overview(request: Request, date: str | None = None) -> dict:
+async def get_overview(request: Request, date: str | None = None) -> Response:
     """某天（默认今天）的健康快照：当日数据、昨晚睡眠、最新心率/血氧/压力/体重与近 7 天均值。"""
-    return {"status": "ok", "data": _qs(request).get_overview(date)}
+    target_date = date or local_today_str()
+    return await _cached_json(
+        request,
+        "overview",
+        {"date": target_date},
+        target_date,
+        lambda qs: {"status": "ok", "data": qs.get_overview(date)},
+    )
 
 
 @app.get("/api/report")
-def get_report(request: Request, start_date: Date, end_date: Date) -> dict:
+async def get_report(request: Request, start_date: Date, end_date: Date) -> Response:
     """周报/月报：区间指标 + 与上一等长区间的对比。"""
-    return {"status": "ok", "data": _qs(request).get_period_report(start_date, end_date)}
+    return await _cached_json(
+        request,
+        "report",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_period_report(start_date, end_date)},
+    )
 
 
 @app.get("/api/sleep-summary")
-def get_sleep_summary(request: Request, start_date: Date, end_date: Date) -> dict:
-    return {"status": "ok", "data": _qs(request).get_sleep_summary(start_date, end_date)}
+async def get_sleep_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "sleep_summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date)},
+    )
 
 
 @app.get("/api/heart-rate-summary")
-def get_heart_rate_summary(request: Request, start_date: Date, end_date: Date) -> dict:
-    return {"status": "ok", "data": _qs(request).get_heart_rate_summary(start_date, end_date)}
+async def get_heart_rate_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "heart_rate_summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_heart_rate_summary(start_date, end_date)},
+    )
 
 
 @app.get("/api/records")
-def get_records(request: Request, step_goal: int = Query(8000, ge=1)) -> dict:
+async def get_records(request: Request, step_goal: int = Query(8000, ge=1)) -> Response:
     """历史个人纪录与步数目标连续达成天数。"""
-    return {"status": "ok", "data": _qs(request).get_personal_records(step_goal)}
+    return await _cached_json(
+        request,
+        "records",
+        {"step_goal": step_goal, "_today": local_today_str()},
+        None,
+        lambda qs: {"status": "ok", "data": qs.get_personal_records(step_goal)},
+    )
 
 
 @app.get("/api/gaps")
-def get_gaps(
+async def get_gaps(
     request: Request,
     start_date: Date,
     end_date: Date,
     data_types: Annotated[list[str] | None, Query()] = None,
-) -> dict:
+) -> Response:
     """区间内缺数据的日期（合并为连续区间）。"""
-    return _listing(_qs(request).find_data_gaps(start_date, end_date, data_types))
+    return await _cached_json(
+        request,
+        "gaps",
+        {"start_date": start_date, "end_date": end_date, "data_types": data_types},
+        end_date,
+        lambda qs: _listing(qs.find_data_gaps(start_date, end_date, data_types)),
+    )
 
 
 # ---------------------------------------------------------------- 导出
@@ -890,46 +1164,65 @@ class _ExportStream(StreamingResponse):
                     await _finish_worker_on_cancel(close)
 
 
+_FIRST_COL = itemgetter(0)
+
+
 def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, format: str, headers: dict) -> Response:
     columns = RAW_SAMPLE_COLUMNS[data_type]
     is_json = format == "json"
     snapshot = qs.db.export_rows(
-        data_type, qs.user_id, start, end, columns, include_count=is_json, as_json=is_json
+        data_type, qs.user_id, start, end, columns, include_count=is_json, as_json=is_json, as_csv=not is_json
     )
 
     def chunks() -> Generator[bytes, None, None]:
+        first = _FIRST_COL
         with snapshot as (count, cursor):
             if is_json:
                 yield f'{{"status":"ok","count":{count},"data":['.encode()
                 separator = ""
                 while rows := cursor.fetchmany(SAMPLE_BATCH):
-                    yield (separator + ",".join(row[0] for row in rows)).encode()
+                    yield (separator + ",".join(map(first, rows))).encode()
                     separator = ","
                 yield b"]}"
             else:
-                yield from (chunk.encode() for chunk in iter_sample_csv(cursor, columns))
+                rows = cursor.fetchmany(SAMPLE_BATCH)
+                if not rows:
+                    yield b"\xef\xbb\xbf\r\n"
+                    return
+                yield ("\ufeff" + ",".join(columns) + "\r\n").encode()
+                while rows:
+                    yield ("\r\n".join(map(first, rows)) + "\r\n").encode()
+                    rows = cursor.fetchmany(SAMPLE_BATCH)
 
     media_type = "application/json" if is_json else "text/csv; charset=utf-8"
     return _ExportStream(chunks(), media_type=media_type, headers=headers)
 
 
 @app.get("/api/export", response_model=None)
-def export_data(
+async def export_data(
     request: Request, data_type: str, start_date: Date, end_date: Date, format: str = "json"
-) -> Response | dict:
+) -> Response:
     """导出本地数据（JSON 或 CSV）。仅读本地 SQLite，不触发任何网络请求。"""
     if data_type not in EXPORT_SOURCES:
         raise HTTPException(status_code=400, detail=f"data_type 必须是 {sorted(EXPORT_SOURCES)} 之一")
     if format not in ("json", "csv"):
         raise HTTPException(status_code=400, detail="format 必须是 json 或 csv")
-    qs = _qs(request)
+    ctx = await _resolve_context_async(request)
+    qs = ctx.query_service
+    if qs is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
     headers = {} if format == "json" else {
         "Content-Disposition": f'attachment; filename="mi_fitness_{data_type}_{start_date}_{end_date}.csv"'
     }
     if data_type in RAW_SAMPLE_COLUMNS:
         return _stream_samples(qs, data_type, start_date, end_date, format, headers)
+
     # Keep the existing aggregation/normalization for the low-frequency export sources.
-    data = EXPORT_SOURCES[data_type](qs, start_date, end_date)
-    if format == "json":
-        return _listing(data)
-    return Response(content=_to_csv(data), media_type="text/csv; charset=utf-8", headers=headers)
+    def _build_low_freq() -> tuple[bytes, str]:
+        data = EXPORT_SOURCES[data_type](qs, start_date, end_date)
+        if format == "json":
+            return _json_bytes(_listing(data)), "application/json"
+        return _to_csv(data).encode("utf-8"), "text/csv; charset=utf-8"
+
+    content, media_type = await anyio.to_thread.run_sync(_build_low_freq)
+    return Response(content=content, media_type=media_type, headers=headers)

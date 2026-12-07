@@ -381,3 +381,58 @@ async def test_export_drains_cancelled_read_before_closing_snapshot(tmp_path, mo
             await asyncio.sleep(0.001)
         response._chunks.close()
         db.close()
+
+
+def test_api_json_response_cache_invalidates_on_clear_and_db_write(client):
+    from mi_fitness_mcp.models import DailyActivity
+
+    w = window(client)
+    day = w["end_date"]
+    cache_obj = client.app.state.response_cache
+    cache_obj.clear()
+
+    r1 = client.get("/api/summary", params={"start_date": day, "end_date": day})
+    assert r1.status_code == 200
+    hits_before = cache_obj.hits
+    r2 = client.get("/api/summary", params={"start_date": day, "end_date": day})
+    assert r2.status_code == 200 and r2.content == r1.content
+    assert cache_obj.hits == hits_before + 1
+
+    # Clearing query_service cache invalidates the pre-serialized HTTP response cache.
+    qs = client.app.state.default_context.query_service
+    qs.clear_cache()
+    misses_before = cache_obj.misses
+    r3 = client.get("/api/summary", params={"start_date": day, "end_date": day})
+    assert r3.status_code == 200 and cache_obj.misses == misses_before + 1
+
+    # Writing new data to SQLite bumps cache_token() and immediately serves fresh data.
+    new_steps = 31415
+    existing_id = qs.db.query("daily_activity", qs.user_id, day, day)[0]["id"]
+    qs.db.upsert(
+        "daily_activity",
+        [
+            DailyActivity(
+                id=existing_id,
+                user_id=qs.user_id,
+                provider="mi_fitness",
+                source_type="cloud_session",
+                date=day,
+                steps=new_steps,
+                distance_m=22000,
+                active_kcal=900,
+            )
+        ],
+    )
+    r4 = client.get("/api/summary", params={"start_date": day, "end_date": day})
+    assert r4.status_code == 200
+    assert r4.json()["data"][0]["steps"] == new_steps
+
+
+def test_vendor_static_asset_is_cacheable_and_api_is_no_store(client):
+    vendor = client.get("/static/vendor/chart.umd.min.js")
+    assert vendor.status_code == 200
+    assert "max-age=86400" in vendor.headers.get("cache-control", "")
+    assert vendor.headers.get("x-content-type-options") == "nosniff"
+    api_resp = client.get("/api/coverage")
+    assert api_resp.status_code == 200
+    assert api_resp.headers.get("cache-control") == "no-store"

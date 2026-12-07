@@ -1,7 +1,15 @@
 {
   "mcpServers": {
     "mi-fitness": {
-      "command": "mi-fitness-mcp",
+      "command": "uvx",
+      "args": ["mi-fitness-mcp", "serve"]
+    },
+    "mi-fitness-demo": {
+      "command": "uvx",
+      "args": ["mi-fitness-mcp", "serve", "--demo"]
+    },
+    "mi-fitness-venv-example": {
+      "command": "/absolute/path/to/.venv/bin/mi-fitness-mcp",
       "args": ["serve"]
     }
   }

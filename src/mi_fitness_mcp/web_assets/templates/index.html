@@ -8,17 +8,18 @@
   <meta name="theme-color" content="#f4f2ee" media="(prefers-color-scheme: light)">
   <meta name="referrer" content="no-referrer">
   <title>Mi Fitness</title>
-  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%23090b0e'/%3E%3Cpath d='M5 17h5.5l3-8 5 15 3-9H27' fill='none' stroke='%23ff6b3d' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
-  <script src="{{ url_for('static', filename='js/theme-init.js') }}"></script>
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/tokens.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/base.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/layout.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/components.css') }}">
-  <link rel="stylesheet" href="{{ url_for('static', filename='css/charts.css') }}">
+  <link rel="icon" type="image/svg+xml" href="/static/logo.svg">
+  <script src="/static/js/theme-init.js"></script>
+  <link rel="stylesheet" href="/static/css/tokens.css">
+  <link rel="stylesheet" href="/static/css/base.css">
+  <link rel="stylesheet" href="/static/css/layout.css">
+  <link rel="stylesheet" href="/static/css/components.css">
+  <link rel="stylesheet" href="/static/css/charts.css">
 </head>
 <body>
   <noscript><p style="padding:24px">仪表盘需要启用 JavaScript。</p></noscript>
   <div class="app" id="app"></div>
-  <script type="module" src="{{ url_for('static', filename='js/app.js') }}"></script>
+  <script src="/static/vendor/chart.umd.min.js"></script>
+  <script type="module" src="/static/js/app.js"></script>
 </body>
 </html>

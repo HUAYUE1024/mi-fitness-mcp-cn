@@ -496,40 +496,6 @@ def _http_fixture(kind: str, argument: str):
 
         def shutdown():
             server.should_exit = True
-    else:
-        from werkzeug.serving import WSGIRequestHandler, make_server
-
-        from mi_fitness_mcp.web import create_app
-
-        class Quiet(WSGIRequestHandler):
-            def log(self, *args, **kwargs):
-                pass
-
-        send = httpx.Client.send
-
-        def observed_send(client, request, **kwargs):
-            response = send(client, request, **kwargs)
-            if kwargs.get("stream"):
-                lifecycle["open"] += 1
-                close = response.close
-
-                def observed_close():
-                    if not response.is_closed:
-                        close()
-                        lifecycle["closed"] += 1
-
-                response.close = observed_close
-            return response
-
-        httpx.Client.send = observed_send
-        server = make_server("127.0.0.1", 0, create_app(backend_url=argument), threaded=True, request_handler=Quiet)
-        port = server.server_port
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        shutdown = server.shutdown
-
-        def reset():
-            pass
 
     def publish(data):
         print(json.dumps(data), flush=True)
@@ -608,59 +574,51 @@ def _http(path, runs):
     with ExitStack() as ctx:
         api = _Pipe(ctx.enter_context(_child("_api", path)))
         a = api.read()[0]
-        web = _Pipe(ctx.enter_context(_child("_proxy", a["url"])))
-        w = web.read()[0]
         client = ctx.enter_context(httpx.Client(trust_env=False, timeout=90))
         result = {
             "dashboard_direct_ms": asyncio.run(_dashboard(api, a["url"], max(5, runs))),
-            "dashboard_proxy_ms": asyncio.run(_dashboard(api, w["url"] + "/proxy", max(5, runs))),
             "exports": {}, "all_export_hashes": {},
         }
         for fmt in ("csv", "json"):
-            by_route = {}
-            for route, url in (("direct", a["url"]), ("proxy", w["url"] + "/proxy")):
-                values = []
-                for _ in range(runs):
-                    api.command("clear")
-                    values.append(_download(client, url + "/api/export", fmt))
-                by_route[route] = {
+            values = []
+            for _ in range(runs):
+                api.command("clear")
+                values.append(_download(client, a["url"] + "/api/export", fmt))
+            by_route = {
+                "direct": {
                     **values[0], "ttfb_ms": _dist([v["ttfb_ms"] for v in values]),
                     "total_ms": _dist([v["total_ms"] for v in values]),
                 }
-            assert by_route["direct"]["sha256"] == by_route["proxy"]["sha256"]
+            }
             api.command("clear")
             api.command("trace")
-            web.command("trace")
             try:
-                _download(client, w["url"] + "/proxy/api/export", fmt)
+                _download(client, a["url"] + "/api/export", fmt)
             finally:
                 by_route["api_memory"] = api.command("memory")
-                by_route["proxy_memory"] = web.command("memory")
             result["exports"][fmt] = by_route
             for kind in DATA_TYPES:
                 result["all_export_hashes"][f"{kind}_{fmt}"] = (
-                    by_route["proxy"]["sha256"] if kind == "heart_rate"
-                    else _download(client, w["url"] + "/proxy/api/export", fmt, kind)["sha256"]
+                    by_route["direct"]["sha256"] if kind == "heart_rate"
+                    else _download(client, a["url"] + "/api/export", fmt, kind)["sha256"]
                 )
         if a["stream"]:
             api_before = api.command("slow")
-            web_before = web.command("stats")
-            with client.stream("GET", w["url"] + "/proxy/api/export",
+            with client.stream("GET", a["url"] + "/api/export",
                                params={**FULL, "data_type": "heart_rate", "format": "csv"}) as res:
                 res.raise_for_status()
                 assert next(res.iter_bytes())
             t0 = time.perf_counter()
             for _ in range(100):
-                ac, wc = api.command("stats"), web.command("stats")
-                if ac["closed"] > api_before["closed"] and wc["closed"] > web_before["closed"]:
+                ac = api.command("stats")
+                if ac["closed"] > api_before["closed"]:
                     break
                 time.sleep(0.005)
             result["disconnect"] = {
                 "release_ms": round((time.perf_counter() - t0) * 1000, 3),
                 "api_closed": ac["closed"] - api_before["closed"],
-                "proxy_closed": wc["closed"] - web_before["closed"],
             }
-            assert result["disconnect"]["api_closed"] == result["disconnect"]["proxy_closed"] == 1
+            assert result["disconnect"]["api_closed"] == 1
         return result
 
 
@@ -747,18 +705,21 @@ def print_extended_comparison(before, after):
     pair("MCP schema bytes", b["schema_bytes"], a["schema_bytes"])
     pair("MCP schema estimated tokens", b["schema_est_tokens"], a["schema_est_tokens"])
     for k in ("dashboard_direct_ms", "dashboard_proxy_ms"):
-        for stage in ("cold", "warm"):
-            for q in ("p50", "p95"):
-                pair(f"HTTP {k} {stage} {q}", before["http"][k][stage][q], after["http"][k][stage][q])
+        if k in before["http"] and k in after["http"]:
+            for stage in ("cold", "warm"):
+                for q in ("p50", "p95"):
+                    pair(f"HTTP {k} {stage} {q}", before["http"][k][stage][q], after["http"][k][stage][q])
     for fmt in ("csv", "json"):
         b, a = before["http"]["exports"][fmt], after["http"]["exports"][fmt]
         for route in ("direct", "proxy"):
-            for stage in ("ttfb_ms", "total_ms"):
-                for q in ("p50", "p95"):
-                    pair(f"HTTP {fmt} {route} {stage} {q}", b[route][stage][q], a[route][stage][q])
+            if route in b and route in a:
+                for stage in ("ttfb_ms", "total_ms"):
+                    for q in ("p50", "p95"):
+                        pair(f"HTTP {fmt} {route} {stage} {q}", b[route][stage][q], a[route][stage][q])
         for tier in ("api_memory", "proxy_memory"):
-            for field in ("python_peak_mib", "rss_delta_mib"):
-                pair(f"HTTP {fmt} {tier} {field}", b[tier][field], a[tier][field])
+            if tier in b and tier in a:
+                for field in ("python_peak_mib", "rss_delta_mib"):
+                    pair(f"HTTP {fmt} {tier} {field}", b[tier][field], a[tier][field])
     print("\nEXTENDED: v0.5.0 vs worktree (latency in ms; smaller is better unless rows/s or MB/s)")
     print(f"{'Metric':<65} {'Before':>12} {'After':>12} {'Delta':>10}")
     for label, b, a in metrics:

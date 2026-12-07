@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability (Private Advisory)
+    url: https://github.com/HUAYUE1024/mi-fitness-mcp-cn/security/advisories/new
+    about: Never post passToken or security issues publicly — use GitHub Private Vulnerability Reporting.
+  - name: Privacy & Outbound Audit
+    url: https://github.com/HUAYUE1024/mi-fitness-mcp-cn/blob/main/docs/PRIVACY.md
+    about: Check where health data is stored and which endpoints are contacted.

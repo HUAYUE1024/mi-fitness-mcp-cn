@@ -9,7 +9,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12"]
+        python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -21,7 +21,7 @@ jobs:
           pip install -e ".[all,dev]"
       - name: Ruff
         run: |
-          python -m ruff check src tests
+          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py
       - name: Pytest
         run: |
           pytest -q

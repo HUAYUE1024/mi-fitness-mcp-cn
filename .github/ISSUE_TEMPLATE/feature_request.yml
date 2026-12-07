@@ -1,0 +1,16 @@
+name: Feature Request
+description: Suggest a new MCP tool, dashboard chart, export format, or importer
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      placeholder: "e.g. I want to import Xiaomi's official GDPR / privacy export ZIP directly into local SQLite."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      placeholder: "Describe the ideal CLI command, MCP tool, or dashboard view."

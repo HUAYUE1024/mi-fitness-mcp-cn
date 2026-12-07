@@ -6,11 +6,17 @@ import subprocess
 from pathlib import Path
 
 import pytest
+from fastapi.testclient import TestClient
 
-from mi_fitness_mcp.web import DEFAULT_ASSETS_DIR, create_app
+from mi_fitness_mcp import api as api_module
+from mi_fitness_mcp.web import DEFAULT_ASSETS_DIR
 
 STATIC = DEFAULT_ASSETS_DIR / "static"
-SOURCES = [*STATIC.rglob("*.js"), *STATIC.rglob("*.css"), *DEFAULT_ASSETS_DIR.rglob("*.html")]
+SOURCES = [
+    *(STATIC / "js").rglob("*.js"),
+    *(STATIC / "css").rglob("*.css"),
+    *DEFAULT_ASSETS_DIR.rglob("*.html"),
+]
 EMOJI = re.compile(
     "[\U0001f000-\U0001faff☀-➿⬀-⯿←-⇿️‍]"
 )
@@ -93,15 +99,15 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
         const posts = [];
         globalThis.fetch = async (url, request) => {
           let data;
-          if (url === '/proxy/api/sync') {
+          if (url === '/api/sync') {
             posts.push(JSON.parse(request.body));
             data = { sync_id: String(posts.length), status: 'accepted' };
-          } else if (url.startsWith('/proxy/api/sync/')) {
+          } else if (url.startsWith('/api/sync/')) {
             checks++;
             data = finished ? { status: 'partial', results: [{ data_type: 'heart_rate',
               status: 'partial', error: 'fixture', chunks: [failed] }] } : { status: 'running' };
           } else {
-            data = url.startsWith('/proxy/api/status') ? { mode: 'mi_fitness_cloud' } : { data: [] };
+            data = url.startsWith('/api/status') ? { mode: 'mi_fitness_cloud' } : { data: [] };
           }
           return { status: 200, text: async () => JSON.stringify(data) };
         };
@@ -172,7 +178,7 @@ def test_export_download_stream_and_fallback(tmp_path):
         let interrupted = false;
         globalThis.fetch = async (url, opts) => {
           requests++;
-          assert.equal(url, '/proxy/api/export?data_type=heart_rate&format=csv');
+          assert.equal(url, '/api/export?data_type=heart_rate&format=csv');
           assert.deepEqual(opts.headers, headers);
           assert.equal(selected, true);
           return { ok: true, body: new ReadableStream({
@@ -214,14 +220,15 @@ def test_export_download_stream_and_fallback(tmp_path):
 
 
 @pytest.fixture
-def client():
-    app = create_app(backend_url="http://backend.invalid")
-    app.config["TESTING"] = True
-    return app.test_client()
+def client(monkeypatch):
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    with TestClient(api_module.app, base_url="http://127.0.0.1") as c:
+        yield c
 
 
 def test_dashboard_sends_strict_security_headers(client):
-    resp = client.get("/")
+    resp = client.get("/", headers={"Accept": "text/html"})
     assert resp.status_code == 200
     csp = resp.headers["Content-Security-Policy"]
     assert "script-src 'self'" in csp and "frame-ancestors 'none'" in csp
@@ -233,15 +240,23 @@ def test_dashboard_sends_strict_security_headers(client):
 
 
 def test_all_assets_referenced_by_the_page_are_served(client):
-    page = client.get("/").get_data(as_text=True)
+    page = client.get("/", headers={"Accept": "text/html"}).text
     urls = re.findall(r'(?:src|href)="(/static/[^"]+)"', page)
-    assert len(urls) >= 7
+    assert len(urls) >= 8
+    assert "/static/vendor/chart.umd.min.js" in urls
     for url in urls:
         assert client.get(url).status_code == 200, url
     for view in VIEWS:
         assert client.get(f"/static/js/views/{view}.js").status_code == 200
 
 
+def test_vendored_chartjs_is_local_and_csp_safe():
+    bundle = (STATIC / "vendor" / "chart.umd.min.js").read_text(encoding="utf-8")
+    assert len(bundle) > 50_000
+    assert not re.search(r"\beval\s*\(|new Function\s*\(", bundle)
+    assert (STATIC / "vendor" / "CHARTJS-LICENSE.md").is_file()
+
+
 def test_page_makes_no_third_party_requests(client):
-    page = client.get("/").get_data(as_text=True)
+    page = client.get("/", headers={"Accept": "text/html"}).text
     assert not re.search(r'(?:src|href)="https?://', page), "页面不应引用任何外部资源"

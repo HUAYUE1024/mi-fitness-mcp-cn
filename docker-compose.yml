@@ -1,0 +1,24 @@
+services:
+  mi-fitness:
+    build: .
+    # Or use the pre-built image after release:
+    # image: ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
+    container_name: mi-fitness-mcp
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8321:8321"
+    volumes:
+      - mi_fitness_data:/data
+    environment:
+      # Uncomment for instant demo mode without a Xiaomi account:
+      # MI_FITNESS_DEMO: "1"
+
+      # Required on headless Linux/Docker to encrypt passToken with AES-256-GCM:
+      MI_FITNESS_SECRET_KEY: "${MI_FITNESS_SECRET_KEY:?Set MI_FITNESS_SECRET_KEY in .env}"
+      # Recommended when accessing beyond localhost:
+      MI_FITNESS_API_KEY: "${MI_FITNESS_API_KEY:-}"
+      MI_FITNESS_ADMIN_KEY: "${MI_FITNESS_ADMIN_KEY:-}"
+      MI_FITNESS_ALLOWED_HOSTS: "${MI_FITNESS_ALLOWED_HOSTS:-127.0.0.1,localhost}"
+
+volumes:
+  mi_fitness_data:

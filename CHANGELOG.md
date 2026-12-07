@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.7.0（单栈架构统一、MCP SDK v2、Chart.js、Docker 与 PyPI 发布就绪）
+
+### 架构与协议升级
+
+- **移除 Flask，统一单栈 FastAPI 单端口（`8321`）**：Web 仪表盘（`/`、`/dashboard`、`/static/*`）与 REST API（`/api/*`、`/docs`）合并到同一 FastAPI 进程与端口 `8321`，彻底消除双 Web 框架依赖、反向代理多跳与 `8321/8322/8323` 端口分裂；浏览器访问 `/` 返回仪表盘壳页面，API/curl 访问 `/` 返回 JSON 服务元数据（另提供 `/api/info`）；`web`/`webui` 命令保留为兼容别名。
+- **升级至 MCP Python SDK v2（`mcp>=2.0.0,<3`）**：移除 `<2` 版本锁定，迁移至 v2 `Server(..., on_list_tools=..., on_call_tool=...)` 与 `input_schema`，并在握手 `serverInfo` 中准确声明版本号。
+- **20 个 MCP 工具 Schema 全面国际化**：工具描述、参数说明与截断提示统一改为清晰英文（保留全部工具名与参数结构零破坏性兼容），全面兼容 Glama / Smithery 与全球 MCP 客户端，中文提问仍自然以中文回复。
+
+### 前端图表与视觉
+
+- **本地打包 `Chart.js 4.6.3`（零 CDN / 零外链）**：在 `web_assets/static/vendor/` 本地内置 MIT 许可的 `chart.umd.min.js`，以高分 Canvas 图表引擎升级全部折线/面积/柱状趋势图（含目标参考线、悬浮准星、平滑提示框、明暗主题即时切换）及睡眠分期水平区间图，继续严格遵守 `script-src 'self'` CSP 与离线可用隐私承诺。
+- **品牌 Logo 与最新首屏动图**：新增原创极简 SVG Logo（`docs/images/logo.svg` 与仪表盘 favicon），基于最新日期与 `Chart.js` 仪表盘重新录制首屏演示动图 `docs/images/demo.gif` 及三张视图截图。
+
+### 安全、部署与分发
+
+- **无头 Linux / Docker 加密凭据库**：新增基于 `cryptography`（`AES-256-GCM` + `Scrypt`、`0600` 权限原子落盘）的本地加密凭据库，通过 `MI_FITNESS_SECRET_KEY` 或 `MI_FITNESS_SECRET_KEY_FILE` 启用；当系统无 keyring 且未配置主密钥时明确报错，彻底告别明文 `keyrings.alt` 兜底。
+- **安全策略完善**：重写 `SECURITY.md`，明确 GitHub Private Vulnerability Reporting 漏洞上报通道、支持版本范围与 72h 响应周期。
+- **容器化与自动化发版**：新增多阶段精简 `Dockerfile`（非 root 用户、单卷 `/data`、健康检查）、`docker-compose.yml`、`.dockerignore`、PyPI OIDC Trusted Publishing + 多架构 GHCR 发布流水线 `.github/workflows/publish.yml`、`glama.json`、`smithery.yaml` 及 3 套 GitHub Issue 模板。
+- **文档与工程规范**：明确 `pyproject.toml` 维护者身份与元数据；按真实用户视角重写 `README.md` 并新增完整英文文档 `README.en.md`（技术架构与基准下沉至 `docs/ARCHITECTURE.md`，MCP 配置改用零 PATH 坑的 `uvx` / 绝对路径方案，首页突出本地 SQLite 留存与流式导出避险能力）；按领域语义重命名内部测试文件（去除“第几轮”黑话）。
+
+### 性能优化（实测对比 `v0.6.0` 与优化前 `v0.7.0`）
+
+- **SQLite 原生 RFC 4180 CSV 流式投影**：`Database.export_rows(..., as_csv=True)` 直接在 SQLite C 层完成 CSV 拼接与逗号/双引号/换行安全转义，移除 `csv.writer` + `StringIO` 逐行桥接；全年 52.6 万行心率 CSV 导出耗时 **669.9 → 531.2 ms（-20.7%）**，API Python 峰值内存 **0.663 → 0.259 MiB（-60.9%）**，全部 16 份 CSV/JSON 导出 SHA-256 与历史版本 **100% 逐字节一致**。
+- **单栈 FastAPI 响应缓存与中间件合并**：合并 Host 白名单与安全头为单层 `LocalSecurityMiddleware`（并为本地 `/static/vendor/*` 添加 `max-age=86400` 缓存），缓存仪表盘 HTML 字节；16 个只读端点新增预序列化 `api_json` TTL/Singleflight 缓存，热命中零线程池跳转、零 `jsonable_encoder`（ASGI 8 面板并发热刷 **12.31 → 6.55 ms，-46.8%**），并随 SQLite 写入版本号与 `clear_cache()` 自动失效。
+- **同步链路与加密凭据库提速**：云端高频采样支持整批 JSON 解码（3.4×）、零采样键/标量尺寸缓存的精确页预算评估、无逐条协程切换的心率批拉取与单元组直连编码，全年 52.6 万行同步耗时 **8,082 → 7,666 ms**（纯 Python 同步开销 **-15.6%**）；大响应的 `base64 + RC4 + json.loads` 合并为单次后台线程卸载；加密凭据库新增 Scrypt 派生密钥 LRU 与原字节比对快照缓存，重复读取 **28.66 → 0.137 ms（209×）** 且实时检测任意单字节篡改。
+- **MCP v2 协议吞吐与 Schema 瘦身**：精简全部 20 个英文工具描述与重复枚举，Schema 体积从 **13,186 → 9,846 B（-25.3%，约 2,462 tokens，比 `v0.6.0` 再省 16.1%）**；得益于 MCP SDK v2，stdio 串行热调用 P50 降至 **0.468 ms（较 `v0.6.0` -51.8%）**，8 路并发冷查询期间 ping P95 降至 **3.90 ms（-53.0%）**。测试套件扩充至 **264** 项并全部离线通过。
+
 ## 0.6.5（大文件流式导出）
 
 - 心率、血氧、压力与异常心跳支持在 CLI 分批导出，不再要求安装 REST API 扩展；CSV 和 JSON 文件格式不变。写盘成功前会保留原文件。

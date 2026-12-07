@@ -1,100 +1,72 @@
-"""Tests for Flask Web UI and reverse proxy."""
+"""Tests for the unified FastAPI web dashboard & REST API (single-stack on port 8321)."""
 
-import httpx
-import respx
-from httpx import Response
+from __future__ import annotations
 
+import pytest
+from fastapi.testclient import TestClient
+
+from mi_fitness_mcp import api as api_module
+from mi_fitness_mcp.demo import generate_demo_data
+from mi_fitness_mcp.storage import Database
 from mi_fitness_mcp.web import create_app
 
 
-def test_index_route():
-    app = create_app()
-    app.config["TESTING"] = True
-    client = app.test_client()
+@pytest.fixture
+def client(tmp_path, monkeypatch):
+    db_path = tmp_path / "web.db"
+    generate_demo_data(Database(db_path), days=30)
+    monkeypatch.setenv("MI_FITNESS_DEMO", "1")
+    monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    app = create_app(demo=True)
+    with TestClient(app, base_url="http://127.0.0.1") as c:
+        yield c
 
-    response = client.get("/")
+
+def test_root_serves_dashboard_html_to_browsers(client):
+    response = client.get("/", headers={"Accept": "text/html,application/xhtml+xml"})
     assert response.status_code == 200
-    assert "Mi Fitness" in response.text or "Mi Fitness Web UI" in response.text
+    assert "text/html" in response.headers["content-type"]
+    assert "Mi Fitness" in response.text
+    assert "/static/vendor/chart.umd.min.js" in response.text
+    assert response.headers["Cache-Control"] == "no-store"
 
 
-def test_proxy_status_route():
-    app = create_app(backend_url="http://127.0.0.1:8321")
-    app.config["TESTING"] = True
-    client = app.test_client()
-
-    response = client.get("/api/proxy_status")
+def test_root_serves_service_json_to_api_clients(client):
+    response = client.get("/", headers={"Accept": "application/json"})
     assert response.status_code == 200
-    data = response.get_json()
-    assert data["proxy"] == "running"
-    assert data["proxy_type"] == "Flask (Python)"
-    assert data["backend_url"] == "http://127.0.0.1:8321"
+    data = response.json()
+    assert data["service"] == "mi-fitness-api"
+    assert data["dashboard"] == "/"
+    assert "steps" in data["metrics"]
 
 
-@respx.mock
-def test_proxy_forwarding():
-    backend_url = "http://test-backend:8321"
-    respx.get(f"{backend_url}/api/summary").mock(
-        return_value=Response(200, json=[{"date": "2026-08-30", "steps": 8500}])
-    )
-
-    app = create_app(backend_url=backend_url, api_key="mif_sk_secret_test")
-    app.config["TESTING"] = True
-    client = app.test_client()
-
-    resp = client.get("/proxy/api/summary?start_date=2026-08-30&end_date=2026-08-31")
-    assert resp.status_code == 200
-    assert "X-Upstream-Time-Ms" in resp.headers
-    data = resp.get_json()
-    assert len(data) == 1
-    assert data[0]["steps"] == 8500
+def test_dashboard_shell_accessible_even_when_api_key_is_set(client, monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "secret-token")
+    # Browser loads shell HTML + static JS/CSS without X-API-Key so user can enter key in UI.
+    assert client.get("/", headers={"Accept": "text/html"}).status_code == 200
+    assert client.get("/dashboard").status_code == 200
+    assert client.get("/static/js/app.js").status_code == 200
+    assert client.get("/static/vendor/chart.umd.min.js").status_code == 200
+    assert client.get("/static/logo.svg").status_code == 200
+    # Protected API endpoints still enforce X-API-Key.
+    assert client.get("/api/overview").status_code == 401
+    assert client.get("/api/info").status_code == 401
+    assert client.get("/api/info", headers={"X-API-Key": "secret-token"}).status_code == 200
 
 
-@respx.mock
-def test_proxy_upstream_error_502():
-    backend_url = "http://non-existent-backend:8321"
-    respx.get(f"{backend_url}/api/status").mock(
-        side_effect=httpx.ConnectError("Connection refused")
-    )
-    app = create_app(backend_url=backend_url)
-    app.config["TESTING"] = True
-    client = app.test_client()
-
-    resp = client.get("/proxy/api/status")
-    assert resp.status_code == 502
-    data = resp.get_json()
-    assert "error" in data
-    assert "Flask 代理无法访问后端" in data["error"]
-
-
-@respx.mock
-def test_export_proxy_streams_and_closes_before_reading_rest():
-    backend = "http://127.0.0.1:8321"
-    observed = []
-
-    class Slow(httpx.SyncByteStream):
-        def __iter__(self):
-            observed.append("first")
-            yield b"\xef\xbb\xbfheader\r\n"
-            observed.append("second")
-            yield b"not-read"
-
-        def close(self):
-            observed.append("close")
-
-    route = respx.get(f"{backend}/api/export").mock(
-        return_value=Response(200, headers={"Content-Type": "text/csv", "Content-Disposition": "attachment"},
-                              stream=Slow())
-    )
-    app = create_app(backend_url=backend, api_key="fixture")
-    flask = app.test_client()
-    res = flask.get("/proxy/api/export?data_type=heart_rate", buffered=False)
-    assert res.status_code == 200
-    assert res.headers["Cache-Control"] == "no-store"
-    assert res.headers["Content-Disposition"] == "attachment"
-    assert route.calls.last.request.headers["X-API-Key"] == "fixture"
-    try:
-        assert next(iter(res.response)) == b"\xef\xbb\xbfheader\r\n"
-        assert observed == ["first"]
-    finally:
-        res.close()
-    assert observed == ["first", "close"]
+def test_direct_export_streams_without_proxy_hop(client):
+    cov = client.get("/api/coverage").json()["data"]
+    last = cov[0]["last_date"]
+    start = last[:8] + "01"
+    with client.stream(
+        "GET",
+        "/api/export",
+        params={"data_type": "heart_rate", "start_date": start, "end_date": last, "format": "csv"},
+    ) as res:
+        assert res.status_code == 200
+        assert res.headers["Cache-Control"] == "no-store"
+        assert "attachment" in res.headers["Content-Disposition"]
+        first_chunk = next(res.iter_bytes())
+        assert first_chunk.startswith(b"\xef\xbb\xbf")

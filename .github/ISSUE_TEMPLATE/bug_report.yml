@@ -1,0 +1,48 @@
+name: Bug Report
+description: Report a crash, sync failure, MCP error, or dashboard display issue
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Privacy reminder:** Never paste your `passToken`, `ssecurity`, cookies, or raw personal health files in a public issue.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `mi-fitness-mcp --version`
+      placeholder: "0.7.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation Method
+      options:
+        - uvx / PyPI
+        - pip install -e .
+        - Docker / docker-compose
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS & Python Version
+      placeholder: "Windows 11 / macOS 15 / Ubuntu 24.04 (Python 3.12)"
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Run `mi-fitness-mcp ...`
+        2. Observe error ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error Output (Redacted)
+      render: text

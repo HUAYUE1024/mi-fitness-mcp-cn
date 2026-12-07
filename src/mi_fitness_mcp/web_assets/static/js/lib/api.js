@@ -36,7 +36,7 @@ export async function request(method, path, { body, params } = {}) {
   let text = '';
   let error = null;
   try {
-    const res = await fetch('/proxy' + url, {
+    const res = await fetch(url, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
@@ -73,7 +73,7 @@ export const del = (path) => request('DELETE', path);
 async function fetchFile(path, params) {
   const key = getKey();
   const headers = key ? { 'X-API-Key': key } : {};
-  const res = await fetch('/proxy' + path + qs(params), { headers });
+  const res = await fetch(path + qs(params), { headers });
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res;
 }

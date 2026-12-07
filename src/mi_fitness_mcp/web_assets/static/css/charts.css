@@ -1,4 +1,5 @@
 .chart { position: relative; width: 100%; }
+.chart-canvas canvas { display: block; width: 100% !important; height: 100% !important; }
 .chart svg { overflow: visible; touch-action: pan-y; }
 .chart .grid { stroke: var(--line); stroke-width: 1; }
 .chart .ax { fill: var(--text-3); font: 500 11px var(--font-sans); font-variant-numeric: tabular-nums; }

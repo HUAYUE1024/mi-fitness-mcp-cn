@@ -46,8 +46,48 @@ def _build_encoder(
     dt_indices: tuple[int, ...],
     list_indices: tuple[int, ...],
 ) -> Callable[[BaseModel], tuple[Any, ...]]:
+    # Direct single-tuple encoders for the 3 high-frequency sample tables avoid
+    # intermediate slice tuples and attrgetter overhead on 500k+ row syncs.
+    if insert_columns == (*COMMON_COLUMNS, "timestamp", "bpm", "sample_type"):
+        def _encode_hr(r: BaseModel) -> tuple[Any, ...]:
+            c7 = r.collected_at  # type: ignore[attr-defined]
+            c8 = r.timestamp  # type: ignore[attr-defined]
+            s7 = c7.isoformat() if type(c7) is datetime else c7
+            s8 = s7 if c8 is c7 else (c8.isoformat() if type(c8) is datetime else c8)
+            return (
+                r.id, r.provider, r.source_type, r.source_record_id,  # type: ignore[attr-defined]
+                r.user_id, r.device_id, r.timezone, s7, s8, r.bpm, r.sample_type,  # type: ignore[attr-defined]
+            )
+
+        return _encode_hr
+
+    if insert_columns == (*COMMON_COLUMNS, "timestamp", "spo2_pct"):
+        def _encode_spo2(r: BaseModel) -> tuple[Any, ...]:
+            c7 = r.collected_at  # type: ignore[attr-defined]
+            c8 = r.timestamp  # type: ignore[attr-defined]
+            s7 = c7.isoformat() if type(c7) is datetime else c7
+            s8 = s7 if c8 is c7 else (c8.isoformat() if type(c8) is datetime else c8)
+            return (
+                r.id, r.provider, r.source_type, r.source_record_id,  # type: ignore[attr-defined]
+                r.user_id, r.device_id, r.timezone, s7, s8, r.spo2_pct,  # type: ignore[attr-defined]
+            )
+
+        return _encode_spo2
+
+    if insert_columns == (*COMMON_COLUMNS, "timestamp", "stress_score", "level"):
+        def _encode_stress(r: BaseModel) -> tuple[Any, ...]:
+            c7 = r.collected_at  # type: ignore[attr-defined]
+            c8 = r.timestamp  # type: ignore[attr-defined]
+            s7 = c7.isoformat() if type(c7) is datetime else c7
+            s8 = s7 if c8 is c7 else (c8.isoformat() if type(c8) is datetime else c8)
+            return (
+                r.id, r.provider, r.source_type, r.source_record_id,  # type: ignore[attr-defined]
+                r.user_id, r.device_id, r.timezone, s7, s8, r.stress_score, r.level,  # type: ignore[attr-defined]
+            )
+
+        return _encode_stress
+
     getter = operator.attrgetter(*insert_columns)
-    # Fast path for the 4 high-frequency sample tables (collected_at=7, timestamp=8, no lists).
     if not list_indices and dt_indices == (7, 8):
         def _encode_sample(record: BaseModel) -> tuple[Any, ...]:
             vals = getter(record)
@@ -86,6 +126,7 @@ class Table:
     time_index_extra_cols: tuple[str, ...] = ()
 
     _field_names: tuple[str, ...] = field(init=False, repr=False, compare=False)
+    _numeric_columns: frozenset[str] = field(init=False, repr=False, compare=False)
     _all_columns: frozenset[str] = field(init=False, repr=False, compare=False)
     _insert_columns: tuple[str, ...] = field(init=False, repr=False, compare=False)
     _upsert_sql: str = field(init=False, repr=False, compare=False)
@@ -123,6 +164,15 @@ class Table:
         list_indices = tuple(i for i, col in enumerate(insert_cols) if col == "stages")
 
         object.__setattr__(self, "_field_names", field_names)
+        object.__setattr__(
+            self,
+            "_numeric_columns",
+            frozenset(
+                name
+                for name, col_type in self.fields
+                if col_type.upper().startswith(("INTEGER", "REAL", "BOOLEAN"))
+            ),
+        )
         object.__setattr__(self, "_all_columns", all_cols)
         object.__setattr__(self, "_insert_columns", insert_cols)
         object.__setattr__(self, "_upsert_sql", upsert_sql)

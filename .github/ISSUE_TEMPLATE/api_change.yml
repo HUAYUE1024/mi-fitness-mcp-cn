@@ -1,0 +1,33 @@
+name: Xiaomi Cloud API Change / Login Issue
+description: Report a Xiaomi cloud endpoint change, 401/429 error, or region-specific data parsing issue
+labels: ["xiaomi-api"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Xiaomi's private cloud endpoints can change without notice. Sharing region and sanitized payload structure helps keep the adapter working for everyone. **Never include `passToken` or cookies.**
+  - type: dropdown
+    id: region
+    attributes:
+      label: Mi Fitness Region
+      options: ["cn", "de", "i2", "ru", "sg", "us"]
+    validations:
+      required: true
+  - type: checkboxes
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - label: QR login / passToken login
+        - label: Daily activity (steps / calories)
+        - label: Sleep / stages
+        - label: Heart rate / resting HR
+        - label: Workouts
+        - label: SpO2 / Stress / Body measurements
+  - type: textarea
+    id: details
+    attributes:
+      label: Details & HTTP Status / Error Code
+      placeholder: "HTTP status code, error message, or changed JSON field names (redacted)"
+    validations:
+      required: true
