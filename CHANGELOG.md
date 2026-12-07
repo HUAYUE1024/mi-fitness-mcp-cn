@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.1（云端步数去重、睡眠分期映射、净睡眠时长与午睡识别修复）
+
+> 感谢社区贡献者 [@DuanZGit](https://github.com/DuanZGit)（PR #1）与 [@codinglemom](https://github.com/codinglemom)（PR #2）基于真实国服小米运动健康云端响应与 App 界面逐项验证并提交修复！
+> 老用户升级后建议重拉一次活动与睡眠以原地覆盖历史 SQLite 数据：`mi-fitness-mcp sync --type daily_activity --full` 与 `mi-fitness-mcp sync --type sleep --full`（如需更早历史可加 `--start-date YYYY-MM-DD`）。
+
+### 修复
+
+- **修正睡眠分期状态码映射（`_sleep_stage_name`）**：对照国服云端顶层 `sleep_deep/light/rem/awake_duration` 实测校验，将状态码修正为 `2=deep`、`3=light`、`4=rem`、`5=awake`（未观测到的 `1` 回退为 `light`）。
+- **多源日常活动 30 分钟桶去重（`iter_daily_activity`）**：小米云端同时返回手环与手机（`hlth.gen_*`）的多 `sid` 记录时，按本地 30 分钟桶 `(raw_ts + zone_offset) // 1800` 分源汇总并择优，消除步数/距离/热量 1.2×–2.7× 重复累加。
+- **修复睡眠时长二次扣减清醒时间（`iter_sleep_sessions`）**：识别国服云端 `duration` 为净睡眠分钟数的格式，避免再次减去 `awake_minutes`；同时保留旧版总跨度格式兼容，并对 `duration=0` / 空串回退时间戳跨度做边界防护。
+- **修复白天午睡 `is_nap` 缺失识别**：当国服记录省略 `is_nap`、无分期明细且显式返回全 0 的 `sleep_*_duration` 字段且净睡眠 `< 180` 分钟时自动识别为午睡，同时避免误伤不含分期字段的旧版短夜睡眠。
+
 ## 0.7.0（单栈架构统一、MCP SDK v2、Chart.js、Docker 与 PyPI 发布就绪）
 
 ### 架构与协议升级
