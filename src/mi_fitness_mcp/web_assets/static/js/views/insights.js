@@ -23,7 +23,7 @@ export default {
   range: true,
 
   init(root) {
-    root.addEventListener('change', (e) => { if (e.target.id === 'goal') { ui.goal = Math.max(1, Number(e.target.value) || 8000); this.load(root); } });
+    root.addEventListener('change', (e) => { if (e.target.id === 'goal') { ui.goal = Math.max(1, Math.round(Number(e.target.value)) || 8000); this.load(root); } });
     on(root, 'click', '[data-fill-gap]', (e, b) => busy(b, async () => {
       const { fillGap, start, end } = b.dataset;
       if (await startSync({ data_types: [fillGap], start_date: start, end_date: end, force_full_sync: true })) {

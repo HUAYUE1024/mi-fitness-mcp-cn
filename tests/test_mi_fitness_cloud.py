@@ -1,5 +1,10 @@
+import asyncio
+from datetime import datetime
+from types import SimpleNamespace
+
 import pytest
 
+from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
 from mi_fitness_mcp.adapters.mi_fitness_cloud import (
     MiFitnessCloudAdapter,
     _is_authentication_error,
@@ -19,6 +24,56 @@ def test_optional_number_helpers():
     assert adapter._optional_float("1.5") == 1.5
     assert adapter._optional_int(0) is None
     assert adapter._optional_int("7") == 7
+
+
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", True, False, -0.5])
+def test_optional_numbers_reject_non_finite_booleans_and_negative_values(value):
+    adapter = MiFitnessCloudAdapter()
+    assert adapter._optional_float(value) is None
+    assert adapter._optional_int(value) is None
+    assert adapter._parse_non_negative_float(value) is None
+    assert adapter._parse_non_negative_int(value) is None
+
+
+def test_batch_value_decoder_never_combines_source_records(monkeypatch):
+    decoded = []
+    decode = cloud._JSON_DECODE
+
+    def observe(raw):
+        decoded.append(raw)
+        return decode(raw)
+
+    monkeypatch.setattr(cloud, "_JSON_DECODE", observe)
+    raw = ['{"steps":10}', '{"broken":', '{"steps":2}']
+    assert cloud._parse_values_batch([{"value": v} for v in raw]) == [{"steps": 10}, {}, {"steps": 2}]
+    assert decoded == raw
+
+
+async def test_close_during_connect_cannot_reopen_retired_adapter(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture", pass_token="fixture")
+    started, finish = asyncio.Event(), asyncio.Event()
+    closed = []
+
+    async def login(*_):
+        started.set()
+        await finish.wait()
+
+    async def aclose():
+        assert adapter._client is None
+        closed.append(True)
+
+    monkeypatch.setattr(adapter, "_login_with_token", login)
+    monkeypatch.setattr(adapter, "_build_client", lambda: SimpleNamespace(aclose=aclose))
+    connecting = asyncio.create_task(adapter.connect())
+    await asyncio.wait_for(started.wait(), 3)
+    closing = asyncio.create_task(adapter.close())
+    await asyncio.sleep(0)
+    next_connect = asyncio.create_task(adapter.connect())
+    finish.set()
+    await asyncio.wait_for(closing, 3)
+    assert not await asyncio.wait_for(connecting, 3)
+    assert not await asyncio.wait_for(next_connect, 3)
+    assert closed == [True] and not adapter.is_connected()
 
 
 def test_parse_value_dict_and_json():
@@ -67,6 +122,67 @@ async def test_iter_daily_activity_aggregates_steps_and_calories(monkeypatch):
     assert items[0].steps == 30
     assert items[0].distance_m == 24
     assert items[0].active_kcal == 12
+
+
+async def test_activity_uses_measurement_bucket_at_midnight_and_ignores_sentinels(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    adapter._connected, adapter._client = True, object()
+    measured = int(datetime.fromisoformat("2026-04-01T23:45:00+08:00").timestamp())
+    collected = int(datetime.fromisoformat("2026-04-02T00:05:00+08:00").timestamp())
+
+    def row(sid, time, **payload):
+        return {"sid": sid, "time": time, "zone_offset": 28800, "value": {"time": measured, **payload}}
+
+    async def fetch(key, *_):
+        if key == "steps":
+            return [
+                row("band", collected, steps="10.0", distance="8.1", calories=-1),
+                row("band", collected, steps=-1, distance=-1, calories=-1),
+                row("phone", measured, steps=9, distance=9, calories=2),
+            ]
+        return [row("band", collected, calories=12), row("phone", measured, calories=10)]
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    (item,) = await _collect(adapter.iter_daily_activity("2026-04-01", "2026-04-02"))
+    assert (item.date, item.steps, item.distance_m, item.active_kcal) == ("2026-04-01", 10, 8.1, 12)
+    assert item.collected_at.isoformat() == "2026-04-02T00:05:00+08:00"
+
+
+@pytest.mark.parametrize("name", ["iter_spo2", "iter_stress", "iter_abnormal_heart_beat"])
+async def test_cloud_samples_skip_invalid_timestamps(name, monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    adapter._connected, adapter._client = True, object()
+
+    async def fetch(*_):
+        return [{"time": stamp, "value": {"spo2": 97, "score": 40}} for stamp in ("", 0, "invalid", "1e50")]
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    assert await _collect(getattr(adapter, name)("2026-04-01", "2026-04-01")) == []
+
+
+async def test_sleep_and_workouts_parse_primary_and_fallback_fields_separately(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    adapter._connected, adapter._client = True, object()
+    base = 1775000000
+
+    async def sleep(*_):
+        return [{"time": base + 7200, "value": {
+            "bedtime": -1, "device_bedtime": base, "wake_up_time": -1,
+            "device_wake_up_time": base + 7200, "score": -1, "sleep_score": "88",
+        }}]
+
+    async def workouts(*_):
+        return [{"time": base, "value": {
+            "start_time": -1, "end_time": base + 600, "duration": -1,
+            "calories": -1, "total_cal": "42.5", "steps": -1, "total_steps": "123",
+        }}]
+
+    monkeypatch.setattr(adapter, "_fetch_key", sleep)
+    monkeypatch.setattr(adapter, "_fetch_sport_records_by_time", workouts)
+    (sleep_item,) = await _collect(adapter.iter_sleep_sessions("2026-04-01", "2026-04-02"))
+    (workout,) = await _collect(adapter.iter_workouts("2026-04-01", "2026-04-02"))
+    assert (sleep_item.sleep_score, sleep_item.duration_minutes) == (88, 120)
+    assert (workout.calories_kcal, workout.total_steps, workout.duration_minutes) == (42.5, 123, 10)
 
 
 @pytest.mark.asyncio

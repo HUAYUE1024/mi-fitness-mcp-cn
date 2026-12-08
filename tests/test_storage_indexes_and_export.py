@@ -340,6 +340,10 @@ def test_indexed_days_multi_year_dense_and_stress_spo2_skip_scans(tmp_path):
             finally:
                 conn.set_trace_callback(None)
         assert len(days) == 96
+        assert days == sorted({row.timestamp.date().isoformat() for row in dense_rows})
+        probes = [q for q in trace_dense if "OFFSET 1023" in q]
+        assert len(probes) == 3
+        assert all(q.count("timestamp >=") == q.count("timestamp <") == 1 for q in probes)
         assert stress_days == ["2023-01-01", "2023-01-02", "2023-01-03"]
         assert spo2_days == ["2023-01-01", "2023-01-02", "2023-01-03"]
         assert not any("SELECT DISTINCT" in q for q in trace_dense)
@@ -686,6 +690,8 @@ def test_storage_strict_iso_date_export_guards_and_empty_bucket_counts(tmp_path)
         db.upsert("heart_rate", [_hr("h1", "2026-04-01T08:00:00+08:00", 72, "passive")])
         with pytest.raises(ValueError, match="columns"):
             db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", (), as_csv=True)
+        with pytest.raises(ValueError, match="start_date must not be after end_date"):
+            db.export_rows("heart_rate", "u1", "2026-04-02", "2026-04-01", ("bpm",))
         # Single numeric column as_csv must yield TEXT rather than int.
         with db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", ("bpm",), as_csv=True) as (_, cur):
             rows = cur.fetchall()

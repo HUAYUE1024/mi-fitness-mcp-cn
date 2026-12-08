@@ -1,7 +1,10 @@
 """Configuration management for Mi Fitness MCP."""
 
 import json
+import os
+from contextlib import suppress
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from platformdirs import user_config_dir, user_data_dir, user_log_dir
@@ -38,7 +41,8 @@ class Config(BaseModel):
 
 def get_config_dir() -> Path:
     config_dir = Path(user_config_dir("mi-fitness-mcp"))
-    config_dir.mkdir(parents=True, exist_ok=True)
+    with suppress(OSError):
+        config_dir.mkdir(parents=True, exist_ok=True)
     return config_dir
 
 
@@ -50,7 +54,8 @@ def load_config() -> Config:
     config_path = get_config_path()
     if not config_path.exists():
         config = Config()
-        save_config(config)
+        with suppress(OSError):
+            save_config(config)
         return config
 
     with open(config_path, encoding="utf-8") as f:
@@ -72,5 +77,17 @@ def save_config(config: Config) -> None:
     data["database_path"] = str(data["database_path"])
     data["logs_path"] = str(data["logs_path"])
 
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
+    temporary = None
+    try:
+        with NamedTemporaryFile(
+            mode="w", dir=config_path.parent, prefix=".config-", suffix=".tmp",
+            encoding="utf-8", delete=False,
+        ) as f:
+            temporary = Path(f.name)
+            json.dump(data, f, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, config_path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)

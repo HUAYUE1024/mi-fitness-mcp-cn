@@ -125,6 +125,54 @@ def test_bad_date_exits_with_message_not_traceback(capsys):
     assert "YYYY-MM-DD" in capsys.readouterr().out
 
 
+def test_cli_report_underflow_is_a_user_error(capsys, monkeypatch):
+    monkeypatch.setattr(cli_module, "_open_service", lambda _: (None, "fixture"))
+    with pytest.raises(SystemExit) as exc:
+        main(["report", "--end-date", "0001-01-01"])
+    assert exc.value.code == 1
+    assert "报告日期" in capsys.readouterr().out
+
+
+def test_write_export_supports_stdout_without_reconfigure(monkeypatch):
+    import io
+
+    stream = io.StringIO()
+    with monkeypatch.context() as patch:
+        patch.setattr(sys, "stdout", stream)
+        cli_module._write_export(iter(["[", "]"]), None)
+    assert stream.getvalue() == "[]"
+
+
+def test_dashboard_prints_bracketed_ipv6_url(capsys, monkeypatch):
+    monkeypatch.setattr("uvicorn.run", lambda *_, **__: None)
+    monkeypatch.setattr(cli_module, "_ensure_allowed_hosts_for_bind", lambda _: None)
+    cli_module.cmd_dashboard(SimpleNamespace(host="::1", port=8321, no_browser=True))
+    assert "http://[::1]:8321/" in capsys.readouterr().out
+
+
+def test_doctor_expands_database_home_path(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from mi_fitness_mcp import config
+
+    db_path = tmp_path / "fixture.db"
+    db_path.touch()
+    opened = []
+
+    def database(path):
+        opened.append(path)
+        return SimpleNamespace(close=lambda: None)
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setattr(config, "get_config_path", lambda: db_path)
+    monkeypatch.setattr(config, "load_config", lambda: config.Config(database_path=Path("~/fixture.db")))
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_mi_fitness_token", lambda: (None, None))
+    monkeypatch.setattr("mi_fitness_mcp.storage.Database", database)
+    cli_module.cmd_doctor(SimpleNamespace())
+    assert opened == [db_path]
+
+
 def test_parser_covers_every_command_and_version():
     parser = build_parser()
     names = set(parser._subparsers._group_actions[0].choices)

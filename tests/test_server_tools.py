@@ -78,6 +78,34 @@ async def test_bad_arguments_become_errors_not_crashes(demo_server):
     assert (await call("no_such_tool"))["status"] == "error"
 
 
+async def test_cache_version_failure_becomes_tool_error(demo_server, monkeypatch):
+    def unavailable():
+        raise RuntimeError("fixture database unavailable")
+
+    monkeypatch.setattr(server.query_service, "_cache_version", unavailable)
+    assert await call("get_health_overview") == {"status": "error", "error": "fixture database unavailable"}
+
+
+@pytest.mark.parametrize("value", [None, ""])
+async def test_overview_cache_rolls_over_with_an_explicit_empty_date(monkeypatch, value):
+    today = "2026-04-01"
+
+    class Query:
+        def get_overview(self, as_of, *, force_refresh):
+            assert as_of == value
+            return {"anchor": today}
+
+    monkeypatch.setattr(server, "query_service", Query())
+    monkeypatch.setattr(server, "local_today_str", lambda: today)
+    server.clear_caches()
+    try:
+        assert (await call("get_health_overview", {"date": value}))["data"]["anchor"] == "2026-04-01"
+        today = "2026-04-02"
+        assert (await call("get_health_overview", {"date": value}))["data"]["anchor"] == "2026-04-02"
+    finally:
+        server.clear_caches()
+
+
 @pytest.mark.asyncio
 async def test_demo_mode_blocks_cloud_sync_and_reports_mode(demo_server):
     assert (await call("sync_data"))["status"] == "error"

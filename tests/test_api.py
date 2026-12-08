@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mi_fitness_mcp import api as api_module
+from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import generate_demo_data
 from mi_fitness_mcp.storage import Database
 
@@ -20,6 +21,7 @@ def client(tmp_path, monkeypatch):
     generate_demo_data(Database(db_path), days=30)
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
+    monkeypatch.setattr(api_module, "load_config", Config)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     monkeypatch.setattr(api_module, "store_api_key_secret", lambda k, t: True)
@@ -151,6 +153,7 @@ async def test_background_sync_reports_progress_for_its_account_only(monkeypatch
     state = api_module.app.state
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
+    monkeypatch.setattr(state, "context_lock", threading.Lock(), raising=False)
     monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
     monkeypatch.setattr(api_module, "_resolve_context", lambda req: other if "X-Other" in req.headers else ctx)
     async with httpx.AsyncClient(
@@ -194,6 +197,8 @@ async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     monkeypatch.setattr(state, "db", object(), raising=False)
+    monkeypatch.setattr(state, "demo", False, raising=False)
+    monkeypatch.setattr(state, "config", Config(mode="mi_fitness_cloud"), raising=False)
     monkeypatch.setattr(state, "qr_sessions", {"fixture": {
         "status": "waiting", "created_at": time.time(), "expires_in": 60, "lp": "", "region": "cn",
     }}, raising=False)
@@ -478,6 +483,7 @@ def test_reversed_date_range_rejected_and_distinct_dates_validates_end_date(clie
     reversed_range = {"start_date": "2026-04-10", "end_date": "2026-04-01"}
     assert client.get("/api/gaps", params=reversed_range).status_code == 400
     assert client.get("/api/sleep-summary", params=reversed_range).status_code == 400
+    assert client.get("/api/export", params={**reversed_range, "data_type": "heart_rate"}).status_code == 400
 
     with pytest.raises(ValueError, match="end_date"):
         client.app.state.db.distinct_dates("daily_activity", "demo", "2026-02-01", "2026-02-30")
@@ -507,13 +513,14 @@ def test_revoke_key_evicts_and_closes_cached_user_context(client, monkeypatch):
     state = client.app.state
     key = api_module._create_key_record(state.db, "u-rev", "secret-tok", "cn", "rev-test")
     monkeypatch.setattr(api_module, "load_api_key_secret", lambda k: "secret-tok" if k == key else None)
-    state.contexts[("u-rev", "secret-tok", "cn")] = api_module.UserContext(
+    ctx = state.contexts[("u-rev", "secret-tok", "cn")] = api_module.UserContext(
         "u-rev", "cn", adapter=FakeAdapter()
     )
 
     resp = client.delete(f"/api/auth/keys/{key[:16]}")
     assert resp.status_code == 200
     assert ("u-rev", "secret-tok", "cn") not in state.contexts
+    assert ctx.retired
     assert closed == [1]
 
 
@@ -542,6 +549,7 @@ async def test_post_sync_works_under_eager_task_factory(monkeypatch):
         state = api_module.app.state
         monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
         monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
+        monkeypatch.setattr(state, "context_lock", threading.Lock(), raising=False)
         monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
         monkeypatch.setattr(api_module, "_resolve_context", lambda _req: ctx)
         async with httpx.AsyncClient(
@@ -559,6 +567,188 @@ async def test_post_sync_works_under_eager_task_factory(monkeypatch):
         loop.set_task_factory(prev_factory)
 
 
+@pytest.mark.parametrize("endpoint", ["heart-rate", "spo2", "stress", "abnormal-heart-beat"])
+def test_sample_limit_above_sqlite_integer_is_a_bad_request(client, endpoint):
+    res = client.get(f"/api/{endpoint}", params={**window(client), "limit": 10**20})
+    assert res.status_code == 400 and "SQLite" in res.json()["detail"]
+
+
+def test_duplicate_hosts_are_rejected_even_for_liveness(client):
+    assert client.get("/healthz", headers=[("Host", "127.0.0.1"), ("Host", "localhost")]).status_code == 403
+
+
+def test_demo_rejects_all_real_auth_entry_points(client, monkeypatch):
+    def unexpected(*_):
+        pytest.fail("demo attempted to use the cloud authentication client")
+
+    monkeypatch.setattr(api_module, "MiFitnessCloudAdapter", unexpected)
+    monkeypatch.setattr(api_module, "_get_qr_http_client", unexpected)
+    assert client.post("/api/auth/keys", json={"user_id": "fixture", "pass_token": "fixture"}).status_code == 400
+    assert client.post("/api/auth/qr/start").status_code == 400
+    assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 400
+
+
+def test_region_and_sync_request_validation_precede_side_effects(client, monkeypatch):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+
+    def unexpected(*_):
+        pytest.fail("rejected request reached the adapter or sync context")
+
+    monkeypatch.setattr(api_module, "_get_qr_http_client", unexpected)
+    monkeypatch.setattr(api_module, "_resolve_context", unexpected)
+    assert client.post("/api/auth/qr/start", params={"region": "not/a/region"}).status_code == 400
+    assert client.post("/api/auth/keys", json={
+        "user_id": "fixture", "pass_token": "fixture", "region": "not/a/region",
+    }).status_code == 400
+    assert client.post("/api/sync", json={"start_date": "2026-04-02", "end_date": "2026-04-01"}).status_code == 400
+    assert client.post("/api/sync", json={"data_types": ["unknown"], "background": True}).status_code == 400
+    assert not state.sync_tasks
+
+
+def test_overview_uses_the_date_in_its_cache_key(client, monkeypatch):
+    monkeypatch.setattr(api_module, "local_today_str", lambda: "2026-04-01")
+    qs = client.app.state.default_context.query_service
+    monkeypatch.setattr(qs, "get_overview", lambda as_of=None: {"date": as_of})
+    assert client.get("/api/overview").json()["data"] == {"date": "2026-04-01"}
+
+
+def test_qr_client_has_the_same_user_agent_as_the_adapter(monkeypatch):
+    monkeypatch.setattr(api_module, "build_async_http_client", lambda **kw: kw)
+    assert api_module._get_qr_http_client(SimpleNamespace())["headers"] == {
+        "User-Agent": api_module.XIAOMI_USER_AGENT,
+    }
+
+
+def seed_qr_session(state, token="fixture"):
+    state.qr_sessions[token] = {
+        "status": "waiting", "created_at": time.time(), "expires_in": 60,
+        "lp": "https://account.xiaomi.com/qr", "region": "sg",
+    }
+
+
+@pytest.mark.parametrize("response", [[], {"qr": "unused", "lp": "unused", "timeout": {"invalid": True}}])
+def test_qr_start_rejects_invalid_provider_responses(client, monkeypatch, response):
+    monkeypatch.setattr(client.app.state, "demo", False)
+
+    async def get(*_, **__):
+        return httpx.Response(200, json=response)
+
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    assert client.post("/api/auth/qr/start").status_code == 502
+    assert not client.app.state.qr_sessions
+
+
+def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch):
+    monkeypatch.setattr(client.app.state, "demo", False)
+    seed_qr_session(client.app.state)
+
+    async def get(*_, **__):
+        return httpx.Response(200, json=[])
+
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 502
+
+
+@pytest.mark.parametrize("save_fails", [False, True])
+def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(client, monkeypatch, save_fails):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    monkeypatch.setattr(state, "default_context", None)
+    seed_qr_session(state)
+    saved = []
+
+    async def get(*_, **__):
+        return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "fixture-token"})
+
+    def persist(config):
+        saved.append((config.mode, config.region, threading.current_thread().name))
+        if save_fails:
+            raise OSError("fixture readonly config")
+
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(api_module, "save_mi_fitness_token", lambda *args: saved.append(args))
+    monkeypatch.setattr(api_module, "save_config", persist)
+    response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
+    assert response.status_code == 200 and response.json()["api_key"].startswith("mif_sk_")
+    assert saved[0] == ("fixture-user", "fixture-token")
+    assert saved[1][:2] == ("mi_fitness_cloud", "sg") and "worker" in saved[1][2].lower()
+    if save_fails:
+        assert state.default_context is None and state.config.mode == "not_configured"
+    else:
+        assert state.default_context.user_id == "fixture-user"
+        assert state.config.mode == "mi_fitness_cloud" and state.config.region == "sg"
+        seed_qr_session(state, "second")
+        assert client.get("/api/auth/qr/poll", params={"token": "second"}).json()["api_key"]
+        assert len(saved) == 2  # The second login must not replace the default account.
+
+
+def test_revocation_during_context_resolution_does_not_recreate_context(client, monkeypatch):
+    state = client.app.state
+    key = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
+
+    def revoke_while_loading(_key):
+        with state.db._write_lock, state.db._get_connection() as conn:
+            conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (key,))
+            conn.commit()
+        return "fixture"
+
+    monkeypatch.setattr(api_module, "load_api_key_secret", revoke_while_loading)
+    response = client.get("/api/overview", headers={"X-API-Key": key})
+    assert response.status_code == 401
+    assert not state.contexts and state.secret_cache.get(key)[0] is False
+
+
+def test_revocation_reads_sibling_secrets_outside_map_lock(client, monkeypatch):
+    state = client.app.state
+    first = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
+    second = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
+    closed = []
+
+    async def close():
+        closed.append(True)
+
+    def load(_key):
+        assert not state.context_lock.locked()
+        return "fixture"
+
+    ctx = state.contexts[("fixture", "fixture", "cn")] = api_module.UserContext(
+        "fixture", "cn", adapter=SimpleNamespace(close=close),
+    )
+    monkeypatch.setattr(api_module, "load_api_key_secret", load)
+    assert client.delete(f"/api/auth/keys/{first[:16]}").status_code == 200
+    assert not closed and not ctx.retired
+    assert client.delete(f"/api/auth/keys/{second[:16]}").status_code == 200
+    assert closed == [True] and ctx.retired
+
+
+def test_sync_reserves_context_before_awaiting_retired_cleanup(client, monkeypatch):
+    state = client.app.state
+    ctx = api_module.UserContext("fixture", "cn", sync_service=object())
+    order = []
+
+    async def drain(_):
+        assert ctx.sync_running
+        order.append("drain")
+
+    async def sync(*_):
+        order.append("sync")
+        return {"status": "ok"}
+
+    monkeypatch.setattr(api_module, "_resolve_context", lambda _: ctx)
+    monkeypatch.setattr(api_module, "_drain_retired_contexts", drain)
+    monkeypatch.setattr(api_module, "_run_sync", sync)
+    assert client.post("/api/sync", json={}).json() == {"status": "ok"}
+    assert order == ["drain", "sync"] and not ctx.sync_running
+    state.contexts["fixture"] = ctx
+    monkeypatch.setattr(api_module, "MAX_USER_CONTEXTS", 0)
+    with state.context_lock:
+        assert api_module._evict_excess_contexts_locked(state) == [ctx]
+    assert ctx.retired
+    assert client.post("/api/sync", json={}).status_code == 401
+    assert order == ["drain", "sync"]
+
+
 @pytest.mark.asyncio
 async def test_mcp_tool_handles_explicit_null_and_rejects_negative_limit_or_string_list(tmp_path, monkeypatch):
     import json
@@ -572,6 +762,14 @@ async def test_mcp_tool_handles_explicit_null_and_rejects_negative_limit_or_stri
     monkeypatch.setattr(server, "demo_mode", True)
     server.clear_caches()
     try:
+        for name, args in (
+            ("get_health_overview", {"date": 20260101}),
+            ("get_data_coverage", {"data_types": [123]}),
+            ("query_heart_rate", {"start_date": "2026-04-01", "end_date": "2026-04-02", "limit": 10**20}),
+        ):
+            (bad,) = await server.call_tool(name, args)
+            assert json.loads(bad.text)["status"] == "error"
+
         (rec_out,) = await server.call_tool("get_personal_records", {"step_goal": None})
         assert json.loads(rec_out.text)["status"] == "ok"
 

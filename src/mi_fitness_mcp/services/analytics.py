@@ -2,7 +2,7 @@
 
 import math
 import statistics
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from mi_fitness_mcp.cache import local_today_str
@@ -10,7 +10,6 @@ from mi_fitness_mcp.services.query_service import (
     QueryService,
     _date,
     _day,
-    _days_between,
     _pct_change,
     _round,
     _ts_sort_key,
@@ -421,33 +420,40 @@ class AnalyticsService(QueryService):
         unknown = sorted(set(wanted) - set(TABLES))
         if unknown:
             raise ValueError(f"未知数据类型: {', '.join(unknown)}")
-        validate_date(start_date, "start_date")
-        validate_date(end_date, "end_date")
-        if start_date > end_date:
+        start_ord = date.fromisoformat(validate_date(start_date, "start_date")).toordinal()
+        end_ord = date.fromisoformat(validate_date(end_date, "end_date")).toordinal()
+        if start_ord > end_ord:
             raise ValueError("start_date must not be after end_date")
+        total_days = end_ord - start_ord + 1
 
         def _compute() -> list[dict[str, Any]]:
-            all_days = _days_between(start_date, end_date)
-            all_days_set = set(all_days)
             report = []
             for data_type in wanted:
-                present = (
-                    set(self.db.distinct_dates(data_type, self.user_id, start_date, end_date))
-                    & all_days_set
-                )
+                present = set()
+                for day in self.db.distinct_dates(data_type, self.user_id, start_date, end_date):
+                    try:
+                        parsed = date.fromisoformat(day)
+                    except (TypeError, ValueError):
+                        continue
+                    ordinal = parsed.toordinal()
+                    if start_ord <= ordinal <= end_ord and parsed.isoformat() == day:
+                        present.add(ordinal)
                 gaps: list[dict[str, Any]] = []
-                for day in (d for d in all_days if d not in present):
-                    if gaps and (_date(day) - _date(gaps[-1]["end_date"])).days == 1:
-                        gaps[-1]["end_date"] = day
-                        gaps[-1]["days"] += 1
-                    else:
-                        gaps.append({"start_date": day, "end_date": day, "days": 1})
+                cursor = start_ord
+                for ordinal in (*sorted(present), end_ord + 1):
+                    if cursor < ordinal:
+                        gaps.append({
+                            "start_date": date.fromordinal(cursor).isoformat(),
+                            "end_date": date.fromordinal(ordinal - 1).isoformat(),
+                            "days": ordinal - cursor,
+                        })
+                    cursor = ordinal + 1
                 report.append(
                     {
                         "data_type": data_type,
-                        "days_in_range": len(all_days),
+                        "days_in_range": total_days,
                         "days_with_data": len(present),
-                        "missing_days": len(all_days) - len(present),
+                        "missing_days": total_days - len(present),
                         "gaps": gaps,
                     }
                 )

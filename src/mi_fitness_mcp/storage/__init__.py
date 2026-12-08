@@ -589,6 +589,8 @@ class Database:
             else:
                 select = "||','||".join(parts)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
+        if start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
         source = f"FROM {table.name} WHERE {where_sql}"
 
         @contextmanager
@@ -675,7 +677,8 @@ class Database:
     ) -> list[str] | None:
         """Use ordered seeks only with the time index and a sufficiently dense range."""
         column, index = table.time_col, table.time_index
-        source = f"FROM {table.name} INDEXED BY {index} WHERE user_id = ?"
+        indexed_source = f"FROM {table.name} INDEXED BY {index} WHERE user_id = ?"
+        source = indexed_source
         params = [user_id]
         if upper is not None:
             source += f" AND {column} < ?"
@@ -726,24 +729,17 @@ class Database:
             mid_start = (mid_date - timedelta(days=15)).isoformat()
             mid_end = _after_day_prefix((mid_date + timedelta(days=16)).isoformat())
             tail_start = (last_date - timedelta(days=31)).isoformat()
-            if (
-                conn.execute(
-                    f"SELECT 1 {bounded_source} AND {column} < ? LIMIT 1 OFFSET 1023",
-                    [*bounded_params, head_end],
-                ).fetchone()
-                is None
-                or conn.execute(
-                    f"SELECT 1 {bounded_source} AND {column} >= ? AND {column} < ? LIMIT 1 OFFSET 1023",
-                    [*bounded_params, mid_start, mid_end],
-                ).fetchone()
-                is None
-                or conn.execute(
-                    f"SELECT 1 {bounded_source} AND {column} >= ? LIMIT 1 OFFSET 1023",
-                    [*bounded_params, tail_start],
-                ).fetchone()
-                is None
+            tail_end = _after_day_prefix(last_date.isoformat())
+            for win_start, win_end in (
+                (first_date.isoformat(), head_end), (mid_start, mid_end), (tail_start, tail_end),
             ):
-                return None
+                lo = max(lower, win_start) if lower is not None else win_start
+                hi = min(upper, win_end) if upper is not None else win_end
+                if conn.execute(
+                    f"SELECT 1 {indexed_source} AND {column} >= ? AND {column} < ? LIMIT 1 OFFSET 1023",
+                    (user_id, lo, hi),
+                ).fetchone() is None:
+                    return None
 
         # Only one lower bound: two predicates can make SQLite traverse from
         # the original range start instead of moving the index cursor each day.

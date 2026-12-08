@@ -1,5 +1,6 @@
 """Sync-service behaviour that used to be wrong: cursor semantics and same-day incremental syncs."""
 
+import asyncio
 from datetime import datetime, timedelta, timezone
 
 import pytest
@@ -106,3 +107,80 @@ async def test_sync_many_isolates_failures_and_validates_types(db):
     assert any(d["data_type"] == "spo2" and d["status"] != "ok" for d in result["results"])
     with pytest.raises(ValueError, match="Unsupported"):
         await service.sync_many(["steps"], "2025-04-01", "2025-04-01")
+
+
+async def test_sync_timeout_preserves_previously_committed_chunk(db):
+    class Slow(CloudStub):
+        async def iter_heart_rate(self, start_date, end_date):
+            if start_date == "2025-04-08":
+                await asyncio.Future()
+            async for record in super().iter_heart_rate(start_date, end_date):
+                yield record
+
+    stub = Slow([sample(datetime(2025, 4, 2, 9, tzinfo=TZ))])
+    progress = []
+    result = await SyncService(stub, db).sync_many(
+        ["heart_rate"], "2025-04-01", "2025-04-14", timeout_seconds=0.2, on_progress=progress.append,
+    )
+    (item,) = result["results"]
+    assert result["status"] == item["status"] == "partial"
+    assert result["records_added"] == item["added"] == 1
+    assert [c["status"] for c in item["chunks"]] == ["ok", "error"]
+    assert item["chunks"][1] == {
+        "start_date": "2025-04-08", "end_date": "2025-04-14", "status": "error",
+        "error_code": "timeout", "error": "Data type synchronization timed out",
+    }
+    assert progress[-1] == {"data_type": "heart_rate", **item["chunks"][1]}
+    assert item["duration_seconds"] >= 0
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"].startswith("2025-04-02")
+
+
+async def test_sync_many_rechecks_types_and_deduplicates_at_max_date(db):
+    class NotReady(CloudStub):
+        ready = False
+
+        def is_connected(self):
+            return self.ready
+
+        async def wait_for_connection(self):
+            self.ready = True
+            return True
+
+        def get_available_data_types(self):
+            return ["heart_rate"] if self.ready else []
+
+    stub = NotReady([])
+    result = await SyncService(stub, db).sync_many(
+        ["heart_rate", "heart_rate"], "9999-12-30", "9999-12-31",
+    )
+    assert result["status"] == "ok" and result["data_types_synced"] == ["heart_rate"]
+    assert stub.calls == [("9999-12-30", "9999-12-31")]
+
+
+async def test_sync_timeout_counts_a_chunk_already_being_committed(db, monkeypatch):
+    import time
+
+    start = datetime(2025, 4, 2, 9, tzinfo=TZ)
+    stub = CloudStub([sample(start + timedelta(seconds=i)) for i in range(50)])
+    service = SyncService(stub, db)
+    persist = service._persist_chunk
+
+    def slow_commit(*args):
+        time.sleep(0.23)
+        return persist(*args)
+
+    monkeypatch.setattr(service, "_persist_chunk", slow_commit)
+    result = await service.sync_many(["heart_rate"], "2025-04-01", "2025-04-14", timeout_seconds=0.2)
+    (item,) = result["results"]
+    assert result["status"] == item["status"] == "partial"
+    assert result["records_added"] == item["added"] == 50
+    assert [chunk["status"] for chunk in item["chunks"]] == ["ok", "error"]
+    assert item["chunks"][1]["error_code"] == "timeout"
+    assert stub.calls == [("2025-04-01", "2025-04-07")]
+
+
+async def test_sync_many_reports_no_types_instead_of_success(db, monkeypatch):
+    stub = CloudStub([])
+    monkeypatch.setattr(stub, "get_available_data_types", list)
+    with pytest.raises(ValueError, match="No data types available"):
+        await SyncService(stub, db).sync_many()

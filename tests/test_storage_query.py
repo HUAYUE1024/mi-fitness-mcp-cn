@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from mi_fitness_mcp.models import BodyMeasurement, DailyActivity, HeartRateSample
 from mi_fitness_mcp.services.query_service import QueryService
 from mi_fitness_mcp.storage import Database
@@ -45,6 +47,9 @@ def test_storage_and_query_roundtrip(tmp_path):
     assert len(query.get_daily_summaries("2025-04-01", "2025-04-01")) == 1
     assert len(query.get_heart_rate_samples("2025-04-01", "2025-04-01")) == 1
     assert len(query.get_body_measurements("2025-04-01", "2025-04-01")) == 1
+    assert len(query.get_heart_rate_samples("2025-04-01", "2025-04-01", limit=(1 << 63) - 1)) == 1
+    with pytest.raises(ValueError, match="limit"):
+        query.get_heart_rate_samples("2025-04-01", "2025-04-01", limit=1 << 63)
 
 
 def hr(ident, timestamp, bpm=70, sample_type="passive"):

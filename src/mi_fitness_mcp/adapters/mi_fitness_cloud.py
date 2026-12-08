@@ -5,6 +5,7 @@ import contextvars
 import hashlib
 import json
 import logging
+import math
 import os
 import random
 import struct
@@ -43,6 +44,10 @@ from mi_fitness_mcp.models import (
 from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
 
 LOGIN_PREFIX = b"&&&START&&&"
+XIAOMI_USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 KNOWN_REGIONS = ["ru", "cn", "de", "i2", "sg", "us"]
 AUTH_ERROR_MARKERS = (
     "authentication failed",
@@ -297,41 +302,16 @@ def _raw_page_weight(value: Any) -> int:
 
 
 def _parse_values_batch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Batch-parse JSON ``value`` strings in one C decode call, with per-item fallback."""
-    if not records:
-        return []
-    str_vals: list[str] = []
-    str_indices: list[int] = []
-    out: list[Any] = [None] * len(records)
-    dict_t, str_t = dict, str
-    for i, item in enumerate(records):
+    """Decode every cloud record independently."""
+    out = []
+    for item in records:
         raw = item.get("value")
-        if raw is None or raw == "":
-            out[i] = {}
-            continue
-        tr = type(raw)
-        if tr is str_t:
-            str_vals.append(raw)
-            str_indices.append(i)
-        elif tr is dict_t or isinstance(raw, dict_t):
-            out[i] = raw
-        else:
-            out[i] = {}
-    if str_vals:
-        try:
-            decoded = _JSON_DECODE("[" + ",".join(str_vals) + "]")
-            if isinstance(decoded, list) and len(decoded) == len(str_vals):
-                for idx, val in zip(str_indices, decoded, strict=True):
-                    out[idx] = val if isinstance(val, dict) else {}
-                return out
-        except Exception:
-            pass
-        for idx, raw in zip(str_indices, str_vals, strict=True):
+        if isinstance(raw, str) and raw:
             try:
-                val = _JSON_DECODE(raw)
-            except Exception:
-                val = {}
-            out[idx] = val if isinstance(val, dict) else {}
+                raw = _JSON_DECODE(raw)
+            except (ValueError, RecursionError):
+                raw = None
+        out.append(raw if isinstance(raw, dict) else {})
     return out
 
 
@@ -386,6 +366,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         self._ssecurity = b""
         self._client: httpx.AsyncClient | None = None
         self._connected = False
+        self._closed = False
         self._available_types: list[str] = []
         self._connect_lock = asyncio.Lock()
         self._reauth_lock = asyncio.Lock()
@@ -439,18 +420,15 @@ class MiFitnessCloudAdapter(DataAdapter):
             limits=limits,
             follow_redirects=False,
             # 浏览器 UA 与 Cookie 登录来源一致，避免暴露 python-httpx 指纹
-            headers={
-                "User-Agent": (
-                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-                    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-                )
-            },
+            headers={"User-Agent": XIAOMI_USER_AGENT},
         )
 
     async def connect(self, *, force: bool = False) -> bool:
         if not force and self.is_connected():
             return True
         async with self._connect_lock:
+            if self._closed:
+                return False
             if not force and self.is_connected():
                 return True
             if not self.user_id or not self.pass_token:
@@ -471,9 +449,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                 if not self.region:
                     self.region = await self._discover_region("cn")
                 self._available_types = await self._discover_data_types()
-                self._connected = True
+                self._connected = not self._closed
                 self.last_error = None
-                return True
+                return self._connected
             except Exception as exc:
                 self.last_error = _login_error(exc)
                 logger.warning("Mi Fitness connection failed (%s)", type(exc).__name__)
@@ -538,9 +516,9 @@ class MiFitnessCloudAdapter(DataAdapter):
         return self._available_types.copy()
 
     async def _close_client(self) -> None:
-        if self._client:
-            await self._client.aclose()
-            self._client = None
+        client, self._client = self._client, None
+        if client is not None:
+            await client.aclose()
 
     async def _login_with_token(self, user_id: str, pass_token: str) -> None:
         if not self._client:
@@ -583,6 +561,8 @@ class MiFitnessCloudAdapter(DataAdapter):
     async def _refresh_auth(self, observed_epoch: int) -> bool:
         """Coalesce concurrent 401/403 re-auth attempts under a single lock."""
         async with self._reauth_lock:
+            if self._closed:
+                return False
             if self._auth_epoch != observed_epoch:
                 return self.is_connected()
             was_connected = self._connected
@@ -595,13 +575,13 @@ class MiFitnessCloudAdapter(DataAdapter):
                 await self._wait_for_cooldown()
                 await self._login_with_token(self.user_id, self.pass_token)
             except asyncio.CancelledError:
-                if self._client is not None:
+                if self._client is not None and not self._closed:
                     self._connected = was_connected
                 raise
             except Exception as exc:
                 self.last_error = f"Authentication refresh failed: {_login_error(exc)}"
             else:
-                self._connected = True
+                self._connected = not self._closed
                 self._last_health_ok_monotonic = time.monotonic()
                 self.last_error = None
             # Publish completed successes/failures, but not cancellations: a
@@ -864,6 +844,14 @@ class MiFitnessCloudAdapter(DataAdapter):
     def _timestamp_to_datetime(self, timestamp: Any, zone_offset: int = 0) -> datetime:
         return datetime.fromtimestamp(int(timestamp), tz=_tz_for_offset(int(zone_offset or 0)))
 
+    def _optional_timestamp_datetime(self, timestamp: int | None, zone_offset: Any) -> datetime | None:
+        if timestamp is None:
+            return None
+        try:
+            return self._timestamp_to_datetime(timestamp, zone_offset)
+        except (TypeError, ValueError, OverflowError, OSError):
+            return None
+
     async def _fetch_sport_records_by_time(
         self, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
@@ -952,36 +940,31 @@ class MiFitnessCloudAdapter(DataAdapter):
         return "light"
 
     def _optional_float(self, value: Any, *, max_value: float | None = None) -> float | None:
-        if value is None or value == "":
-            return None
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            return None
-        if parsed <= 0 or (max_value is not None and parsed > max_value):
+        parsed = self._parse_non_negative_float(value)
+        if not parsed or (max_value is not None and parsed > max_value):
             return None
         return parsed
 
     def _optional_int(self, value: Any, *, max_value: int | None = None) -> int | None:
-        if value is None or value == "":
-            return None
-        try:
-            parsed = int(float(value))
-        except (TypeError, ValueError):
-            return None
-        if parsed <= 0 or (max_value is not None and parsed > max_value):
+        parsed = self._parse_non_negative_int(value)
+        if not parsed or (max_value is not None and parsed > max_value):
             return None
         return parsed
 
+    @classmethod
+    def _parse_non_negative_int(cls, value: Any) -> int | None:
+        parsed = cls._parse_non_negative_float(value)
+        return int(parsed) if parsed is not None else None
+
     @staticmethod
-    def _parse_non_negative_int(value: Any) -> int | None:
-        if value is None or value == "":
+    def _parse_non_negative_float(value: Any) -> float | None:
+        if isinstance(value, bool):
             return None
         try:
-            parsed = int(float(value))
-        except (TypeError, ValueError):
+            parsed = float(value)
+        except (TypeError, ValueError, OverflowError):
             return None
-        return parsed if parsed >= 0 else None
+        return parsed if math.isfinite(parsed) and parsed >= 0 else None
 
     @staticmethod
     def _parse_optional_bool(value: Any) -> bool | None:
@@ -1031,15 +1014,15 @@ class MiFitnessCloudAdapter(DataAdapter):
         for item in records:
             payload = self._parse_value(item)
             collected_at = self._record_datetime(item)
-            date_str = collected_at.strftime("%Y-%m-%d")
-            raw_ts = int(payload.get("time") or item.get("time") or 0)
+            raw_ts = self._optional_int(payload.get("time")) or int(collected_at.timestamp())
             zone_offset = int(item.get("zone_offset", 0) or 0)
+            date_str = self._timestamp_to_datetime(raw_ts, zone_offset).date().isoformat()
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
             acc = step_buckets[date_str][bucket][sid]
-            acc[0] += int(payload.get("steps") or 0)
-            acc[1] += float(payload.get("distance") or 0)
-            acc[2] += float(payload.get("calories") or 0)
+            acc[0] += self._parse_non_negative_int(payload.get("steps")) or 0
+            acc[1] += self._parse_non_negative_float(payload.get("distance")) or 0.0
+            acc[2] += self._parse_non_negative_float(payload.get("calories")) or 0.0
             daily_meta[date_str]["timezone"] = item.get("zone_name") or daily_meta[date_str]["timezone"]
             if (
                 daily_meta[date_str]["collected_at"] is None
@@ -1053,12 +1036,12 @@ class MiFitnessCloudAdapter(DataAdapter):
         for item in calorie_records:
             payload = self._parse_value(item)
             collected_at = self._record_datetime(item)
-            date_str = collected_at.strftime("%Y-%m-%d")
-            raw_ts = int(payload.get("time") or item.get("time") or 0)
+            raw_ts = self._optional_int(payload.get("time")) or int(collected_at.timestamp())
             zone_offset = int(item.get("zone_offset", 0) or 0)
+            date_str = self._timestamp_to_datetime(raw_ts, zone_offset).date().isoformat()
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
-            calorie_buckets[date_str][bucket][sid] += float(payload.get("calories") or 0)
+            calorie_buckets[date_str][bucket][sid] += self._parse_non_negative_float(payload.get("calories")) or 0.0
             daily_meta[date_str]["timezone"] = item.get("zone_name") or daily_meta[date_str]["timezone"]
             if (
                 daily_meta[date_str]["collected_at"] is None
@@ -1111,15 +1094,15 @@ class MiFitnessCloudAdapter(DataAdapter):
             payload = self._parse_value(item)
             zone_offset = int(item.get("zone_offset", 0) or 0)
             sleep_start = (
-                payload.get("bedtime")
-                or payload.get("device_bedtime")
-                or payload.get("bed_timestamp")
+                self._optional_int(payload.get("bedtime"))
+                or self._optional_int(payload.get("device_bedtime"))
+                or self._optional_int(payload.get("bed_timestamp"))
             )
             sleep_end = (
-                payload.get("wake_up_time")
-                or payload.get("device_wake_up_time")
-                or payload.get("out_bed_timestamp")
-                or item.get("time")
+                self._optional_int(payload.get("wake_up_time"))
+                or self._optional_int(payload.get("device_wake_up_time"))
+                or self._optional_int(payload.get("out_bed_timestamp"))
+                or self._optional_int(item.get("time"))
             )
             if not sleep_start or not sleep_end:
                 continue
@@ -1209,9 +1192,8 @@ class MiFitnessCloudAdapter(DataAdapter):
                 duration_minutes=duration_minutes,
                 time_asleep_minutes=asleep_minutes,
                 time_awake_minutes=awake_minutes,
-                sleep_score=self._optional_int(
-                    payload.get("score") or payload.get("sleep_score"), max_value=100
-                ),
+                sleep_score=self._optional_int(payload.get("score"), max_value=100)
+                or self._optional_int(payload.get("sleep_score"), max_value=100),
                 is_nap=is_nap,
                 stages=stages,
             )
@@ -1230,9 +1212,9 @@ class MiFitnessCloudAdapter(DataAdapter):
         for item in records:
             payload = self._parse_value(item)
             zone_offset = int(item.get("zone_offset", 0) or 0)
-            start_ts = payload.get("start_time") or item.get("time")
-            end_ts = payload.get("end_time")
-            duration_seconds = int(payload.get("duration", 0) or 0)
+            start_ts = self._optional_int(payload.get("start_time")) or self._optional_int(item.get("time"))
+            end_ts = self._optional_int(payload.get("end_time"))
+            duration_seconds = self._parse_non_negative_int(payload.get("duration")) or 0
             if not end_ts and start_ts:
                 end_ts = int(start_ts) + duration_seconds
             if not start_ts or not end_ts:
@@ -1264,14 +1246,14 @@ class MiFitnessCloudAdapter(DataAdapter):
                 end_at=end_at,
                 duration_minutes=duration_minutes,
                 distance_m=self._optional_float(payload.get("distance")),
-                calories_kcal=self._optional_float(
-                    payload.get("calories") or payload.get("total_cal")
-                ),
+                calories_kcal=self._optional_float(payload.get("calories"))
+                or self._optional_float(payload.get("total_cal")),
                 avg_heart_rate_bpm=self._optional_int(payload.get("avg_hrm")),
                 max_heart_rate_bpm=self._optional_int(payload.get("max_hrm")),
                 avg_pace_sec_per_km=self._optional_float(payload.get("avg_pace")),
                 max_pace_sec_per_km=self._optional_float(payload.get("max_pace")),
-                total_steps=self._optional_int(payload.get("steps") or payload.get("total_steps")),
+                total_steps=self._optional_int(payload.get("steps"))
+                or self._optional_int(payload.get("total_steps")),
             )
 
     async def iter_body_measurements(
@@ -1423,24 +1405,25 @@ class MiFitnessCloudAdapter(DataAdapter):
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item, payload in zip(records, _parse_values_batch(records), strict=True):
-            timestamp = payload.get("time") or item.get("time")
+            collected_ts = self._optional_int(item.get("time"))
+            timestamp = self._optional_int(payload.get("time")) or collected_ts
+            offset = item.get("zone_offset", 0)
+            measured_at = self._optional_timestamp_datetime(timestamp, offset)
             spo2_val = self._optional_int(
                 payload.get("spo2") if payload.get("spo2") is not None else payload.get("value"),
                 max_value=100,
             )
-            if timestamp is None or spo2_val is None:
+            if measured_at is None or spo2_val is None:
                 continue
             yield SpO2Sample(
-                id=f"mi_fitness_spo2_{int(timestamp)}",
+                id=f"mi_fitness_spo2_{timestamp}",
                 provider="mi_fitness",
                 source_type="cloud_session",
                 source_record_id=str(item.get("time", "")) or None,
                 user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
-                timestamp=self._timestamp_to_datetime(
-                    timestamp, int(item.get("zone_offset", 0) or 0)
-                ),
+                collected_at=self._optional_timestamp_datetime(collected_ts, offset) or measured_at,
+                timestamp=measured_at,
                 spo2_pct=spo2_val,
                 created_at=now,
                 updated_at=now,
@@ -1460,7 +1443,10 @@ class MiFitnessCloudAdapter(DataAdapter):
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item, payload in zip(records, _parse_values_batch(records), strict=True):
-            timestamp = payload.get("time") or item.get("time")
+            collected_ts = self._optional_int(item.get("time"))
+            timestamp = self._optional_int(payload.get("time")) or collected_ts
+            offset = item.get("zone_offset", 0)
+            measured_at = self._optional_timestamp_datetime(timestamp, offset)
             raw_stress = (
                 payload.get("stress")
                 if payload.get("stress") is not None
@@ -1469,19 +1455,17 @@ class MiFitnessCloudAdapter(DataAdapter):
                 else payload.get("value")
             )
             score = self._parse_non_negative_int(raw_stress)
-            if timestamp is None or score is None or score > 100:
+            if measured_at is None or score is None or score > 100:
                 continue
             yield StressSample(
-                id=f"mi_fitness_stress_{int(timestamp)}",
+                id=f"mi_fitness_stress_{timestamp}",
                 provider="mi_fitness",
                 source_type="cloud_session",
                 source_record_id=str(item.get("time", "")) or None,
                 user_id=uid,
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
-                timestamp=self._timestamp_to_datetime(
-                    timestamp, int(item.get("zone_offset", 0) or 0)
-                ),
+                collected_at=self._optional_timestamp_datetime(collected_ts, offset) or measured_at,
+                timestamp=measured_at,
                 stress_score=score,
                 level=self._stress_level(score),
                 created_at=now,
@@ -1501,15 +1485,15 @@ class MiFitnessCloudAdapter(DataAdapter):
             records = await self._fetch_key("abnormal_heart_beat", start_date, end_date)
         for item in records:
             payload = self._parse_value(item)
-            zone_offset = int(item.get("zone_offset", 0) or 0)
-            start_ts = payload.get("start_time") or item.get("time")
-            end_ts = payload.get("end_time") or start_ts
-            if start_ts is None:
+            offset = item.get("zone_offset", 0)
+            collected_ts = self._optional_int(item.get("time"))
+            start_ts = self._optional_int(payload.get("start_time")) or collected_ts
+            start_at = self._optional_timestamp_datetime(start_ts, offset)
+            if start_at is None:
                 continue
-            start_at = self._timestamp_to_datetime(start_ts, zone_offset)
-            end_at = self._timestamp_to_datetime(end_ts, zone_offset)
-            duration_seconds = max(0, int(end_ts) - int(start_ts))
-            event_id = f"{item.get('sid', self.user_id)}_{int(start_ts)}"
+            end_at = self._optional_timestamp_datetime(self._optional_int(payload.get("end_time")), offset) or start_at
+            duration_seconds = max(0, int((end_at - start_at).total_seconds()))
+            event_id = f"{item.get('sid', self.user_id)}_{start_ts}"
             yield AbnormalHeartBeatEvent(
                 id=f"mi_fitness_abnormal_hr_{event_id}",
                 provider="mi_fitness",
@@ -1517,7 +1501,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 source_record_id=str(item.get("time", "")) or None,
                 user_id=self.user_id or "unknown",
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
+                collected_at=self._optional_timestamp_datetime(collected_ts, offset) or start_at,
                 event_id=event_id,
                 start_at=start_at,
                 end_at=end_at,
@@ -1525,5 +1509,7 @@ class MiFitnessCloudAdapter(DataAdapter):
             )
 
     async def close(self) -> None:
-        await self._close_client()
+        self._closed = True
         self._connected = False
+        async with self._connect_lock, self._reauth_lock:
+            await self._close_client()

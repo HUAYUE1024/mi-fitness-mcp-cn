@@ -1,5 +1,6 @@
 """End-to-end checks for the sync → storage → analytics path, run on deterministic demo data."""
 
+import time
 from datetime import date, timedelta
 
 import pytest
@@ -33,6 +34,26 @@ def test_demo_is_idempotent_and_deterministic(tmp_path):
 def test_every_data_type_has_demo_coverage(svc):
     covered = {c["data_type"] for c in svc.get_data_coverage()}
     assert covered >= set(DATA_TYPES) - {"abnormal_heart_beat"}  # 异常心跳是低概率事件
+
+
+def test_gap_report_on_entire_calendar_returns_intervals_without_expanding_days(monkeypatch, svc):
+    present = [LAST, START, LAST]  # Unsorted results with a duplicate.
+    monkeypatch.setattr(svc.db, "distinct_dates", lambda *args: present)
+    first = date.fromisoformat(START)
+    start = time.perf_counter()
+    (item,) = svc.find_data_gaps("0001-01-01", "9999-12-31", ["daily_activity"])
+    assert time.perf_counter() - start < 0.5
+    assert item["days_in_range"] == date.max.toordinal()
+    assert item["days_with_data"] == 2
+    assert item["missing_days"] == date.max.toordinal() - 2
+    assert item["gaps"] == [
+        {"start_date": "0001-01-01", "end_date": (first - timedelta(days=1)).isoformat(),
+         "days": first.toordinal() - 1},
+        {"start_date": (first + timedelta(days=1)).isoformat(),
+         "end_date": (END - timedelta(days=1)).isoformat(), "days": (END - first).days - 1},
+        {"start_date": (END + timedelta(days=1)).isoformat(), "end_date": "9999-12-31",
+         "days": date.max.toordinal() - END.toordinal()},
+    ]
 
 
 def test_every_series_metric_returns_points(svc):

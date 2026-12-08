@@ -42,7 +42,7 @@ export default {
 
     root.innerHTML = String(html`
       <section class="card">
-        <div class="form-row" style="grid-template-columns:minmax(200px,280px) auto;align-items:end;margin-bottom:22px">
+        <div class="form-row" style="display:flex;flex-wrap:wrap;gap:14px;align-items:end;margin-bottom:22px">
           <div class="field"><label for="metric">指标</label>
             <select id="metric" class="select">${GROUPS.map(([g, items]) => html`<optgroup label="${g}">${items.map((m) => html`<option value="${m[0]}" ${m[0] === ui.metric ? raw('selected') : ''}>${m[1]}</option>`)}</optgroup>`)}</select></div>
           <div class="field"><span class="label">粒度</span>${seg(GRAN, ui.gran)}</div>

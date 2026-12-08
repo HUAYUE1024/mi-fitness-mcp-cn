@@ -1,5 +1,9 @@
 """Tests for local security hardening (host allowlist, CORS, keyring secrets, CSV export)."""
 
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
 import keyring
 import pytest
 
@@ -19,6 +23,70 @@ def test_host_allowed_strips_ports():
     assert host_allowed("localhost:9999", allowed)
     assert host_allowed("LOCALHOST", allowed)
     assert host_allowed("[::1]:8321", allowed)
+
+
+def test_host_allowlist_respects_exact_ports(monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_ALLOWED_HOSTS", "example.com:8443,[::1]:8321")
+    allowed = default_allowed_hosts()
+    assert host_allowed("EXAMPLE.COM:8443", allowed)
+    assert host_allowed("[::1]:8321", allowed)
+    assert not host_allowed("example.com:8444", allowed)
+    assert not host_allowed("[::1]:8322", allowed)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows CRT file-lock mode")
+def test_vault_retries_with_nonblocking_crt_lock(tmp_path, monkeypatch):
+    import msvcrt
+
+    from mi_fitness_mcp import security
+
+    calls, sleeps = [], []
+
+    def locking(_fd, operation, _size):
+        calls.append(operation)
+        if len(calls) == 1:
+            raise OSError("fixture lock busy")
+
+    monkeypatch.setattr(msvcrt, "locking", locking)
+    monkeypatch.setattr(security.time, "sleep", sleeps.append)
+    with security._vault_file_lock(tmp_path / "secrets.enc"):
+        assert calls == [msvcrt.LK_NBLCK, msvcrt.LK_NBLCK]
+    assert calls[-1] == msvcrt.LK_UNLCK and sleeps == [0.05]
+
+
+def test_load_config_without_write_access(tmp_path, monkeypatch):
+    from mi_fitness_mcp import config
+
+    target = tmp_path / "config"
+    mkdir = Path.mkdir
+
+    def readonly(path, *args, **kwargs):
+        if path == target:
+            raise PermissionError("fixture readonly")
+        return mkdir(path, *args, **kwargs)
+
+    monkeypatch.setattr(config, "user_config_dir", lambda _: str(target))
+    monkeypatch.setattr(Path, "mkdir", readonly)
+    assert config.load_config().mode == "not_configured"
+    assert not target.exists()
+
+
+def test_interactive_setup_respects_explicit_region(tmp_path, monkeypatch):
+    from mi_fitness_mcp import config, main
+
+    prompts = []
+
+    def prompt(label):
+        prompts.append(label)
+        return "fixture-user"
+
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.setattr("mi_fitness_mcp.auth.save_mi_fitness_token", lambda *_: None)
+    monkeypatch.setattr("builtins.input", prompt)
+    monkeypatch.setattr("getpass.getpass", lambda _: "fixture-token")
+    main.cmd_setup(SimpleNamespace(mode=None, user_id=None, pass_token=None, region="sg"))
+    assert config.load_config().region == "sg"
+    assert len(prompts) == 1
 
 
 def test_host_allowed_rejects_foreign_domains():

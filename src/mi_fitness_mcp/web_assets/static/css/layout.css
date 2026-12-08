@@ -54,6 +54,7 @@
 .page-title h1 { font-size: 18px; font-weight: 650; letter-spacing: -0.015em; line-height: 1.2; }
 .page-title p { font-size: 12.5px; color: var(--text-3); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .topbar-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: flex-end; }
+.topbar .topbar-theme { display: none; }
 
 .page { padding: 28px var(--page-x) 72px; max-width: 1360px; width: 100%; margin: 0 auto; }
 .view { display: flex; flex-direction: column; gap: var(--gap); animation: rise 0.35s var(--ease) both; }
@@ -77,6 +78,7 @@
   .app { grid-template-columns: minmax(0, 1fr); }
   .rail { display: none; }
   .topbar { padding: 8px var(--page-x); flex-wrap: wrap; }
+  .topbar .topbar-theme { display: inline-flex; margin-left: auto; flex-shrink: 0; }
   .page-title p { display: none; }
   .page { padding: 16px var(--page-x) calc(96px + env(safe-area-inset-bottom)); }
   .dock {

@@ -83,6 +83,10 @@ See [.env.example](../.env.example) for the full list:
 - `MI_FITNESS_DEFAULT_SAMPLE_LIMIT` (default `500`, `0` = unlimited): Default safety cap on high-frequency sample MCP tools.
 - `MI_FITNESS_SECRET_KEY` / `MI_FITNESS_SECRET_KEY_FILE`: Master passphrase for the AES-256-GCM encrypted vault on headless Linux/Docker.
 
+`api_keys.key` is a revocable local API credential, stored in SQLite (mode `0600` for new databases on Unix-like systems). It does not contain the Xiaomi `passToken`.
+
+For an outbound dependency audit, use the commands in [PRIVACY.md](PRIVACY.md). They check network URLs and telemetry imports without counting the loopback dashboard URL or the local analytics service.
+
 ## Running Tests & Benchmarks
 
 ```bash

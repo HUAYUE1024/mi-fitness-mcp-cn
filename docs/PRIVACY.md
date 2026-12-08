@@ -45,8 +45,8 @@
 **最小化出站请求头**：发往小米的请求不携带脚本指纹（覆盖默认 `python-httpx/*` User-Agent 为浏览器 UA，与 Cookie 登录来源一致），请求体只含协议必需字段。可用以下命令自行复核：
 
 ```bash
-grep -rn "https\?://" src/ --include="*.py" | grep -v 127.0.0.1   # 应只见 *.xiaomi.com / *.io.mi.com
-grep -rniE "telemetry|analytics|sentry|posthog|mixpanel" src/      # 应无结果
+grep -rnE 'https?://' --include='*.py' src/ | grep -vE '127\.0\.0\.1|\{browse_host\}'  # 应只见 *.xiaomi.com / *.io.mi.com
+grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sdk|posthog|mixpanel)([.,[:space:]]|$)' --include='*.py' src/  # 应无结果
 ```
 
 ## 3. 数据在本机的存放位置
@@ -56,7 +56,7 @@ grep -rniE "telemetry|analytics|sentry|posthog|mixpanel" src/      # 应无结�
 | 健康数据（8 类） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
 | 小米 passToken（setup 凭据） | 桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无 keyring 的 Linux/Docker 通过 `MI_FITNESS_SECRET_KEY(_FILE)` 存入本地 `secrets.enc` | OS 级加密或 AES-256-GCM（Scrypt 派生，`0600` 权限，永不明文落盘） |
 | API Key 对应的 passToken | 同上（桌面端系统 keyring，无头 Linux/Docker 走本地 AES-256-GCM 加密库；旧版 SQLite 明文启动时自动迁移并清空） | OS 级加密或 AES-256-GCM |
-| `mif_sk_*` Key 本身、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 无秘密性要求（可吊销） |
+| `api_keys.key`（`mif_sk_*`）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 可随时吊销的本地 API 访问密钥，受数据库文件权限保护（类 Unix 下新建库为 `0600`；不含小米 `passToken`） |
 | 配置 | `<用户配置目录>/mi-fitness-mcp/config.json` | 不含凭据 |
 | 仓库内 | 无任何上述文件（`.gitignore` 排除 `.venv/ *.db .env config.json` 等） | — |
 

@@ -7,11 +7,6 @@ startCommand:
         type: boolean
         default: false
         description: "Run with synthetic demo health data (no Xiaomi account required)"
-      region:
-        type: string
-        enum: ["cn", "de", "i2", "ru", "sg", "us"]
-        default: "cn"
-        description: "Xiaomi Mi Fitness cloud region"
   commandFunction: |-
     (config) => ({
       command: "uvx",

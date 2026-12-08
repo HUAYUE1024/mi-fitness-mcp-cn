@@ -1,6 +1,6 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { get, post, del, getKey, setKey } from '../lib/api.js';
+import { get, post, del, getKey, setKey, getAdminKey, setAdminKey } from '../lib/api.js';
 import { empty, on, toast, busy, copy, confirmDialog, modal } from '../lib/ui.js';
 import { state } from '../state.js';
 
@@ -9,6 +9,7 @@ const ENDPOINTS = [
   ['GET', '/api/sleep-summary', '睡眠规律与分期占比'], ['GET', '/api/heart-rate-summary', '逐日心率与区间分布'], ['GET', '/api/records', '个人纪录与连续达标'],
   ['GET', '/api/gaps', '缺数据的日期'], ['GET', '/api/export', '导出 CSV / JSON'], ['POST', '/api/sync', '同步（可后台运行）'],
 ];
+const REGIONS = ['cn', 'de', 'i2', 'ru', 'sg', 'us'];
 const ui = { qr: null, timer: null, tick: null, qrUrl: null, qrRun: 0, seq: 0 };
 const when = (v, fallback = '从未') => (v ? v.slice(0, 16).replace('T', ' ') : fallback);
 
@@ -20,7 +21,8 @@ export default {
   init(root) {
     on(root, 'click', '[data-qr]', () => this.startQr(root));
     on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
-    on(root, 'click', '[data-clear-key]', () => { setKey(''); toast('已清除浏览器中保存的 Key', 'ok'); this.load(root); });
+    on(root, 'click', '[data-clear-key]', () => { setKey(''); this.load(root); });
+    on(root, 'click', '[data-clear-admin-key]', () => { setAdminKey(''); this.load(root); });
     on(root, 'click', '[data-revoke]', async (e, b) => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
       const res = await del(`/api/auth/keys/${encodeURIComponent(b.dataset.revoke)}`);
@@ -28,6 +30,14 @@ export default {
       this.load(root);
     });
     root.addEventListener('submit', (e) => {
+      if (['browser-api-key', 'browser-admin-key'].includes(e.target.id)) {
+        e.preventDefault();
+        const value = String(new FormData(e.target).get('key') ?? '').trim();
+        if (e.target.id === 'browser-api-key') setKey(value);
+        else setAdminKey(value);
+        this.load(root);
+        return;
+      }
       if (e.target.id !== 'key-form') return;
       e.preventDefault();
       const f = new FormData(e.target);
@@ -53,9 +63,11 @@ export default {
   },
 
   async startQr(root) {
+    if (state.status?.mode === 'demo') return;
     this.stopQr();
     const runId = ++ui.qrRun;
-    const res = await post('/api/auth/qr/start', {}, { region: 'cn' });
+    const region = root.querySelector?.('#qr-region')?.value || 'cn';
+    const res = await post('/api/auth/qr/start', {}, { region });
     if (runId !== ui.qrRun || !root.isConnected) return;
     if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
     const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
@@ -145,30 +157,45 @@ export default {
     root.innerHTML = String(html`
       <div class="grid g-main">
         <section class="card">
-          <div class="card-head"><div><h2>API Key</h2><p>为程序或脚本发放独立的访问凭据，可随时吊销</p></div><button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>
-          ${res.status === 403 || res.status === 401 ? empty('需要管理员权限', '管理端点在未设置 MI_FITNESS_ADMIN_KEY 时仅允许本机（127.0.0.1）访问；设置后请在请求头携带 X-Admin-Key。', 'key')
+          <div class="card-head"><div><h2>API Key</h2><p>为程序或脚本发放独立的访问凭据，可随时吊销</p></div>
+            ${demo ? '' : html`<div class="field"><label for="qr-region">扫码区域</label><select id="qr-region" class="select">${REGIONS.map((r) => html`<option value="${r}">${r}</option>`)}</select>
+              <button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>`}
+          </div>
+          ${demo ? html`<p class="muted">演示模式不联网、不连接真实小米账号。</p>` : ''}
+          ${res.status === 403 || res.status === 401 ? empty('需要管理员权限', '请先在「此浏览器」设置访问 Key，以及服务要求的 Admin Key。', 'key')
             : keys.length ? html`<div class="table-wrap"><table class="table"><thead><tr><th>标签</th><th>Key</th><th>账号</th><th>最近使用</th><th></th></tr></thead>
               <tbody>${keys.map((k) => html`<tr><td>${k.label || '未命名'}${k.revoked ? html` <span class="chip" style="margin-left:6px">已吊销</span>` : ''}</td><td class="mono">${k.key_masked}</td><td class="mono">${k.user_id}</td><td class="faint">${when(k.last_used_at)}</td>
                 <td class="r">${k.revoked ? '' : html`<button class="btn btn-ghost btn-sm btn-danger" data-revoke="${k.prefix}">${raw(icon('trash'))}吊销</button>`}</td></tr>`)}</tbody></table></div>`
-            : empty('还没有发放过 Key', demo ? '演示模式下发放的 Key 不会连接真实账号。' : '用下面的表单，或点击右上角扫码登录。', 'key')}
+            : empty('还没有发放过 Key', demo ? '' : '用下面的表单，或点击右上角扫码登录。', 'key')}
         </section>
         <section class="card">
           <div class="card-head"><div><h2>此浏览器</h2><p>仪表盘请求使用的 Key</p></div></div>
           <dl class="rows"><div><dt>状态</dt><dd>${getKey() ? html`<span class="chip chip-up">已设置</span>` : html`<span class="chip">未设置</span>`}</dd></div>
-            <div><dt>说明</dt><dd class="muted" style="font-weight:400;max-width:62%">未设置时使用本机已配置的账号。</dd></div></dl>
-          <div style="display:flex;gap:8px;margin-top:18px;flex-wrap:wrap">${getKey() ? html`<button class="btn btn-sm" data-clear-key>清除</button>` : ''}<button class="btn btn-sm" data-copy-curl>${raw(icon('copy'))}复制 cURL 示例</button></div>
+            <div><dt>说明</dt><dd class="muted" style="font-weight:400;max-width:62%">未设置服务访问 Key 时，可使用本机已配置的账号。</dd></div></dl>
+          <form id="browser-api-key" autocomplete="off" style="margin-top:16px">
+            <div class="field"><label for="browser-api-key-value">X-API-Key</label><input id="browser-api-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
+            <button class="btn btn-sm" type="submit">保存 Key</button>
+            ${getKey() ? html`<button class="btn btn-sm" type="button" data-clear-key>清除 Key</button>` : ''}
+          </form>
+          <form id="browser-admin-key" autocomplete="off" style="margin-top:16px">
+            <div class="field"><label for="browser-admin-key-value">X-Admin-Key（可选）</label><input id="browser-admin-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
+            <p class="muted">用于管理与扫码，仅当前标签页有效。${getAdminKey() ? '已设置。' : '未设置。'}</p>
+            <button class="btn btn-sm" type="submit">保存 Admin Key</button>
+            ${getAdminKey() ? html`<button class="btn btn-sm" type="button" data-clear-admin-key>清除 Admin Key</button>` : ''}
+          </form>
+          <button class="btn btn-sm" data-copy-curl style="margin-top:16px">${raw(icon('copy'))}复制 cURL 示例</button>
         </section>
       </div>
 
-      <section class="card">
+      ${demo ? '' : html`<section class="card">
         <div class="card-head"><div><h2>手动发放</h2><p>已有 userId 与 passToken 时，直接换取 Key。凭据会在发放时真实登录验证一次。</p></div></div>
         <form id="key-form" autocomplete="off"><div class="form-row" style="margin-bottom:16px">
           <div class="field"><label for="f-uid">userId</label><input id="f-uid" class="input mono" name="user_id" required></div>
           <div class="field"><label for="f-pt">passToken</label><input id="f-pt" class="input mono" name="pass_token" type="password" required autocomplete="new-password"></div>
-          <div class="field"><label for="f-rg">区域</label><select id="f-rg" class="select" name="region">${['cn', 'de', 'i2', 'ru', 'sg', 'us'].map((r) => html`<option value="${r}">${r}</option>`)}</select></div>
+          <div class="field"><label for="f-rg">区域</label><select id="f-rg" class="select" name="region">${REGIONS.map((r) => html`<option value="${r}">${r}</option>`)}</select></div>
           <div class="field"><label for="f-lb">标签（可选）</label><input id="f-lb" class="input" name="label" placeholder="例如：家里的树莓派"></div></div>
           <button class="btn btn-primary" type="submit">${raw(icon('key'))}发放 Key</button></form>
-      </section>
+      </section>`}
 
       <section class="card">
         <div class="card-head"><div><h2>接口一览</h2><p>完整的交互式文档在后端的 <span class="mono">/docs</span></p></div></div>

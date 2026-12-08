@@ -10,6 +10,8 @@ __pycache__
 *.db-shm
 *.egg-info
 .env
+secrets.enc
+secrets.enc.lock
 dist
 build
 tests

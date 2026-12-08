@@ -11,6 +11,7 @@ from mi_fitness_mcp.constants import (
     AGGREGATIONS,
     GRANULARITIES,
     HEART_RATE_ZONES,
+    MAX_SQLITE_LIMIT,
     OPTIONAL_BODY_FIELDS,
     SERIES_METRICS,
 )
@@ -100,6 +101,8 @@ def _validate_range(start_date: str, end_date: str) -> None:
 def _validate_limit(limit: int | None) -> None:
     if limit is not None and limit < 0:
         raise ValueError("limit must not be negative")
+    if limit is not None and limit > MAX_SQLITE_LIMIT:
+        raise ValueError("limit exceeds the SQLite integer range")
 
 
 def _ts_sort_key(iso: str) -> tuple[int, float, str]:
@@ -111,11 +114,6 @@ def _ts_sort_key(iso: str) -> tuple[int, float, str]:
     except (TypeError, ValueError):
         pass
     return (0, 0.0, str(iso or ""))
-
-
-def _days_between(start: str, end: str) -> list[str]:
-    cursor, stop = _date(start), _date(end)
-    return [_day(cursor + timedelta(days=i)) for i in range((stop - cursor).days + 1)]
 
 
 def _combine(values: list[float], how: str) -> float:

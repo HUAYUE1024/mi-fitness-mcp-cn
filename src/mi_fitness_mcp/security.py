@@ -86,13 +86,13 @@ def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
             return False
         bracketed = h[: end + 1]
         bare = h[1:end]
-        return bracketed in allowed_hosts or bare in allowed_hosts
+        return h in allowed_hosts or bracketed in allowed_hosts or bare in allowed_hosts
     colon_count = h.count(":")
     if colon_count == 1:
         name, port = h.split(":", 1)
         if not name or not _valid_port(port):
             return False
-        return name in allowed_hosts
+        return h in allowed_hosts or name in allowed_hosts
     if colon_count >= 2:
         return h in allowed_hosts or f"[{h}]" in allowed_hosts
     return h in allowed_hosts
@@ -216,7 +216,7 @@ def _vault_file_lock(path: Path) -> Iterator[None]:
             while True:
                 try:
                     lock_file.seek(0)
-                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
                 except OSError:
                     if time.monotonic() >= deadline:

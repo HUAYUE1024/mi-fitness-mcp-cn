@@ -22,15 +22,12 @@ function cssVar(value, fallback = '#ff6b3d') {
       colorProbe.style.display = 'none';
       document.body.appendChild(colorProbe);
     }
-    colorProbe.style.color = '';
-    colorProbe.style.color = s;
-    const computed = getComputedStyle(colorProbe).color;
-    if (computed && computed !== 'rgba(0, 0, 0, 0)') return computed;
+    colorProbe.style.backgroundColor = '';
+    colorProbe.style.backgroundColor = s;
+    const computed = getComputedStyle(colorProbe).backgroundColor;
+    return computed && !['rgba(0, 0, 0, 0)', 'transparent'].includes(computed) ? computed : fallback;
   }
-  const m = s.match(/^var\((--[^,)]+)(?:,\s*([^)]+))?\)$/);
-  if (!m) return s;
-  const resolved = getComputedStyle(document.documentElement).getPropertyValue(m[1]).trim();
-  return resolved || (m[2] ? m[2].trim() : fallback);
+  return s;
 }
 
 function withAlpha(color, alpha) {
@@ -144,7 +141,7 @@ function themePalette() {
     text3: cssVar('var(--text-3)', '#8b929e'),
     surface: cssVar('var(--surface)', '#111419'),
     surface3: cssVar('var(--surface-3)', '#1d222b'),
-    font: cssVar('var(--font-sans)', 'system-ui, sans-serif'),
+    font: getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim() || 'system-ui, sans-serif',
   };
 }
 
@@ -192,8 +189,9 @@ export function chart(el, series, opt = {}) {
 
     const labels = data.map((d) => d.label ?? shortDate(d.date));
     const values = data.map((d) => d.value);
-    const maxVal = Math.max(...values, ref ?? -Infinity);
-    const minVal = Math.min(...values, ref ?? Infinity);
+    const dataMax = Math.max(...values);
+    const dataMin = Math.min(...values);
+    const flatLine = !isBar && dataMin === dataMax;
 
     const fillStyle = (context) => {
       const area = context.chart.chartArea;
@@ -286,8 +284,12 @@ export function chart(el, series, opt = {}) {
           },
           y: {
             beginAtZero: isBar,
-            suggestedMax: ref != null && ref > maxVal ? ref * 1.08 : undefined,
-            suggestedMin: !isBar && minVal === maxVal ? minVal - (Math.abs(minVal) * 0.1 || 1) : undefined,
+            suggestedMax: ref != null && ref >= dataMax
+              ? ref + (Math.abs(ref) * 0.08 || 1)
+              : flatLine ? dataMax + (Math.abs(dataMax) * 0.1 || 1) : undefined,
+            suggestedMin: flatLine
+              ? dataMin >= 0 ? Math.max(0, dataMin - (dataMin * 0.1 || 1)) : dataMin - Math.abs(dataMin) * 0.1
+              : undefined,
             border: { display: false },
             grid: { color: pal.line, drawTicks: false },
             ticks: {

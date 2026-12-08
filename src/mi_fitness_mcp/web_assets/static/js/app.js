@@ -21,6 +21,8 @@ const NAV = [
 const BY_ID = Object.fromEntries(VIEWS.map((v) => [v.id, v]));
 let current = null;
 let token = 0;
+let statusSeq = 0;
+let lastAuthToast = -Infinity;
 
 const $ = (s) => document.querySelector(s);
 
@@ -32,12 +34,13 @@ function renderShell() {
         ${items.map(([id, ic]) => html`<a class="nav-link" href="#${id}" data-nav="${id}">${raw(icon(ic))}<span>${BY_ID[id].title}</span></a>`)}</nav>`)}
       <div class="rail-foot">
         <div class="source" id="source"><i class="dot"></i><div class="source-text"><b>检测中</b><span>—</span></div></div>
-        <button class="btn btn-ghost" id="theme" aria-label="切换明暗主题">${raw(icon('sun'))}<span class="brand-text">切换主题</span></button>
+        <button class="btn btn-ghost" id="theme" data-theme-toggle aria-label="切换明暗主题">${raw(icon('sun'))}<span class="brand-text">切换主题</span></button>
       </div>
     </aside>
     <div class="main">
       <header class="topbar">
         <div class="page-title"><h1 id="title"></h1><p id="subtitle"></p></div>
+        <button class="btn btn-ghost topbar-theme" type="button" data-theme-toggle aria-label="切换明暗主题">${raw(icon('sun'))}</button>
         <div class="topbar-tools" id="tools"></div>
       </header>
       <main class="page"><div class="view" id="view" tabindex="-1"></div></main>
@@ -55,7 +58,10 @@ function renderTools(view) {
 }
 
 async function paintStatus() {
+  const seq = ++statusSeq;
   const res = await get('/api/status', { deep: false });
+  if (seq !== statusSeq) return;
+  const previousMode = state.status?.mode;
   state.status = res.data;
   const s = res.data || {};
   const box = $('#source');
@@ -64,6 +70,7 @@ async function paintStatus() {
   box.querySelector('.dot').dataset.state = !res.ok ? 'off' : demo ? 'demo' : ok ? 'ok' : 'off';
   box.querySelector('b').textContent = !res.ok ? '后端离线' : demo ? '演示数据' : ok ? '已连接小米云' : s.mode === 'not_configured' ? '未配置账号' : '未连接';
   box.querySelector('span').textContent = !res.ok ? res.error : demo ? '合成数据，非真实记录' : s.user_id ? `账号 ${s.user_id}` : '运行 setup 或扫码登录';
+  if (demo && previousMode !== 'demo' && ['insights', 'access', 'sync'].includes(current?.id)) void route();
 }
 
 async function show(id) {
@@ -100,7 +107,7 @@ const route = () => show(location.hash.slice(1) || 'overview');
 
 function bind() {
   window.addEventListener('hashchange', route);
-  $('#theme').addEventListener('click', () => {
+  on($('#app'), 'click', '[data-theme-toggle]', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     localStorage.setItem('mi_fitness_theme', next);
@@ -118,10 +125,15 @@ function bind() {
     setRange({ start: s, end: en, preset: 'custom' });
   });
   subscribe(route);
-  document.addEventListener('auth-required', () => toast('需要有效的 API Key，请到「接入」页设置', 'error', '未授权'));
+  document.addEventListener('auth-changed', () => { void paintStatus(); });
+  document.addEventListener('auth-required', () => {
+    const now = performance.now();
+    if (now - lastAuthToast < 3000) return;
+    lastAuthToast = now;
+    toast('需要有效的 API Key；管理操作可能还需 Admin Key，请到「接入」页设置', 'error', '未授权');
+  });
 }
 
 renderShell();
 bind();
-paintStatus();
-route();
+void paintStatus().then(route);

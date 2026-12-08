@@ -9,6 +9,7 @@ import os
 import uuid
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from inspect import iscoroutinefunction
@@ -24,7 +25,13 @@ from mi_fitness_mcp.cache import (
     make_cache_key,
     ttl_for_date_range,
 )
-from mi_fitness_mcp.constants import AGGREGATIONS, DATA_TYPES, GRANULARITIES, SERIES_METRICS
+from mi_fitness_mcp.constants import (
+    AGGREGATIONS,
+    DATA_TYPES,
+    GRANULARITIES,
+    MAX_SQLITE_LIMIT,
+    SERIES_METRICS,
+)
 
 if TYPE_CHECKING:
     from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -86,6 +93,8 @@ def _default_sample_limit() -> int | None:
         return DEFAULT_SAMPLE_LIMIT
     try:
         val = int(raw.strip())
+        if val > MAX_SQLITE_LIMIT:
+            return DEFAULT_SAMPLE_LIMIT
         return val if val > 0 else None
     except ValueError:
         return DEFAULT_SAMPLE_LIMIT
@@ -219,46 +228,39 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
     if spec is None:
         return [TextContent(type="text", text=_serialize({"status": "error", "error": f"Unknown tool: {name}"}))]
 
-    force_refresh = bool(args.get("force_refresh", False))
-    if name in _CACHEABLE_TOOLS and query_service is not None:
-        qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
-        clear_epoch = getattr(query_service, "_clear_epoch", 0)
-        cache_params = {k: v for k, v in args.items() if k != "force_refresh"}
-        if name in {"get_health_overview", "get_personal_records"} and "date" not in cache_params:
-            cache_params["_today"] = local_today_str()
-        cache_key = make_cache_key(
-            "mcp_json",
-            f"{id(query_service)}:{getattr(query_service, 'user_id', 'unknown')}",
-            f"{qs_ver}.{clear_epoch}",
-            name,
-            cache_params,
-        )
-        ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
+    try:
+        force_refresh = bool(args.get("force_refresh", False))
+        if name in _CACHEABLE_TOOLS and query_service is not None:
+            qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
+            clear_epoch = getattr(query_service, "_clear_epoch", 0)
+            cache_params = {k: v for k, v in args.items() if k != "force_refresh"}
+            if name == "get_personal_records" or (name == "get_health_overview" and not cache_params.get("date")):
+                cache_params["_today"] = local_today_str()
+            cache_key = make_cache_key(
+                "mcp_json",
+                f"{id(query_service)}:{getattr(query_service, 'user_id', 'unknown')}",
+                f"{qs_ver}.{clear_epoch}",
+                name,
+                cache_params,
+            )
+            ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
 
-        async def _run_and_encode() -> str:
-            if iscoroutinefunction(spec.handler):
-                return _serialize(await spec.handler(args))
+            async def _run_and_encode() -> str:
+                if iscoroutinefunction(spec.handler):
+                    return _serialize(await spec.handler(args))
 
-            def read() -> str:
-                return _serialize(spec.handler(args))
+                def read() -> str:
+                    return _serialize(spec.handler(args))
 
-            if _query_pool is None:
-                return read()
-            return await asyncio.get_running_loop().run_in_executor(_query_pool, read)
+                if _query_pool is None:
+                    return read()
+                return await asyncio.get_running_loop().run_in_executor(_query_pool, read)
 
-        try:
             text = await _mcp_response_cache.get_or_set_async(
                 cache_key, _run_and_encode, ttl, force_refresh=force_refresh
             )
             return [TextContent(type="text", text=text)]
-        except (ValueError, KeyError) as exc:
-            message = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
-            return [TextContent(type="text", text=_serialize({"status": "error", "error": message}))]
-        except Exception as exc:
-            logger.exception("Mi Fitness tool error")
-            return [TextContent(type="text", text=_serialize({"status": "error", "error": str(exc)}))]
 
-    try:
         result = spec.handler(args)
         if isinstance(result, Awaitable):
             result = await result
@@ -295,6 +297,8 @@ def _resolve_sample_limit(raw_limit: Any) -> tuple[int | None, bool]:
         parsed = int(raw_limit)
         if parsed < 0:
             raise ValueError("limit must not be negative")
+        if parsed > MAX_SQLITE_LIMIT:
+            raise ValueError("limit exceeds the SQLite integer range")
         return parsed, False
     default_cap = _default_sample_limit()
     return default_cap, default_cap is not None
@@ -303,7 +307,7 @@ def _resolve_sample_limit(raw_limit: Any) -> tuple[int | None, bool]:
 def _optional_str_list(value: Any, name: str) -> list[str] | None:
     if value is None:
         return None
-    if isinstance(value, (str, bytes)) or not isinstance(value, list):
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise ValueError(f"{name} must be an array of strings")
     return value
 
@@ -360,8 +364,9 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
 
     force = bool(args.get("force_refresh", False))
     connected = False
+    syncing = bool(sync_active or (sync_service and sync_service.sync_in_progress))
     if adapter is not None:
-        if sync_service and sync_service.sync_in_progress:
+        if syncing:
             connected = adapter.is_connected()
         else:
             try:
@@ -393,7 +398,7 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
         "sync_health": "unknown",
         "connection_state": "connected" if connected else "disconnected",
         "region": config.region,
-        "sync_in_progress": bool(sync_service and sync_service.sync_in_progress),
+        "sync_in_progress": syncing,
     }
     if last_sync is not None:
         result["last_sync_at"] = last_sync.isoformat()
@@ -499,11 +504,11 @@ async def _get_sync_status_tool(arguments: dict) -> dict:
 async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
     if not sync_service:
         return {"status": "error", "error": "Sync service not initialized"}
-    if not adapter.is_connected() and not await adapter.connect():
-        return {"status": "error", "error": getattr(adapter, "last_error", "Not connected")}
     data_types = _optional_str_list(arguments.get("data_types"), "data_types")
     if data_types == []:
         return {"status": "error", "error": "data_types must not be empty"}
+    if not adapter.is_connected() and not await adapter.connect():
+        return {"status": "error", "error": getattr(adapter, "last_error", None) or "Not connected"}
     force = bool(arguments.get("force_full_sync", False) or arguments.get("force_refresh", False))
     try:
         raw = await sync_service.sync_many(
@@ -880,9 +885,12 @@ def _handle_get_data_coverage(arguments: dict) -> dict:
     {"date": {**DATE, "description": "YYYY-MM-DD (default today)"}, **FORCE_REFRESH},
 )
 def _handle_get_health_overview(arguments: dict) -> dict:
+    as_of = arguments.get("date")
+    if as_of is not None and not isinstance(as_of, str):
+        raise ValueError("date must be a YYYY-MM-DD string")
     return _ok(
         _need_query().get_overview(
-            arguments.get("date"),
+            as_of,
             force_refresh=bool(arguments.get("force_refresh", False)),
         )
     )
@@ -1000,57 +1008,64 @@ def configure_demo() -> None:
 
 
 async def main(demo: bool = False):
-    global config, db, adapter, sync_service, query_service, _query_pool
+    global config, db, adapter, sync_service, query_service, demo_mode, _query_pool
     from mcp.server.stdio import stdio_server
 
     from mi_fitness_mcp.config import load_config
 
-    config = load_config()
-    if demo:
-        configure_demo()
-    else:
-        from mi_fitness_mcp.services.analytics import AnalyticsService
-        from mi_fitness_mcp.storage import Database
-
-        db = Database(config.database_path)
-        if config.mode == "mi_fitness_cloud":
-            from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-            from mi_fitness_mcp.auth import load_mi_fitness_token
-            from mi_fitness_mcp.services.sync_service import SyncService
-
-            user_id, pass_token = await asyncio.to_thread(load_mi_fitness_token)
-            if user_id and pass_token:
-                adapter = MiFitnessCloudAdapter(
-                    user_id=user_id, pass_token=pass_token, region=config.region
-                )
-                adapter.http_timeout = config.http_timeout_seconds
-                adapter.request_retries = config.request_retries
-                adapter.max_pages = config.max_pages
-                # 不在这里连接：小米登录慢时 MCP stdio 也必须先可用，状态/同步工具按需连接
-                sync_service = SyncService(
-                    adapter, db, config.default_lookback_days, config.sync_chunk_days
-                )
-        query_service = AnalyticsService(
-            db, (adapter.get_user_id() if adapter else None) or "unknown"
-        )
-    pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
-    _query_pool = pool
+    demo_mode = False
+    db = adapter = sync_service = query_service = None
+    pool = None
     try:
+        config = load_config()
+        if demo:
+            configure_demo()
+        else:
+            from mi_fitness_mcp.services.analytics import AnalyticsService
+            from mi_fitness_mcp.storage import Database
+
+            db = Database(config.database_path)
+            if config.mode == "mi_fitness_cloud":
+                from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+                from mi_fitness_mcp.auth import load_mi_fitness_token
+                from mi_fitness_mcp.services.sync_service import SyncService
+
+                user_id, pass_token = await asyncio.to_thread(load_mi_fitness_token)
+                if user_id and pass_token:
+                    adapter = MiFitnessCloudAdapter(
+                        user_id=user_id, pass_token=pass_token, region=config.region
+                    )
+                    adapter.http_timeout = config.http_timeout_seconds
+                    adapter.request_retries = config.request_retries
+                    adapter.max_pages = config.max_pages
+                    # MCP stdio 必须先可用，状态/同步工具按需连接。
+                    sync_service = SyncService(
+                        adapter, db, config.default_lookback_days, config.sync_chunk_days
+                    )
+            query_service = AnalyticsService(
+                db, (adapter.get_user_id() if adapter else None) or "unknown"
+            )
+        pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
+        _query_pool = pool
         async with stdio_server() as (read_stream, write_stream):
             await app.run(read_stream, write_stream, app.create_initialization_options())
     finally:
         _query_pool = None
-        pending = [s.get("task") for s in sync_tasks.values() if s.get("task") is not None]
-        for task in pending:
-            if not task.done():
-                task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
-        if adapter:
-            await adapter.close()
-        if db and hasattr(db, "close"):
-            db.close()
+        try:
+            pending = [s.get("task") for s in sync_tasks.values() if s.get("task") is not None]
+            for task in pending:
+                if not task.done():
+                    task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            if pool is not None:
+                await asyncio.to_thread(pool.shutdown, wait=True, cancel_futures=True)
+            if adapter:
+                with suppress(Exception):
+                    await adapter.close()
+        finally:
+            if db and hasattr(db, "close"):
+                db.close()
 
 
 __all__ = ["__version__", "app", "clear_caches", "get_cache_stats", "main"]

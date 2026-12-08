@@ -84,7 +84,7 @@ def local_today_str() -> str:
 def ttl_for_date_range(end_date: str | None, *, today: str | None = None) -> float:
     """Return long TTL for immutable past ranges (end_date < today), short TTL otherwise."""
     ref_today = today or local_today_str()
-    if end_date and end_date < ref_today:
+    if isinstance(end_date, str) and end_date and end_date < ref_today:
         return history_cache_ttl()
     return today_cache_ttl()
 
@@ -285,7 +285,7 @@ class TTLCache:
                 key,
                 result,
                 ttl_seconds,
-                expected_epoch=None if force_refresh else start_epoch,
+                expected_epoch=start_epoch,
                 bump_epoch=force_refresh,
             )
         return result
@@ -309,9 +309,13 @@ class TTLCache:
         if force_refresh:
             with self._lock:
                 self.bypasses += 1
+                start_epoch = self._epoch
             result = await factory()
             if ttl_seconds > 0:
-                self._store(key, result, ttl_seconds, copy=should_copy, bump_epoch=True)
+                self._store(
+                    key, result, ttl_seconds, copy=should_copy,
+                    expected_epoch=start_epoch, bump_epoch=True,
+                )
             return result
 
         hit, cached = self.get(key, copy=should_copy)
@@ -320,48 +324,43 @@ class TTLCache:
 
         loop = asyncio.get_running_loop()
         with self._lock:
-            loop_flights = self._inflight.setdefault(loop, {})
-            existing = loop_flights.get(key)
-            if existing is not None and not existing.task.done():
-                existing.waiters += 1
-                if existing.waiters > existing.max_waiters:
-                    existing.max_waiters = existing.waiters
+            flight = self._inflight.get(loop, {}).get(key)
+            if flight is not None and not flight.task.done():
+                flight.waiters += 1
+                flight.max_waiters = max(flight.waiters, flight.max_waiters)
                 self.coalesced += 1
-                flight = existing
-                is_leader = False
             else:
+                flight = None
                 start_epoch = self._epoch
 
-                async def _run_flight() -> tuple[Any, Any]:
-                    val = await factory()
-                    stored = (
-                        self._store(
-                            key,
-                            val,
-                            ttl_seconds,
-                            copy=should_copy,
-                            expected_epoch=start_epoch,
-                        )
-                        if (cache_enabled() and ttl_seconds > 0)
-                        else val
-                    )
-                    return val, stored
+        is_leader = flight is None
+        if flight is None:
+            async def _run_flight() -> tuple[Any, Any]:
+                val = await factory()
+                stored = self._store(
+                    key, val, ttl_seconds, copy=should_copy, expected_epoch=start_epoch,
+                )
+                return val, stored
 
-                task = loop.create_task(_run_flight())
-                flight = _Flight(task=task)
-                loop_flights[key] = flight
-                is_leader = True
+            # Eager task factories can call _store synchronously inside create_task().
+            task = loop.create_task(_run_flight())
+            flight = _Flight(task=task)
+            with self._lock:
+                if not task.done() and self._epoch == start_epoch:
+                    flights = self._inflight.setdefault(loop, {})
+                    current = flights.get(key)
+                    if current is None or current.task.done():
+                        flights[key] = flight
 
-                def _on_done(done_task: asyncio.Task[tuple[Any, Any]]) -> None:
-                    with self._lock:
-                        cur_flights = self._inflight.get(loop)
-                        if cur_flights is not None and cur_flights.get(key) is flight:
-                            cur_flights.pop(key, None)
-                    if not done_task.cancelled():
-                        # Retrieve exception so Python never warns if all waiters cancelled.
-                        done_task.exception()
+            def _on_done(done_task: asyncio.Task[tuple[Any, Any]]) -> None:
+                with self._lock:
+                    cur_flights = self._inflight.get(loop)
+                    if cur_flights is not None and cur_flights.get(key) is flight:
+                        cur_flights.pop(key, None)
+                if not done_task.cancelled():
+                    done_task.exception()
 
-                task.add_done_callback(_on_done)
+            task.add_done_callback(_on_done)
 
         try:
             result, stored = await asyncio.shield(flight.task)

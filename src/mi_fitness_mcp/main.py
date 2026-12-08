@@ -82,7 +82,8 @@ def cmd_setup(args):
         import getpass
 
         pass_token = getpass.getpass("Mi Fitness passToken（输入不可见）： ").strip()
-        region = input("区域 [cn]： ").strip() or "cn"
+        default_region = args.region or "cn"
+        region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
     save_mi_fitness_token(user_id, pass_token)
@@ -119,9 +120,10 @@ def cmd_doctor(args):
                 print(f"   可同步的数据类型： {', '.join(data_types)}")
         else:
             print(f"❌ 未找到 Mi Fitness 凭据，请运行： {PROGRAM_NAME} setup")
-        print(f"\n数据库： {config.database_path}")
-        if config.database_path.exists():
-            db = Database(config.database_path)
+        db_path = config.database_path.expanduser()
+        print(f"\n数据库： {db_path}")
+        if db_path.exists():
+            db = Database(db_path)
             db.close()
             print("✅ 数据库可用")
         else:
@@ -244,10 +246,13 @@ def cmd_report(args):
     service, source = _open_service(args)
     end = args.end_date or _today()
     span_days = 29 if args.period == "month" else 6
-    start = args.start_date or (
-        datetime.strptime(end, "%Y-%m-%d") - timedelta(days=span_days)
-    ).strftime("%Y-%m-%d")
-    report = service.get_period_report(start, end)
+    try:
+        start = args.start_date or (
+            datetime.strptime(end, "%Y-%m-%d") - timedelta(days=span_days)
+        ).date().isoformat()
+        report = service.get_period_report(start, end)
+    except OverflowError as exc:
+        raise ValueError("报告日期超出可比较范围") from exc
     if args.json:
         return _print_json(report)
     m, c, sleep = report["metrics"], report["change_pct"], report["sleep"]
@@ -316,7 +321,8 @@ def cmd_gaps(args):
 
 def _write_export(chunks, output):
     if not output:
-        sys.stdout.reconfigure(encoding="utf-8", newline="")
+        with contextlib.suppress(AttributeError, ValueError):
+            sys.stdout.reconfigure(encoding="utf-8", newline="")
         sys.stdout.writelines(chunks)
         return
 
@@ -414,6 +420,8 @@ def cmd_dashboard(args):
     host = getattr(args, "host", "127.0.0.1")
     _ensure_allowed_hosts_for_bind(host)
     browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+    if ":" in browse_host and not browse_host.startswith("["):
+        browse_host = f"[{browse_host}]"
     url = f"http://{browse_host}:{args.port}/"
     print(f"📊 仪表盘 & API：{url}  （{'演示数据' if getattr(args, 'demo', False) else '本机数据'}，Ctrl+C 退出）")
     if not getattr(args, "no_browser", False):

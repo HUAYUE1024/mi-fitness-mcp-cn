@@ -1,6 +1,48 @@
 const KEY = 'mi_fitness_api_key';
+const ADMIN_KEY = 'mi_fitness_admin_key';
+let sessionKey = '';
+
+function emitAuth(type) {
+  if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
+    document.dispatchEvent(new CustomEvent(type));
+  }
+}
+
 export const getKey = () => localStorage.getItem(KEY) || '';
-export const setKey = (k) => (k ? localStorage.setItem(KEY, k) : localStorage.removeItem(KEY));
+export function setKey(k) {
+  if (k === getKey()) return;
+  if (k) localStorage.setItem(KEY, k);
+  else localStorage.removeItem(KEY);
+  emitAuth('auth-changed');
+}
+
+export function getAdminKey() {
+  try {
+    if (typeof sessionStorage !== 'undefined') return sessionStorage.getItem(ADMIN_KEY) || '';
+  } catch { /* session storage is unavailable */ }
+  return sessionKey;
+}
+
+export function setAdminKey(k) {
+  if (k === getAdminKey()) return;
+  sessionKey = k;
+  try {
+    if (typeof sessionStorage !== 'undefined') {
+      if (k) sessionStorage.setItem(ADMIN_KEY, k);
+      else sessionStorage.removeItem(ADMIN_KEY);
+    }
+  } catch { /* keep the in-memory value */ }
+  emitAuth('auth-changed');
+}
+
+function keyHeaders(path) {
+  const headers = {};
+  const key = getKey();
+  const admin = path.startsWith('/api/auth/') ? getAdminKey() : '';
+  if (key) headers['X-API-Key'] = key;
+  if (admin) headers['X-Admin-Key'] = admin;
+  return headers;
+}
 
 const listeners = new Set();
 export const log = { last: null };
@@ -28,9 +70,8 @@ function describe(json, status) {
 
 export async function request(method, path, { body, params } = {}) {
   const url = path + qs(params);
-  const headers = {};
+  const headers = keyHeaders(path);
   if (body !== undefined) headers['Content-Type'] = 'application/json';
-  if (getKey()) headers['X-API-Key'] = getKey();
   const t0 = performance.now();
   let status = 0;
   let text = '';
@@ -62,7 +103,7 @@ export async function request(method, path, { body, params } = {}) {
   };
   log.last = out;
   listeners.forEach((fn) => fn(out));
-  if (status === 401) document.dispatchEvent(new CustomEvent('auth-required'));
+  if (status === 401) emitAuth('auth-required');
   return out;
 }
 
@@ -71,9 +112,8 @@ export const post = (path, body, params) => request('POST', path, { body: body ?
 export const del = (path) => request('DELETE', path);
 
 async function fetchFile(path, params) {
-  const key = getKey();
-  const headers = key ? { 'X-API-Key': key } : {};
-  const res = await fetch(path + qs(params), { headers });
+  const res = await fetch(path + qs(params), { headers: keyHeaders(path) });
+  if (res.status === 401) emitAuth('auth-required');
   if (!res.ok) throw new Error(`HTTP ${res.status}`);
   return res;
 }

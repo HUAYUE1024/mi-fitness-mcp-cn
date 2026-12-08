@@ -59,7 +59,7 @@ async def test_sync_splits_date_range_into_chunks(monkeypatch):
     service = SyncService(FakeAdapter(), FakeDatabase(), chunk_days=3)
     calls = []
 
-    async def fake_range(data_type, start_date, end_date):
+    async def fake_range(data_type, start_date, end_date, _timeout):
         calls.append((start_date, end_date))
         return {
             "data_type": data_type,
@@ -88,7 +88,7 @@ async def test_chunk_failure_returns_partial_statistics(monkeypatch):
     service = SyncService(FakeAdapter(), FakeDatabase(), chunk_days=2)
     calls = 0
 
-    async def fake_range(data_type, start_date, end_date):
+    async def fake_range(data_type, start_date, end_date, _timeout):
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -118,7 +118,7 @@ async def test_concurrent_sync_is_rejected_instead_of_queued(monkeypatch):
     entered = __import__("asyncio").Event()
     release = __import__("asyncio").Event()
 
-    async def blocked_range(data_type, start_date, end_date):
+    async def blocked_range(data_type, start_date, end_date, _timeout):
         entered.set()
         await release.wait()
         return {"data_type": data_type, "added": 0, "updated": 0, "skipped": 0}

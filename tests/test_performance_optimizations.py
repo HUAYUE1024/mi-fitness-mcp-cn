@@ -22,6 +22,65 @@ from mi_fitness_mcp.services.sync_service import SyncService
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database
 
 
+async def test_ttlcache_eager_sync_factory_does_not_hold_cache_lock(monkeypatch):
+    eager = getattr(asyncio, "eager_task_factory", None)
+    if eager is None:
+        pytest.skip("asyncio.eager_task_factory requires Python 3.12+")
+    cache = TTLCache("eager")
+    store = cache._store
+
+    def guarded_store(*args, **kwargs):
+        # Turn a synchronous lock reentry into a test failure instead of a hung runner.
+        assert not cache._lock.locked()
+        return store(*args, **kwargs)
+
+    async def instant():
+        return "answer"
+
+    monkeypatch.setattr(cache, "_store", guarded_store)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    loop.set_task_factory(eager)
+    try:
+        assert await cache.get_or_set_async("key", instant, 60) == "answer"
+        assert cache.get("key") == (True, "answer")
+    finally:
+        loop.set_task_factory(previous)
+
+
+@pytest.mark.parametrize("clear", [False, True])
+async def test_force_refresh_drop_stale_sync_and_async_results(clear):
+    cache = TTLCache("refresh")
+    expected = (False, None) if clear else (True, "fresh")
+
+    def supersede():
+        if clear:
+            cache.clear()
+        else:
+            cache.get_or_set("key", lambda: "fresh", 60, force_refresh=True)
+        return "slow"
+
+    assert cache.get_or_set("key", supersede, 60, force_refresh=True) == "slow"
+    assert cache.get("key") == expected
+
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        started.set()
+        await finish.wait()
+        return "slow"
+
+    task = asyncio.create_task(cache.get_or_set_async("key", slow, 60, force_refresh=True))
+    await asyncio.wait_for(started.wait(), 3)
+    if clear:
+        cache.clear()
+    else:
+        await cache.get_or_set_async("key", lambda: asyncio.sleep(0, "fresh"), 60, force_refresh=True)
+    finish.set()
+    assert await asyncio.wait_for(task, 3) == "slow"
+    assert cache.get("key") == expected
+
+
 @pytest.mark.asyncio
 async def test_ttl_cache_singleflight_coalesces_concurrent_misses():
     cache = TTLCache("test_sf")

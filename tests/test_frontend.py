@@ -312,6 +312,159 @@ def test_api_error_sets_data_null_and_insights_handles_401_and_503(tmp_path):
     assert done.returncode == 0, done.stderr
 
 
+def _run_module_test(tmp_path, script):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+def test_access_forms_and_scoped_key_headers(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const storage = () => {
+          const map = new Map();
+          return { getItem: (k) => map.get(k), setItem: (k,v) => map.set(k,v),
+            removeItem: (k) => map.delete(k) };
+        };
+        globalThis.localStorage = storage();
+        globalThis.sessionStorage = storage();
+        globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
+        const events = [];
+        globalThis.document = { dispatchEvent: (e) => events.push(e.type) };
+        globalThis.FormData = class { constructor(form) { this.form = form; } get() { return this.form.value; } };
+        const requests = [];
+        globalThis.fetch = async (url, opts) => {
+          requests.push([url, opts.headers]);
+          return new Response(url.endsWith('.png') ? 'png' : JSON.stringify({ data: [] }));
+        };
+        const { default: access } = await import('./js/views/access.js');
+        const { state } = await import('./js/state.js');
+        const { get, blob, getKey, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
+        const handlers = {};
+        const root = { isConnected: true, addEventListener: (kind, fn) => { handlers[kind] = fn; } };
+        access.init(root);
+        await access.load(root);
+        assert.match(root.innerHTML, /X-API-Key<\/label><input[^>]+type="password" autocomplete="off"/);
+        assert.match(root.innerHTML, /X-Admin-Key.*<\/label><input[^>]+type="password" autocomplete="off"/);
+        handlers.submit({ target: { id: 'browser-api-key', value: ' api-fixture ' }, preventDefault() {} });
+        handlers.submit({ target: { id: 'browser-admin-key', value: ' admin-fixture ' }, preventDefault() {} });
+        assert.equal(getKey(), 'api-fixture');
+        assert.equal(getAdminKey(), 'admin-fixture');
+        assert.equal(localStorage.getItem('mi_fitness_admin_key'), undefined);
+        assert.deepEqual(events, ['auth-changed', 'auth-changed']);
+        assert.equal(sessionStorage.getItem('mi_fitness_admin_key'), 'admin-fixture');
+        await get('/api/auth/keys');
+        assert.deepEqual(requests.at(-1)[1], { 'X-API-Key': 'api-fixture', 'X-Admin-Key': 'admin-fixture' });
+        await blob('/api/auth/qr/fixture.png');
+        assert.equal(requests.at(-1)[1]['X-Admin-Key'], 'admin-fixture');
+        await blob('/api/export', {format: 'csv'});
+        assert.deepEqual(requests.at(-1)[1], { 'X-API-Key': 'api-fixture' });
+        setAdminKey('');
+        assert.equal(sessionStorage.getItem('mi_fitness_admin_key'), undefined);
+        delete globalThis.sessionStorage;
+        setAdminKey('in-memory');
+        assert.equal(getAdminKey(), 'in-memory');
+        state.status = { mode: 'demo' };
+        await access.load(root);
+        assert.doesNotMatch(root.innerHTML, /data-qr|id="key-form"/);
+        assert.match(root.innerHTML, /演示模式不联网/);
+    """)
+
+
+def test_sleep_failed_summary_and_fractional_insight_goal(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        globalThis.document = { addEventListener() {}, dispatchEvent() {} };
+        const { default: sleep } = await import('./js/views/sleep.js');
+        const { default: insights } = await import('./js/views/insights.js');
+        const calls = [];
+        globalThis.fetch = async (url) => {
+          calls.push(url);
+          if (url.startsWith('/api/sleep?')) return new Response(JSON.stringify({ data: [
+            { sleep_id: 'night', start_at: '2026-04-01T23:00:00', end_at: '2026-04-02T07:00:00',
+              time_asleep_minutes: 420, time_awake_minutes: 60, duration_minutes: 480, stages: [] },
+          ]}));
+          return new Response('{"detail":"fixture down"}',{status:503});
+        };
+        const handlers = {};
+        const root = { isConnected:true, innerHTML:'', querySelector: () => ({isConnected:true}),
+          addEventListener: (kind,fn) => { handlers[kind] = fn; } };
+        await sleep.load(root);
+        assert.match(root.innerHTML, /1 晚有记录/);
+        assert.doesNotMatch(root.innerHTML, /undefined/);
+        assert.match(root.innerHTML, /这一晚没有分期数据/);
+        insights.init(root);
+        handlers.change({ target: { id: 'goal', value: '7999.9' } });
+        assert.ok(calls.includes('/api/records?step_goal=8000'));
+    """)
+
+
+def test_shell_loads_demo_status_before_route_refreshes_auth_and_throttles_toasts(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const saved = new Map();
+        globalThis.localStorage = {getItem:(k)=>saved.get(k), setItem:(k,v)=>saved.set(k,v)};
+        globalThis.location = { hash: '#access' };
+        globalThis.window = { addEventListener() {}, scrollTo() {} };
+        globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
+        let toasts = 0;
+        globalThis.setTimeout = () => 1;
+        const elements = new Map(), listeners = new Map();
+        const element = (name) => ({
+          innerHTML: '', isConnected: true, dataset: {}, setAttribute() {},
+          cloneNode: () => element(name),
+          replaceWith(next) { this.isConnected = false; elements.set(name,next); },
+          querySelector: (sel) => lookup(name + sel),
+          append: (node) => { if (node.className === 'toast') toasts++; },
+          addEventListener(type, fn) { listeners.set(name + ':' + type, fn); },
+          contains: () => true,
+        });
+        function lookup(name) {
+          if (!elements.has(name)) elements.set(name,element(name));
+          return elements.get(name);
+        }
+        globalThis.document = {
+          documentElement: {dataset:{ theme:'light' }},
+          querySelector: lookup, querySelectorAll: () => [],
+          createElement: () => element('created'),
+          body: {appendChild:(el)=>el},
+          addEventListener(type,fn) { listeners.set('doc:'+type,fn); },
+          dispatchEvent(event) { listeners.get('doc:'+event.type)?.(event); },
+        };
+        let releaseStatus, reads = 0;
+        globalThis.fetch = async (url) => {
+          if (url.startsWith('/api/status')) {
+            if (++reads === 1) await new Promise((done)=>{ releaseStatus=done; });
+            return new Response(JSON.stringify({mode:'demo',connected:false}));
+          }
+          return new Response('{"data":[]}');
+        };
+        await import('./js/app.js');
+        assert.equal(lookup('#view').innerHTML, '');
+        releaseStatus();
+        await new Promise(setImmediate);
+        assert.match(lookup('#view').innerHTML, /演示模式不联网/);
+        assert.doesNotMatch(lookup('#view').innerHTML, /id="key-form"/);
+        for (let i=0; i<8; i++) document.dispatchEvent(new CustomEvent('auth-required'));
+        assert.equal(toasts, 1);
+        const { setKey } = await import('./js/lib/api.js');
+        setKey('fixture');
+        await new Promise(setImmediate);
+        assert.equal(reads, 2);
+        assert.match(lookup('#app').innerHTML, /topbar-theme[^>]*data-theme-toggle/);
+        listeners.get('#app:click')({target:{closest:(sel)=>sel==='[data-theme-toggle]'?{}:null}});
+        assert.equal(document.documentElement.dataset.theme, 'dark');
+    """)
+
+
 def test_charts_destroy_on_view_switch_and_prune_disconnected(tmp_path):
     node = shutil.which("node")
     if node is None:
@@ -327,10 +480,14 @@ def test_charts_destroy_on_view_switch_and_prune_disconnected(tmp_path):
           createElement: () => ({ style: {} }),
           addEventListener(type, fn) { listeners.set(type, fn); },
         };
-        globalThis.getComputedStyle = () => ({ color: '', getPropertyValue: () => '' });
+        globalThis.getComputedStyle = () => ({
+          color: 'rgb(1, 2, 3)', backgroundColor: 'transparent',
+          getPropertyValue: (name) => name === '--font-sans' ? ' Fixture Sans, sans-serif ' : '',
+        });
         let created = 0, destroyed = 0;
+        let latest;
         globalThis.Chart = class FakeChart {
-          constructor() { created++; }
+          constructor(_ctx, config) { created++; latest = config; }
           destroy() { destroyed++; }
         };
         const { chart, destroyChartsIn } = await import('./js/lib/charts.js');
@@ -365,6 +522,13 @@ def test_charts_destroy_on_view_switch_and_prune_disconnected(tmp_path):
         assert.equal(created, 4);
         assert.equal(destroyed, 3);
         assert.equal(el3._chart, null);
+        chart(makeEl(), [{ label: 'A', value: 3000 }, { label: 'B', value: 4000 }], { type: 'bar', ref: 8000 });
+        assert.equal(latest.options.scales.y.ticks.font.family, 'Fixture Sans, sans-serif');
+        assert.equal(latest.options.scales.y.grid.color, 'rgba(255,255,255,0.08)');
+        assert.ok(latest.options.scales.y.suggestedMax > 8000);
+        chart(makeEl(), [{ label: 'A', value: 0 }, { label: 'B', value: 0 }], { type: 'line' });
+        assert.equal(latest.options.scales.y.suggestedMin, 0);
+        assert.ok(latest.options.scales.y.suggestedMax > 0);
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,
@@ -424,6 +588,7 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         let releaseFirstPoll;
         globalThis.fetch = async (url) => {
           if (url.startsWith('/api/auth/qr/start')) {
+            assert.equal(url, '/api/auth/qr/start?region=sg');
             return { status: 200, text: async () => JSON.stringify({ qr_token: 'tok1', expires_in: 120, login_url: 'https://account.xiaomi.com/qr' }) };
           }
           if (url === '/api/auth/qr/tok1.png') {
@@ -445,7 +610,7 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         };
 
         const { default: access } = await import('./js/views/access.js');
-        const root = { isConnected: true };
+        const root = { isConnected: true, querySelector: () => ({ value: 'sg' }) };
         await access.startQr(root);
         assert.equal(modalEl._img.src, 'blob:qr-fixture');
         assert.equal(scheduled.length, 1);

@@ -51,7 +51,7 @@ export default {
         ${[
           ['平均睡眠', duration(s.avg_asleep_minutes), `平均评分 ${num(s.avg_score)}`],
           ['平均入睡', s.avg_bedtime || '—', `波动 ±${num(s.bedtime_variability_minutes)} 分钟`],
-          ['平均起床', s.avg_wake_time || '—', `${s.nights} 晚有记录`],
+          ['平均起床', s.avg_wake_time || '—', `${s.nights ?? nights.length} 晚有记录`],
           ['睡眠不足', `${s.short_nights_under_6h ?? 0} 晚`, '少于 6 小时'],
         ].map(([k, v, f]) => html`<article class="card stat" style="--c:var(--c-sleep)"><span class="stat-name">${k}</span><div class="stat-value"><b class="num" style="font-size:28px">${v}</b></div><div class="stat-foot"><small>${f}</small></div></article>`)}
       </div>
@@ -65,7 +65,7 @@ export default {
         <section class="card">
           <div class="card-head"><div><h2>${weekday(sel.start_at.slice(0, 10))}夜晚的分期</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，共 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : ''}</div>
           <div id="c-hyp" class="chart">${sel.stages?.length ? '' : empty('这一晚没有分期数据', '', 'moon')}</div>
-          <ul class="legend" style="margin-top:16px">${(sel.stages ? ['deep', 'rem', 'light', 'awake'] : []).map((k) => {
+          <ul class="legend" style="margin-top:16px">${(sel.stages?.length ? ['deep', 'rem', 'light', 'awake'] : []).map((k) => {
             const m = sel.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0);
             return html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(m)}</b></li>`;
           })}</ul>

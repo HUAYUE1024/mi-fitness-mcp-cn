@@ -154,34 +154,42 @@ class SyncService:
         end_date: str | None,
         force_full: bool,
         on_progress: ProgressCallback | None,
+        timeout_seconds: float | None = None,
     ) -> dict:
         if data_type not in TABLES:
             raise ValueError(f"Unknown data type: {data_type}")
-        await self._require_connection()
-
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds if timeout_seconds is not None else None
         start_dt, end_dt = self._resolve_range(data_type, start_date, end_date, force_full)
-        start_date, end_date = start_dt.strftime("%Y-%m-%d"), end_dt.strftime("%Y-%m-%d")
+        start_date, end_date = start_dt.date().isoformat(), end_dt.date().isoformat()
 
         totals = {"added": 0, "updated": 0, "skipped": 0}
         chunks: list[dict[str, Any]] = []
         cursor = start_dt
         while cursor <= end_dt:
-            chunk_end = min(cursor + timedelta(days=self.chunk_days - 1), end_dt)
+            chunk_end = cursor + timedelta(days=min(self.chunk_days - 1, (end_dt - cursor).days))
             chunk = {
-                "start_date": cursor.strftime("%Y-%m-%d"),
-                "end_date": chunk_end.strftime("%Y-%m-%d"),
+                "start_date": cursor.date().isoformat(),
+                "end_date": chunk_end.date().isoformat(),
             }
             try:
-                result = await self._sync_range(data_type, chunk["start_date"], chunk["end_date"])
-            except asyncio.CancelledError:
-                raise
+                if deadline is not None and loop.time() >= deadline:
+                    raise TimeoutError
+                async with asyncio.timeout_at(deadline) as timeout:
+                    if not chunks:
+                        await self._require_connection()
+                    result = await self._sync_range(data_type, chunk["start_date"], chunk["end_date"], timeout)
             except Exception as exc:
+                if isinstance(exc, TimeoutError):
+                    code, message = "timeout", "Data type synchronization timed out"
+                else:
+                    code, message = type(exc).__name__, str(exc)
                 chunks.append(
                     {
                         **chunk,
                         "status": "error",
-                        "error_code": type(exc).__name__,
-                        "error": str(exc),
+                        "error_code": code,
+                        "error": message,
                     }
                 )
                 if on_progress:
@@ -193,14 +201,16 @@ class SyncService:
                     "start_date": start_date,
                     "end_date": end_date,
                     "chunks": chunks,
-                    "error_code": type(exc).__name__,
-                    "error": str(exc),
+                    "error_code": code,
+                    "error": message,
                 }
             for key in totals:
                 totals[key] += result[key]
             chunks.append({**chunk, "status": "ok", **{k: result[k] for k in totals}})
             if on_progress:
                 on_progress({"data_type": data_type, **chunks[-1]})
+            if chunk_end >= end_dt:
+                break
             cursor = chunk_end + timedelta(days=1)
 
         return {
@@ -226,7 +236,9 @@ class SyncService:
             self.db.update_sync_state(self.user_id, data_type, latest)
         return stats
 
-    async def _sync_range(self, data_type: str, start_date: str, end_date: str) -> dict:
+    async def _sync_range(
+        self, data_type: str, start_date: str, end_date: str, timeout: asyncio.Timeout,
+    ) -> dict:
         table = TABLES[data_type]
         iterator = getattr(self.adapter, ADAPTER_ITERATORS[data_type], None)
         if iterator is None:
@@ -249,6 +261,13 @@ class SyncService:
                 records = list(records_iter)
 
         async with self._db_write_lock:
+            expires_at = timeout.when()
+            if expires_at is not None:
+                if asyncio.get_running_loop().time() >= expires_at:
+                    raise TimeoutError
+                # A started SQLite write must finish; count it and check the
+                # original deadline again before starting the next chunk.
+                timeout.reschedule(None)
             if len(records) >= 50:
                 write = asyncio.get_running_loop().run_in_executor(
                     None, self._persist_chunk, data_type, records, table.cursor_attr
@@ -271,12 +290,6 @@ class SyncService:
         on_progress: ProgressCallback | None = None,
     ) -> dict:
         """受控并发同步多种数据（Semaphore 限流防风控），单类型失败/超时不影响其它类型。"""
-        supported = list(self.adapter.get_available_data_types())
-        data_types = data_types or supported
-        unknown = sorted(set(data_types) - set(supported))
-        if unknown:
-            raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
-
         if self._sync_active or self._sync_lock.locked():
             raise RuntimeError("Another synchronization is already in progress")
 
@@ -288,20 +301,12 @@ class SyncService:
                 began = datetime.now(UTC)
                 try:
                     with self._cache_bypass_ctx(force_full):
-                        async with asyncio.timeout(timeout_seconds):
-                            result = await self._sync_data_type_unlocked(
-                                data_type, start_date, end_date, force_full, on_progress
-                            )
-                except TimeoutError:
-                    return {
-                        "data_type": data_type,
-                        "status": "error",
-                        "error_code": "timeout",
-                        "error": "Data type synchronization timed out",
-                    }
+                        result = await self._sync_data_type_unlocked(
+                            data_type, start_date, end_date, force_full, on_progress, timeout_seconds,
+                        )
                 except Exception as exc:
                     logger.exception("Failed to sync %s", data_type)
-                    return {
+                    result = {
                         "data_type": data_type,
                         "status": "error",
                         "error_code": type(exc).__name__,
@@ -315,8 +320,18 @@ class SyncService:
         self._sync_active = True
         try:
             async with self._sync_lock:
+                supported = list(self.adapter.get_available_data_types())
+                if not supported:
+                    await self._require_connection()
+                    supported = list(self.adapter.get_available_data_types())
+                if not supported:
+                    raise ValueError("No data types available to sync")
+                requested = list(dict.fromkeys(data_types or supported))
+                unknown = sorted(set(requested) - set(supported))
+                if unknown:
+                    raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
                 async with asyncio.TaskGroup() as group:
-                    tasks = [group.create_task(_sync_one(dt)) for dt in data_types]
+                    tasks = [group.create_task(_sync_one(dt)) for dt in requested]
                 details = [task.result() for task in tasks]
         finally:
             self._sync_active = False
@@ -327,7 +342,9 @@ class SyncService:
                 totals[key] += item.get(key, 0)
 
         succeeded = [d["data_type"] for d in details if d["status"] == "ok"]
-        if len(succeeded) == len(details):
+        if not details:
+            status = "error"
+        elif len(succeeded) == len(details):
             status = "ok"
         elif succeeded or any(d["status"] == "partial" for d in details):
             status = "partial"

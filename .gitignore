@@ -36,6 +36,8 @@ data/
 exports/
 tmp/
 config.json
+secrets.enc
+secrets.enc.lock
 *.local.json
 *.sqlite
 *.sqlite-*

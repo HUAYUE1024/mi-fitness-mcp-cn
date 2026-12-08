@@ -1,5 +1,7 @@
 """Zero-dependency domain constants shared by CLI, MCP server, models and services."""
 
+MAX_SQLITE_LIMIT = (1 << 63) - 1
+
 DATA_TYPES: tuple[str, ...] = (
     "daily_activity",
     "heart_rate",
