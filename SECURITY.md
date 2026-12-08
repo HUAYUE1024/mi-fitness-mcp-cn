@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes are released on the latest minor release line (`0.7.x`). Older minor versions do not receive backports.
+Security fixes target the latest published minor release line. Older minor versions do not receive backports.
 
 ## Credential Storage & Privacy Model
 
-- **Desktops (Windows / macOS / Linux desktop):** Mi Fitness `passToken` credentials and API key secrets are stored exclusively in the operating system keyring (Windows DPAPI, macOS Keychain, Linux Secret Service).
-- **Headless Linux / Docker servers:** When no OS keyring is available, set `MI_FITNESS_SECRET_KEY` or `MI_FITNESS_SECRET_KEY_FILE` (e.g., a Docker secret at `/run/secrets/mi_fitness_key`). Secrets are encrypted at rest with **AES-256-GCM** using a Scrypt-derived key in `secrets.enc` (`0600` permissions). Plaintext credential storage is never used.
+- **Without an application vault key:** `--demo` needs no real credential store. A single-user install bound to `127.0.0.1` can omit the vault key if a working OS keyring is available (for example, macOS Keychain or Linux Secret Service). No temporary vault key or plaintext fallback is generated. Without a working keyring, real credential storage fails unless the encrypted vault is configured.
+- **Shared, network-facing, and persistent Docker deployments:** Configure a stable, high-entropy `MI_FITNESS_SECRET_KEY` or `MI_FITNESS_SECRET_KEY_FILE` before sharing the service, binding to non-loopback interfaces, or reusing/backing up a container credential volume. The vault uses Scrypt and AES-256-GCM in `secrets.enc` (`0600` permissions). Keep a separate secure backup of the key; if it is lost, the old vault cannot be decrypted and you must set up fresh credentials. A vault key does not replace the HTTP access and admin keys below.
 - **Local-only by default:** The HTTP server binds to `127.0.0.1` with a strict Host header allowlist (DNS rebinding protection), loopback CORS policy, strict Content Security Policy (`script-src 'self'`), and zero third-party network requests. See [docs/PRIVACY.md](docs/PRIVACY.md) for the full outbound audit.
 
 ## Safe Usage

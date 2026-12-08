@@ -25,11 +25,12 @@ src/mi_fitness_mcp/
 ├── cache.py             # Observable LRU + TTL cache & async Singleflight coalescing
 ├── security.py          # Host allowlist, CORS, Xiaomi URL guard, OS keyring + AES-256-GCM vault
 ├── auth/                # Credential storage facade (keyring on desktop, encrypted vault on Linux/Docker)
-├── server.py            # MCP Python SDK v2 server (20 English-schema tools, response cache, read pool)
-├── api.py               # Unified FastAPI app: dashboard shell (/), static assets (/static), REST (/api/*)
+├── server.py            # MCP server lifecycle, cache, connection, sync, and registry
+├── mcp_queries.py       # The query and analytics tools registered on the MCP server
+├── api/                 # FastAPI assembly, shared account state, auth/sync/query routers
 ├── web.py               # Compatibility launcher delegating to unified FastAPI app
 ├── demo.py              # Deterministic synthetic demo dataset generator (isolated demo.db)
-├── adapters/            # Mi Fitness cloud adapter (connection pool, DCL reauth, cooldown backoff, ARC4)
+├── adapters/            # Cloud connection/paging plus separate activity, sleep, sample and measurement parsers
 ├── services/
 │   ├── sync_service.py  # Bounded-concurrency chunked sync with atomic cursor progression
 │   ├── query_service.py # Column-projected readers & metric time series
@@ -37,7 +38,9 @@ src/mi_fitness_mcp/
 │   └── export.py        # Shared streaming CSV/JSON serializers (CLI + REST)
 ├── storage/
 │   ├── schema.py        # Declarative 8-table specs, covering indexes, compiled row encoders
-│   └── __init__.py      # Thread-local WAL SQLite, atomic migrations (v6), skip-scan day queries
+│   ├── migrations.py    # Atomic schema creation and upgrades through v7
+│   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries
+│   └── __init__.py      # Thread-local WAL SQLite and atomic chunk writes
 └── web_assets/
     ├── templates/       # CSP-strict HTML shell
     └── static/
@@ -84,6 +87,10 @@ See [.env.example](../.env.example) for the full list:
 - `MI_FITNESS_SECRET_KEY` / `MI_FITNESS_SECRET_KEY_FILE`: Master passphrase for the AES-256-GCM encrypted vault on headless Linux/Docker.
 
 `api_keys.key` is a revocable local API credential, stored in SQLite (mode `0600` for new databases on Unix-like systems). It does not contain the Xiaomi `passToken`.
+
+### Custom storage and sync cursors
+
+Implement `upsert_with_cursor(data_type, records, user_id, last_record_ts)` to commit the whole chunk and its cursor in one transaction, as the built-in SQLite store does. Without it, the compatibility path writes records and then updates the cursor in a separate operation. An interruption between them can leave stored rows ahead of the checkpoint and cause the next sync to replay that chunk; atomic rollback of both writes is not available on that path. Implement idempotent upserts even when transactions are supported.
 
 For an outbound dependency audit, use the commands in [PRIVACY.md](PRIVACY.md). They check network URLs and telemetry imports without counting the loopback dashboard URL or the local analytics service.
 

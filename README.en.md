@@ -119,11 +119,11 @@ Both the web dashboard (powered by locally vendored `Chart.js`, zero external CD
 - REST API: `http://127.0.0.1:8321/api/overview`, `/api/report`, `/api/export`, `/api/sync`, etc.
 - Interactive OpenAPI docs: `http://127.0.0.1:8321/docs`
 
-### Trusted Sync (0.7.8)
+### Trusted Sync
 
 - Daily step averages include explicitly recorded zeros, not missing days. A seven-day range with 0 and 6,000 recorded steps averages 3,000 steps/day (2 observed days, 5 missing). Days with only calories do not count toward step coverage.
 - Schema v7 adds nullable step provenance without rewriting historical rows or requiring a network connection. Legacy positive counts remain valid; a legacy zero is unknown until a sync provides explicit step evidence. Unknown steps are `null` in JSON and blank in CSV; real zeros are still `0`.
-- Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. Retry is idempotent; sync the original range again to cover unattempted chunks. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified for this version.
+- Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. The sync page shows any unattempted range and can continue from the failed chunk through the original end date. Retrying is idempotent. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified.
 - `get_health_overview`, `get_period_report`, and `query_metric_series` expose structured output alongside the original JSON text. Evidence for step averages/totals and the selected series includes units, range, and coverage. `data_through` is the last observed local date within the range, not a sync checkpoint; valid empty output is not an error.
 
 ---
@@ -131,6 +131,8 @@ Both the web dashboard (powered by locally vendored `Chart.js`, zero external CD
 ## Self-Hosted Docker & Headless Linux
 
 On headless Linux servers without an OS keyring, set `MI_FITNESS_SECRET_KEY` or `MI_FITNESS_SECRET_KEY_FILE` (Docker secret) to enable the built-in **AES-256-GCM + Scrypt encrypted vault** (`secrets.enc`, mode `0600`) — credentials are never stored in plaintext.
+
+Demo mode needs no real credentials. A single-user loopback install can omit the vault key if the OS keyring works. Shared, network-facing, and persistent Docker deployments should use a strong, stable key backed up separately from the credential volume. See [SECURITY.md](SECURITY.md) for the storage and recovery behavior.
 
 ```bash
 docker compose up -d

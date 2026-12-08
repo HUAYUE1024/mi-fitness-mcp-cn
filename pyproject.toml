@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mi-fitness-mcp"
-version = "0.7.9"
+version = "0.8.0"
 description = "Local-first Mi Fitness (Xiaomi Band / Watch) MCP server, REST API, CLI & web dashboard"
 readme = "README.md"
 license = {text = "MIT"}
