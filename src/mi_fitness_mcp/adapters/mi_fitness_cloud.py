@@ -12,7 +12,7 @@ import struct
 import time
 from collections import defaultdict
 from collections.abc import AsyncIterator, Callable, Iterator
-from datetime import UTC, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from functools import cache
 from sys import getsizeof
@@ -992,8 +992,11 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
+        # The cloud filters by collection time; a late upload can belong to the previous day.
+        last = date.fromisoformat(end_date)
+        fetch_end = (last + timedelta(days=1)).isoformat() if last < date.max else end_date
         with _readonly_fetch():
-            records, calorie_records = await self._fetch_pair("steps", "calories", start_date, end_date)
+            records, calorie_records = await self._fetch_pair("steps", "calories", start_date, fetch_end)
         # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per local
         # 30-minute bucket to match Mi Fitness App's half-hour bar aggregation:
         # - Records without `sid` share the "" bucket so single-source streams still sum normally.
@@ -1017,6 +1020,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             raw_ts = self._optional_int(payload.get("time")) or int(collected_at.timestamp())
             zone_offset = int(item.get("zone_offset", 0) or 0)
             date_str = self._timestamp_to_datetime(raw_ts, zone_offset).date().isoformat()
+            if not start_date <= date_str <= end_date:
+                continue
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
             acc = step_buckets[date_str][bucket][sid]
@@ -1039,6 +1044,8 @@ class MiFitnessCloudAdapter(DataAdapter):
             raw_ts = self._optional_int(payload.get("time")) or int(collected_at.timestamp())
             zone_offset = int(item.get("zone_offset", 0) or 0)
             date_str = self._timestamp_to_datetime(raw_ts, zone_offset).date().isoformat()
+            if not start_date <= date_str <= end_date:
+                continue
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
             calorie_buckets[date_str][bucket][sid] += self._parse_non_negative_float(payload.get("calories")) or 0.0

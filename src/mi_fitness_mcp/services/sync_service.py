@@ -223,7 +223,6 @@ class SyncService:
         }
 
     def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str) -> dict[str, int]:
-        stats = self.db.upsert(data_type, records)
         latest = None
         if records:
             get_time = attrgetter(cursor_attr)
@@ -231,8 +230,11 @@ class SyncService:
                 t = get_time(rec)
                 if t is not None and (latest is None or t > latest):
                     latest = t
+        if latest is not None and hasattr(self.db, "upsert_with_cursor"):
+            return self.db.upsert_with_cursor(data_type, records, self.user_id, latest)
+        stats = self.db.upsert(data_type, records)
         if latest is not None:
-            # 一个分块整体入库成功后才推进游标，中途失败不会跳过未入库的数据
+            # Compatibility for lightweight storage implementations without chunk transactions.
             self.db.update_sync_state(self.user_id, data_type, latest)
         return stats
 
@@ -290,6 +292,8 @@ class SyncService:
         on_progress: ProgressCallback | None = None,
     ) -> dict:
         """受控并发同步多种数据（Semaphore 限流防风控），单类型失败/超时不影响其它类型。"""
+        if data_types is not None and not data_types:
+            raise ValueError("data_types must not be empty")
         if self._sync_active or self._sync_lock.locked():
             raise RuntimeError("Another synchronization is already in progress")
 
@@ -326,7 +330,7 @@ class SyncService:
                     supported = list(self.adapter.get_available_data_types())
                 if not supported:
                     raise ValueError("No data types available to sync")
-                requested = list(dict.fromkeys(data_types or supported))
+                requested = list(dict.fromkeys(supported if data_types is None else data_types))
                 unknown = sorted(set(requested) - set(supported))
                 if unknown:
                     raise ValueError(f"Unsupported data types: {', '.join(unknown)}")

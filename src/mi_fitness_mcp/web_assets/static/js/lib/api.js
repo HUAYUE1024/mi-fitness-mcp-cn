@@ -1,6 +1,7 @@
 const KEY = 'mi_fitness_api_key';
 const ADMIN_KEY = 'mi_fitness_admin_key';
 let sessionKey = '';
+let useMemoryAdminKey = false;
 
 function emitAuth(type) {
   if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
@@ -17,6 +18,7 @@ export function setKey(k) {
 }
 
 export function getAdminKey() {
+  if (useMemoryAdminKey) return sessionKey;
   try {
     if (typeof sessionStorage !== 'undefined') return sessionStorage.getItem(ADMIN_KEY) || '';
   } catch { /* session storage is unavailable */ }
@@ -24,15 +26,17 @@ export function getAdminKey() {
 }
 
 export function setAdminKey(k) {
-  if (k === getAdminKey()) return;
+  const previous = getAdminKey();
   sessionKey = k;
+  useMemoryAdminKey = true;
   try {
     if (typeof sessionStorage !== 'undefined') {
       if (k) sessionStorage.setItem(ADMIN_KEY, k);
       else sessionStorage.removeItem(ADMIN_KEY);
+      useMemoryAdminKey = false;
     }
   } catch { /* keep the in-memory value */ }
-  emitAuth('auth-changed');
+  if (k !== previous) emitAuth('auth-changed');
 }
 
 function keyHeaders(path) {

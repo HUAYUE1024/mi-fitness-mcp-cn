@@ -45,7 +45,7 @@ from mi_fitness_mcp import __version__
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT, MiFitnessCloudAdapter
 from mi_fitness_mcp.auth import load_mi_fitness_token, save_mi_fitness_token
 from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
-from mi_fitness_mcp.config import load_config, save_config
+from mi_fitness_mcp.config import Config, config_lock, load_config, save_config
 from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
@@ -131,6 +131,14 @@ class UserContext:
     sync_running: bool = False
     close_on_idle: bool = False
     retired: bool = False
+
+
+def _active_sync_users(state: Any) -> set[str]:
+    """Access under context_lock; direct callers may not run the ASGI lifespan."""
+    users = getattr(state, "active_sync_users", None)
+    if users is None:
+        state.active_sync_users = users = set()
+    return users
 
 
 def _evict_excess_contexts_locked(state: Any) -> list[UserContext]:
@@ -226,6 +234,7 @@ async def lifespan(app: FastAPI):
     app.state.retired_contexts = []
     app.state.context_lock = threading.Lock()
     app.state.default_setup_lock = asyncio.Lock()
+    app.state.active_sync_users = set()
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
@@ -877,17 +886,22 @@ async def qr_poll(token: str, request: Request) -> dict:
     if getattr(state, "config", None) is not None and state.config.mode == "not_configured":
         async with state.default_setup_lock:
             if state.config.mode == "not_configured" and state.default_context is None:
-                config = state.config.model_copy(update={
-                    "mode": "mi_fitness_cloud", "region": sess["region"],
-                })
-
-                def configure_default() -> UserContext:
-                    save_mi_fitness_token(user_id, pass_token)
-                    save_config(config)
-                    return _build_context(state.db, config, user_id, pass_token, sess["region"])
+                def configure_default() -> tuple[Config, UserContext | None]:
+                    with config_lock():
+                        config = load_config(initialize=False)
+                        uid, token = load_mi_fitness_token()
+                        if config.mode == "not_configured" and not (uid and token):
+                            config = config.model_copy(update={
+                                "mode": "mi_fitness_cloud", "region": sess["region"],
+                            })
+                            save_mi_fitness_token(user_id, pass_token)
+                            save_config(config)
+                            uid, token = user_id, pass_token
+                    default = _build_context(state.db, config, uid, token, config.region) if uid and token else None
+                    return config, default
 
                 try:
-                    default = await anyio.to_thread.run_sync(configure_default)
+                    config, default = await anyio.to_thread.run_sync(configure_default)
                 except Exception as exc:
                     logger.warning("扫码已签发 Key，但未保存默认配置 (%s)", type(exc).__name__)
                 else:
@@ -962,7 +976,11 @@ async def get_status(request: Request, deep: bool = True) -> dict:
             "message": "Server not configured.",
             "sync_in_progress": False,
         }
-    syncing = bool(ctx.sync_service and ctx.sync_service.sync_in_progress)
+    with state.context_lock:
+        syncing = bool(
+            ctx.sync_running or ctx.user_id in _active_sync_users(state)
+            or (ctx.sync_service and ctx.sync_service.sync_in_progress)
+        )
     if syncing or not deep:
         connected = adapter.is_connected()
     else:
@@ -1014,6 +1032,7 @@ async def _run_sync(
 async def _finish_context_sync(state: Any, ctx: UserContext) -> None:
     with state.context_lock:
         ctx.sync_running = False
+        _active_sync_users(state).discard(ctx.user_id)
         close = ctx.close_on_idle
         ctx.close_on_idle = False
     if close and ctx.adapter is not None:
@@ -1060,6 +1079,8 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
             validate_date(value, name)
     if req.start_date is not None and req.end_date is not None and req.start_date > req.end_date:
         raise ValueError("start_date must not be after end_date")
+    if req.data_types is not None and not req.data_types:
+        raise ValueError("data_types must not be empty")
     unknown = sorted(set(req.data_types or ()) - set(DATA_TYPES))
     if unknown:
         raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
@@ -1070,13 +1091,15 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
             raise HTTPException(status_code=401, detail="Sync context retired; retry with a current API key")
         if ctx.sync_service is None:
             raise HTTPException(status_code=503, detail="Sync service not initialized")
-        if ctx.sync_running:
+        active_users = _active_sync_users(state)
+        if ctx.sync_running or ctx.user_id in active_users:
             raise HTTPException(status_code=409, detail="Another synchronization is in progress")
         ctx.sync_running = True
-    arguments = req.model_dump(exclude={"background"})
-    sync_id = str(uuid.uuid4())
+        active_users.add(ctx.user_id)
     handed_off = False
     try:
+        arguments = req.model_dump(exclude={"background"})
+        sync_id = str(uuid.uuid4())
         await _drain_retired_contexts(state)
         if req.background:
             tasks = state.sync_tasks

@@ -347,6 +347,25 @@ class Database:
 
         返回 {"added": 新增, "updated": 内容有变化的已有记录, "skipped": 完全相同或批内重复}。
         """
+        return self._upsert(data_type, records)
+
+    def upsert_with_cursor(
+        self,
+        data_type: str,
+        records: Iterable[BaseModel],
+        user_id: str,
+        last_record_ts: datetime | str | None = None,
+    ) -> dict[str, int]:
+        """Commit a synchronized chunk and its cursor in one transaction."""
+        cursor = (user_id, last_record_ts) if last_record_ts is not None else None
+        return self._upsert(data_type, records, cursor)
+
+    def _upsert(
+        self,
+        data_type: str,
+        records: Iterable[BaseModel],
+        sync_cursor: tuple[str, datetime | str] | None = None,
+    ) -> dict[str, int]:
         table = TABLES[data_type]
         unique: dict[tuple[str, str], BaseModel] = {}
         total = 0
@@ -361,7 +380,7 @@ class Database:
                 single_user = False
             unique[(uid, record.id)] = record
         stats = {"added": 0, "updated": 0, "skipped": total - len(unique)}
-        if not unique:
+        if not unique and sync_cursor is None:
             return stats
 
         sql = table.upsert_sql
@@ -395,8 +414,11 @@ class Database:
                 stats["added"] += added
                 stats["updated"] += updated
                 stats["skipped"] += existing - updated
+            if sync_cursor is not None:
+                user_id, last_record_ts = sync_cursor
+                self._write_sync_cursor(conn, user_id, data_type, last_record_ts)
             conn.commit()
-            if stats["added"] or stats["updated"]:
+            if stats["added"] or stats["updated"] or sync_cursor is not None:
                 self._write_seq += 1
         return stats
 
@@ -436,24 +458,30 @@ class Database:
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None
     ) -> None:
         """记录同步时间；游标只前进不后退（补拉历史区间不会把增量起点拉回去）。"""
+        with self._write_lock, self._get_connection() as conn:
+            self._write_sync_cursor(conn, user_id, data_type, last_record_ts)
+            conn.commit()
+            self._write_seq += 1
+
+    @staticmethod
+    def _write_sync_cursor(
+        conn: sqlite3.Connection, user_id: str, data_type: str, last_record_ts: datetime | str | None
+    ) -> None:
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
         )
-        with self._write_lock, self._get_connection() as conn:
-            conn.execute(
-                """
-                INSERT INTO sync_cursor (user_id, data_type, last_sync_at, last_record_timestamp)
-                VALUES (?, ?, CURRENT_TIMESTAMP, ?)
-                ON CONFLICT(user_id, data_type) DO UPDATE SET
-                    last_sync_at = CURRENT_TIMESTAMP,
-                    last_record_timestamp = MAX(
-                        COALESCE(last_record_timestamp, ''), COALESCE(excluded.last_record_timestamp, '')
-                    )
-                """,
-                (user_id, data_type, ts),
-            )
-            conn.commit()
-            self._write_seq += 1
+        conn.execute(
+            """
+            INSERT INTO sync_cursor (user_id, data_type, last_sync_at, last_record_timestamp)
+            VALUES (?, ?, CURRENT_TIMESTAMP, ?)
+            ON CONFLICT(user_id, data_type) DO UPDATE SET
+                last_sync_at = CURRENT_TIMESTAMP,
+                last_record_timestamp = MAX(
+                    COALESCE(last_record_timestamp, ''), COALESCE(excluded.last_record_timestamp, '')
+                )
+            """,
+            (user_id, data_type, ts),
+        )
 
     # ------------------------------------------------------------------- reads
 

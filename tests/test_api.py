@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mi_fitness_mcp import api as api_module
+from mi_fitness_mcp import config as config_module
 from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import generate_demo_data
 from mi_fitness_mcp.storage import Database
@@ -20,8 +21,10 @@ def client(tmp_path, monkeypatch):
     db_path = tmp_path / "api.db"
     generate_demo_data(Database(db_path), days=30)
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
+    monkeypatch.setattr(config_module, "get_config_path", lambda: tmp_path / "config.json")
     monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
     monkeypatch.setattr(api_module, "load_config", Config)
+    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: (None, None))
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     monkeypatch.setattr(api_module, "store_api_key_secret", lambda k, t: True)
@@ -606,6 +609,18 @@ def test_region_and_sync_request_validation_precede_side_effects(client, monkeyp
     assert not state.sync_tasks
 
 
+@pytest.mark.parametrize("background", [False, True])
+def test_sync_rejects_empty_selection_before_reserving_or_connecting(client, monkeypatch, background):
+    def unexpected(*_):
+        pytest.fail("empty selection reached context resolution or synchronization")
+
+    monkeypatch.setattr(api_module, "_resolve_context", unexpected)
+    monkeypatch.setattr(api_module, "_run_sync", unexpected)
+    response = client.post("/api/sync", json={"data_types": [], "background": background})
+    assert response.status_code == 400 and response.json() == {"detail": "data_types must not be empty"}
+    assert not client.app.state.sync_tasks and not client.app.state.active_sync_users
+
+
 def test_overview_uses_the_date_in_its_cache_key(client, monkeypatch):
     monkeypatch.setattr(api_module, "local_today_str", lambda: "2026-04-01")
     qs = client.app.state.default_context.query_service
@@ -683,6 +698,55 @@ def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(c
         assert len(saved) == 2  # The second login must not replace the default account.
 
 
+@pytest.mark.parametrize(("configured", "has_credentials"), [(True, True), (False, True), (True, False)])
+def test_first_qr_does_not_replace_default_saved_after_server_start(
+    client, monkeypatch, configured, has_credentials,
+):
+    from mi_fitness_mcp import auth, main
+
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    monkeypatch.setattr(state, "default_context", None)
+    monkeypatch.setattr(api_module, "load_config", config_module.load_config)
+    saved = []
+
+    def save_default(uid, token):
+        saved.append((uid, token))
+
+    monkeypatch.setattr(auth, "save_mi_fitness_token", save_default)
+    monkeypatch.setattr(api_module, "save_mi_fitness_token", save_default)
+    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: saved[-1] if saved else (None, None))
+    if configured and has_credentials:
+        main.cmd_setup(SimpleNamespace(mode="mi_fitness_cloud", user_id="account-a", pass_token="sample-a", region="de"))
+    elif configured:
+        config_module.save_config(Config(mode="mi_fitness_cloud", region="de"))
+    elif has_credentials:
+        save_default("account-a", "sample-a")
+    before_credentials = saved.copy()
+    path = config_module.get_config_path()
+    before_config = path.read_bytes() if path.exists() else None
+    assert state.config.mode == "not_configured"  # The server is still holding its startup snapshot.
+
+    async def get(*_args, **_kwargs):
+        return httpx.Response(200, json={"code": 0, "userId": "account-b", "passToken": "sample-b"})
+
+    seed_qr_session(state)
+    state.qr_sessions["fixture"]["region"] = "cn"
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
+    assert response.status_code == 200 and response.json()["user_id"] == "account-b"
+    row = state.db.api_key_row(response.json()["api_key"])
+    assert row["user_id"] == "account-b" and row["region"] == "cn"
+    assert saved == before_credentials
+    assert (path.read_bytes() if path.exists() else None) == before_config
+    assert state.config.region == ("de" if configured else Config().region)
+    if has_credentials:
+        assert state.default_context.user_id == "account-a"
+        assert state.default_context.region == state.config.region
+    else:
+        assert state.default_context is None
+
+
 def test_revocation_during_context_resolution_does_not_recreate_context(client, monkeypatch):
     state = client.app.state
     key = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
@@ -747,6 +811,57 @@ def test_sync_reserves_context_before_awaiting_retired_cleanup(client, monkeypat
     assert ctx.retired
     assert client.post("/api/sync", json={}).status_code == 401
     assert order == ["drain", "sync"]
+
+
+@pytest.mark.parametrize("keyed_first", [False, True])
+async def test_same_account_sync_and_status_share_reservation_across_credentials(tmp_path, monkeypatch, keyed_first):
+    for name in ("MI_FITNESS_DEMO", "MI_FITNESS_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(api_module, "load_config", lambda: Config(
+        mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "sync.db",
+    ))
+    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: ("fixture", "default-token"))
+    monkeypatch.setattr(api_module, "store_api_key_secret", lambda *_: True)
+    monkeypatch.setattr(api_module, "load_api_key_secret", lambda _: "issued-token")
+    started, finish = asyncio.Event(), asyncio.Event()
+
+    async def run_sync(*_):
+        started.set()
+        await finish.wait()
+        return {"status": "ok"}
+
+    async def unexpected_health_check(*_):
+        pytest.fail("the shared sync reservation must suppress cloud health checks on both paths")
+
+    monkeypatch.setattr(api_module, "_run_sync", run_sync)
+    monkeypatch.setattr(api_module.MiFitnessCloudAdapter, "health_check", unexpected_health_check)
+    async with api_module.lifespan(api_module.app):
+        state = api_module.app.state
+        key = api_module._create_key_record(state.db, "fixture", "issued-token", "cn", None)
+        keyed = {"X-API-Key": key}
+        first, second = (keyed, {}) if keyed_first else ({}, keyed)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1",
+        ) as http:
+            accepted = await http.post("/api/sync", headers=first, json={"background": True})
+            assert accepted.status_code == 200 and accepted.json()["status"] == "accepted"
+            task = state.sync_tasks[accepted.json()["sync_id"]]["task"]
+            try:
+                await asyncio.wait_for(started.wait(), 3)
+                blocked = await http.post("/api/sync", headers=second, json={"background": True})
+                assert blocked.status_code == 409
+                for headers in (first, second):
+                    status = await http.get("/api/status", headers=headers)
+                    assert status.status_code == 200 and status.json()["sync_in_progress"] is True
+            finally:
+                finish.set()
+                await asyncio.wait_for(task, 3)
+            resumed = await http.post("/api/sync", headers=second, json={})
+            assert resumed.status_code == 200 and resumed.json()["status"] == "ok"
+            assert not state.active_sync_users
+            for headers in (first, second):
+                status = await http.get("/api/status", headers=headers, params={"deep": False})
+                assert status.json()["sync_in_progress"] is False
 
 
 @pytest.mark.asyncio

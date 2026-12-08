@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.models import HeartRateSample
 from mi_fitness_mcp.services.sync_service import SyncService
 from mi_fitness_mcp.storage import Database
@@ -43,6 +44,98 @@ def sample(ts: datetime, bpm: int = 70) -> HeartRateSample:
 @pytest.fixture
 def db(tmp_path):
     return Database(tmp_path / "s.db")
+
+
+@pytest.mark.parametrize("chunk_days", [1, 2])
+async def test_activity_totals_survive_uploads_after_midnight_and_followup_sync(db, monkeypatch, chunk_days):
+    first, second, third = "2026-04-01", "2026-04-02", "2026-04-03"
+
+    def row(measured, uploaded, **payload):
+        return {
+            "sid": "band", "zone_offset": 28800,
+            "time": int(datetime.fromisoformat(uploaded).timestamp()),
+            "value": {"time": int(datetime.fromisoformat(measured).timestamp()), **payload},
+        }
+
+    steps = [
+        row(f"{first}T12:00+08:00", f"{first}T12:05+08:00", steps=3000, distance=1800),
+        row(f"{first}T23:45+08:00", f"{second}T00:05+08:00", steps=200, distance=120),
+        row(f"{second}T12:00+08:00", f"{second}T12:05+08:00", steps=1500, distance=900),
+    ]
+    calories = [
+        {"sid": item["sid"], "time": item["time"], "zone_offset": item["zone_offset"],
+         "value": {"time": item["value"]["time"], "calories": kcal}}
+        for item, kcal in zip(steps, (100, 8, 50), strict=True)
+    ]
+    # The extended upload window must not create a calorie-only day outside the request.
+    calories.append(row(f"{third}T12:00+08:00", f"{third}T12:05+08:00", calories=60))
+    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = ["daily_activity"]
+
+    async def request(_base_url, _path, payload):
+        records = steps if payload["key"] == "steps" else calories
+        return {"data_list": [item for item in records if payload["start_time"] <= item["time"] <= payload["end_time"]]}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    service = SyncService(adapter, db, chunk_days=chunk_days)
+    expected = [
+        {"date": first, "steps": 3200, "distance_m": 1920.0, "active_kcal": 108.0},
+        {"date": second, "steps": 1500, "distance_m": 900.0, "active_kcal": 50.0},
+    ]
+
+    def stored():
+        return db.query("daily_activity", "u1", first, third, columns=("date", "steps", "distance_m", "active_kcal"))
+
+    initial = await service.sync_many(["daily_activity"], first, second)
+    assert initial["status"] == "ok" and initial["records_added"] == 2
+    assert stored() == expected
+
+    retry = await service.sync_many(["daily_activity"], second, second, force_full=True)
+    assert retry["status"] == "ok"
+    assert (retry["records_added"], retry["records_updated"], retry["records_skipped"]) == (0, 0, 1)
+    assert stored() == expected
+
+
+async def test_sync_rolls_back_records_if_cursor_write_fails(db):
+    stamp = datetime(2025, 4, 2, 9, tzinfo=TZ)
+    service = SyncService(CloudStub([sample(stamp)]), db)
+    with db._get_connection() as conn:
+        conn.execute(
+            "CREATE TRIGGER reject_cursor BEFORE INSERT ON sync_cursor "
+            "BEGIN SELECT RAISE(ABORT, 'cursor fail'); END"
+        )
+    original_version = db.cache_token()
+    day = stamp.date().isoformat()
+
+    failed = await service.sync_data_type("heart_rate", day, day)
+    assert failed["status"] == "error" and failed["added"] == 0
+    assert failed["error_code"] == "IntegrityError" and failed["chunks"][0]["error"] == "cursor fail"
+    assert db.count("heart_rate", "u1", day, day) == 0
+    assert db.get_sync_state("u1", "heart_rate") is None
+    assert db.cache_token() == original_version
+
+    with db._get_connection() as conn:
+        conn.execute("DROP TRIGGER reject_cursor")
+    write_seq = db.cache_token()[0]
+    retried = await service.sync_data_type("heart_rate", day, day)
+    assert retried["status"] == "ok" and retried["added"] == 1
+    assert db.count("heart_rate", "u1", day, day) == 1
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == stamp.isoformat()
+    assert db.cache_token()[0] == write_seq + 1
+
+
+async def test_sync_many_rejects_empty_selection_before_connection(db, monkeypatch):
+    service = SyncService(CloudStub([]), db)
+
+    def unexpected(*_):
+        pytest.fail("empty selection attempted adapter discovery or connection")
+
+    monkeypatch.setattr(service.adapter, "get_available_data_types", unexpected)
+    monkeypatch.setattr(service, "_require_connection", unexpected)
+    with pytest.raises(ValueError, match="data_types must not be empty"):
+        await service.sync_many([])
+    assert not service.sync_in_progress
 
 
 @pytest.mark.asyncio

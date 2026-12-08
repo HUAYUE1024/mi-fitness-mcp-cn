@@ -71,7 +71,7 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
 
 def cmd_setup(args):
     from mi_fitness_mcp.auth import save_mi_fitness_token
-    from mi_fitness_mcp.config import Config, get_config_path, load_config, save_config
+    from mi_fitness_mcp.config import Config, config_lock, load_config, save_config
 
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
         user_id, pass_token, region = args.user_id, args.pass_token, args.region or "cn"
@@ -86,12 +86,13 @@ def cmd_setup(args):
         region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
-    save_mi_fitness_token(user_id, pass_token)
-    base = Config()
-    if get_config_path().exists():
-        with contextlib.suppress(Exception):
-            base = load_config()
-    save_config(base.model_copy(update={"mode": "mi_fitness_cloud", "region": region}))
+    with config_lock():
+        try:
+            base = load_config(initialize=False)
+        except Exception:
+            base = Config()
+        save_mi_fitness_token(user_id, pass_token)
+        save_config(base.model_copy(update={"mode": "mi_fitness_cloud", "region": region}))
     print(f"✅ 配置已保存（User ID: {user_id}，区域: {region}）")
     print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
 

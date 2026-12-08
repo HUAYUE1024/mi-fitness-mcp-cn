@@ -201,11 +201,10 @@ def _read_vault(passphrase: bytes) -> dict[str, str]:
 
 
 @contextlib.contextmanager
-def _vault_file_lock(path: Path) -> Iterator[None]:
-    """Cross-process exclusive lock around encrypted vault read/write operations."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    lock_path = path.with_name(path.name + ".lock")
-    with open(lock_path, "a+b") as lock_file:
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-process exclusive lock on a private, persistent lock file."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags, 0o600)) as lock_file:
         with contextlib.suppress(OSError):
             os.chmod(lock_path, 0o600)
         fd = lock_file.fileno()
@@ -237,6 +236,10 @@ def _vault_file_lock(path: Path) -> Iterator[None]:
             finally:
                 with contextlib.suppress(OSError):
                     fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _vault_file_lock(path: Path) -> contextlib.AbstractContextManager[None]:
+    return file_lock(path.with_name(path.name + ".lock"))
 
 
 def _replace_with_retry(src: Path, dst: Path) -> None:

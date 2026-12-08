@@ -148,6 +148,24 @@ async def test_activity_uses_measurement_bucket_at_midnight_and_ignores_sentinel
     assert item.collected_at.isoformat() == "2026-04-02T00:05:00+08:00"
 
 
+@pytest.mark.parametrize(("end", "fetch_end"), [
+    ("2026-04-01", "2026-04-02"),
+    ("9999-12-31", "9999-12-31"),
+])
+async def test_daily_activity_fetches_one_extra_upload_day_without_overflow(monkeypatch, end, fetch_end):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    adapter._connected, adapter._client = True, object()
+    windows = {}
+
+    async def fetch(key, start_date, end_date):
+        windows[key] = (start_date, end_date)
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    assert await _collect(adapter.iter_daily_activity(end, end)) == []
+    assert windows == {"steps": (end, fetch_end), "calories": (end, fetch_end)}
+
+
 @pytest.mark.parametrize("name", ["iter_spo2", "iter_stress", "iter_abnormal_heart_beat"])
 async def test_cloud_samples_skip_invalid_timestamps(name, monkeypatch):
     adapter = MiFitnessCloudAdapter(user_id="fixture")

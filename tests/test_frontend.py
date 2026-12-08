@@ -378,6 +378,46 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
     """)
 
 
+def test_admin_key_memory_override_survives_session_storage_write_failures(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        let stored = null, writable = false;
+        const writesDenied = () => { throw new DOMException('fixture quota', 'QuotaExceededError'); };
+        globalThis.localStorage = { getItem: () => null };
+        globalThis.sessionStorage = {
+          getItem: () => stored,
+          setItem: (_, value) => { if (!writable) writesDenied(); stored = value; },
+          removeItem: () => { if (!writable) writesDenied(); stored = null; },
+        };
+        globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
+        const events = [], headers = [];
+        globalThis.document = { dispatchEvent: (e) => events.push(e.type) };
+        globalThis.fetch = async (url, opts) => {
+          assert.equal(url, '/api/auth/keys');
+          headers.push(opts.headers);
+          return new Response('{"data":[]}');
+        };
+        const { get, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
+        setAdminKey('adm-mem');
+        setAdminKey('adm-mem');
+        assert.equal(getAdminKey(), 'adm-mem');
+        assert.deepEqual(events, ['auth-changed']);
+        await get('/api/auth/keys');
+        assert.equal(headers.at(-1)['X-Admin-Key'], 'adm-mem');
+        stored = 'stale-value';
+        setAdminKey('');
+        assert.equal(getAdminKey(), '');
+        await get('/api/auth/keys');
+        assert.ok(!('X-Admin-Key' in headers.at(-1)));
+        writable = true;
+        setAdminKey('adm-stored');
+        assert.equal(stored, 'adm-stored');
+        stored = 'storage-readable';
+        assert.equal(getAdminKey(), 'storage-readable');
+        assert.deepEqual(events, ['auth-changed', 'auth-changed', 'auth-changed']);
+    """)
+
+
 def test_sleep_failed_summary_and_fractional_insight_goal(tmp_path):
     _run_module_test(tmp_path, r"""
         import assert from 'node:assert/strict';

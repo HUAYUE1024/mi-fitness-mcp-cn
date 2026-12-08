@@ -1,3 +1,6 @@
+from datetime import UTC, datetime
+from types import SimpleNamespace
+
 import pytest
 
 from mi_fitness_mcp.services.sync_service import SyncService
@@ -24,6 +27,25 @@ class FakeDatabase:
 
     def upsert(self, data_type, records):
         return {"added": 0, "updated": 0, "skipped": 0}
+
+
+def test_nonempty_chunk_can_still_use_legacy_storage_stub(monkeypatch):
+    db = FakeDatabase()
+    events = []
+    stamps = [datetime(2026, 4, day, tzinfo=UTC) for day in (3, 1)]
+    rows = [SimpleNamespace(collected_at=ts) for ts in stamps]
+
+    def upsert(data_type, records):
+        events.append((data_type, records))
+        return {"added": len(records), "updated": 0, "skipped": 0}
+
+    def update_cursor(user_id, data_type, last):
+        events.append((user_id, data_type, last))
+
+    monkeypatch.setattr(db, "upsert", upsert)
+    monkeypatch.setattr(db, "update_sync_state", update_cursor)
+    assert SyncService(FakeAdapter(), db)._persist_chunk("daily_activity", rows, "collected_at")["added"] == 2
+    assert events == [("daily_activity", rows), ("u1", "daily_activity", max(stamps))]
 
 
 @pytest.mark.asyncio

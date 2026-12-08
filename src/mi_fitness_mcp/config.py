@@ -2,13 +2,19 @@
 
 import json
 import os
-from contextlib import suppress
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Literal
 
 from platformdirs import user_config_dir, user_data_dir, user_log_dir
 from pydantic import BaseModel, ConfigDict, Field
+
+from mi_fitness_mcp.security import file_lock
+
+_CONFIG_LOCK = threading.Lock()
 
 
 def _default_database_path() -> Path:
@@ -50,13 +56,26 @@ def get_config_path() -> Path:
     return get_config_dir() / "config.json"
 
 
-def load_config() -> Config:
+@contextmanager
+def config_lock() -> Iterator[None]:
+    """Serialize default-account changes. Acquire before accessing the credential vault."""
+    with _CONFIG_LOCK, file_lock(get_config_path().with_name("config.json.lock")):
+        yield
+
+
+def load_config(*, initialize: bool = True) -> Config:
+    """Use initialize=False for reads while already holding config_lock()."""
     config_path = get_config_path()
     if not config_path.exists():
         config = Config()
-        with suppress(OSError):
-            save_config(config)
-        return config
+        if not initialize:
+            return config
+        with suppress(OSError), config_lock():
+            if not config_path.exists():
+                save_config(config)
+                return config
+        if not config_path.exists():
+            return config
 
     with open(config_path, encoding="utf-8") as f:
         data = json.load(f)
