@@ -9,10 +9,16 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    uses: ./.github/workflows/ci.yml
+
   build:
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -20,6 +26,17 @@ jobs:
         run: |
           python -m pip install --upgrade pip build
           python -m build
+      - name: Smoke-test the release wheel in a clean venv
+        shell: bash
+        run: |
+          shopt -s nullglob
+          wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
+          test "${#wheels[@]}" -eq 1
+          smoke_python="$RUNNER_TEMP/mi-fitness-wheel-smoke/bin/python"
+          python -m venv "$RUNNER_TEMP/mi-fitness-wheel-smoke"
+          "$smoke_python" -m pip install "${wheels[0]}[all]"
+          cd "$RUNNER_TEMP"
+          "$smoke_python" -I "$GITHUB_WORKSPACE/tools/smoke_release.py"
       - uses: actions/upload-artifact@v4
         with:
           name: dist
@@ -49,6 +66,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: docker/setup-qemu-action@v3
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3

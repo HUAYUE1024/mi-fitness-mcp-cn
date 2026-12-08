@@ -4,7 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
+from mi_fitness_mcp.adapters.base import InvalidRecordError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import (
     MiFitnessCloudAdapter,
     _is_authentication_error,
@@ -26,8 +26,8 @@ def test_optional_number_helpers():
     assert adapter._optional_int("7") == 7
 
 
-@pytest.mark.parametrize("value", ["inf", "-inf", "nan", True, False, -0.5])
-def test_optional_numbers_reject_non_finite_booleans_and_negative_values(value):
+@pytest.mark.parametrize("value", ["inf", "-inf", "nan", -0.5])
+def test_optional_numbers_keep_device_sentinels_missing(value):
     adapter = MiFitnessCloudAdapter()
     assert adapter._optional_float(value) is None
     assert adapter._optional_int(value) is None
@@ -35,18 +35,10 @@ def test_optional_numbers_reject_non_finite_booleans_and_negative_values(value):
     assert adapter._parse_non_negative_int(value) is None
 
 
-def test_batch_value_decoder_never_combines_source_records(monkeypatch):
-    decoded = []
-    decode = cloud._JSON_DECODE
-
-    def observe(raw):
-        decoded.append(raw)
-        return decode(raw)
-
-    monkeypatch.setattr(cloud, "_JSON_DECODE", observe)
-    raw = ['{"steps":10}', '{"broken":', '{"steps":2}']
-    assert cloud._parse_values_batch([{"value": v} for v in raw]) == [{"steps": 10}, {}, {"steps": 2}]
-    assert decoded == raw
+@pytest.mark.parametrize("value", [True, False, [], {}, "synthetic-invalid"])
+def test_wrong_numeric_field_types_are_not_missing(value):
+    with pytest.raises(InvalidRecordError, match="^invalid_field_type$"):
+        MiFitnessCloudAdapter()._optional_int(value)
 
 
 async def test_close_during_connect_cannot_reopen_retired_adapter(monkeypatch):
@@ -80,6 +72,16 @@ def test_parse_value_dict_and_json():
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
     assert adapter._parse_value({"value": {"steps": 1}}) == {"steps": 1}
     assert adapter._parse_value({"value": '{"steps": 2}'}) == {"steps": 2}
+
+
+@pytest.mark.parametrize(("value", "category"), [
+    ('{"synthetic-private":', "invalid_json"), (" ", "invalid_json"),
+    (0, "invalid_value_type"), ([], "invalid_value_type"),
+    ('"synthetic-private"', "invalid_value_type"), ("[]", "invalid_value_type"),
+])
+def test_nonempty_bad_values_have_only_a_fixed_error_category(value, category):
+    with pytest.raises(InvalidRecordError, match=f"^{category}$"):
+        MiFitnessCloudAdapter._parse_value({"value": value})
 
 
 def test_record_datetime_uses_zone_offset():

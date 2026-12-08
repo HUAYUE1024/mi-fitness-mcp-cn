@@ -3,6 +3,7 @@ name: ci
 on:
   push:
   pull_request:
+  workflow_call:
 
 jobs:
   test:
@@ -12,6 +13,8 @@ jobs:
         python-version: ["3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
@@ -21,7 +24,7 @@ jobs:
           pip install -e ".[all,dev]"
       - name: Ruff
         run: |
-          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py
+          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
       - name: Pytest
         run: |
           pytest -q

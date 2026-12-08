@@ -10,7 +10,9 @@ from datetime import UTC, datetime, timedelta
 from operator import attrgetter
 from typing import Any, TypeVar
 
-from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError
+from pydantic import ValidationError
+
+from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.storage import Database
@@ -193,6 +195,10 @@ class SyncService:
                 failure_status = "error"
                 if isinstance(exc, TimeoutError):
                     code, message = "timeout", "Data type synchronization timed out"
+                elif isinstance(exc, (InvalidRecordError, ValidationError)):
+                    failure_status, code = "incomplete", "invalid_record"
+                    category = str(exc) if isinstance(exc, InvalidRecordError) else "invalid_record_fields"
+                    message = f"{data_type} {chunk['start_date']}..{chunk['end_date']}: {category}"
                 elif isinstance(exc, IncompletePageError):
                     failure_status, code, message = "incomplete", "incomplete_page", str(exc)
                 else:

@@ -242,6 +242,116 @@ async def test_explicit_empty_page_is_success_without_inventing_records_or_curso
     assert db.count(kind, "u1", day, day) == 0 and db.get_sync_state("u1", kind) is None
 
 
+@pytest.mark.parametrize("values", [[], [None, "", "null", {}, "{}", {"steps": None, "distance": -1}]])
+async def test_absent_activity_values_are_success_without_inventing_records_or_cursor(db, monkeypatch, values):
+    day = "2026-04-06"
+    records = [
+        {**activity_upload(f"{day}T12:00", f"{day}T12:00", 8), "value": value} for value in values
+    ]
+    service = SyncService(activity_adapter(monkeypatch, "cn", records), db)
+    result = await service.sync_data_type("daily_activity", day, day)
+    assert result["status"] == "ok" and result["added"] == 0
+    assert db.count("daily_activity", "u1", day, day) == 0
+    assert db.get_sync_state("u1", "daily_activity") is None
+
+
+async def test_corrupt_steps_block_whole_chunk_but_keep_previous_chunk_and_independent_type(db, monkeypatch, caplog):
+    first, second, good_day, bad_day, calorie_only, end = (
+        "2026-04-06", "2026-04-13", "2026-04-16", "2026-04-17", "2026-04-18", "2026-04-19",
+    )
+    secret = "synthetic-private-marker"
+    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = ["daily_activity", "stress"]
+    repaired = False
+
+    def row(day, **payload):
+        return activity_upload(f"{day}T12:00", f"{day}T12:00", 8, **payload)
+
+    async def request(_base, _path, payload):
+        bad = row(bad_day, steps=2400)
+        if not repaired:
+            bad["value"] = f'{{"{secret}":'
+        records = {
+            "steps": [row(first, steps=0), row(good_day, steps=6000), bad],
+            "calories": [row(bad_day, calories=45), row(calorie_only, calories=60)],
+            "stress": [row(bad_day, stress=0)],
+        }[payload["key"]]
+        return {"data_list": [r for r in records if payload["start_time"] <= r["time"] <= payload["end_time"]],
+                "has_more": False}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    service = SyncService(adapter, db)
+
+    def activity_rows():
+        return db.query("daily_activity", "u1", first, end, columns=("date", "steps", "steps_recorded"))
+
+    result = await service.sync_many(["daily_activity", "stress"], first, end)
+    activity, stress = result["results"]
+    assert result["status"] == activity["status"] == "partial"
+    assert [c["status"] for c in activity["chunks"]] == ["ok", "incomplete"]
+    assert activity["chunks"][1] == {
+        "start_date": second, "end_date": end, "status": "incomplete", "error_code": "invalid_record",
+        "error": f"daily_activity {second}..{end}: invalid_json",
+    }
+    assert stress["status"] == "ok" and db.count("stress", "u1", first, end) == 1
+    assert db.get_sync_state("u1", "stress")["last_record_timestamp"] == f"{bad_day}T12:00:00+08:00"
+    assert activity_rows() == [{"date": first, "steps": 0, "steps_recorded": 1}]
+    checkpoint = db.get_sync_state("u1", "daily_activity")
+    assert checkpoint["last_record_timestamp"] == first
+    isolated = await service.sync_data_type("daily_activity", second, end)
+    assert isolated["status"] == "incomplete" and isolated["added"] == 0
+    assert db.count("daily_activity", "u1", second, end) == 0
+    assert db.get_sync_state("u1", "daily_activity") == checkpoint
+    assert secret not in str(result) + str(isolated) + caplog.text
+
+    repaired = True
+    retry = await service.sync_data_type("daily_activity", first, end, force_full=True)
+    assert (retry["status"], retry["added"], retry["updated"], retry["skipped"]) == ("ok", 3, 0, 1)
+    assert activity_rows() == [
+        {"date": first, "steps": 0, "steps_recorded": 1},
+        {"date": good_day, "steps": 6000, "steps_recorded": 1},
+        {"date": bad_day, "steps": 2400, "steps_recorded": 1},
+        {"date": calorie_only, "steps": 0, "steps_recorded": 0},
+    ]
+    assert db.get_sync_state("u1", "daily_activity")["last_record_timestamp"] == calorie_only
+    again = await service.sync_data_type("daily_activity", second, end, force_full=True)
+    assert (again["status"], again["added"], again["updated"], again["skipped"]) == ("ok", 0, 0, 3)
+    assert db.count("daily_activity", "u1", first, end) == 4
+    assert db.get_sync_state("u1", "daily_activity")["last_record_timestamp"] == calorie_only
+
+
+@pytest.mark.parametrize(("kind", "key", "value", "category"), [
+    ("daily_activity", "steps", {"steps": []}, "invalid_field_type"),
+    ("daily_activity", "calories", {"calories": "not-a-number"}, "invalid_field_type"),
+    ("heart_rate", "heart_rate", '[1, 2]', "invalid_value_type"),
+    ("heart_rate", "resting_heart_rate", '{"bpm":', "invalid_json"),
+    ("sleep", "sleep", '{"bedtime":', "invalid_json"),
+    ("workouts", None, 0, "invalid_value_type"),
+    ("body_measurements", "weight", {"weight": True}, "invalid_field_type"),
+    ("spo2", "spo2", {"spo2": []}, "invalid_field_type"),
+    ("stress", "stress", '{"stress":', "invalid_json"),
+    ("abnormal_heart_beat", "abnormal_heart_beat", '{"event":', "invalid_json"),
+])
+async def test_record_corruption_is_not_a_successful_empty_result(db, monkeypatch, kind, key, value, category):
+    day = "2026-04-06"
+    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = [kind]
+    row = {**activity_upload(f"{day}T12:00", f"{day}T12:00", 8), "value": value}
+
+    async def request(_base, _path, payload):
+        field = "sport_records" if "key" not in payload else "data_list"
+        return {field: [row] if payload.get("key") == key else [], "has_more": False}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    result = await SyncService(adapter, db).sync_data_type(kind, day, day)
+    assert (result["status"], result["added"], result["error_code"]) == ("incomplete", 0, "invalid_record")
+    assert result["error"] == f"{kind} {day}..{day}: {category}"
+    assert db.count(kind, "u1", day, day) == 0
+    assert db.get_sync_state("u1", kind) is None
+
+
 async def test_sync_many_rejects_empty_selection_before_connection(db, monkeypatch):
     service = SyncService(CloudStub([]), db)
 

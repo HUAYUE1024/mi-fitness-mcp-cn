@@ -20,6 +20,10 @@ class IncompletePageError(RuntimeError):
     """The upstream did not prove that the requested page sequence was complete."""
 
 
+class InvalidRecordError(RuntimeError):
+    """A record cannot be decoded; the message is a fixed error category, never its payload."""
+
+
 class DataAdapter(ABC):
     """Abstract base class for data source adapters."""
 
