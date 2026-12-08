@@ -535,3 +535,111 @@ async def test_iter_body_measurements_skips_zero_weight_and_tolerates_zero_bmi(m
     assert items[0].bmi is None
     assert items[0].body_fat_pct is None
     assert items[0].visceral_fat_score is None
+
+
+@pytest.mark.asyncio
+async def test_cloud_null_payloads_sentinels_and_float_visceral_fat(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
+    adapter._connected = True
+    adapter._client = object()
+
+    async def fake_fetch(key, start_date, end_date, region=None):
+        if key == "weight":
+            return [
+                {"time": 1743465600, "zone_offset": 0, "value": None},
+                {"time": 1743465700, "zone_offset": 0, "value": "null"},
+                {
+                    "time": 1743469200,
+                    "zone_offset": 0,
+                    "value": '{"weight": 70.2, "bmi": -1, "body_fat_rate": -1, "visceral_fat": 8.5, "body_age": -1}',
+                },
+            ]
+        if key == "heart_rate":
+            return [
+                {"time": 1743465600, "zone_offset": 0, "value": '{"bpm": 0}'},
+                {"time": 1743465700, "zone_offset": 0, "value": '{"bpm": -1}'},
+                {"time": 1743465800, "zone_offset": 0, "value": '{"bpm": 72}'},
+            ]
+        if key == "spo2":
+            return [
+                {"time": 1743465600, "zone_offset": 0, "value": '{"spo2": 0}'},
+                {"time": 1743465700, "zone_offset": 0, "value": '{"spo2": 255}'},
+                {"time": 1743465800, "zone_offset": 0, "value": '{"spo2": 98}'},
+            ]
+        if key == "stress":
+            return [
+                {"time": 1743465600, "zone_offset": 0, "value": '{"stress": -1}'},
+                {"time": 1743465700, "zone_offset": 0, "value": '{"stress": 255}'},
+                {"time": 1743465800, "zone_offset": 0, "value": '{"stress": 45}'},
+            ]
+        return []
+
+    monkeypatch.setattr(adapter, "_fetch_key", fake_fetch)
+
+    weights = await _collect(adapter.iter_body_measurements("2025-04-01", "2025-04-01"))
+    assert len(weights) == 1
+    assert weights[0].weight_kg == 70.2
+    assert weights[0].bmi is None and weights[0].body_fat_pct is None and weights[0].metabolic_age is None
+    assert weights[0].visceral_fat_score == 8.5
+
+    hrs = await adapter.fetch_heart_rate_batch("2025-04-01", "2025-04-01")
+    assert [h.bpm for h in hrs] == [72]
+
+    spo2s = await _collect(adapter.iter_spo2("2025-04-01", "2025-04-01"))
+    assert [s.spo2_pct for s in spo2s] == [98]
+
+    stresses = await _collect(adapter.iter_stress("2025-04-01", "2025-04-01"))
+    assert [s.stress_score for s in stresses] == [45]
+
+
+@pytest.mark.asyncio
+async def test_refresh_auth_cancellation_restores_connected_state(monkeypatch):
+    import asyncio
+
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
+    adapter._connected = True
+    adapter._client = object()
+    adapter._auth_epoch = 1
+
+    entered = asyncio.Event()
+
+    async def slow_login(_uid, _tok):
+        entered.set()
+        await asyncio.sleep(10)
+
+    monkeypatch.setattr(adapter, "_login_with_token", slow_login)
+    task = asyncio.create_task(adapter._refresh_auth(1))
+    await entered.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    # Restored so surviving requests / TaskGroup siblings are not poisoned.
+    assert adapter.is_connected() is True
+    assert adapter._auth_epoch == 1
+
+
+@pytest.mark.asyncio
+async def test_login_with_token_rejects_empty_cookies(monkeypatch):
+    import base64
+    import json
+
+    import httpx
+
+    adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
+
+    class FakeClient:
+        async def get(self, url, **_kwargs):
+            if "serviceLogin" in url:
+                payload = {
+                    "code": 0,
+                    "userId": "u1",
+                    "passToken": "p2",
+                    "ssecurity": base64.b64encode(b"0123456789abcdef").decode(),
+                    "location": "https://hlth.io.mi.com/sts?d=1",
+                }
+                return httpx.Response(200, text="&&&START&&&" + json.dumps(payload), request=httpx.Request("GET", url))
+            return httpx.Response(200, headers={}, request=httpx.Request("GET", url))
+
+    adapter._client = FakeClient()
+    with pytest.raises(RuntimeError, match="incomplete session"):
+        await adapter._login_with_token("u1", "p1")

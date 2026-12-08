@@ -22,6 +22,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -47,6 +48,7 @@ from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
 from mi_fitness_mcp.security import (
+    LOOPBACK_HOSTS,
     build_async_http_client,
     cors_origins_from_env,
     default_allowed_hosts,
@@ -77,6 +79,7 @@ LOGIN_PREFIX = "&&&START&&&"
 QR_MAX_SESSIONS = 20
 QR_FAILURE_PAUSE = 2.0
 MAX_SYNC_TASKS = 100
+MAX_USER_CONTEXTS = 64
 API_KEY_SECRET_TTL_SECONDS = 300.0
 LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
 PACKAGE_DIR = Path(__file__).resolve().parent
@@ -123,6 +126,48 @@ class UserContext:
     sync_service: SyncService | None = None
     query_service: AnalyticsService | None = None
     sync_running: bool = False
+    close_on_idle: bool = False
+
+
+def _evict_excess_contexts_locked(state: Any) -> list[UserContext]:
+    """Keep cached UserContexts bounded; never evict contexts with active syncs."""
+    contexts = state.contexts
+    evicted: list[UserContext] = []
+    if len(contexts) <= MAX_USER_CONTEXTS:
+        return evicted
+    for key in list(contexts):
+        if len(contexts) <= MAX_USER_CONTEXTS:
+            break
+        candidate = contexts[key]
+        if candidate.sync_running:
+            continue
+        evicted.append(contexts.pop(key))
+    if evicted:
+        retired = getattr(state, "retired_contexts", None)
+        if retired is not None:
+            retired.extend(evicted)
+    return evicted
+
+
+async def _close_contexts(contexts: list[UserContext]) -> None:
+    for ctx in contexts:
+        if ctx.adapter is None:
+            continue
+        if ctx.sync_running:
+            ctx.close_on_idle = True
+            continue
+        with suppress(Exception):
+            await ctx.adapter.close()
+
+
+async def _drain_retired_contexts(state: Any) -> None:
+    retired = getattr(state, "retired_contexts", None)
+    if not retired:
+        return
+    with state.context_lock:
+        to_close = list(retired)
+        retired.clear()
+    await _close_contexts(to_close)
 
 
 def _build_context(db: Database, config, user_id: str, pass_token: str, region: str) -> UserContext:
@@ -171,7 +216,8 @@ async def lifespan(app: FastAPI):
     app.state.db = db
     app.state.demo = demo
     app.state.default_context = default_context
-    app.state.contexts = {}
+    app.state.contexts = OrderedDict()
+    app.state.retired_contexts = []
     app.state.context_lock = threading.Lock()
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
@@ -183,21 +229,32 @@ async def lifespan(app: FastAPI):
     try:
         yield
     finally:
-        tasks = [e.get("task") for e in app.state.sync_tasks.values() if e.get("task")]
-        for task in tasks:
-            if not task.done():
-                task.cancel()
-        if tasks:
-            await asyncio.gather(*tasks, return_exceptions=True)
-        contexts = [*app.state.contexts.values(), app.state.default_context]
-        for ctx in filter(None, contexts):
-            if ctx.adapter:
-                await ctx.adapter.close()
-        if app.state.qr_http_client is not None:
-            await app.state.qr_http_client.aclose()
-            app.state.qr_http_client = None
-        if hasattr(db, "close"):
-            db.close()
+        try:
+            tasks = [e.get("task") for e in app.state.sync_tasks.values() if e.get("task")]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            with app.state.context_lock:
+                contexts = [
+                    *app.state.contexts.values(),
+                    *app.state.retired_contexts,
+                    app.state.default_context,
+                ]
+                app.state.contexts.clear()
+                app.state.retired_contexts.clear()
+            for ctx in filter(None, contexts):
+                if ctx.adapter:
+                    with suppress(Exception):
+                        await ctx.adapter.close()
+            if app.state.qr_http_client is not None:
+                with suppress(Exception):
+                    await app.state.qr_http_client.aclose()
+                app.state.qr_http_client = None
+        finally:
+            if hasattr(db, "close"):
+                await asyncio.to_thread(db.close)
 
 
 def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
@@ -268,13 +325,17 @@ class LocalSecurityMiddleware:
             if k == b"host":
                 host = v.decode("latin-1")
                 break
-        if not host_allowed(host, self.allowed_hosts):
+        path = scope.get("path", "")
+        method = scope.get("method", "")
+        is_loopback_healthz = (
+            method == "GET" and path == "/healthz" and host_allowed(host, LOOPBACK_HOSTS)
+        )
+        if not is_loopback_healthz and not host_allowed(host, self.allowed_hosts):
             await JSONResponse({"detail": "Host not allowed"}, status_code=403)(
                 scope, receive, send
             )
             return
 
-        path = scope.get("path", "")
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
         no_store = path in ("/", "/dashboard") or path.startswith("/api/")
         immutable_vendor = not no_store and path.startswith("/static/vendor/")
@@ -346,6 +407,9 @@ def _resolve_context(request: Request) -> UserContext:
                 if ctx is None:
                     ctx = _build_context(state.db, state.config, *cache_key)
                     state.contexts[cache_key] = ctx
+                    _evict_excess_contexts_locked(state)
+                elif isinstance(state.contexts, OrderedDict):
+                    state.contexts.move_to_end(cache_key)
                 now_mono = time.monotonic()
                 touched = state.key_last_touched
                 should_touch = now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
@@ -382,8 +446,11 @@ def _qs(request: Request) -> AnalyticsService:
 
 async def _resolve_context_async(request: Request) -> UserContext:
     if request.headers.get("x-api-key"):
-        return await anyio.to_thread.run_sync(_resolve_context, request)
-    return _resolve_context(request)
+        ctx = await anyio.to_thread.run_sync(_resolve_context, request)
+    else:
+        ctx = _resolve_context(request)
+    await _drain_retired_contexts(request.app.state)
+    return ctx
 
 
 def _response_cache(request: Request) -> TTLCache:
@@ -501,34 +568,35 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
     adapter.http_timeout = state.config.http_timeout_seconds
     adapter.request_retries = state.config.request_retries
     adapter.max_pages = state.config.max_pages
-    connected = await adapter.connect()
-    error = adapter.last_error
-    if not connected:
-        await adapter.close()
-        raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
+    kept = False
     try:
+        connected = await adapter.connect()
+        error = adapter.last_error
+        if not connected:
+            raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
         key = await anyio.to_thread.run_sync(
             _create_key_record, state.db, body.user_id, body.pass_token, region, body.label
         )
-    except Exception:
-        await adapter.close()
-        raise
-    # 复用已通过登录验证的热连接上下文，避免新 Key 首次调用时二次登录
-    cache_key = (body.user_id, body.pass_token, region)
-    with state.context_lock:
-        keep_adapter = cache_key not in state.contexts
-        if keep_adapter:
-            state.contexts[cache_key] = UserContext(
-                user_id=body.user_id,
-                region=region,
-                adapter=adapter,
-                sync_service=SyncService(
-                    adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
-                ),
-                query_service=AnalyticsService(state.db, body.user_id),
-            )
-    if not keep_adapter:
-        await adapter.close()
+        # 复用已通过登录验证的热连接上下文，避免新 Key 首次调用时二次登录
+        cache_key = (body.user_id, body.pass_token, region)
+        with state.context_lock:
+            kept = cache_key not in state.contexts
+            if kept:
+                state.contexts[cache_key] = UserContext(
+                    user_id=body.user_id,
+                    region=region,
+                    adapter=adapter,
+                    sync_service=SyncService(
+                        adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
+                    ),
+                    query_service=AnalyticsService(state.db, body.user_id),
+                )
+                _evict_excess_contexts_locked(state)
+    finally:
+        if not kept:
+            with anyio.CancelScope(shield=True), suppress(Exception):
+                await adapter.close()
+    await _drain_retired_contexts(state)
     return {
         "api_key": key,
         "user_id": body.user_id,
@@ -564,32 +632,83 @@ def list_keys(request: Request) -> dict:
 
 
 @app.delete("/api/auth/keys/{key_prefix}")
-def revoke_key(key_prefix: str, request: Request) -> dict:
+async def revoke_key(key_prefix: str, request: Request) -> dict:
     """按前缀吊销。前缀至少 12 位，且必须唯一匹配，避免 `mif_` 一次吊销全部 Key。"""
     _require_admin(request)
     if len(key_prefix) < 12:
         raise HTTPException(status_code=400, detail="前缀至少 12 位（mif_sk_ 之后再取几位）")
-    db = request.app.state.db
-    with db._write_lock, db._get_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        matches = [
-            r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 0").fetchall()
-            if r["key"].startswith(key_prefix)
-        ]
-        if not matches:
-            conn.rollback()
-            raise HTTPException(status_code=404, detail="没有匹配的 Key")
-        if len(matches) > 1:
-            conn.rollback()
-            raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
-        conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (matches[0],))
-        conn.commit()
-    delete_api_key_secret(matches[0])
-    if getattr(request.app.state, "secret_cache", None) is not None:
-        request.app.state.secret_cache.delete(matches[0])
-    with request.app.state.context_lock:
-        request.app.state.key_last_touched.pop(matches[0], None)
-    return {"status": "ok", "revoked": [_mask(matches[0])]}
+    state = request.app.state
+    db = state.db
+
+    def _revoke_sync() -> tuple[str, list[UserContext]]:
+        with db._write_lock, db._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            active_rows = conn.execute(
+                "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
+            ).fetchall()
+            matches = [r for r in active_rows if r["key"].startswith(key_prefix)]
+            if not matches:
+                conn.rollback()
+                raise HTTPException(status_code=404, detail="没有匹配的 Key")
+            if len(matches) > 1:
+                conn.rollback()
+                raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
+            target = matches[0]
+            target_key = target["key"]
+            conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (target_key,))
+            remaining_rows = [
+                r
+                for r in active_rows
+                if r["key"] != target_key
+                and r["user_id"] == target["user_id"]
+                and r["region"] == target["region"]
+            ]
+            conn.commit()
+
+        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        revoked_token: str | None = None
+        if secret_cache is not None:
+            hit, cached = secret_cache.get(target_key)
+            if hit:
+                revoked_token = cached
+        if not revoked_token:
+            revoked_token = load_api_key_secret(target_key) or target["pass_token"] or None
+
+        delete_api_key_secret(target_key)
+        if secret_cache is not None:
+            secret_cache.delete(target_key)
+
+        evicted: list[UserContext] = []
+        contexts = getattr(state, "contexts", None)
+        lock = getattr(state, "context_lock", None)
+        if lock is not None:
+            with lock:
+                touched = getattr(state, "key_last_touched", None)
+                if touched is not None:
+                    touched.pop(target_key, None)
+                if contexts is not None and revoked_token:
+                    still_used = False
+                    for other in remaining_rows:
+                        other_token = None
+                        if secret_cache is not None:
+                            hit, cached = secret_cache.get(other["key"])
+                            if hit:
+                                other_token = cached
+                        if not other_token:
+                            other_token = load_api_key_secret(other["key"]) or other["pass_token"]
+                        if other_token == revoked_token:
+                            still_used = True
+                            break
+                    if not still_used:
+                        ctx = contexts.pop((target["user_id"], revoked_token, target["region"]), None)
+                        if ctx is not None:
+                            evicted.append(ctx)
+        return target_key, evicted
+
+    revoked_key, evicted_contexts = await anyio.to_thread.run_sync(_revoke_sync)
+    await _close_contexts(evicted_contexts)
+    await _drain_retired_contexts(state)
+    return {"status": "ok", "revoked": [_mask(revoked_key)]}
 
 
 # ---------------------------------------------------------------- 扫码登录
@@ -842,35 +961,45 @@ async def _run_sync(
 
 
 async def _background_sync(app: FastAPI, sync_id: str, ctx: UserContext, arguments: dict) -> None:
-    entry = app.state.sync_tasks[sync_id]
-    entry["status"] = "running"
-    progress = entry["progress"] = {}
-
-    def on_progress(chunk: dict) -> None:
-        data_type = chunk["data_type"]
-        completed = progress.get(data_type, {}).get("completed_chunks", 0)
-        progress[data_type] = {
-            **chunk, "completed_chunks": completed + (chunk["status"] == "ok"),
-        }
-
+    entry: dict[str, Any] | None = None
     try:
+        entry = app.state.sync_tasks[sync_id]
+        entry["status"] = "running"
+        progress = entry["progress"] = {}
+
+        def on_progress(chunk: dict) -> None:
+            data_type = chunk["data_type"]
+            completed = progress.get(data_type, {}).get("completed_chunks", 0)
+            progress[data_type] = {
+                **chunk, "completed_chunks": completed + (chunk["status"] == "ok"),
+            }
+
         entry.update(await _run_sync(ctx, app.state.config, {**arguments, "sync_id": sync_id}, on_progress))
     except HTTPException as exc:
-        entry.update({"status": "error", "error": exc.detail})
+        if entry is not None:
+            entry.update({"status": "error", "error": exc.detail})
     except asyncio.CancelledError:
-        entry["status"] = "cancelled"
+        if entry is not None:
+            entry["status"] = "cancelled"
         raise
     except Exception as exc:
-        entry.update({"status": "error", "error": str(exc)})
+        if entry is not None:
+            entry.update({"status": "error", "error": str(exc)})
     finally:
         ctx.sync_running = False
-        entry.pop("task", None)
+        if entry is not None:
+            entry.pop("task", None)
+        if ctx.close_on_idle and ctx.adapter is not None:
+            ctx.close_on_idle = False
+            with anyio.CancelScope(shield=True), suppress(Exception):
+                await ctx.adapter.close()
 
 
 @app.post("/api/sync")
 async def post_sync(req: SyncRequest, request: Request) -> dict:
     """触发一次同步。不传日期则按增量游标/最近30天回溯；长任务建议 background=true。"""
     ctx = await anyio.to_thread.run_sync(_resolve_context, request)
+    await _drain_retired_contexts(request.app.state)
     if ctx.sync_service is None:
         raise HTTPException(status_code=503, detail="Sync service not initialized")
     if ctx.sync_running:
@@ -885,15 +1014,26 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
         for old in [i for i, e in tasks.items() if "task" not in e][: max(0, len(tasks) - MAX_SYNC_TASKS + 1)]:
             tasks.pop(old, None)
         sync_id = str(uuid.uuid4())
-        task = asyncio.create_task(_background_sync(request.app, sync_id, ctx, arguments))
         tasks[sync_id] = {
-            "sync_id": sync_id, "status": "queued", "owner": (ctx.user_id, ctx.region), "task": task,
+            "sync_id": sync_id, "status": "queued", "owner": (ctx.user_id, ctx.region),
         }
+        try:
+            task = asyncio.create_task(_background_sync(request.app, sync_id, ctx, arguments))
+        except BaseException:
+            tasks.pop(sync_id, None)
+            ctx.sync_running = False
+            raise
+        if not task.done():
+            tasks[sync_id]["task"] = task
         return {"status": "accepted", "sync_id": sync_id}
     try:
         return await _run_sync(ctx, request.app.state.config, {**arguments, "sync_id": str(uuid.uuid4())})
     finally:
         ctx.sync_running = False
+        if ctx.close_on_idle and ctx.adapter is not None:
+            ctx.close_on_idle = False
+            with anyio.CancelScope(shield=True), suppress(Exception):
+                await ctx.adapter.close()
 
 
 @app.get("/api/sync/{sync_id}")
@@ -1080,6 +1220,8 @@ async def get_coverage(request: Request, data_types: Annotated[list[str] | None,
 @app.get("/api/overview")
 async def get_overview(request: Request, date: str | None = None) -> Response:
     """某天（默认今天）的健康快照：当日数据、昨晚睡眠、最新心率/血氧/压力/体重与近 7 天均值。"""
+    if date is not None:
+        validate_date(date, "date")
     target_date = date or local_today_str()
     return await _cached_json(
         request,

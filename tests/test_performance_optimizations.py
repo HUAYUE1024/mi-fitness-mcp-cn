@@ -334,3 +334,59 @@ def test_demo_data_still_works_with_refactored_storage(tmp_path):
     generate_demo_data(db, days=7, seed=1)
     assert db.count("daily_activity", DEMO_USER_ID, "1970-01-01", "2100-01-01") > 0
     db.close()
+
+
+@pytest.mark.asyncio
+async def test_ttlcache_leader_cancellation_does_not_cancel_coalesced_follower():
+    cache = TTLCache("sf_cancel")
+    started = asyncio.Event()
+    release = asyncio.Event()
+    calls = 0
+
+    async def slow():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"ok": True}
+
+    leader = asyncio.create_task(cache.get_or_set_async("k", slow, 60.0))
+    await started.wait()
+    follower = asyncio.create_task(cache.get_or_set_async("k", slow, 60.0))
+    await asyncio.sleep(0)
+
+    leader.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await leader
+
+    release.set()
+    assert await follower == {"ok": True}
+    assert calls == 1
+
+
+@pytest.mark.asyncio
+async def test_ttlcache_clear_and_force_refresh_do_not_repopulate_stale_inflight(monkeypatch):
+    cache = TTLCache("sf_epoch")
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def stale():
+        started.set()
+        await release.wait()
+        return "stale"
+
+    t = asyncio.create_task(cache.get_or_set_async("k", stale, 60.0))
+    await started.wait()
+    cache.clear()
+    # A force_refresh write also advances epoch and must not be overwritten by the stale flight.
+    fresh = await cache.get_or_set_async("k", lambda: asyncio.sleep(0, result="fresh"), 60.0, force_refresh=True)
+    assert fresh == "fresh"
+    release.set()
+    assert await t == "stale"
+    assert cache.get("k") == (True, "fresh")
+
+    # MI_FITNESS_CACHE_ENABLED=0 bypasses singleflight and increments bypasses.
+    monkeypatch.setenv("MI_FITNESS_CACHE_ENABLED", "0")
+    before = cache.bypasses
+    assert await cache.get_or_set_async("k2", lambda: asyncio.sleep(0, result=42), 60.0) == 42
+    assert cache.bypasses == before + 1

@@ -481,3 +481,110 @@ def test_reversed_date_range_rejected_and_distinct_dates_validates_end_date(clie
 
     with pytest.raises(ValueError, match="end_date"):
         client.app.state.db.distinct_dates("daily_activity", "demo", "2026-02-01", "2026-02-30")
+
+
+def test_healthz_loopback_allowed_even_when_custom_allowed_hosts_omits_127():
+    from mi_fitness_mcp.api import LocalSecurityMiddleware
+
+    async def ok_app(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200, "headers": []})
+        await send({"type": "http.response.body", "body": b'{"status":"ok"}'})
+
+    mw = LocalSecurityMiddleware(ok_app, allowed_hosts={"health.example.com"})
+    c = TestClient(mw, base_url="http://127.0.0.1:8321")
+    assert c.get("/healthz").status_code == 200
+    assert c.get("/api/overview").status_code == 403
+    assert c.get("/api/overview", headers={"Host": "health.example.com"}).status_code == 200
+
+
+def test_revoke_key_evicts_and_closes_cached_user_context(client, monkeypatch):
+    closed = []
+
+    class FakeAdapter:
+        async def close(self):
+            closed.append(1)
+
+    state = client.app.state
+    key = api_module._create_key_record(state.db, "u-rev", "secret-tok", "cn", "rev-test")
+    monkeypatch.setattr(api_module, "load_api_key_secret", lambda k: "secret-tok" if k == key else None)
+    state.contexts[("u-rev", "secret-tok", "cn")] = api_module.UserContext(
+        "u-rev", "cn", adapter=FakeAdapter()
+    )
+
+    resp = client.delete(f"/api/auth/keys/{key[:16]}")
+    assert resp.status_code == 200
+    assert ("u-rev", "secret-tok", "cn") not in state.contexts
+    assert closed == [1]
+
+
+def test_overview_rejects_non_zero_padded_date(client):
+    assert client.get("/api/overview", params={"date": "2026-4-1"}).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_post_sync_works_under_eager_task_factory(monkeypatch):
+    loop = asyncio.get_running_loop()
+    prev_factory = loop.get_task_factory()
+    loop.set_task_factory(asyncio.eager_task_factory)
+    try:
+        async def sync_many(*_args, **_kwargs):
+            await asyncio.sleep(0)
+            return {"status": "ok", "results": []}
+
+        ctx = api_module.UserContext(
+            "u-eager", "cn",
+            adapter=SimpleNamespace(is_connected=lambda: True),
+            sync_service=SimpleNamespace(sync_many=sync_many),
+        )
+        state = api_module.app.state
+        monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+        monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
+        monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
+        monkeypatch.setattr(api_module, "_resolve_context", lambda _req: ctx)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
+        ) as http:
+            resp = await http.post("/api/sync", json={"data_types": ["heart_rate"], "background": True})
+            assert resp.status_code == 200
+            sync_id = resp.json()["sync_id"]
+            task = state.sync_tasks[sync_id].get("task")
+            if task is not None:
+                await asyncio.wait_for(task, 3)
+            assert state.sync_tasks[sync_id]["status"] == "ok"
+            assert ctx.sync_running is False
+    finally:
+        loop.set_task_factory(prev_factory)
+
+
+@pytest.mark.asyncio
+async def test_mcp_tool_handles_explicit_null_and_rejects_negative_limit_or_string_list(tmp_path, monkeypatch):
+    import json
+
+    from mi_fitness_mcp import server
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    db = Database(tmp_path / "mcp_null.db")
+    generate_demo_data(db, days=7, seed=1)
+    monkeypatch.setattr(server, "query_service", AnalyticsService(db, "demo"))
+    monkeypatch.setattr(server, "demo_mode", True)
+    server.clear_caches()
+    try:
+        (rec_out,) = await server.call_tool("get_personal_records", {"step_goal": None})
+        assert json.loads(rec_out.text)["status"] == "ok"
+
+        (ser_out,) = await server.call_tool(
+            "query_metric_series",
+            {"metric": "steps", "start_date": "2026-04-01", "end_date": "2026-04-02", "granularity": None},
+        )
+        assert json.loads(ser_out.text)["status"] == "ok"
+
+        (neg_out,) = await server.call_tool(
+            "query_heart_rate",
+            {"start_date": "2026-04-01", "end_date": "2026-04-02", "limit": -5},
+        )
+        assert json.loads(neg_out.text)["status"] == "error"
+
+        (str_out,) = await server.call_tool("get_data_coverage", {"data_types": "heart_rate"})
+        assert json.loads(str_out.text)["status"] == "error"
+    finally:
+        db.close()

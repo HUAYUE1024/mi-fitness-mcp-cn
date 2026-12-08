@@ -1,5 +1,6 @@
 """Analytics on top of the local database: reports, records, gaps, overview."""
 
+import math
 import statistics
 from datetime import datetime, timedelta
 from typing import Any
@@ -12,6 +13,7 @@ from mi_fitness_mcp.services.query_service import (
     _days_between,
     _pct_change,
     _round,
+    _ts_sort_key,
 )
 from mi_fitness_mcp.storage import validate_date
 from mi_fitness_mcp.storage.schema import TABLES
@@ -33,6 +35,16 @@ def _clock(minutes: float) -> str:
     return f"{total // 60:02d}:{total % 60:02d}"
 
 
+def _circular_mean_minutes(values: list[int]) -> float:
+    """Circular mean on a 24-hour clock (minutes in [0, 1440))."""
+    two_pi = 2.0 * math.pi
+    sin_sum = sum(math.sin(two_pi * m / 1440.0) for m in values)
+    cos_sum = sum(math.cos(two_pi * m / 1440.0) for m in values)
+    if math.hypot(sin_sum, cos_sum) < 1e-9:
+        return float(values[0])
+    return (math.atan2(sin_sum, cos_sum) * 1440.0 / two_pi) % 1440.0
+
+
 class AnalyticsService(QueryService):
     """QueryService plus derived insights. Same constructor, same data scope."""
 
@@ -42,14 +54,21 @@ class AnalyticsService(QueryService):
             return {"nights": 0}
         stage_minutes: dict[str, int] = {}
         for session in sessions:
-            for stage in session.get("stages", []):
-                stage_minutes[stage["stage"]] = (
-                    stage_minutes.get(stage["stage"], 0) + stage["minutes"]
-                )
+            for stage in session.get("stages") or []:
+                if (
+                    isinstance(stage, dict)
+                    and stage.get("stage")
+                    and (stage.get("minutes") or 0) > 0
+                ):
+                    stage_minutes[stage["stage"]] = (
+                        stage_minutes.get(stage["stage"], 0) + int(stage["minutes"])
+                    )
         staged = sum(stage_minutes.values())
-        # 以 18:00 为起点计分钟，使 23:30 与 00:30 的入睡时间在数轴上相邻
-        bedtimes = [(_minutes_of_day(s["start_at"]) - 18 * 60) % 1440 for s in sessions]
-        wakes = [_minutes_of_day(s["end_at"]) for s in sessions]
+        bed_mins = [_minutes_of_day(s["start_at"]) for s in sessions]
+        wake_mins = [_minutes_of_day(s["end_at"]) for s in sessions]
+        avg_bed = _circular_mean_minutes(bed_mins)
+        avg_wake = _circular_mean_minutes(wake_mins)
+        bed_offsets = [((m - avg_bed + 720.0) % 1440.0) - 720.0 for m in bed_mins]
         scores = [s["sleep_score"] for s in sessions if s.get("sleep_score")]
         return {
             "nights": len(sessions),
@@ -60,9 +79,9 @@ class AnalyticsService(QueryService):
                 statistics.fmean(s["duration_minutes"] for s in sessions)
             ),
             "avg_score": _round(statistics.fmean(scores)) if scores else None,
-            "avg_bedtime": _clock(statistics.fmean(bedtimes) + 18 * 60),
-            "avg_wake_time": _clock(statistics.fmean(wakes)),
-            "bedtime_variability_minutes": round(statistics.pstdev(bedtimes)),
+            "avg_bedtime": _clock(avg_bed),
+            "avg_wake_time": _clock(avg_wake),
+            "bedtime_variability_minutes": round(statistics.pstdev(bed_offsets)),
             "stage_share_pct": (
                 {n: round(m / staged * 100, 1) for n, m in stage_minutes.items()} if staged else {}
             ),
@@ -82,7 +101,9 @@ class AnalyticsService(QueryService):
             {"s": start_date, "e": end_date},
             end_date,
             lambda: self._summarize_sleep_sessions(
-                self.get_sleep_sessions(start_date, end_date, include_naps=False)
+                self.get_sleep_sessions(
+                    start_date, end_date, include_naps=False, force_refresh=force_refresh
+                )
             ),
             force_refresh=force_refresh,
         )
@@ -95,14 +116,23 @@ class AnalyticsService(QueryService):
         end = _date(validate_date(end_date, "end_date"))
         if start > end:
             raise ValueError("start_date must not be after end_date")
-
-        def _compute() -> dict[str, Any]:
-            length = (end - start).days + 1
+        length = (end - start).days + 1
+        try:
             prev_end = start - timedelta(days=1)
             prev_start = prev_end - timedelta(days=length - 1)
-            current_sleeps = self.get_sleep_sessions(start_date, end_date, include_naps=False)
-            current, current_coverage = self._period_metrics(start_date, end_date, sleeps=current_sleeps)
-            previous, previous_coverage = self._period_metrics(_day(prev_start), _day(prev_end))
+        except OverflowError as exc:
+            raise ValueError("date range is out of supported bounds") from exc
+
+        def _compute() -> dict[str, Any]:
+            current_sleeps = self.get_sleep_sessions(
+                start_date, end_date, include_naps=False, force_refresh=force_refresh
+            )
+            current, current_coverage = self._period_metrics(
+                start_date, end_date, sleeps=current_sleeps, force_refresh=force_refresh
+            )
+            previous, previous_coverage = self._period_metrics(
+                _day(prev_start), _day(prev_end), force_refresh=force_refresh
+            )
             activity_comparable = min(
                 current_coverage["activity_days"], previous_coverage["activity_days"]
             ) == length
@@ -140,13 +170,18 @@ class AnalyticsService(QueryService):
         end_date: str,
         *,
         sleeps: list[dict[str, Any]] | None = None,
+        force_refresh: bool = False,
     ) -> tuple[dict[str, Any], dict[str, int]]:
         uid = self.user_id
-        activity = self.get_daily_summaries(start_date, end_date)
+        activity = self.get_daily_summaries(start_date, end_date, force_refresh=force_refresh)
         active_days = [d for d in activity if d["steps"] > 0]
         if sleeps is None:
             sleeps = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, include_stages=False
+                start_date,
+                end_date,
+                include_naps=False,
+                include_stages=False,
+                force_refresh=force_refresh,
             )
         workout_count, workout_minutes, workout_kcal = self.db.period_workout_stats(
             uid, start_date, end_date
@@ -157,8 +192,10 @@ class AnalyticsService(QueryService):
         spo2 = self.db.aggregate("spo2", uid, start_date, end_date, "spo2_pct")[0]
         stress = self.db.aggregate("stress", uid, start_date, end_date, "stress_score")[0]
         weights = self.db.query(
-            "body_measurements", uid, start_date, end_date, columns=("weight_kg",)
+            "body_measurements", uid, start_date, end_date, columns=("timestamp", "weight_kg")
         )
+        if len(weights) > 1:
+            weights.sort(key=lambda r: _ts_sort_key(r["timestamp"]))
         metrics = {
             "total_steps": sum(d["steps"] for d in activity) if activity else None,
             "avg_daily_steps": (
@@ -202,10 +239,17 @@ class AnalyticsService(QueryService):
     ) -> dict[str, Any]:
         """某天（默认今天）的健康快照：当日数据 + 近 7 天对比 + 最近一次体重。"""
         day = validate_date(as_of or _day(datetime.now()), "as_of")
+        try:
+            day_dt = _date(day)
+            week_start = _day(day_dt - timedelta(days=6))
+            sleep_start = _day(day_dt - timedelta(days=1))
+        except OverflowError as exc:
+            raise ValueError("date is out of supported bounds") from exc
 
         def _compute() -> dict[str, Any]:
-            week_start = _day(_date(day) - timedelta(days=6))
-            week_days = self.get_daily_summaries(week_start, day)
+            week_days = self.get_daily_summaries(
+                week_start, day, force_refresh=force_refresh
+            )
             today = next((d for d in week_days if d["date"] == day), None)
             week_steps = [d["steps"] for d in week_days if d["steps"] > 0]
 
@@ -214,10 +258,11 @@ class AnalyticsService(QueryService):
                     s
                     for s in reversed(
                         self.get_sleep_sessions(
-                            _day(_date(day) - timedelta(days=1)),
+                            sleep_start,
                             day,
                             False,
                             compact_stages=True,
+                            force_refresh=force_refresh,
                         )
                     )
                     if s["end_at"][:10] == day
@@ -232,20 +277,27 @@ class AnalyticsService(QueryService):
                     week_start,
                     day,
                     where=where,
-                    limit=1,
+                    limit=8,
                     descending=True,
-                    columns=(column,),
+                    columns=("timestamp", column),
                 )
-                return rows[0][column] if rows else None
+                if not rows:
+                    return None
+                if len(rows) > 1:
+                    return max(rows, key=lambda r: _ts_sort_key(r["timestamp"]))[column]
+                return rows[0][column]
 
             body = self.db.query(
                 "body_measurements",
                 self.user_id,
-                ALL_TIME[0],
+                min(ALL_TIME[0], day),
                 day,
-                limit=1,
+                limit=8,
                 descending=True,
                 columns=("timestamp", "weight_kg", "bmi", "body_fat_pct"),
+            )
+            latest_body = (
+                max(body, key=lambda r: _ts_sort_key(r["timestamp"])) if body else None
             )
             return {
                 "date": day,
@@ -255,7 +307,7 @@ class AnalyticsService(QueryService):
                 "latest_heart_rate": latest("heart_rate", "bpm"),
                 "latest_spo2": latest("spo2", "spo2_pct"),
                 "latest_stress": latest("stress", "stress_score"),
-                "latest_weight": body[0] if body else None,
+                "latest_weight": latest_body,
                 "last_7_days": {
                     "avg_steps": round(statistics.fmean(week_steps)) if week_steps else None,
                     "best_steps": max(week_steps, default=None),
@@ -276,6 +328,8 @@ class AnalyticsService(QueryService):
         self, step_goal: int = 8000, *, force_refresh: bool = False
     ) -> dict[str, Any]:
         """全部历史中的个人纪录，以及连续达成步数目标的天数。"""
+        if step_goal < 1:
+            raise ValueError("step_goal must be >= 1")
         today = local_today_str()
 
         def _compute() -> dict[str, Any]:
@@ -283,18 +337,23 @@ class AnalyticsService(QueryService):
             resting = {"sample_type": "resting"}
             daily_steps = self.db.daily_max_steps(uid)
             longest_streak = run = 0
-            previous: str | None = None
+            last_met_day: str | None = None
             most_steps_day: dict[str, Any] | None = None
             for day, steps in daily_steps:
                 if steps > 0 and (most_steps_day is None or steps > most_steps_day["steps"]):
                     most_steps_day = {"date": day, "steps": steps}
-                met = steps >= step_goal
-                consecutive = previous is not None and (_date(day) - _date(previous)).days == 1
-                run = run + 1 if met and consecutive else int(met)
-                longest_streak = max(longest_streak, run)
-                previous = day
-            # 目前仍在进行的连续达标：最后一个达标日必须是今天或昨天
-            ongoing = bool(previous) and run > 0 and (datetime.now() - _date(previous)).days <= 1
+                if steps >= step_goal:
+                    consecutive = (
+                        last_met_day is not None and (_date(day) - _date(last_met_day)).days == 1
+                    )
+                    run = run + 1 if consecutive else 1
+                    longest_streak = max(longest_streak, run)
+                    last_met_day = day
+            # 目前仍在进行的连续达标：最后一个达标日必须是今天或昨天（含 ±1 天跨时区容差）
+            ongoing = (
+                last_met_day is not None
+                and -1 <= (_date(today) - _date(last_met_day)).days <= 1
+            )
             return {
                 "most_steps_day": most_steps_day,
                 "longest_workout": self.db.top(
@@ -369,9 +428,13 @@ class AnalyticsService(QueryService):
 
         def _compute() -> list[dict[str, Any]]:
             all_days = _days_between(start_date, end_date)
+            all_days_set = set(all_days)
             report = []
             for data_type in wanted:
-                present = set(self.db.distinct_dates(data_type, self.user_id, start_date, end_date))
+                present = (
+                    set(self.db.distinct_dates(data_type, self.user_id, start_date, end_date))
+                    & all_days_set
+                )
                 gaps: list[dict[str, Any]] = []
                 for day in (d for d in all_days if d not in present):
                     if gaps and (_date(day) - _date(gaps[-1]["end_date"])).days == 1:

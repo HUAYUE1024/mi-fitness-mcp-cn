@@ -19,7 +19,9 @@ import logging
 import os
 import tempfile
 import threading
+import time
 from collections import OrderedDict
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -56,23 +58,43 @@ def default_allowed_hosts() -> set[str]:
     """Host allowlist. Defaults to loopback only; MI_FITNESS_ALLOWED_HOSTS overrides (comma-separated, * allows all)."""
     env = os.environ.get("MI_FITNESS_ALLOWED_HOSTS")
     if env:
-        return {h.strip().lower() for h in env.split(",") if h.strip()}
+        hosts = {h.strip().lower() for h in env.split(",") if h.strip()}
+        if hosts:
+            return hosts
     return set(LOOPBACK_HOSTS)
 
 
+def _valid_port(port: str) -> bool:
+    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
 def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
-    """Verify the HTTP Host header against the allowlist (strips port, supports bracketed IPv6)."""
+    """Verify the HTTP Host header against the allowlist (validates optional port and IPv6)."""
     if "*" in allowed_hosts:
         return True
     if not host:
         return False
     h = host.strip().lower()
+    if not h or any(c.isspace() for c in h):
+        return False
     if h.startswith("["):
         end = h.find("]")
-        if end != -1:
-            h = h[: end + 1]
-    elif ":" in h:
-        h = h.rsplit(":", 1)[0]
+        if end == -1:
+            return False
+        rest = h[end + 1 :]
+        if rest and not (rest.startswith(":") and _valid_port(rest[1:])):
+            return False
+        bracketed = h[: end + 1]
+        bare = h[1:end]
+        return bracketed in allowed_hosts or bare in allowed_hosts
+    colon_count = h.count(":")
+    if colon_count == 1:
+        name, port = h.split(":", 1)
+        if not name or not _valid_port(port):
+            return False
+        return name in allowed_hosts
+    if colon_count >= 2:
+        return h in allowed_hosts or f"[{h}]" in allowed_hosts
     return h in allowed_hosts
 
 
@@ -99,7 +121,7 @@ def build_async_http_client(**kwargs: Any):
             "Ignoring malformed proxy/NO_PROXY environment setting (%s); falling back to direct connection",
             exc,
         )
-        return httpx.AsyncClient(**kwargs, trust_env=False)
+        return httpx.AsyncClient(**{**kwargs, "trust_env": False})
 
 
 # ------------------------------------------------------- Encrypted local vault
@@ -178,6 +200,61 @@ def _read_vault(passphrase: bytes) -> dict[str, str]:
     return dict(result)
 
 
+@contextlib.contextmanager
+def _vault_file_lock(path: Path) -> Iterator[None]:
+    """Cross-process exclusive lock around encrypted vault read/write operations."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = path.with_name(path.name + ".lock")
+    with open(lock_path, "a+b") as lock_file:
+        with contextlib.suppress(OSError):
+            os.chmod(lock_path, 0o600)
+        fd = lock_file.fileno()
+        if os.name == "nt":
+            import msvcrt
+
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    lock_file.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    lock_file.seek(0)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _replace_with_retry(src: Path, dst: Path) -> None:
+    """Atomic replace with short retry on Windows transient reader/AV sharing locks."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    delays = (0.02, 0.04, 0.08, 0.16, 0.25)
+    for i, delay in enumerate(delays):
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if i == len(delays) - 1:
+                raise
+            time.sleep(delay)
+
+
 def _write_vault(passphrase: bytes, secrets_map: dict[str, str]) -> None:
     global _VAULT_SNAPSHOT
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -196,15 +273,24 @@ def _write_vault(passphrase: bytes, secrets_map: dict[str, str]) -> None:
         "nonce": base64.b64encode(nonce).decode("ascii"),
         "ct": base64.b64encode(ciphertext).decode("ascii"),
     }
+    raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
     fd, tmp_name = tempfile.mkstemp(prefix=".secrets.", suffix=".tmp", dir=path.parent)
     tmp_path = Path(tmp_name)
-    raw = json.dumps(envelope, separators=(",", ":")).encode("utf-8")
     try:
-        with os.fdopen(fd, "wb") as handle:
+        handle = os.fdopen(fd, "wb")
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+        tmp_path.unlink(missing_ok=True)
+        raise
+    try:
+        with handle:
             handle.write(raw)
+            handle.flush()
+            os.fsync(handle.fileno())
         with contextlib.suppress(OSError):
             os.chmod(tmp_path, 0o600)
-        os.replace(tmp_path, path)
+        _replace_with_retry(tmp_path, path)
         with contextlib.suppress(OSError):
             os.chmod(path, 0o600)
         _VAULT_SNAPSHOT = (
@@ -219,16 +305,18 @@ def _write_vault(passphrase: bytes, secrets_map: dict[str, str]) -> None:
         raise
 
 
-def store_secret(account: str, secret: str) -> bool:
-    """Store a secret in the encrypted local vault (when configured) or the OS keyring."""
+def store_secrets(items: dict[str, str]) -> bool:
+    """Atomically store multiple secrets in the encrypted vault, or roll back on keyring failure."""
+    if not items:
+        return True
     if secret_vault_configured():
         try:
             passphrase = _vault_passphrase()
             if not passphrase:
                 return False
-            with _VAULT_LOCK:
+            with _VAULT_LOCK, _vault_file_lock(_vault_path()):
                 data = _read_vault(passphrase)
-                data[account] = secret
+                data.update(items)
                 _write_vault(passphrase, data)
             return True
         except Exception:
@@ -236,10 +324,33 @@ def store_secret(account: str, secret: str) -> bool:
     try:
         import keyring
 
-        keyring.set_password(SERVICE_NAME, account, secret)
-        return True
+        previous: dict[str, str | None] = {}
+        written: list[str] = []
+        try:
+            for account, secret in items.items():
+                try:
+                    previous[account] = keyring.get_password(SERVICE_NAME, account)
+                except Exception:
+                    previous[account] = None
+                keyring.set_password(SERVICE_NAME, account, secret)
+                written.append(account)
+            return True
+        except Exception:
+            for account in reversed(written):
+                old = previous.get(account)
+                with contextlib.suppress(Exception):
+                    if old is None:
+                        keyring.delete_password(SERVICE_NAME, account)
+                    else:
+                        keyring.set_password(SERVICE_NAME, account, old)
+            return False
     except Exception:
         return False
+
+
+def store_secret(account: str, secret: str) -> bool:
+    """Store a secret in the encrypted local vault (when configured) or the OS keyring."""
+    return store_secrets({account: secret})
 
 
 def load_secret(account: str) -> str | None:
@@ -249,7 +360,7 @@ def load_secret(account: str) -> str | None:
             passphrase = _vault_passphrase()
             if not passphrase:
                 return None
-            with _VAULT_LOCK:
+            with _VAULT_LOCK, _vault_file_lock(_vault_path()):
                 return _read_vault(passphrase).get(account)
         except Exception:
             return None
@@ -261,25 +372,39 @@ def load_secret(account: str) -> str | None:
         return None
 
 
-def delete_secret(account: str) -> None:
-    """Delete a secret from the active secret store (encrypted vault or OS keyring)."""
+def delete_secrets(accounts: Iterable[str]) -> None:
+    """Delete one or more secrets from the active secret store."""
+    targets = list(accounts)
+    if not targets:
+        return
     if secret_vault_configured():
         with contextlib.suppress(Exception):
             passphrase = _vault_passphrase()
             if not passphrase:
                 return
-            with _VAULT_LOCK:
+            with _VAULT_LOCK, _vault_file_lock(_vault_path()):
                 data = _read_vault(passphrase)
-                if account in data:
-                    del data[account]
+                changed = False
+                for account in targets:
+                    if account in data:
+                        del data[account]
+                        changed = True
+                if changed:
                     _write_vault(passphrase, data)
         return
     try:
         import keyring
 
-        keyring.delete_password(SERVICE_NAME, account)
+        for account in targets:
+            with contextlib.suppress(Exception):
+                keyring.delete_password(SERVICE_NAME, account)
     except Exception:
         pass
+
+
+def delete_secret(account: str) -> None:
+    """Delete a secret from the active secret store (encrypted vault or OS keyring)."""
+    delete_secrets((account,))
 
 
 def _account_for(api_key: str) -> str:

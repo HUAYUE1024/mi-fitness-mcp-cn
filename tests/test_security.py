@@ -249,3 +249,106 @@ def test_cli_report_month_anchors_to_explicit_end_date(monkeypatch):
         SimpleNamespace(period="month", start_date=None, end_date="2025-06-30", json=True, demo=True)
     )
     assert captured["range"] == ("2025-06-01", "2025-06-30")
+
+
+def test_host_allowed_rejects_spoofed_suffixes_supports_ipv6_and_handles_whitespace_env(monkeypatch):
+    allowed = default_allowed_hosts()
+    # Spoofed bracketed / colon suffixes must be rejected
+    assert not host_allowed("[::1].evil.com", allowed)
+    assert not host_allowed("[::1]:evil", allowed)
+    assert not host_allowed("localhost:evil.com", allowed)
+    assert not host_allowed("localhost:0", allowed)
+    assert not host_allowed("localhost:99999", allowed)
+    # Bare & bracketed IPv6 loopback and LAN IPv6 must work
+    assert host_allowed("::1", allowed)
+    assert host_allowed("[::1]:8321", allowed)
+    assert host_allowed("[fd00::1]:8321", {"fd00::1"})
+    assert host_allowed("fd00::1", {"[fd00::1]"})
+
+    # Whitespace-only or comma-only MI_FITNESS_ALLOWED_HOSTS must fall back to loopback, never empty set
+    monkeypatch.setenv("MI_FITNESS_ALLOWED_HOSTS", "   ,  ")
+    fallback = default_allowed_hosts()
+    assert host_allowed("127.0.0.1:8321", fallback)
+    assert host_allowed("localhost", fallback)
+
+
+@pytest.mark.asyncio
+async def test_build_async_http_client_accepts_explicit_trust_env_true(monkeypatch):
+    from mi_fitness_mcp.security import build_async_http_client
+
+    monkeypatch.setenv("NO_PROXY", "localhost,[::1]")
+    client = build_async_http_client(trust_env=True)
+    try:
+        assert client._trust_env is False
+    finally:
+        await client.aclose()
+
+
+def test_save_mi_fitness_token_rolls_back_on_partial_keyring_failure(monkeypatch):
+    import types
+
+    from mi_fitness_mcp.auth import load_mi_fitness_token, save_mi_fitness_token
+
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY_FILE", raising=False)
+
+    store = {
+        "mi_fitness_auth_user_id": "old_user",
+        "mi_fitness_auth_pass_token": "old_token",
+    }
+
+    def set_password(_svc, acc, val):
+        if acc.endswith("_pass_token"):
+            raise RuntimeError("keyring full")
+        store[acc] = val
+
+    fake_keyring = types.SimpleNamespace(
+        get_password=lambda _svc, acc: store.get(acc),
+        set_password=set_password,
+        delete_password=lambda _svc, acc: store.pop(acc, None),
+    )
+    monkeypatch.setitem(__import__("sys").modules, "keyring", fake_keyring)
+
+    with pytest.raises(RuntimeError):
+        save_mi_fitness_token("new_user", "new_token")
+    # First write must be rolled back so credentials never split into (new_user, old_token).
+    assert load_mi_fitness_token() == ("old_user", "old_token")
+
+
+def test_cli_setup_preserves_existing_custom_config(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp import config as cfg_mod
+    from mi_fitness_mcp import main as cli_main
+
+    cfg_dir = tmp_path / "cfg"
+    monkeypatch.setattr(cfg_mod, "get_config_dir", lambda: cfg_dir)
+    monkeypatch.setattr(cli_main, "_fail", lambda msg, hint=None: (_ for _ in ()).throw(AssertionError(msg)))
+    saved_tokens = {}
+    monkeypatch.setattr(
+        "mi_fitness_mcp.auth.save_mi_fitness_token",
+        lambda uid, tok: saved_tokens.update(user_id=uid, pass_token=tok),
+    )
+
+    custom_db = tmp_path / "custom.db"
+    cfg_mod.save_config(
+        cfg_mod.Config(
+            mode="mi_fitness_cloud",
+            region="ru",
+            timezone="Asia/Shanghai",
+            database_path=custom_db,
+            default_lookback_days=90,
+            http_timeout_seconds=45.0,
+        )
+    )
+    cli_main.cmd_setup(
+        SimpleNamespace(mode="mi_fitness_cloud", user_id="u1", pass_token="tok2", region="cn")
+    )
+    loaded = cfg_mod.load_config()
+    assert loaded.mode == "mi_fitness_cloud"
+    assert loaded.region == "cn"
+    assert loaded.database_path == custom_db
+    assert loaded.timezone == "Asia/Shanghai"
+    assert loaded.default_lookback_days == 90
+    assert loaded.http_timeout_seconds == 45.0
+    assert saved_tokens == {"user_id": "u1", "pass_token": "tok2"}

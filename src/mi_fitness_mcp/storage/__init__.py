@@ -59,10 +59,14 @@ class _ThreadConnection:
 
 
 def validate_date(value: str, name: str = "date") -> str:
+    if not isinstance(value, str) or len(value) != 10:
+        raise ValueError(f"{name} 必须为 YYYY-MM-DD 格式，收到 {value!r}")
     try:
-        datetime.strptime(value, "%Y-%m-%d")
-    except (TypeError, ValueError) as exc:
+        parsed = date.fromisoformat(value)
+    except ValueError as exc:
         raise ValueError(f"{name} 必须为 YYYY-MM-DD 格式，收到 {value!r}") from exc
+    if parsed.isoformat() != value:
+        raise ValueError(f"{name} 必须为 YYYY-MM-DD 格式，收到 {value!r}")
     return value
 
 
@@ -81,12 +85,13 @@ class Database:
     """SQLite database manager (WAL mode, thread-local persistent connections)."""
 
     def __init__(self, db_path: Path | str):
-        self.db_path = Path(db_path)
+        self.db_path = Path(db_path).expanduser().absolute()
         self._local = threading.local()
         self._connections: set[sqlite3.Connection] = set()
         self._conn_lock = threading.RLock()
         self._leases = threading.Condition(self._conn_lock)
         self._active_leases = 0
+        self._export_leases_by_tid: dict[int, int] = {}
         self._write_lock = threading.Lock()
         self._observer_lock = threading.Lock()
         self._write_seq = 0
@@ -166,9 +171,10 @@ class Database:
 
     def close(self) -> None:
         """Stop new leases, then close the observer and surviving thread connections."""
-        if getattr(self._local, "leases", 0):
-            raise RuntimeError("Cannot close Database inside an active connection")
+        tid = threading.get_ident()
         with self._leases:
+            if getattr(self._local, "leases", 0) or self._export_leases_by_tid.get(tid, 0):
+                raise RuntimeError("Cannot close Database inside an active connection")
             self._closed = True
             self._leases.wait_for(lambda: self._active_leases == 0)
         # Lock order matches cache_token(): _observer_lock -> _conn_lock.
@@ -201,6 +207,10 @@ class Database:
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.db_path.exists()
+        if fresh:
+            # Pre-create with 0600 before SQLite opens so -wal/-shm inherit restricted mode on POSIX.
+            with contextlib.suppress(FileExistsError, OSError):
+                os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
             if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
                 return
@@ -245,9 +255,14 @@ class Database:
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
         if fresh:
-            # 健康数据属于敏感文件：仅当前用户可读写（Windows 上 chmod 基本无效，忽略即可）
-            with contextlib.suppress(OSError):
-                os.chmod(self.db_path, 0o600)
+            # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
+            for path in (
+                self.db_path,
+                Path(f"{self.db_path}-wal"),
+                Path(f"{self.db_path}-shm"),
+            ):
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
 
     @staticmethod
     def _ensure_index(conn: sqlite3.Connection, index_name: str, ddl: str) -> None:
@@ -548,6 +563,8 @@ class Database:
         """Validate before response headers, then open a dedicated, read-only snapshot."""
         if as_json and as_csv:
             raise ValueError("as_json and as_csv are mutually exclusive")
+        if not columns:
+            raise ValueError("columns must not be empty")
         table = TABLES[data_type]
         select = self._select_clause(table, columns)
         if as_json:
@@ -567,7 +584,10 @@ class Database:
                 )
                 for col in columns
             ]
-            select = "||','||".join(parts)
+            if len(parts) == 1 and columns[0] in numeric:
+                select = f"CAST({parts[0]} AS TEXT)"
+            else:
+                select = "||','||".join(parts)
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         source = f"FROM {table.name} WHERE {where_sql}"
 
@@ -575,6 +595,7 @@ class Database:
         def snapshot() -> Iterator[tuple[int | None, sqlite3.Cursor]]:
             # StreamingResponse can resume the generator on a different worker.
             # This connection belongs to the stream, not to any one thread.
+            owner_tid = threading.get_ident()
             with self._conn_lock:
                 self._check_open()
                 conn = sqlite3.connect(
@@ -582,6 +603,7 @@ class Database:
                     timeout=30, check_same_thread=False,
                 )
                 self._active_leases += 1
+                self._export_leases_by_tid[owner_tid] = self._export_leases_by_tid.get(owner_tid, 0) + 1
             try:
                 conn.execute("BEGIN")
                 count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
@@ -592,7 +614,15 @@ class Database:
                 try:
                     conn.close()
                 finally:
-                    self._release_lease()
+                    with self._leases:
+                        rem = self._export_leases_by_tid.get(owner_tid, 1) - 1
+                        if rem <= 0:
+                            self._export_leases_by_tid.pop(owner_tid, None)
+                        else:
+                            self._export_leases_by_tid[owner_tid] = rem
+                        self._active_leases -= 1
+                        if self._active_leases == 0:
+                            self._leases.notify_all()
 
         return snapshot()
 
@@ -764,6 +794,8 @@ class Database:
         table = TABLES[data_type]
         if column not in table.field_names:
             raise ValueError(f"{data_type} 没有字段 {column!r}")
+        if not edges:
+            return {}
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
         cases = ", ".join(
             f"SUM(CASE WHEN {column} >= ? AND {column} < ? THEN 1 ELSE 0 END)" for _ in edges

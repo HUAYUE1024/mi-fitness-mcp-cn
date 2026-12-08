@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.7.4（安全与并发加固、统计数学修正、云端哨兵容错与 Docker 开箱体验修复）
+
+### 安全与持久化
+
+- **Host 白名单严格化与 IPv6 修复（`security.py`）**：拒绝 `[::1].evil.com`、`localhost:evil.com`、非法端口等绕过形式；支持裸 `::1` 与局域网 IPv6 地址匹配；空白/逗号环境变量 `MI_FITNESS_ALLOWED_HOSTS` 自动回退本机回环而非锁死全部请求；修复 `build_async_http_client(trust_env=True)` 异常代理降级时的重复关键字 `TypeError`。
+- **API Key 吊销上下文驱逐与容量上限（`api.py`）**：`app.state.contexts` 改为有界 `OrderedDict`（上限 64）；`DELETE /api/auth/keys/{prefix}` 同步驱逐并关闭不再被引用的 `UserContext` 及其 `httpx.AsyncClient`（正在同步时标记空闲后自动关闭）。
+- **SQLite `-wal`/`-shm` 权限收紧与加密凭据库原子化（`storage/__init__.py`、`security.py`、`auth/__init__.py`）**：新建数据库在开启 WAL 前以 `0600` 预创建，消除 `-wal`/`-shm` 侧边文件 `0644` 可读窗口；加密凭据库新增跨进程文件锁、`fsync` 落盘与 Windows `os.replace` 短退避重试；`save_mi_fitness_token` / `delete_mi_fitness_token` 改为单次原子批量写入（keyring 失败自动回滚）。
+
+### 并发、缓存与生命周期
+
+- **Singleflight 取消隔离与失效竞态修复（`cache.py`）**：`TTLCache.get_or_set_async` 改用引用计数共享任务，Leader 取消/超时不再向健康 Follower 注入 `CancelledError`；引入单调失效 epoch，避免 `clear()`/`delete()`/`force_refresh` 被在途旧查询回写污染；`MI_FITNESS_CACHE_ENABLED=0` 完全跳过 Singleflight 并累计 `bypasses`；`_inflight` 改为 `WeakKeyDictionary` 消除事件循环泄漏。
+- **云端刷新与 API 生命周期加固（`mi_fitness_cloud.py`、`api.py`）**：`_refresh_auth` 被取消时恢复 `_connected` 状态，避免毒化存活并发请求；`lifespan` 停机改用 `asyncio.to_thread(db.close)` 避免与流式导出死锁并对关闭错误逐项隔离；`create_key` 请求取消时释放 `httpx.AsyncClient`；`post_sync` 先注册任务表再创建后台任务，兼容 Python 3.12+ eager task factory。
+
+### 数据分析、云端容错与 MCP/CLI
+
+- **统计与查询语义修正（`analytics.py`、`query_service.py`、`demo.py`）**：
+  - 修复 `get_personal_records` 在当天步数尚未达标时将连续达标天数 `current_goal_streak_days` 清零的问题，并校验 `step_goal >= 1` 与未来日期边界。
+  - 修复 `get_metric_series` 按日查询静默忽略 `aggregation`、按周/月查 `min`/`max` 先日均再取极值，以及 `resting_heart_rate` 与 `how == "min"` 耦合的问题。
+  - 睡眠平均入睡/起床时间与波动改用圆周均值（circular mean），消除跨 `00:00`/`18:00` 的 12 小时跳变；加固 `stages="null"` 读取、跨时区最新记录排序、`find_data_gaps` 区间交集及 `0001-01-01` 溢出边界；向嵌套缓存子查询透传 `force_refresh`。
+  - 修复演示数据 `demo.py` 当日无静息心率样本及超大 `days` 跨度下体脂越界问题。
+- **严格日期校验、云端空值/哨兵容错与 MCP/CLI 守卫（`storage/__init__.py`、`models/__init__.py`、`constants.py`、`mi_fitness_cloud.py`、`server.py`、`main.py`）**：
+  - `validate_date` 与 `DailyActivity.date` 强制 10 位标准 `YYYY-MM-DD`，杜绝 `"2026-1-5"` 导致的 SQLite 字典序静默空查；`QueryService` 全方法补齐前置日期区间与非负 `limit` 校验；`export_rows` 拒绝空列并确保单数值列 CSV 输出字符串。
+  - 云端适配器安全容忍 `"result": null` / `"data_list": null` / `"sport_records": null` / `"value": null`、脱腕 `bpm=0`、体脂/运动/血氧/压力 `-1`/`255` 哨兵值，支持浮点 `visceral_fat`（如 `8.5`），并在 `_login_with_token` 中拒绝空 Cookie/凭据；`HEART_RATE_ZONES` 静息下界改为 `1 bpm`。
+  - MCP 工具优雅处理 LLM 传入的显式 `null` 可选参数并拒绝负 `limit` 或字符串伪装数组；`mi-fitness-mcp setup` 重配账号时保留已有自定义 `config.json` 字段。
+
+### Docker、CI 与 Web 前端
+
+- **Docker 与发布流水线（`Dockerfile`、`docker-compose.yml`、`publish.yml`）**：容器内 `GET /healthz` 回环探针豁免自定义 `MI_FITNESS_ALLOWED_HOSTS` 拦截；运行时镜像预装 `tzdata` 并在 `docker-compose.yml` 提供 `TZ` 默认值，同时放开 `MI_FITNESS_SECRET_KEY` 硬阻断以便 `MI_FITNESS_DEMO=1` 与 `MI_FITNESS_SECRET_KEY_FILE` 开箱运行；`publish.yml` 禁止 pre-release 覆盖 `:latest` 标签。
+- **前端细节修复（`sync.js`、`format.js`、`ui.js`、`access.js`）**：同步任务进入终态后立即清理 `sessionStorage` 中的任务 ID；`duration()`/`pace()` 改为先整体四舍五入（杜绝 `"5'60\""` / `"6 小时 60 分"`）；`modal().close()` 幂等化并在路由离开接入页时自动关闭扫码弹窗。
+- **测试**：新增 20 项覆盖安全、Singleflight、存储、云端解析、统计数学、API/MCP/CLI 与前端的回归测试，测试套件扩充至 **301** 项并全部离线通过。
+
 ## 0.7.3（仪表盘鉴权与资源回收加固、扫码长轮询串行化与 API 状态/日期边界修复）
 
 ### 修复

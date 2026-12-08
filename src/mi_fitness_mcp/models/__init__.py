@@ -1,9 +1,9 @@
 """Pydantic models for Mi Fitness MCP."""
 
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from mi_fitness_mcp.constants import DATA_TYPES as DATA_TYPES
 
@@ -33,6 +33,13 @@ class DailyActivity(BaseEntity):
     total_kcal: float | None = Field(None, ge=0, description="Total calories")
     floors: int | None = Field(None, ge=0, description="Floors climbed")
     active_minutes: int | None = Field(None, ge=0, description="Active minutes")
+
+    @field_validator("date")
+    @classmethod
+    def _validate_iso_date(cls, value: str) -> str:
+        if len(value) != 10 or date.fromisoformat(value).isoformat() != value:
+            raise ValueError("date must be canonical YYYY-MM-DD")
+        return value
 
 
 class SleepStage(BaseModel):
@@ -83,7 +90,7 @@ class BodyMeasurement(BaseEntity):
     muscle_mass_kg: float | None = Field(None, ge=0, description="Muscle mass")
     water_pct: float | None = Field(None, ge=0, le=100, description="Body water percentage")
     bone_mass_kg: float | None = Field(None, ge=0, description="Bone mass")
-    visceral_fat_score: int | None = Field(None, ge=0, description="Visceral fat level")
+    visceral_fat_score: float | None = Field(None, ge=0, description="Visceral fat level")
     basal_metabolism_kcal: int | None = Field(None, ge=0, description="BMR in kcal")
     metabolic_age: int | None = Field(None, ge=0, description="Metabolic age")
 
@@ -92,7 +99,7 @@ class HeartRateSample(BaseEntity):
     """Heart rate measurement."""
 
     timestamp: datetime = Field(description="Measurement time")
-    bpm: int = Field(ge=0, description="Heart rate in beats per minute")
+    bpm: int = Field(gt=0, description="Heart rate in beats per minute")
     sample_type: Literal["resting", "active", "passive", "workout"] = Field(
         default="passive", description="Type of measurement"
     )
@@ -102,7 +109,7 @@ class SpO2Sample(BaseEntity):
     """Blood oxygen saturation measurement."""
 
     timestamp: datetime = Field(description="Measurement time")
-    spo2_pct: int = Field(ge=0, le=100, description="SpO2 percentage")
+    spo2_pct: int = Field(gt=0, le=100, description="SpO2 percentage")
 
 
 class StressSample(BaseEntity):

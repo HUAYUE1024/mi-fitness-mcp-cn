@@ -62,20 +62,10 @@ _WORKOUT_COLS = (
 
 def aggregate_sleep_stages(stages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Collapse fragmented per-interval sleep segments into totals per canonical stage."""
-    if len(stages) <= len(_SLEEP_STAGE_ORDER):
-        seen: set[str] = set()
-        unique = True
-        for seg in stages:
-            st = seg.get("stage", "")
-            if st in seen:
-                unique = False
-                break
-            seen.add(st)
-        if unique:
-            return stages
-
     totals: dict[str, int] = {}
     for seg in stages:
+        if not isinstance(seg, dict):
+            continue
         st = seg.get("stage")
         mins = int(seg.get("minutes") or 0)
         if st and mins > 0:
@@ -98,6 +88,29 @@ def _date(value: str) -> datetime:
 
 def _day(dt: datetime) -> str:
     return dt.strftime("%Y-%m-%d")
+
+
+def _validate_range(start_date: str, end_date: str) -> None:
+    validate_date(start_date, "start_date")
+    validate_date(end_date, "end_date")
+    if start_date > end_date:
+        raise ValueError("start_date must not be after end_date")
+
+
+def _validate_limit(limit: int | None) -> None:
+    if limit is not None and limit < 0:
+        raise ValueError("limit must not be negative")
+
+
+def _ts_sort_key(iso: str) -> tuple[int, float, str]:
+    """Chronological sort key robust to mixed UTC offsets (westward travel / DST fall-back)."""
+    try:
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is not None:
+            return (1, dt.timestamp(), iso)
+    except (TypeError, ValueError):
+        pass
+    return (0, 0.0, str(iso or ""))
 
 
 def _days_between(start: str, end: str) -> list[str]:
@@ -126,7 +139,7 @@ def _round(value: float | None, digits: int = 1) -> float | None:
 def _pct_change(current: float | None, previous: float | None) -> float | None:
     if current is None or not previous:
         return None
-    return round((current - previous) / previous * 100, 1)
+    return round((current - previous) / abs(previous) * 100, 1)
 
 
 class QueryService:
@@ -171,6 +184,7 @@ class QueryService:
         self, start_date: str, end_date: str, *, force_refresh: bool = False
     ) -> list[dict[str, Any]]:
         """每日活动。多台设备同日记录取各列最大值，避免手环+手表的步数重复累加。"""
+        _validate_range(start_date, end_date)
 
         def _compute() -> list[dict[str, Any]]:
             days: dict[str, dict[str, Any]] = {}
@@ -206,6 +220,8 @@ class QueryService:
         compact_stages: bool = False,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+
         def _compute() -> list[dict[str, Any]]:
             cols = (*_SLEEP_BASE_COLS, "stages") if include_stages else _SLEEP_BASE_COLS
             where = {"is_nap": 0} if not include_naps else None
@@ -226,11 +242,12 @@ class QueryService:
                     "is_nap": bool(record.get("is_nap")),
                 }
                 if include_stages and record.get("stages"):
-                    with suppress(json.JSONDecodeError):
+                    with suppress(json.JSONDecodeError, TypeError):
                         parsed = json.loads(record["stages"])
-                        session["stages"] = (
-                            aggregate_sleep_stages(parsed) if compact_stages else parsed
-                        )
+                        if isinstance(parsed, list):
+                            session["stages"] = (
+                                aggregate_sleep_stages(parsed) if compact_stages else parsed
+                            )
                 sessions.append(session)
             return sessions
 
@@ -258,6 +275,7 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
         def _compute() -> list[dict[str, Any]]:
             wanted = {t.lower() for t in activity_types or []}
             workouts = []
@@ -296,6 +314,8 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+
         def _compute() -> list[dict[str, Any]]:
             if metrics:
                 valid = {"weight_kg", *OPTIONAL_BODY_FIELDS}
@@ -308,10 +328,12 @@ class QueryService:
                 self.user_id,
                 start_date,
                 end_date,
-                limit=1 if latest_only else None,
+                limit=8 if latest_only else None,
                 descending=latest_only,
                 columns=selected,
             )
+            if latest_only and len(rows) > 1:
+                rows = [max(rows, key=lambda r: _ts_sort_key(r["timestamp"]))]
             measurements = []
             for record in rows:
                 item: dict[str, Any] = {"timestamp": record["timestamp"]}
@@ -347,6 +369,8 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
         def _compute() -> list[dict[str, Any]]:
             where = {"sample_type": sample_type} if sample_type else None
             return self.db.query(
@@ -375,6 +399,8 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
         def _compute() -> list[dict[str, Any]]:
             return self.db.query(
                 "spo2",
@@ -402,6 +428,8 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
         def _compute() -> list[dict[str, Any]]:
             where = {"level": level} if level else None
             return self.db.query(
@@ -430,6 +458,8 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
         def _compute() -> list[dict[str, Any]]:
             return self.db.query(
                 "abnormal_heart_beat",
@@ -472,6 +502,7 @@ class QueryService:
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         """任意指标的时间序列。aggregation 缺省时用指标自然的方式（步数求和、心率取平均…）。"""
+        _validate_range(start_date, end_date)
         if metric not in SERIES_METRICS:
             raise ValueError(f"metric 必须是 {sorted(SERIES_METRICS)} 之一")
         if granularity not in GRANULARITIES:
@@ -481,7 +512,26 @@ class QueryService:
 
         def _compute() -> list[dict[str, Any]]:
             data_type, column, natural = SERIES_METRICS[metric]
-            daily = self._daily_values(data_type, column, natural, start_date, end_date)
+            is_resting = metric == "resting_heart_rate"
+            if granularity == "day":
+                daily_how = aggregation or natural
+            elif (
+                data_type != "daily_activity"
+                and natural != "sum"
+                and aggregation in ("min", "max", "latest")
+            ):
+                daily_how = aggregation
+            else:
+                daily_how = natural
+            daily = self._daily_values(
+                data_type,
+                column,
+                daily_how,
+                start_date,
+                end_date,
+                is_resting=is_resting,
+                force_refresh=force_refresh,
+            )
             if granularity == "day":
                 return [{"date": d, "value": _round(v, 2)} for d, v in daily]
 
@@ -509,13 +559,24 @@ class QueryService:
         )
 
     def _daily_values(
-        self, data_type: str, column: str, how: str, start_date: str, end_date: str
+        self,
+        data_type: str,
+        column: str,
+        how: str,
+        start_date: str,
+        end_date: str,
+        *,
+        is_resting: bool = False,
+        force_refresh: bool = False,
     ) -> list[tuple[str, float]]:
         if data_type == "daily_activity":
             return [
-                (s["date"], s[column]) for s in self.get_daily_summaries(start_date, end_date)
+                (s["date"], s[column])
+                for s in self.get_daily_summaries(
+                    start_date, end_date, force_refresh=force_refresh
+                )
             ]
-        where = {"sample_type": "resting"} if column == "bpm" and how == "min" else None
+        where = {"sample_type": "resting"} if is_resting else None
         if how == "latest":
             time_col = TABLES[data_type].time_col
             rows = self.db.query(
@@ -523,17 +584,31 @@ class QueryService:
                 self.user_id,
                 start_date,
                 end_date,
+                where=where,
                 columns=(time_col, column),
             )
-            last: dict[str, float] = {}
+            if is_resting and not rows:
+                rows = self.db.query(
+                    data_type,
+                    self.user_id,
+                    start_date,
+                    end_date,
+                    columns=(time_col, column),
+                )
+            last: dict[str, tuple[tuple[int, float, str], float]] = {}
             for row in rows:
                 if row.get(column) is not None:
-                    last[row[time_col][:10]] = row[column]
-            return sorted(last.items())
+                    ts = row[time_col]
+                    day_key = ts[:10]
+                    sort_key = _ts_sort_key(ts)
+                    prev = last.get(day_key)
+                    if prev is None or sort_key >= prev[0]:
+                        last[day_key] = (sort_key, row[column])
+            return [(day, pair[1]) for day, pair in sorted(last.items())]
         rows = self.db.aggregate(
             data_type, self.user_id, start_date, end_date, column, where=where, group="day"
         )
-        if column == "bpm" and how == "min" and not rows:  # 没有静息心率样本时退化为当日最低值
+        if is_resting and not rows:  # 没有静息心率样本时退化为当日最低值
             rows = self.db.aggregate(
                 data_type, self.user_id, start_date, end_date, column, group="day"
             )
@@ -546,8 +621,7 @@ class QueryService:
         self, start_date: str, end_date: str, *, force_refresh: bool = False
     ) -> dict[str, Any]:
         """逐日静息/平均/最高心率，以及整段时间在各心率区间的分钟占比。"""
-        validate_date(start_date, "start_date")
-        validate_date(end_date, "end_date")
+        _validate_range(start_date, end_date)
         return self._cached(
             "heart_rate_summary",
             {"s": start_date, "e": end_date},

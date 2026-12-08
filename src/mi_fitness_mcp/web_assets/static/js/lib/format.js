@@ -26,14 +26,16 @@ export const hm = (iso) => (iso ? iso.slice(11, 16) : '—');
 
 export function duration(min) {
   if (min == null) return '—';
-  const h = Math.floor(min / 60);
-  const m = Math.round(min % 60);
+  const total = Math.round(min);
+  const h = Math.floor(total / 60);
+  const m = total % 60;
   return h ? `${h} 小时 ${pad(m)} 分` : `${m} 分`;
 }
 
 export const pace = (secPerKm) => {
   if (!secPerKm) return '—';
-  return `${Math.floor(secPerKm / 60)}'${pad(Math.round(secPerKm % 60))}"`;
+  const total = Math.round(secPerKm);
+  return `${Math.floor(total / 60)}'${pad(total % 60)}"`;
 };
 
 const SPORT = {

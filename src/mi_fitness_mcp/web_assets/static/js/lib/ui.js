@@ -33,7 +33,15 @@ export function modal(content, { onClose } = {}) {
   const dlg = scrim.firstChild;
   mount(dlg, content);
   const prev = document.activeElement;
-  const close = () => { scrim.remove(); document.removeEventListener('keydown', onKey); prev?.focus?.(); onClose?.(); };
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    scrim.remove();
+    document.removeEventListener('keydown', onKey);
+    prev?.focus?.();
+    onClose?.();
+  };
   const onKey = (e) => { if (e.key === 'Escape') close(); };
   scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
   dlg.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) close(); });

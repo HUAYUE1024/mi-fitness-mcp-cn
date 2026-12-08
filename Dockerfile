@@ -20,7 +20,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     XDG_DATA_HOME=/data \
     XDG_STATE_HOME=/data
 
-RUN useradd --create-home --uid 10001 app \
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --uid 10001 app \
     && mkdir -p /data \
     && chown app:app /data
 

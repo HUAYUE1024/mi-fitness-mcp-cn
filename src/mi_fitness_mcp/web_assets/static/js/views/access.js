@@ -64,7 +64,8 @@ export default {
       <p class="muted" id="qr-msg" style="margin-bottom:16px">用小米运动健康、米家或小米账号 App 扫描，并在手机上确认。</p>
       <div style="display:grid;place-items:center;padding:14px;border-radius:12px;background:#fff;margin-bottom:14px"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
       <div style="display:flex;justify-content:space-between;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span><button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button></div>
-      <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => this.stopQr() });
+      <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => { ui.qr = null; this.stopQr(); } });
+    ui.qr = m;
     try {
       const { blob } = await import('../lib/api.js');
       const objUrl = URL.createObjectURL(await blob(`/api/auth/qr/${token}.png`));
@@ -128,7 +129,12 @@ export default {
     }
   },
 
-  cleanup() { this.stopQr(); },
+  cleanup() {
+    const m = ui.qr;
+    ui.qr = null;
+    this.stopQr();
+    m?.close();
+  },
 
   async load(root) {
     const seq = ++ui.seq;

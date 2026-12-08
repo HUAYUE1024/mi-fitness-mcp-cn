@@ -71,7 +71,7 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
 
 def cmd_setup(args):
     from mi_fitness_mcp.auth import save_mi_fitness_token
-    from mi_fitness_mcp.config import Config, save_config
+    from mi_fitness_mcp.config import Config, get_config_path, load_config, save_config
 
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
         user_id, pass_token, region = args.user_id, args.pass_token, args.region or "cn"
@@ -86,7 +86,11 @@ def cmd_setup(args):
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
     save_mi_fitness_token(user_id, pass_token)
-    save_config(Config(mode="mi_fitness_cloud", region=region))
+    base = Config()
+    if get_config_path().exists():
+        with contextlib.suppress(Exception):
+            base = load_config()
+    save_config(base.model_copy(update={"mode": "mi_fitness_cloud", "region": region}))
     print(f"✅ 配置已保存（User ID: {user_id}，区域: {region}）")
     print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
 
@@ -145,18 +149,19 @@ async def cmd_sync_async(args):
     adapter.http_timeout = config.http_timeout_seconds
     adapter.request_retries = config.request_retries
     adapter.max_pages = config.max_pages
-    if not await adapter.connect():
-        _fail("无法连接到 Mi Fitness API", adapter.last_error)
-    db = Database(config.database_path)
-    service = SyncService(
-        adapter, db, config.default_lookback_days, config.sync_chunk_days
-    )
-
-    def progress(event: dict) -> None:
-        mark = "✓" if event.get("status") == "ok" else "✗"
-        print(f"   {mark} {event['data_type']:<20} {event['start_date']} ~ {event['end_date']}", flush=True)
-
+    db = None
     try:
+        if not await adapter.connect():
+            _fail("无法连接到 Mi Fitness API", adapter.last_error)
+        db = Database(config.database_path)
+        service = SyncService(
+            adapter, db, config.default_lookback_days, config.sync_chunk_days
+        )
+
+        def progress(event: dict) -> None:
+            mark = "✓" if event.get("status") == "ok" else "✗"
+            print(f"   {mark} {event['data_type']:<20} {event['start_date']} ~ {event['end_date']}", flush=True)
+
         result = await service.sync_many(
             [args.type] if args.type else None,
             args.start_date,
@@ -167,7 +172,8 @@ async def cmd_sync_async(args):
         )
     finally:
         await adapter.close()
-        db.close()
+        if db is not None:
+            db.close()
     for item in result["results"]:
         if item["status"] == "ok":
             print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}")

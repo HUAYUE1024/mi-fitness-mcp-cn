@@ -670,3 +670,29 @@ def test_export_rows_as_csv_matches_csv_writer_byte_for_byte(tmp_path):
         assert sql_csv == py_csv
     finally:
         db.close()
+
+
+def test_storage_strict_iso_date_export_guards_and_empty_bucket_counts(tmp_path):
+    from mi_fitness_mcp.storage import validate_date
+
+    with pytest.raises(ValueError):
+        validate_date("2026-1-5")
+    with pytest.raises(ValueError):
+        validate_date("2026-01-5")
+    assert validate_date("2026-01-05") == "2026-01-05"
+
+    db = Database(tmp_path / "edge.db")
+    try:
+        db.upsert("heart_rate", [_hr("h1", "2026-04-01T08:00:00+08:00", 72, "passive")])
+        with pytest.raises(ValueError, match="columns"):
+            db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", (), as_csv=True)
+        # Single numeric column as_csv must yield TEXT rather than int.
+        with db.export_rows("heart_rate", "u1", "2026-04-01", "2026-04-01", ("bpm",), as_csv=True) as (_, cur):
+            rows = cur.fetchall()
+            assert rows == [("72",)] and isinstance(rows[0][0], str)
+            # Closing DB from the same thread while export_rows holds a lease must raise instead of deadlock.
+            with pytest.raises(RuntimeError, match="active connection"):
+                db.close()
+        assert db.bucket_counts("heart_rate", "u1", "2026-04-01", "2026-04-01", "bpm", ()) == {}
+    finally:
+        db.close()

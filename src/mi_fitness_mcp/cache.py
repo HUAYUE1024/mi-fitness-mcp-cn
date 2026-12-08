@@ -24,6 +24,7 @@ import json
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -132,6 +133,13 @@ class _Entry:
     weight: int = 0
 
 
+@dataclass(slots=True)
+class _Flight:
+    task: asyncio.Task[tuple[Any, Any]]
+    waiters: int = 1
+    max_waiters: int = 1
+
+
 class TTLCache:
     """Thread-safe bounded LRU + TTL cache with async Singleflight coalescing."""
 
@@ -149,10 +157,12 @@ class TTLCache:
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._budget = budget
         self._weight = 0
+        self._epoch = 0
         self._lock = threading.Lock()
-        # Keyed by (id(event_loop), cache_key) so cross-loop pytest runs never collide.
-        # Value is [future, follower_count] so leaders only isolate followers when needed.
-        self._inflight: dict[tuple[int, str], list[Any]] = {}
+        # Per-loop inflight flights tracked via WeakKeyDictionary so closed loops never leak.
+        self._inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, _Flight]
+        ] = weakref.WeakKeyDictionary()
 
         # Observability counters
         self.hits = 0
@@ -174,6 +184,16 @@ class TTLCache:
         entry = self._entries.pop(key, None)
         if entry is not None:
             self._weight -= entry.weight
+
+    def _detach_inflight_locked(self, key: str | None = None, prefix: str | None = None) -> None:
+        for flights in self._inflight.values():
+            if key is not None:
+                flights.pop(key, None)
+            elif prefix is not None:
+                for k in [k for k in flights if k.startswith(prefix)]:
+                    flights.pop(k, None)
+            else:
+                flights.clear()
 
     def get(
         self, key: str, *, force_refresh: bool = False, copy: bool | None = None
@@ -199,20 +219,37 @@ class TTLCache:
         return True, self._read_value(val, copy=copy)
 
     def _store(
-        self, key: str, value: Any, ttl_seconds: float, *, copy: bool | None = None
+        self,
+        key: str,
+        value: Any,
+        ttl_seconds: float,
+        *,
+        copy: bool | None = None,
+        expected_epoch: int | None = None,
+        bump_epoch: bool = False,
     ) -> Any:
         if ttl_seconds <= 0 or not cache_enabled():
             return value
         cap, weigh = self._budget or (0, None)
         weight = weigh(value) if weigh is not None else 0
         if weigh is not None and weight > cap:
-            self.delete(key)
+            with self._lock:
+                if expected_epoch is None or self._epoch == expected_epoch:
+                    self._drop(key)
+                    if bump_epoch:
+                        self._epoch += 1
+                        self._detach_inflight_locked(key=key)
             return value
         should_copy = self.copy_on_read if copy is None else copy
         stored = _clone(value) if should_copy else value
         expires_at = time.monotonic() + ttl_seconds
         limit = self.max_entries
         with self._lock:
+            if expected_epoch is not None and self._epoch != expected_epoch:
+                return value
+            if bump_epoch:
+                self._epoch += 1
+                self._detach_inflight_locked(key=key)
             self._drop(key)
             self._entries[key] = _Entry(stored, expires_at, weight)
             self._weight += weight
@@ -240,9 +277,17 @@ class TTLCache:
         hit, cached = self.get(key, force_refresh=force_refresh)
         if hit:
             return cached
+        with self._lock:
+            start_epoch = self._epoch
         result = factory()
         if ttl_seconds > 0 and cache_enabled():
-            self.set(key, result, ttl_seconds)
+            self._store(
+                key,
+                result,
+                ttl_seconds,
+                expected_epoch=None if force_refresh else start_epoch,
+                bump_epoch=force_refresh,
+            )
         return result
 
     async def get_or_set_async(
@@ -254,71 +299,113 @@ class TTLCache:
         force_refresh: bool = False,
         copy: bool | None = None,
     ) -> T:
-        """Async lookup with Singleflight coalescing for concurrent misses on the same key."""
+        """Async lookup with cancellation-safe Singleflight coalescing for concurrent misses."""
         should_copy = self.copy_on_read if copy is None else copy
         use_cache = cache_enabled()
-        if not force_refresh and use_cache:
-            hit, cached = self.get(key, copy=should_copy)
-            if hit:
-                return cached
-        elif force_refresh:
+        if not use_cache:
             with self._lock:
                 self.bypasses += 1
+            return await factory()
+        if force_refresh:
+            with self._lock:
+                self.bypasses += 1
+            result = await factory()
+            if ttl_seconds > 0:
+                self._store(key, result, ttl_seconds, copy=should_copy, bump_epoch=True)
+            return result
+
+        hit, cached = self.get(key, copy=should_copy)
+        if hit:
+            return cached
 
         loop = asyncio.get_running_loop()
-        flight_key = (id(loop), key)
+        with self._lock:
+            loop_flights = self._inflight.setdefault(loop, {})
+            existing = loop_flights.get(key)
+            if existing is not None and not existing.task.done():
+                existing.waiters += 1
+                if existing.waiters > existing.max_waiters:
+                    existing.max_waiters = existing.waiters
+                self.coalesced += 1
+                flight = existing
+                is_leader = False
+            else:
+                start_epoch = self._epoch
 
-        if not force_refresh:
-            existing = self._inflight.get(flight_key)
-            if existing is not None and not existing[0].done():
-                existing[1] += 1
-                with self._lock:
-                    self.coalesced += 1
-                result = await asyncio.shield(existing[0])
-                return self._read_value(result, copy=should_copy)
+                async def _run_flight() -> tuple[Any, Any]:
+                    val = await factory()
+                    stored = (
+                        self._store(
+                            key,
+                            val,
+                            ttl_seconds,
+                            copy=should_copy,
+                            expected_epoch=start_epoch,
+                        )
+                        if (cache_enabled() and ttl_seconds > 0)
+                        else val
+                    )
+                    return val, stored
 
-        future: asyncio.Future[Any] = loop.create_future()
-        flight = [future, 0]
-        if not force_refresh:
-            self._inflight[flight_key] = flight
+                task = loop.create_task(_run_flight())
+                flight = _Flight(task=task)
+                loop_flights[key] = flight
+                is_leader = True
+
+                def _on_done(done_task: asyncio.Task[tuple[Any, Any]]) -> None:
+                    with self._lock:
+                        cur_flights = self._inflight.get(loop)
+                        if cur_flights is not None and cur_flights.get(key) is flight:
+                            cur_flights.pop(key, None)
+                    if not done_task.cancelled():
+                        # Retrieve exception so Python never warns if all waiters cancelled.
+                        done_task.exception()
+
+                task.add_done_callback(_on_done)
 
         try:
-            result = await factory()
-            stored = (
-                self._store(key, result, ttl_seconds, copy=should_copy)
-                if (use_cache and ttl_seconds > 0)
-                else result
-            )
-            if not future.done():
-                # Isolate followers if leader may mutate result and _store did not already clone it.
-                shared = _clone(result) if (flight[1] > 0 and should_copy and stored is result) else stored
-                future.set_result(shared)
-            return result
-        except BaseException as exc:
-            if not future.done():
-                future.set_exception(exc)
-                # Prevent "Future exception was never retrieved" if no follower awaited it
-                future.exception()
-            raise
+            result, stored = await asyncio.shield(flight.task)
         finally:
-            if self._inflight.get(flight_key) is flight:
-                self._inflight.pop(flight_key, None)
+            cancel_task = False
+            with self._lock:
+                flight.waiters -= 1
+                if flight.waiters == 0 and not flight.task.done():
+                    cancel_task = True
+                    cur_flights = self._inflight.get(loop)
+                    if cur_flights is not None and cur_flights.get(key) is flight:
+                        cur_flights.pop(key, None)
+            if cancel_task:
+                flight.task.cancel()
+
+        if is_leader:
+            if not should_copy:
+                return result
+            if stored is not result:
+                return result
+            return _clone(result) if flight.max_waiters > 1 else result
+        return self._read_value(stored, copy=should_copy)
 
     def delete(self, key: str) -> None:
         with self._lock:
+            self._epoch += 1
             self._drop(key)
+            self._detach_inflight_locked(key=key)
 
     def invalidate_prefix(self, prefix: str) -> int:
         with self._lock:
+            self._epoch += 1
             victim_keys = [k for k in self._entries if k.startswith(prefix)]
             for key in victim_keys:
                 self._drop(key)
+            self._detach_inflight_locked(prefix=prefix)
             return len(victim_keys)
 
     def clear(self) -> None:
         with self._lock:
+            self._epoch += 1
             self._entries.clear()
             self._weight = 0
+            self._detach_inflight_locked()
 
     def stats(self) -> dict[str, Any]:
         with self._lock:

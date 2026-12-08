@@ -290,9 +290,22 @@ def _need_query() -> AnalyticsService:
 def _resolve_sample_limit(raw_limit: Any) -> tuple[int | None, bool]:
     """Return (effective_limit, applied_default_cap)."""
     if raw_limit is not None:
-        return int(raw_limit), False
+        if isinstance(raw_limit, bool):
+            raise ValueError("limit must be a non-negative integer")
+        parsed = int(raw_limit)
+        if parsed < 0:
+            raise ValueError("limit must not be negative")
+        return parsed, False
     default_cap = _default_sample_limit()
     return default_cap, default_cap is not None
+
+
+def _optional_str_list(value: Any, name: str) -> list[str] | None:
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)) or not isinstance(value, list):
+        raise ValueError(f"{name} must be an array of strings")
+    return value
 
 
 def _apply_sample_cap(
@@ -488,7 +501,7 @@ async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
         return {"status": "error", "error": "Sync service not initialized"}
     if not adapter.is_connected() and not await adapter.connect():
         return {"status": "error", "error": getattr(adapter, "last_error", "Not connected")}
-    data_types = arguments.get("data_types")
+    data_types = _optional_str_list(arguments.get("data_types"), "data_types")
     if data_types == []:
         return {"status": "error", "error": "data_types must not be empty"}
     force = bool(arguments.get("force_full_sync", False) or arguments.get("force_refresh", False))
@@ -576,7 +589,7 @@ def _handle_query_metric_series(arguments: dict) -> dict:
         arguments["metric"],
         arguments["start_date"],
         arguments["end_date"],
-        arguments.get("granularity", "day"),
+        arguments.get("granularity") or "day",
         arguments.get("aggregation"),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
@@ -662,7 +675,7 @@ def _handle_query_body_measurements(arguments: dict) -> dict:
     items = _need_query().get_body_measurements(
         arguments["start_date"],
         arguments["end_date"],
-        arguments.get("metrics"),
+        _optional_str_list(arguments.get("metrics"), "metrics"),
         bool(arguments.get("latest_only")),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
@@ -689,10 +702,11 @@ def _handle_query_body_measurements(arguments: dict) -> dict:
     ("start_date", "end_date"),
 )
 def _handle_query_sleep(arguments: dict) -> dict:
+    raw_naps = arguments.get("include_naps")
     sessions = _need_query().get_sleep_sessions(
         arguments["start_date"],
         arguments["end_date"],
-        arguments.get("include_naps", True),
+        True if raw_naps is None else bool(raw_naps),
         compact_stages=not bool(arguments.get("raw_stages", False)),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
@@ -720,7 +734,7 @@ def _handle_query_workouts(arguments: dict) -> dict:
     workouts = _need_query().get_workouts(
         arguments["start_date"],
         arguments["end_date"],
-        arguments.get("activity_types"),
+        _optional_str_list(arguments.get("activity_types"), "activity_types"),
         arguments.get("min_duration"),
         arguments.get("min_distance_km"),
         force_refresh=bool(arguments.get("force_refresh", False)),
@@ -851,7 +865,7 @@ def _handle_query_abnormal_heart_beat(arguments: dict) -> dict:
 )
 def _handle_get_data_coverage(arguments: dict) -> dict:
     coverage = _need_query().get_data_coverage(
-        arguments.get("data_types"),
+        _optional_str_list(arguments.get("data_types"), "data_types"),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
     return _ok({"coverage": coverage})
@@ -936,9 +950,13 @@ def _handle_get_heart_rate_summary(arguments: dict) -> dict:
     },
 )
 def _handle_get_personal_records(arguments: dict) -> dict:
+    raw_goal = arguments.get("step_goal")
+    if isinstance(raw_goal, bool):
+        raise ValueError("step_goal must be a positive integer")
+    goal = 8000 if raw_goal is None else int(raw_goal)
     return _ok(
         _need_query().get_personal_records(
-            int(arguments.get("step_goal", 8000)),
+            goal,
             force_refresh=bool(arguments.get("force_refresh", False)),
         )
     )
@@ -962,7 +980,7 @@ def _handle_find_data_gaps(arguments: dict) -> dict:
     gaps = _need_query().find_data_gaps(
         arguments["start_date"],
         arguments["end_date"],
-        arguments.get("data_types"),
+        _optional_str_list(arguments.get("data_types"), "data_types"),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
     return _ok({"gaps": gaps})

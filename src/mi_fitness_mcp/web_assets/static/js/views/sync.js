@@ -75,13 +75,22 @@ export default {
         ui.job.pollError = res.error;
       }
       this.paintJob(root);
-      if (running(ui.job)) ui.timer = setTimeout(tick, 1500);
-      else if (ui.job.status === 'ok' || ui.job.status === 'partial') {
-        toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', '同步完成');
-        void this.load(root);
+      if (running(ui.job)) {
+        ui.timer = setTimeout(tick, 1500);
+      } else {
+        sessionStorage.removeItem(JOB_KEY);
+        if (ui.job.status === 'ok' || ui.job.status === 'partial') {
+          toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', '同步完成');
+          void this.load(root);
+        }
       }
     };
     tick();
+  },
+
+  cleanup() {
+    clearTimeout(ui.timer);
+    ui.timer = null;
   },
 
   paintJob(root) {

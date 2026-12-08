@@ -32,7 +32,7 @@ SERIES_METRICS: dict[str, tuple[str, str, str]] = {
 GRANULARITIES: tuple[str, ...] = ("day", "week", "month")
 AGGREGATIONS: tuple[str, ...] = ("sum", "avg", "min", "max", "latest")
 HEART_RATE_ZONES: tuple[tuple[str, float, float], ...] = (
-    ("rest", 0, 60),
+    ("rest", 1, 60),
     ("light", 60, 100),
     ("moderate", 100, 140),
     ("vigorous", 140, 1000),

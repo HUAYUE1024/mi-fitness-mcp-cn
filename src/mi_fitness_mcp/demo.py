@@ -44,6 +44,8 @@ def generate_demo_data(
     )
 
     rng = random.Random(seed)
+    explicit_end = end is not None
+    now_local = datetime.now().astimezone()
     end = end or date.today()
     batches: dict[str, list] = {t: [] for t in (
         "daily_activity", "heart_rate", "body_measurements", "sleep",
@@ -71,11 +73,11 @@ def generate_demo_data(
             )
 
         bed = midnight + timedelta(hours=23 + (1 if weekend else 0), minutes=rng.randint(-40, 50))
-        asleep = int(rng.gauss(465 if weekend else 420, 40))
+        asleep = max(120, int(rng.gauss(465 if weekend else 420, 40)))
         awake = rng.randint(12, 38)
         wake = bed + timedelta(minutes=asleep + awake)
         deep, rem = int(asleep * rng.uniform(0.15, 0.22)), int(asleep * rng.uniform(0.18, 0.25))
-        if worn and wake <= datetime.now(TZ):
+        if worn and (explicit_end or wake <= now_local):
             batches["sleep"].append(
                 SleepSession(
                     id=f"demo_sleep_{key}", timezone=TZ_NAME, collected_at=wake, sleep_id=f"demo_{key}",
@@ -87,14 +89,14 @@ def generate_demo_data(
                             SleepStage(stage="awake", minutes=awake)], **_COMMON,
                 )
             )
+
+        if worn:
             batches["heart_rate"].append(
                 HeartRateSample(
                     id=f"demo_rhr_{key}", timezone=TZ_NAME, collected_at=midnight, timestamp=midnight + timedelta(hours=6),
-                    bpm=int(rng.gauss(58, 2)), sample_type="resting", **_COMMON,
+                    bpm=max(40, int(rng.gauss(58, 2))), sample_type="resting", **_COMMON,
                 )
             )
-
-        if worn:
             # 每 10 分钟一个被动心率样本：夜里低、白天随活动起伏
             for minute in range(0, 24 * 60, 10):
                 hour = minute / 60
@@ -125,26 +127,29 @@ def generate_demo_data(
             start = midnight + timedelta(hours=rng.choice((7, 18, 19)), minutes=rng.randint(0, 40))
             duration = int(minutes * rng.uniform(0.7, 1.3))
             distance = round(dist * duration / minutes, 1) if dist else None
+            avg_hr = max(60, int(rng.gauss(138, 8)))
+            max_hr = max(avg_hr + 10, int(rng.gauss(168, 6)))
             batches["workouts"].append(
                 Workout(
                     id=f"demo_workout_{key}", timezone=TZ_NAME, collected_at=start, workout_id=f"demo_w_{key}",
                     activity_type=sport, start_at=start, end_at=start + timedelta(minutes=duration),
                     duration_minutes=duration, distance_m=distance,
                     calories_kcal=round(duration * bpm * rng.uniform(0.9, 1.1), 1),
-                    avg_heart_rate_bpm=int(rng.gauss(138, 8)), max_heart_rate_bpm=int(rng.gauss(168, 6)),
+                    avg_heart_rate_bpm=avg_hr, max_heart_rate_bpm=max_hr,
                     avg_pace_sec_per_km=round(pace * 60 * rng.uniform(0.95, 1.05), 1) if pace else None,
                     total_steps=int(distance / 0.75) if distance and sport != "cycling" else None, **_COMMON,
                 )
             )
 
         if day.weekday() in (0, 3):  # 每周两次称重，体重缓慢下降 + 噪声
-            weight += rng.uniform(-0.25, 0.1)
+            weight = max(45.0, min(110.0, weight + rng.uniform(-0.25, 0.1)))
             ts = midnight + timedelta(hours=7, minutes=rng.randint(0, 30))
+            body_fat = max(5.0, min(50.0, round(21.5 + (weight - 74) * 0.6 + rng.uniform(-0.3, 0.3), 1)))
             batches["body_measurements"].append(
                 BodyMeasurement(
                     id=f"demo_weight_{key}", timezone=TZ_NAME, collected_at=ts, timestamp=ts,
                     weight_kg=round(weight, 2), bmi=round(weight / 1.76**2, 1),
-                    body_fat_pct=round(21.5 + (weight - 74) * 0.6 + rng.uniform(-0.3, 0.3), 1),
+                    body_fat_pct=body_fat,
                     muscle_mass_kg=round(55 + rng.uniform(-0.4, 0.4), 1), water_pct=round(56 + rng.uniform(-0.5, 0.5), 1),
                     **_COMMON,
                 )

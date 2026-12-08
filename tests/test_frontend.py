@@ -470,3 +470,82 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_format_rounding_modal_idempotency_and_sync_clears_finished_job(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        import { duration, pace } from './js/lib/format.js';
+        assert.equal(pace(359.7), `6'00"`);
+        assert.equal(duration(419.7), '7 小时 00 分');
+        assert.equal(duration(59.6), '1 小时 00 分');
+
+        // modal().close() must be idempotent (onClose fires once).
+        let closes = 0;
+        const dlg = {
+          innerHTML: '',
+          addEventListener() {},
+          querySelector() { return null; },
+        };
+        const scrim = {
+          firstChild: dlg,
+          className: '',
+          innerHTML: '',
+          dataset: {},
+          setAttribute() {},
+          append() {},
+          addEventListener() {},
+          remove() {},
+        };
+        globalThis.document = {
+          activeElement: null,
+          createElement: () => scrim,
+          body: { append() {}, appendChild: (el) => el },
+          addEventListener() {},
+          removeEventListener() {},
+        };
+        const { modal } = await import('./js/lib/ui.js');
+        const m = modal('hello', { onClose: () => { closes++; } });
+        m.close();
+        m.close();
+        assert.equal(closes, 1);
+
+        // sync.js must clear JOB_KEY from sessionStorage once a job reaches terminal status.
+        globalThis.localStorage = { getItem: () => '' };
+        const saved = new Map();
+        globalThis.sessionStorage = {
+          getItem: (k) => saved.get(k),
+          setItem: (k, v) => saved.set(k, v),
+          removeItem: (k) => saved.delete(k),
+        };
+        globalThis.setTimeout = () => 1;
+        globalThis.clearTimeout = () => {};
+        globalThis.fetch = async (url) => {
+          if (url === '/api/sync') {
+            return { status: 200, text: async () => JSON.stringify({ sync_id: 'job-done', status: 'accepted' }) };
+          }
+          if (url === '/api/sync/job-done') {
+            return { status: 200, text: async () => JSON.stringify({ status: 'ok', records_added: 1, records_updated: 0, records_skipped: 0 }) };
+          }
+          return { status: 200, text: async () => JSON.stringify({ data: [] }) };
+        };
+        const { default: sync, startSync } = await import('./js/views/sync.js');
+        const { state } = await import('./js/state.js');
+        state.view = 'sync';
+        const root = { isConnected: true, innerHTML: '', querySelector: () => ({ innerHTML: '' }) };
+        await startSync({ data_types: ['heart_rate'] });
+        assert.equal(saved.get('mi_fitness_sync_job'), 'job-done');
+        await sync.load(root);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assert.equal(saved.has('mi_fitness_sync_job'), false);
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr

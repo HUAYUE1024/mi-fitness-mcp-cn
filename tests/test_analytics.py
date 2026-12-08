@@ -185,3 +185,139 @@ def test_sleep_is_filed_under_the_day_you_wake_up(tmp_path):
     ])
     series = AnalyticsService(db, "u").get_metric_series("sleep_minutes", "2026-11-02", "2026-11-03")
     assert [(p["date"], p["value"]) for p in series] == [("2026-11-02", 544), ("2026-11-03", 473)]
+    db.close()
+
+
+def test_personal_records_keeps_ongoing_streak_with_partial_today_and_validates_goal(tmp_path, monkeypatch):
+    from mi_fitness_mcp.models import DailyActivity
+    from mi_fitness_mcp.services import analytics as analytics_mod
+
+    monkeypatch.setattr(analytics_mod, "local_today_str", lambda: "2026-04-10")
+    db = Database(tmp_path / "streak.db")
+    base = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "u"}
+    db.upsert(
+        "daily_activity",
+        [
+            DailyActivity(id="d1", date="2026-04-08", steps=9000, distance_m=6000, active_kcal=300, **base),
+            DailyActivity(id="d2", date="2026-04-09", steps=8500, distance_m=5800, active_kcal=280, **base),
+            # Morning partial steps today (< 8000) must NOT wipe yesterday's active 2-day streak.
+            DailyActivity(id="d3", date="2026-04-10", steps=2500, distance_m=1700, active_kcal=90, **base),
+        ],
+    )
+    svc = AnalyticsService(db, "u")
+    rec = svc.get_personal_records(step_goal=8000)
+    assert rec["current_goal_streak_days"] == 2
+    assert rec["longest_goal_streak_days"] == 2
+
+    with pytest.raises(ValueError, match="step_goal"):
+        svc.get_personal_records(step_goal=0)
+
+    # Far-future date must not count as ongoing.
+    db.upsert(
+        "daily_activity",
+        [DailyActivity(id="d4", date="2099-01-01", steps=12000, distance_m=8000, active_kcal=400, **base)],
+    )
+    rec2 = svc.get_personal_records(step_goal=8000, force_refresh=True)
+    assert rec2["current_goal_streak_days"] == 0
+    db.close()
+
+
+def test_metric_series_respects_day_and_week_aggregation(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from mi_fitness_mcp.models import HeartRateSample, SpO2Sample
+
+    tz = timezone(timedelta(hours=8))
+    db = Database(tmp_path / "series.db")
+    base = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "u"}
+    db.upsert(
+        "spo2",
+        [
+            SpO2Sample(id="s1", timestamp=datetime(2026, 4, 6, 8, 0, tzinfo=tz), spo2_pct=99, **base),
+            SpO2Sample(id="s2", timestamp=datetime(2026, 4, 6, 9, 0, tzinfo=tz), spo2_pct=88, **base),
+            SpO2Sample(id="s3", timestamp=datetime(2026, 4, 7, 8, 0, tzinfo=tz), spo2_pct=98, **base),
+        ],
+    )
+    db.upsert(
+        "heart_rate",
+        [
+            HeartRateSample(id="h1", timestamp=datetime(2026, 4, 6, 6, 0, tzinfo=tz), bpm=58, sample_type="resting", **base),
+            HeartRateSample(id="h2", timestamp=datetime(2026, 4, 6, 12, 0, tzinfo=tz), bpm=52, sample_type="passive", **base),
+            HeartRateSample(id="h3", timestamp=datetime(2026, 4, 6, 18, 0, tzinfo=tz), bpm=110, sample_type="passive", **base),
+        ],
+    )
+    svc = AnalyticsService(db, "u")
+    day_min = svc.get_metric_series("spo2", "2026-04-06", "2026-04-07", "day", "min")
+    assert day_min == [{"date": "2026-04-06", "value": 88}, {"date": "2026-04-07", "value": 98}]
+
+    week_min = svc.get_metric_series("spo2", "2026-04-06", "2026-04-07", "week", "min")
+    assert week_min == [{"date": "2026-04-06", "value": 88}]
+
+    # avg_heart_rate with aggregation='min' must NOT secretly filter to sample_type='resting'.
+    hr_min = svc.get_metric_series("avg_heart_rate", "2026-04-06", "2026-04-06", "day", "min")
+    assert hr_min == [{"date": "2026-04-06", "value": 52}]
+    rhr = svc.get_metric_series("resting_heart_rate", "2026-04-06", "2026-04-06", "day", "avg")
+    assert rhr == [{"date": "2026-04-06", "value": 58}]
+    db.close()
+
+
+def test_circular_sleep_times_null_stages_and_extreme_date_bounds(tmp_path):
+    from datetime import datetime, timedelta, timezone
+
+    from mi_fitness_mcp.models import SleepSession
+
+    tz = timezone(timedelta(hours=8))
+    db = Database(tmp_path / "circ.db")
+    base = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "u"}
+    db.upsert(
+        "sleep",
+        [
+            SleepSession(
+                id="n1", sleep_id="n1",
+                start_at=datetime(2026, 4, 1, 17, 30, tzinfo=tz),
+                end_at=datetime(2026, 4, 1, 23, 30, tzinfo=tz),
+                duration_minutes=360, time_asleep_minutes=360, time_awake_minutes=0, **base,
+            ),
+            SleepSession(
+                id="n2", sleep_id="n2",
+                start_at=datetime(2026, 4, 2, 18, 30, tzinfo=tz),
+                end_at=datetime(2026, 4, 3, 0, 30, tzinfo=tz),
+                duration_minutes=360, time_asleep_minutes=360, time_awake_minutes=0, **base,
+            ),
+        ],
+    )
+    # Inject legacy stages="null" directly into SQLite and ensure neither reader crashes.
+    with db._get_connection() as conn:
+        conn.execute("UPDATE sleep_sessions SET stages = 'null' WHERE id = 'n1'")
+        conn.commit()
+
+    svc = AnalyticsService(db, "u")
+    sessions = svc.get_sleep_sessions("2026-04-01", "2026-04-03", compact_stages=True)
+    assert len(sessions) == 2 and "stages" not in sessions[0]
+
+    summary = svc.get_sleep_summary("2026-04-01", "2026-04-03")
+    assert summary["avg_bedtime"] == "18:00"
+    assert summary["avg_wake_time"] == "00:00"
+    assert summary["bedtime_variability_minutes"] == 30
+
+    with pytest.raises(ValueError, match="bounds"):
+        svc.get_period_report("0001-01-01", "0001-01-07")
+    with pytest.raises(ValueError, match="bounds"):
+        svc.get_overview("0001-01-01")
+    db.close()
+
+
+def test_demo_generates_today_resting_hr_and_survives_large_day_span(tmp_path):
+    from datetime import date
+
+    db = Database(tmp_path / "demo_today.db")
+    generate_demo_data(db, days=5, seed=42)
+    today = date.today().isoformat()
+    today_worn = db.count("daily_activity", DEMO_USER_ID, today, today)
+    assert db.count("heart_rate", DEMO_USER_ID, today, today, where={"sample_type": "resting"}) == today_worn
+
+    db_big = Database(tmp_path / "demo_big.db")
+    generate_demo_data(db_big, days=2000, seed=42, end=date(2026, 4, 1))
+    assert db_big.count("body_measurements", DEMO_USER_ID, "2020-01-01", "2026-04-01") > 0
+    db.close()
+    db_big.close()

@@ -305,7 +305,10 @@ def _parse_values_batch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     out: list[Any] = [None] * len(records)
     dict_t, str_t = dict, str
     for i, item in enumerate(records):
-        raw = item.get("value", "{}")
+        raw = item.get("value")
+        if raw is None or raw == "":
+            out[i] = {}
+            continue
         tr = type(raw)
         if tr is str_t:
             str_vals.append(raw)
@@ -313,18 +316,22 @@ def _parse_values_batch(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         elif tr is dict_t or isinstance(raw, dict_t):
             out[i] = raw
         else:
-            out[i] = _JSON_DECODE(raw)
+            out[i] = {}
     if str_vals:
         try:
             decoded = _JSON_DECODE("[" + ",".join(str_vals) + "]")
-            if len(decoded) == len(str_vals):
+            if isinstance(decoded, list) and len(decoded) == len(str_vals):
                 for idx, val in zip(str_indices, decoded, strict=True):
-                    out[idx] = val
+                    out[idx] = val if isinstance(val, dict) else {}
                 return out
         except Exception:
             pass
         for idx, raw in zip(str_indices, str_vals, strict=True):
-            out[idx] = _JSON_DECODE(raw)
+            try:
+                val = _JSON_DECODE(raw)
+            except Exception:
+                val = {}
+            out[idx] = val if isinstance(val, dict) else {}
     return out
 
 
@@ -554,8 +561,12 @@ class MiFitnessCloudAdapter(DataAdapter):
                 redirect = await self._client.get(xiaomi_https_url(payload["location"]))
                 redirect.raise_for_status()
                 cookie_parts = [
-                    value.split(";", 1)[0] for value in redirect.headers.get_list("set-cookie")
+                    value.split(";", 1)[0]
+                    for value in redirect.headers.get_list("set-cookie")
+                    if value.split(";", 1)[0].strip()
                 ]
+                if not new_token or not new_security or not cookie_parts:
+                    raise RuntimeError("Xiaomi login returned incomplete session credentials")
                 self.pass_token, self.user_id, self._ssecurity, self._cookies = (
                     new_token, new_user, new_security, "; ".join(cookie_parts)
                 )
@@ -574,6 +585,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         async with self._reauth_lock:
             if self._auth_epoch != observed_epoch:
                 return self.is_connected()
+            was_connected = self._connected
             self._connected = False
             self._last_health_ok_monotonic = None
             if not self.user_id or not self.pass_token:
@@ -582,6 +594,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             try:
                 await self._wait_for_cooldown()
                 await self._login_with_token(self.user_id, self.pass_token)
+            except asyncio.CancelledError:
+                if self._client is not None:
+                    self._connected = was_connected
+                raise
             except Exception as exc:
                 self.last_error = f"Authentication refresh failed: {_login_error(exc)}"
             else:
@@ -660,7 +676,8 @@ class MiFitnessCloudAdapter(DataAdapter):
                     if _is_rate_limit_error(body.get("code"), message):
                         raise MiFitnessRateLimitError(message)
                     raise RuntimeError(message)
-                return body.get("result", {})
+                res = body.get("result")
+                return res if isinstance(res, dict) else {}
             except Exception as exc:
                 last_error = exc
                 retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
@@ -775,7 +792,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 result = await self._request(
                     base_url, "/app/v1/data/get_fitness_data_by_time", payload
                 )
-                items.extend(result.get("data_list", []))
+                items.extend(result.get("data_list") or [])
                 if not result.get("has_more") or not result.get("next_key"):
                     break
                 candidate = str(result.get("next_key"))
@@ -831,10 +848,18 @@ class MiFitnessCloudAdapter(DataAdapter):
         return datetime.fromtimestamp(timestamp, tz=_tz_for_offset(zone_offset))
 
     def _parse_value(self, item: dict) -> dict[str, Any]:
-        raw = item.get("value", "{}")
+        raw = item.get("value")
+        if raw is None or raw == "":
+            return {}
         if isinstance(raw, dict):
             return raw
-        return _JSON_DECODE(raw)
+        if not isinstance(raw, str):
+            return {}
+        try:
+            decoded = _JSON_DECODE(raw)
+        except Exception:
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
 
     def _timestamp_to_datetime(self, timestamp: Any, zone_offset: int = 0) -> datetime:
         return datetime.fromtimestamp(int(timestamp), tz=_tz_for_offset(int(zone_offset or 0)))
@@ -880,7 +905,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 result = await self._request(
                     base_url, "/app/v1/data/get_sport_records_by_time", payload
                 )
-                items.extend(result.get("sport_records", []))
+                items.extend(result.get("sport_records") or [])
                 if not result.get("has_more") or not result.get("next_key"):
                     break
                 candidate = str(result.get("next_key"))
@@ -926,23 +951,27 @@ class MiFitnessCloudAdapter(DataAdapter):
             )
         return "light"
 
-    def _optional_float(self, value: Any) -> float | None:
+    def _optional_float(self, value: Any, *, max_value: float | None = None) -> float | None:
         if value is None or value == "":
             return None
         try:
             parsed = float(value)
         except (TypeError, ValueError):
             return None
-        return None if parsed == 0 else parsed
+        if parsed <= 0 or (max_value is not None and parsed > max_value):
+            return None
+        return parsed
 
-    def _optional_int(self, value: Any) -> int | None:
+    def _optional_int(self, value: Any, *, max_value: int | None = None) -> int | None:
         if value is None or value == "":
             return None
         try:
             parsed = int(float(value))
         except (TypeError, ValueError):
             return None
-        return None if parsed == 0 else parsed
+        if parsed <= 0 or (max_value is not None and parsed > max_value):
+            return None
+        return parsed
 
     @staticmethod
     def _parse_non_negative_int(value: Any) -> int | None:
@@ -1180,7 +1209,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                 duration_minutes=duration_minutes,
                 time_asleep_minutes=asleep_minutes,
                 time_awake_minutes=awake_minutes,
-                sleep_score=self._optional_int(payload.get("score") or payload.get("sleep_score")),
+                sleep_score=self._optional_int(
+                    payload.get("score") or payload.get("sleep_score"), max_value=100
+                ),
                 is_nap=is_nap,
                 stages=stages,
             )
@@ -1269,11 +1300,11 @@ class MiFitnessCloudAdapter(DataAdapter):
                 timestamp=measured_at,
                 weight_kg=weight_kg,
                 bmi=bmi if (bmi is not None and bmi > 0) else None,
-                body_fat_pct=self._optional_float(payload.get("body_fat_rate")),
+                body_fat_pct=self._optional_float(payload.get("body_fat_rate"), max_value=100.0),
                 muscle_mass_kg=self._optional_float(payload.get("muscle_rate")),
-                water_pct=self._optional_float(payload.get("moisture_rate")),
+                water_pct=self._optional_float(payload.get("moisture_rate"), max_value=100.0),
                 bone_mass_kg=self._optional_float(payload.get("bone_mass")),
-                visceral_fat_score=self._optional_int(payload.get("visceral_fat")),
+                visceral_fat_score=self._optional_float(payload.get("visceral_fat")),
                 basal_metabolism_kcal=self._optional_int(payload.get("basal_metabolism")),
                 metabolic_age=self._optional_int(payload.get("body_age")),
             )
@@ -1291,6 +1322,9 @@ class MiFitnessCloudAdapter(DataAdapter):
         if records:
             payloads = _parse_values_batch(records)
             for item, payload in zip(records, payloads, strict=True):
+                bpm = self._optional_int(payload.get("bpm"))
+                if bpm is None:
+                    continue
                 sample_type = "passive" if int(payload.get("type") or 0) == 0 else "active"
                 raw_time = item.get("time", "")
                 ts = int(raw_time or 0)
@@ -1305,7 +1339,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                         timezone=item.get("zone_name") or "UTC",
                         collected_at=dt,
                         timestamp=dt,
-                        bpm=max(0, int(payload.get("bpm") or 0)),
+                        bpm=bpm,
                         sample_type=sample_type,
                         created_at=now,
                         updated_at=now,
@@ -1315,6 +1349,9 @@ class MiFitnessCloudAdapter(DataAdapter):
         if resting_records:
             resting_payloads = _parse_values_batch(resting_records)
             for item, payload in zip(resting_records, resting_payloads, strict=True):
+                bpm = self._optional_int(payload.get("bpm"))
+                if bpm is None:
+                    continue
                 raw_time = item.get("time", "")
                 timestamp = payload.get("date_time") or item.get("time")
                 tz = tz_for_offset(int(item.get("zone_offset", 0) or 0))
@@ -1332,7 +1369,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                         timezone=item.get("zone_name") or "UTC",
                         collected_at=collected_at,
                         timestamp=measured_at,
-                        bpm=max(0, int(payload.get("bpm") or 0)),
+                        bpm=bpm,
                         sample_type="resting",
                         created_at=now,
                         updated_at=now,
@@ -1387,8 +1424,11 @@ class MiFitnessCloudAdapter(DataAdapter):
         uid = self.user_id or "unknown"
         for item, payload in zip(records, _parse_values_batch(records), strict=True):
             timestamp = payload.get("time") or item.get("time")
-            spo2 = payload.get("spo2") or payload.get("value")
-            if timestamp is None or spo2 is None:
+            spo2_val = self._optional_int(
+                payload.get("spo2") if payload.get("spo2") is not None else payload.get("value"),
+                max_value=100,
+            )
+            if timestamp is None or spo2_val is None:
                 continue
             yield SpO2Sample(
                 id=f"mi_fitness_spo2_{int(timestamp)}",
@@ -1401,7 +1441,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 timestamp=self._timestamp_to_datetime(
                     timestamp, int(item.get("zone_offset", 0) or 0)
                 ),
-                spo2_pct=int(float(spo2)),
+                spo2_pct=spo2_val,
                 created_at=now,
                 updated_at=now,
             )
@@ -1421,10 +1461,16 @@ class MiFitnessCloudAdapter(DataAdapter):
         uid = self.user_id or "unknown"
         for item, payload in zip(records, _parse_values_batch(records), strict=True):
             timestamp = payload.get("time") or item.get("time")
-            stress = payload.get("stress") or payload.get("score") or payload.get("value")
-            if timestamp is None or stress is None:
+            raw_stress = (
+                payload.get("stress")
+                if payload.get("stress") is not None
+                else payload.get("score")
+                if payload.get("score") is not None
+                else payload.get("value")
+            )
+            score = self._parse_non_negative_int(raw_stress)
+            if timestamp is None or score is None or score > 100:
                 continue
-            score = int(float(stress))
             yield StressSample(
                 id=f"mi_fitness_stress_{int(timestamp)}",
                 provider="mi_fitness",

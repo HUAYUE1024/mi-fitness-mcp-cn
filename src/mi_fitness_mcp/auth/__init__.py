@@ -10,10 +10,10 @@ import logging
 
 from mi_fitness_mcp.security import (
     SERVICE_NAME,
-    delete_secret,
+    delete_secrets,
     load_secret,
     secret_vault_configured,
-    store_secret,
+    store_secrets,
 )
 
 logger = logging.getLogger(__name__)
@@ -24,7 +24,7 @@ _TOKEN_KEY = f"{ACCOUNT_NAME}_pass_token"
 
 
 def save_mi_fitness_token(user_id: str, pass_token: str) -> None:
-    if not (store_secret(_USER_KEY, user_id) and store_secret(_TOKEN_KEY, pass_token)):
+    if not store_secrets({_USER_KEY: user_id, _TOKEN_KEY: pass_token}):
         if secret_vault_configured():
             msg = (
                 "Failed to write credentials to the encrypted secret vault. "
@@ -47,8 +47,7 @@ def load_mi_fitness_token() -> tuple[str | None, str | None]:
 
 
 def delete_mi_fitness_token() -> None:
-    delete_secret(_USER_KEY)
-    delete_secret(_TOKEN_KEY)
+    delete_secrets((_USER_KEY, _TOKEN_KEY))
 
 
 __all__ = [

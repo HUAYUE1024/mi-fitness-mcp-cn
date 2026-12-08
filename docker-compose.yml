@@ -10,11 +10,15 @@ services:
     volumes:
       - mi_fitness_data:/data
     environment:
+      # Local timezone (used for daily sync boundaries, overview, streaks & cache TTL):
+      TZ: "${TZ:-Asia/Shanghai}"
+
       # Uncomment for instant demo mode without a Xiaomi account:
       # MI_FITNESS_DEMO: "1"
 
-      # Required on headless Linux/Docker to encrypt passToken with AES-256-GCM:
-      MI_FITNESS_SECRET_KEY: "${MI_FITNESS_SECRET_KEY:?Set MI_FITNESS_SECRET_KEY in .env}"
+      # Set MI_FITNESS_SECRET_KEY (or MI_FITNESS_SECRET_KEY_FILE) to encrypt passToken with AES-256-GCM:
+      MI_FITNESS_SECRET_KEY: "${MI_FITNESS_SECRET_KEY:-}"
+      MI_FITNESS_SECRET_KEY_FILE: "${MI_FITNESS_SECRET_KEY_FILE:-}"
       # Recommended when accessing beyond localhost:
       MI_FITNESS_API_KEY: "${MI_FITNESS_API_KEY:-}"
       MI_FITNESS_ADMIN_KEY: "${MI_FITNESS_ADMIN_KEY:-}"
