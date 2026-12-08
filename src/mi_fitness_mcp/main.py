@@ -46,12 +46,10 @@ def _open_service(args):
         from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 
         return AnalyticsService(demo_database(), DEMO_USER_ID), "演示数据"
-    from mi_fitness_mcp.auth import load_mi_fitness_token
-    from mi_fitness_mcp.config import load_config
+    from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.storage import Database
 
-    config = load_config()
-    user_id, _ = load_mi_fitness_token()
+    config, user_id, _ = load_default_account()
     if not user_id:
         _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 看看演示数据")
     return AnalyticsService(Database(config.database_path), user_id), f"账号 {user_id}"
@@ -70,8 +68,7 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
 
 
 def cmd_setup(args):
-    from mi_fitness_mcp.auth import save_mi_fitness_token
-    from mi_fitness_mcp.config import Config, config_lock, load_config, save_config
+    from mi_fitness_mcp.auth import save_default_account
 
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
         user_id, pass_token, region = args.user_id, args.pass_token, args.region or "cn"
@@ -86,21 +83,15 @@ def cmd_setup(args):
         region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
-    with config_lock():
-        try:
-            base = load_config(initialize=False)
-        except Exception:
-            base = Config()
-        save_mi_fitness_token(user_id, pass_token)
-        save_config(base.model_copy(update={"mode": "mi_fitness_cloud", "region": region}))
+    save_default_account(user_id, pass_token, region)
     print(f"✅ 配置已保存（User ID: {user_id}，区域: {region}）")
     print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
 
 
 def cmd_doctor(args):
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import load_mi_fitness_token
-    from mi_fitness_mcp.config import get_config_path, load_config
+    from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.config import get_config_path
     from mi_fitness_mcp.storage import Database
 
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
@@ -109,9 +100,8 @@ def cmd_doctor(args):
     if not config_path.exists():
         _fail("未找到配置文件", f"请运行： {PROGRAM_NAME} setup")
     try:
-        config = load_config()
+        config, user_id, pass_token = load_default_account()
         print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}）")
-        user_id, pass_token = load_mi_fitness_token()
         if user_id and pass_token:
             print(f"✅ 已找到 Mi Fitness 凭据（User ID: {user_id}）")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
@@ -135,16 +125,14 @@ def cmd_doctor(args):
 
 async def cmd_sync_async(args):
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import load_mi_fitness_token
-    from mi_fitness_mcp.config import load_config
-    from mi_fitness_mcp.services.sync_service import SyncService
+    from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
     from mi_fitness_mcp.storage import Database
 
     print(f"{PROGRAM_NAME} - 同步\n{'=' * 50}\n")
-    config = load_config()
+    config, user_id, pass_token = await asyncio.to_thread(load_default_account)
     if config.mode == "not_configured":
         _fail("服务尚未配置", f"请运行： {PROGRAM_NAME} setup")
-    user_id, pass_token = load_mi_fitness_token()
     if not user_id or not pass_token:
         _fail("未找到 Mi Fitness 凭据", f"请运行： {PROGRAM_NAME} setup")
 
@@ -173,6 +161,8 @@ async def cmd_sync_async(args):
             timeout_seconds=config.sync_type_timeout_seconds,
             on_progress=progress if args.verbose else None,
         )
+    except SyncInProgressError as exc:
+        _fail(str(exc))
     finally:
         await adapter.close()
         if db is not None:

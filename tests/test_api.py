@@ -10,9 +10,11 @@ import pytest
 from fastapi.testclient import TestClient
 
 from mi_fitness_mcp import api as api_module
+from mi_fitness_mcp import auth
 from mi_fitness_mcp import config as config_module
 from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import generate_demo_data
+from mi_fitness_mcp.services.sync_service import SyncInProgressError
 from mi_fitness_mcp.storage import Database
 
 
@@ -24,7 +26,15 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(config_module, "get_config_path", lambda: tmp_path / "config.json")
     monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
     monkeypatch.setattr(api_module, "load_config", Config)
-    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: (None, None))
+    defaults = {}
+    monkeypatch.setattr(auth, "load_secret", lambda key, **_: defaults.get(key))
+    monkeypatch.setattr(auth, "store_secrets", lambda items: defaults.update(items) or True)
+
+    def delete_default(keys):
+        for key in keys:
+            defaults.pop(key, None)
+
+    monkeypatch.setattr(auth, "delete_secrets", delete_default)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     monkeypatch.setattr(api_module, "store_api_key_secret", lambda k, t: True)
@@ -672,57 +682,49 @@ def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(c
     monkeypatch.setattr(state, "default_context", None)
     seed_qr_session(state)
     saved = []
+    write_config = config_module.save_config
 
     async def get(*_, **__):
         return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "fixture-token"})
 
     def persist(config):
+        assert auth.load_mi_fitness_token() == ("fixture-user", "fixture-token")
         saved.append((config.mode, config.region, threading.current_thread().name))
-        if save_fails:
+        if save_fails and len(saved) == 1:
             raise OSError("fixture readonly config")
+        write_config(config)
 
     monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
-    monkeypatch.setattr(api_module, "save_mi_fitness_token", lambda *args: saved.append(args))
-    monkeypatch.setattr(api_module, "save_config", persist)
+    monkeypatch.setattr(config_module, "save_config", persist)
     response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
     assert response.status_code == 200 and response.json()["api_key"].startswith("mif_sk_")
-    assert saved[0] == ("fixture-user", "fixture-token")
-    assert saved[1][:2] == ("mi_fitness_cloud", "sg") and "worker" in saved[1][2].lower()
+    assert saved[0][:2] == ("mi_fitness_cloud", "sg") and "worker" in saved[0][2].lower()
     if save_fails:
         assert state.default_context is None and state.config.mode == "not_configured"
-    else:
-        assert state.default_context.user_id == "fixture-user"
-        assert state.config.mode == "mi_fitness_cloud" and state.config.region == "sg"
-        seed_qr_session(state, "second")
-        assert client.get("/api/auth/qr/poll", params={"token": "second"}).json()["api_key"]
-        assert len(saved) == 2  # The second login must not replace the default account.
+        assert auth.load_mi_fitness_token() == (None, None)
+    seed_qr_session(state, "second")
+    assert client.get("/api/auth/qr/poll", params={"token": "second"}).json()["api_key"]
+    assert state.default_context.user_id == "fixture-user"
+    assert config_module.load_config().mode == "mi_fitness_cloud" and state.config.region == "sg"
+    assert len(saved) == (2 if save_fails else 1)
 
 
 @pytest.mark.parametrize(("configured", "has_credentials"), [(True, True), (False, True), (True, False)])
 def test_first_qr_does_not_replace_default_saved_after_server_start(
     client, monkeypatch, configured, has_credentials,
 ):
-    from mi_fitness_mcp import auth, main
+    from mi_fitness_mcp import main
 
     state = client.app.state
     monkeypatch.setattr(state, "demo", False)
     monkeypatch.setattr(state, "default_context", None)
-    monkeypatch.setattr(api_module, "load_config", config_module.load_config)
-    saved = []
-
-    def save_default(uid, token):
-        saved.append((uid, token))
-
-    monkeypatch.setattr(auth, "save_mi_fitness_token", save_default)
-    monkeypatch.setattr(api_module, "save_mi_fitness_token", save_default)
-    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: saved[-1] if saved else (None, None))
     if configured and has_credentials:
         main.cmd_setup(SimpleNamespace(mode="mi_fitness_cloud", user_id="account-a", pass_token="sample-a", region="de"))
     elif configured:
         config_module.save_config(Config(mode="mi_fitness_cloud", region="de"))
     elif has_credentials:
-        save_default("account-a", "sample-a")
-    before_credentials = saved.copy()
+        auth.save_mi_fitness_token("account-a", "sample-a")
+    before_credentials = auth.load_mi_fitness_token()
     path = config_module.get_config_path()
     before_config = path.read_bytes() if path.exists() else None
     assert state.config.mode == "not_configured"  # The server is still holding its startup snapshot.
@@ -737,14 +739,31 @@ def test_first_qr_does_not_replace_default_saved_after_server_start(
     assert response.status_code == 200 and response.json()["user_id"] == "account-b"
     row = state.db.api_key_row(response.json()["api_key"])
     assert row["user_id"] == "account-b" and row["region"] == "cn"
-    assert saved == before_credentials
+    assert auth.load_mi_fitness_token() == before_credentials
     assert (path.read_bytes() if path.exists() else None) == before_config
     assert state.config.region == ("de" if configured else Config().region)
-    if has_credentials:
+    if configured and has_credentials:
         assert state.default_context.user_id == "account-a"
         assert state.default_context.region == state.config.region
     else:
         assert state.default_context is None
+
+
+def test_qr_can_complete_legacy_partial_setup_without_overwriting_the_same_accounts_token(client, monkeypatch):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    monkeypatch.setattr(state, "default_context", None)
+    auth.save_mi_fitness_token("fixture-user", "original-token")
+
+    async def get(*_, **__):
+        return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "qr-token"})
+
+    seed_qr_session(state)
+    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).json()["api_key"]
+    config, uid, token = auth.load_default_account()
+    assert (config.mode, config.region, uid, token) == ("mi_fitness_cloud", "sg", "fixture-user", "original-token")
+    assert state.default_context.region == "sg"
 
 
 def test_revocation_during_context_resolution_does_not_recreate_context(client, monkeypatch):
@@ -813,14 +832,28 @@ def test_sync_reserves_context_before_awaiting_retired_cleanup(client, monkeypat
     assert order == ["drain", "sync"]
 
 
+def test_foreground_sync_maps_cross_process_conflict_to_409(client, monkeypatch):
+    async def busy(*_, **__):
+        raise SyncInProgressError()
+
+    ctx = api_module.UserContext(
+        "fixture", "cn", adapter=SimpleNamespace(is_connected=lambda: True),
+        sync_service=SimpleNamespace(sync_many=busy),
+    )
+    monkeypatch.setattr(api_module, "_resolve_context", lambda _: ctx)
+    result = client.post("/api/sync", json={})
+    assert result.status_code == 409 and "in progress" in result.json()["detail"]
+    assert not ctx.sync_running and not client.app.state.active_sync_users
+
+
 @pytest.mark.parametrize("keyed_first", [False, True])
 async def test_same_account_sync_and_status_share_reservation_across_credentials(tmp_path, monkeypatch, keyed_first):
     for name in ("MI_FITNESS_DEMO", "MI_FITNESS_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(api_module, "load_config", lambda: Config(
-        mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "sync.db",
+    monkeypatch.setattr(api_module, "load_default_account", lambda: (
+        Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "sync.db"),
+        "fixture", "default-token",
     ))
-    monkeypatch.setattr(api_module, "load_mi_fitness_token", lambda: ("fixture", "default-token"))
     monkeypatch.setattr(api_module, "store_api_key_secret", lambda *_: True)
     monkeypatch.setattr(api_module, "load_api_key_secret", lambda _: "issued-token")
     started, finish = asyncio.Event(), asyncio.Event()

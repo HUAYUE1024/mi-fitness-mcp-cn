@@ -122,10 +122,10 @@ async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(m
             closed.append("adapter")
             raise RuntimeError("adapter cleanup failed")
 
-    def load_token():
+    def load_default():
         if credentials_fail:
             raise RuntimeError("credential lookup failed")
-        return "fixture", "sample"
+        return config.Config(mode="mi_fitness_cloud"), "fixture", "sample"
 
     @asynccontextmanager
     async def stdio_server():
@@ -137,11 +137,10 @@ async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(m
         "query_service": None, "config": None, "_query_pool": None, "sync_tasks": {},
     }.items():
         monkeypatch.setattr(server, name, stale)
-    monkeypatch.setattr(config, "load_config", lambda: config.Config(mode="mi_fitness_cloud"))
     monkeypatch.setattr(storage, "Database", Database)
-    monkeypatch.setattr(auth, "load_mi_fitness_token", load_token)
+    monkeypatch.setattr(auth, "load_default_account", load_default)
     monkeypatch.setattr(mi_fitness_cloud, "MiFitnessCloudAdapter", Adapter)
     monkeypatch.setattr(mcp.server.stdio, "stdio_server", stdio_server)
     with pytest.raises(RuntimeError, match="credential lookup failed" if credentials_fail else "stdio setup failed"):
         await server.main()
-    assert closed == (["db"] if credentials_fail else ["adapter", "db"])
+    assert closed == ([] if credentials_fail else ["adapter", "db"])

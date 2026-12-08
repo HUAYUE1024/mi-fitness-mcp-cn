@@ -43,9 +43,9 @@ from pydantic import BaseModel
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT, MiFitnessCloudAdapter
-from mi_fitness_mcp.auth import load_mi_fitness_token, save_mi_fitness_token
+from mi_fitness_mcp.auth import load_default_account, save_default_account
 from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
-from mi_fitness_mcp.config import Config, config_lock, load_config, save_config
+from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.models import DATA_TYPES
@@ -70,6 +70,7 @@ from mi_fitness_mcp.services.query_service import (
 )
 from mi_fitness_mcp.services.sync_service import (
     ProgressCallback,
+    SyncInProgressError,
     SyncService,
     _finish_worker_on_cancel,
 )
@@ -213,18 +214,20 @@ def _migrate_key_secrets(db: Database) -> None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    config = load_config()
     demo = os.environ.get("MI_FITNESS_DEMO") == "1"
+    if demo:
+        config = load_config()
+        user_id = pass_token = None
+    else:
+        config, user_id, pass_token = await anyio.to_thread.run_sync(load_default_account)
     db = demo_database() if demo else Database(config.database_path)
     _migrate_key_secrets(db)
 
     default_context = None
     if demo:
         default_context = UserContext(DEMO_USER_ID, "cn", query_service=AnalyticsService(db, DEMO_USER_ID))
-    elif config.mode == "mi_fitness_cloud":
-        user_id, pass_token = load_mi_fitness_token()
-        if user_id and pass_token:
-            default_context = _build_context(db, config, user_id, pass_token, config.region)
+    elif user_id and pass_token:
+        default_context = _build_context(db, config, user_id, pass_token, config.region)
 
     app.state.config = config
     app.state.db = db
@@ -886,26 +889,17 @@ async def qr_poll(token: str, request: Request) -> dict:
     if getattr(state, "config", None) is not None and state.config.mode == "not_configured":
         async with state.default_setup_lock:
             if state.config.mode == "not_configured" and state.default_context is None:
-                def configure_default() -> tuple[Config, UserContext | None]:
-                    with config_lock():
-                        config = load_config(initialize=False)
-                        uid, token = load_mi_fitness_token()
-                        if config.mode == "not_configured" and not (uid and token):
-                            config = config.model_copy(update={
-                                "mode": "mi_fitness_cloud", "region": sess["region"],
-                            })
-                            save_mi_fitness_token(user_id, pass_token)
-                            save_config(config)
-                            uid, token = user_id, pass_token
-                    default = _build_context(state.db, config, uid, token, config.region) if uid and token else None
-                    return config, default
+                def configure_default():
+                    return save_default_account(user_id, pass_token, sess["region"], first_setup=True)
 
                 try:
-                    config, default = await anyio.to_thread.run_sync(configure_default)
+                    config, uid, token = await anyio.to_thread.run_sync(configure_default)
                 except Exception as exc:
                     logger.warning("扫码已签发 Key，但未保存默认配置 (%s)", type(exc).__name__)
                 else:
-                    state.config, state.default_context = config, default
+                    state.config = config
+                    if config.mode == "mi_fitness_cloud" and uid and token:
+                        state.default_context = _build_context(state.db, config, uid, token, config.region)
     return {"status": "confirmed", "api_key": key, "user_id": user_id}
 
 
@@ -1018,15 +1012,18 @@ async def _run_sync(
         raise HTTPException(
             status_code=502, detail=ctx.adapter.last_error or "Cannot connect to Mi Fitness cloud"
         )
-    return await ctx.sync_service.sync_many(
-        arguments.get("data_types"),
-        arguments.get("start_date"),
-        arguments.get("end_date"),
-        arguments.get("force_full_sync", False),
-        timeout_seconds=config.sync_type_timeout_seconds,
-        sync_id=arguments["sync_id"],
-        on_progress=on_progress,
-    )
+    try:
+        return await ctx.sync_service.sync_many(
+            arguments.get("data_types"),
+            arguments.get("start_date"),
+            arguments.get("end_date"),
+            arguments.get("force_full_sync", False),
+            timeout_seconds=config.sync_type_timeout_seconds,
+            sync_id=arguments["sync_id"],
+            on_progress=on_progress,
+        )
+    except SyncInProgressError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
 
 
 async def _finish_context_sync(state: Any, ctx: UserContext) -> None:

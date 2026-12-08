@@ -10,6 +10,15 @@ const NAMES = Object.fromEntries(TYPES);
 const JOB_KEY = 'mi_fitness_sync_job';
 const ui = { picked: new Set(TYPES.map((t) => t[0])), full: false, start: '', end: '', job: null, timer: null, key: null };
 const running = (job) => ['queued', 'running'].includes(job?.status);
+const readJobId = () => {
+  try { return sessionStorage.getItem(JOB_KEY) || ''; } catch { return ''; }
+};
+const saveJobId = (id) => {
+  try {
+    if (id) sessionStorage.setItem(JOB_KEY, id);
+    else sessionStorage.removeItem(JOB_KEY);
+  } catch { /* keep the current job in memory */ }
+};
 
 export async function startSync(args) {
   const key = getKey();
@@ -21,7 +30,7 @@ export async function startSync(args) {
   }
   ui.key = key;
   ui.job = { id: res.raw.sync_id, status: 'queued' };
-  sessionStorage.setItem(JOB_KEY, ui.job.id);
+  saveJobId(ui.job.id);
   toast('任务已在后台运行', 'ok', '同步开始');
   return true;
 }
@@ -69,7 +78,7 @@ export default {
       if (res.ok) {
         ui.job = { id: job, ...res.raw };
       } else if ([401, 404].includes(res.status)) {
-        sessionStorage.removeItem(JOB_KEY);
+        saveJobId('');
         ui.job = { status: 'error', error: '找不到当前任务。请确认账号未切换、服务未重启。' };
       } else {
         ui.job.pollError = res.error;
@@ -78,7 +87,7 @@ export default {
       if (running(ui.job)) {
         ui.timer = setTimeout(tick, 1500);
       } else {
-        sessionStorage.removeItem(JOB_KEY);
+        saveJobId('');
         if (ui.job.status === 'ok' || ui.job.status === 'partial') {
           toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', '同步完成');
           void this.load(root);
@@ -119,10 +128,10 @@ export default {
     const key = getKey();
     if (ui.key !== null && ui.key !== key) {
       ui.job = null;
-      sessionStorage.removeItem(JOB_KEY);
+      saveJobId('');
     }
     ui.key = key;
-    const remembered = sessionStorage.getItem(JOB_KEY);
+    const remembered = readJobId();
     if (!ui.job && remembered) ui.job = { id: remembered, status: 'queued' };
     const [st, cov] = await Promise.all([get('/api/status', { deep: false }), get('/api/coverage')]);
     if (!root.isConnected || key !== getKey()) return;

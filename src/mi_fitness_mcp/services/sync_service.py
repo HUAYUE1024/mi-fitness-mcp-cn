@@ -5,13 +5,14 @@ import contextlib
 import logging
 import os
 import uuid
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from datetime import UTC, datetime, timedelta
 from operator import attrgetter
 from typing import Any, TypeVar
 
 from mi_fitness_mcp.adapters.base import DataAdapter
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.storage import Database
 from mi_fitness_mcp.storage.schema import TABLES
 
@@ -32,6 +33,11 @@ ADAPTER_ITERATORS = {
     "stress": "iter_stress",
     "abnormal_heart_beat": "iter_abnormal_heart_beat",
 }
+
+
+class SyncInProgressError(RuntimeError):
+    def __init__(self):
+        super().__init__("Another synchronization is already in progress")
 
 
 def _default_concurrency() -> int:
@@ -89,11 +95,24 @@ class SyncService:
     def user_id(self) -> str:
         return self.adapter.get_user_id() or "unknown"
 
-    def _cache_bypass_ctx(self, force_full: bool):
-        bypass = getattr(self.adapter, "bypass_cache", None)
-        if force_full and callable(bypass):
-            return bypass(True)
-        return contextlib.nullcontext()
+    @contextlib.asynccontextmanager
+    async def _sync_reservation(self) -> AsyncIterator[None]:
+        if self.sync_in_progress:
+            raise SyncInProgressError()
+        self._sync_active = True
+        try:
+            async with self._sync_lock:
+                lock = getattr(self.db, "sync_lock", None)
+                reserve = lock(self.user_id) if lock is not None else contextlib.nullcontext()
+                bypass = getattr(self.adapter, "bypass_cache", None)
+                # A later sync must not replay cloud data cached before another process's write.
+                fresh = bypass(True) if callable(bypass) else contextlib.nullcontext()
+                with reserve, fresh:
+                    yield
+        except FileLockBusyError as exc:
+            raise SyncInProgressError() from exc
+        finally:
+            self._sync_active = False
 
     async def sync_data_type(
         self,
@@ -104,18 +123,8 @@ class SyncService:
         on_progress: ProgressCallback | None = None,
     ) -> dict:
         """Synchronize one data type; overlapping syncs are rejected, never queued."""
-        # Check and reserve without awaiting, making this atomic for tasks on this loop.
-        if self._sync_active or self._sync_lock.locked():
-            raise RuntimeError("Another synchronization is already in progress")
-        self._sync_active = True
-        try:
-            async with self._sync_lock:
-                with self._cache_bypass_ctx(force_full):
-                    return await self._sync_data_type_unlocked(
-                        data_type, start_date, end_date, force_full, on_progress
-                    )
-        finally:
-            self._sync_active = False
+        async with self._sync_reservation():
+            return await self._sync_data_type_unlocked(data_type, start_date, end_date, force_full, on_progress)
 
     def _resolve_range(
         self, data_type: str, start_date: str | None, end_date: str | None, force_full: bool
@@ -130,12 +139,13 @@ class SyncService:
             state = None if force_full else self.db.get_sync_state(self.user_id, data_type)
             cursor = state and state.get("last_record_timestamp")
             if cursor:
-                # 从游标所在那一天重拉：当天后续还可能有新数据，UPSERT 幂等所以不怕重复。
-                last = datetime.fromisoformat(cursor)
-                start_dt = datetime(last.year, last.month, last.day)
+                last = datetime.fromisoformat(cursor).toordinal()
+                # Daily activity can receive the previous day's data throughout today.
+                lookback = 1 if data_type == "daily_activity" else 0
+                start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - lookback))
             else:
-                start_dt = end_dt - timedelta(days=self.default_lookback_days - 1)
-            start_dt = min(start_dt, end_dt)
+                lookback = max(0, self.default_lookback_days - 1)
+                start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
         if start_dt > end_dt:
             raise ValueError("start_date must not be after end_date")
         return start_dt, end_dt
@@ -294,9 +304,6 @@ class SyncService:
         """受控并发同步多种数据（Semaphore 限流防风控），单类型失败/超时不影响其它类型。"""
         if data_types is not None and not data_types:
             raise ValueError("data_types must not be empty")
-        if self._sync_active or self._sync_lock.locked():
-            raise RuntimeError("Another synchronization is already in progress")
-
         started_at = datetime.now(UTC)
         sem = asyncio.Semaphore(self.max_concurrency)
 
@@ -304,10 +311,9 @@ class SyncService:
             async with sem:
                 began = datetime.now(UTC)
                 try:
-                    with self._cache_bypass_ctx(force_full):
-                        result = await self._sync_data_type_unlocked(
-                            data_type, start_date, end_date, force_full, on_progress, timeout_seconds,
-                        )
+                    result = await self._sync_data_type_unlocked(
+                        data_type, start_date, end_date, force_full, on_progress, timeout_seconds,
+                    )
                 except Exception as exc:
                     logger.exception("Failed to sync %s", data_type)
                     result = {
@@ -321,24 +327,20 @@ class SyncService:
                     "duration_seconds": (datetime.now(UTC) - began).total_seconds(),
                 }
 
-        self._sync_active = True
-        try:
-            async with self._sync_lock:
+        async with self._sync_reservation():
+            supported = list(self.adapter.get_available_data_types())
+            if not supported:
+                await self._require_connection()
                 supported = list(self.adapter.get_available_data_types())
-                if not supported:
-                    await self._require_connection()
-                    supported = list(self.adapter.get_available_data_types())
-                if not supported:
-                    raise ValueError("No data types available to sync")
-                requested = list(dict.fromkeys(supported if data_types is None else data_types))
-                unknown = sorted(set(requested) - set(supported))
-                if unknown:
-                    raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
-                async with asyncio.TaskGroup() as group:
-                    tasks = [group.create_task(_sync_one(dt)) for dt in requested]
-                details = [task.result() for task in tasks]
-        finally:
-            self._sync_active = False
+            if not supported:
+                raise ValueError("No data types available to sync")
+            requested = list(dict.fromkeys(supported if data_types is None else data_types))
+            unknown = sorted(set(requested) - set(supported))
+            if unknown:
+                raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
+            async with asyncio.TaskGroup() as group:
+                tasks = [group.create_task(_sync_one(dt)) for dt in requested]
+            details = [task.result() for task in tasks]
 
         totals = {"added": 0, "updated": 0, "skipped": 0}
         for item in details:

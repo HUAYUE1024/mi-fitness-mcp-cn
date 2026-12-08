@@ -31,7 +31,7 @@ export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); }
 
 export function setRange(next) {
   state.range = next.preset && next.preset !== 'custom' ? compute(next.preset) : { ...next, preset: 'custom' };
-  localStorage.setItem(RANGE_KEY, JSON.stringify(state.range));
+  try { localStorage.setItem(RANGE_KEY, JSON.stringify(state.range)); } catch { /* keep the current range */ }
   subs.forEach((fn) => fn(state.range));
 }
 

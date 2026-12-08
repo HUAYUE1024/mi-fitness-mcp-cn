@@ -447,11 +447,20 @@ def test_sleep_failed_summary_and_fractional_insight_goal(tmp_path):
     """)
 
 
-def test_shell_loads_demo_status_before_route_refreshes_auth_and_throttles_toasts(tmp_path):
-    _run_module_test(tmp_path, r"""
+@pytest.mark.parametrize("storage_denied", [False, True])
+def test_shell_routes_when_status_or_browser_storage_fails(tmp_path, storage_denied):
+    _run_module_test(tmp_path, f"const storageDenied = {str(storage_denied).lower()};\n" + r"""
         import assert from 'node:assert/strict';
         const saved = new Map();
-        globalThis.localStorage = {getItem:(k)=>saved.get(k), setItem:(k,v)=>saved.set(k,v)};
+        if (storageDenied) {
+          Object.defineProperty(globalThis, 'localStorage', { get() {
+            throw new DOMException('fixture storage unavailable', 'SecurityError');
+          } });
+        } else {
+          globalThis.localStorage = {
+            getItem: (k) => saved.get(k), setItem: (k,v) => saved.set(k,v), removeItem: (k) => saved.delete(k),
+          };
+        }
         globalThis.location = { hash: '#access' };
         globalThis.window = { addEventListener() {}, scrollTo() {} };
         globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
@@ -479,26 +488,38 @@ def test_shell_loads_demo_status_before_route_refreshes_auth_and_throttles_toast
           addEventListener(type,fn) { listeners.set('doc:'+type,fn); },
           dispatchEvent(event) { listeners.get('doc:'+event.type)?.(event); },
         };
-        let releaseStatus, reads = 0;
-        globalThis.fetch = async (url) => {
+        let releaseStatus, reads = 0, accessHeaders;
+        globalThis.fetch = async (url, options) => {
           if (url.startsWith('/api/status')) {
             if (++reads === 1) await new Promise((done)=>{ releaseStatus=done; });
             return new Response(JSON.stringify({mode:'demo',connected:false}));
           }
+          if (url === '/api/auth/keys') accessHeaders = options.headers;
           return new Response('{"data":[]}');
         };
+        const { get, setKey, onResponse } = await import('./js/lib/api.js');
+        if (storageDenied) onResponse((response) => {
+          if (reads === 1 && response.path.startsWith('/api/status')) throw new Error('fixture status callback failed');
+        });
         await import('./js/app.js');
         assert.equal(lookup('#view').innerHTML, '');
         releaseStatus();
         await new Promise(setImmediate);
-        assert.match(lookup('#view').innerHTML, /演示模式不联网/);
-        assert.doesNotMatch(lookup('#view').innerHTML, /id="key-form"/);
+        assert.match(lookup('#view').innerHTML, /id="browser-api-key"/);
+        if (!storageDenied) {
+          assert.match(lookup('#view').innerHTML, /演示模式不联网/);
+          assert.doesNotMatch(lookup('#view').innerHTML, /id="key-form"/);
+        }
         for (let i=0; i<8; i++) document.dispatchEvent(new CustomEvent('auth-required'));
         assert.equal(toasts, 1);
-        const { setKey } = await import('./js/lib/api.js');
         setKey('fixture');
         await new Promise(setImmediate);
         assert.equal(reads, 2);
+        await get('/api/auth/keys');
+        assert.equal(accessHeaders['X-API-Key'], 'fixture');
+        setKey('');
+        await get('/api/auth/keys');
+        assert.ok(!('X-API-Key' in accessHeaders));
         assert.match(lookup('#app').innerHTML, /topbar-theme[^>]*data-theme-toggle/);
         listeners.get('#app:click')({target:{closest:(sel)=>sel==='[data-theme-toggle]'?{}:null}});
         assert.equal(document.documentElement.dataset.theme, 'dark');
@@ -754,3 +775,37 @@ def test_format_rounding_modal_idempotency_and_sync_clears_finished_job(tmp_path
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_sync_view_works_when_session_storage_is_denied(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const deny = () => { throw new DOMException('fixture storage unavailable', 'SecurityError'); };
+        Object.defineProperty(globalThis, 'localStorage', { get: deny });
+        Object.defineProperty(globalThis, 'sessionStorage', { get: deny });
+        globalThis.setTimeout = () => 1;
+        globalThis.clearTimeout = () => {};
+        const jobBox = { innerHTML: '' };
+        globalThis.document = {
+          body: { appendChild: (el) => el },
+          querySelector: () => ({ append() {} }),
+          createElement: () => ({ className: '', innerHTML: '', dataset: {}, setAttribute() {}, append() {}, remove() {} }),
+        };
+        globalThis.fetch = async (url) => {
+          if (url === '/api/sync') {
+            return new Response(JSON.stringify({ sync_id: 'job-mem', status: 'accepted' }));
+          }
+          if (url === '/api/sync/job-mem') {
+            return new Response(JSON.stringify({ status: 'ok', records_added: 2, records_updated: 0, records_skipped: 0 }));
+          }
+          return new Response(JSON.stringify({ data: [] }));
+        };
+        const { default: sync, startSync } = await import('./js/views/sync.js');
+        const { state } = await import('./js/state.js');
+        state.view = 'sync';
+        const root = { isConnected: true, innerHTML: '', querySelector: (sel) => (sel === '#job' ? jobBox : null) };
+        assert.equal(await startSync({ data_types: ['heart_rate'] }), true);
+        await sync.load(root);
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assert.match(jobBox.innerHTML, /同步完成/);
+    """)

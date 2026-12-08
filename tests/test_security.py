@@ -1,6 +1,8 @@
 """Tests for local security hardening (host allowlist, CORS, keyring secrets, CSV export)."""
 
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,6 +83,7 @@ def test_interactive_setup_respects_explicit_region(tmp_path, monkeypatch):
         return "fixture-user"
 
     monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_mi_fitness_token", lambda **_: (None, None))
     monkeypatch.setattr("mi_fitness_mcp.auth.save_mi_fitness_token", lambda *_: None)
     monkeypatch.setattr("builtins.input", prompt)
     monkeypatch.setattr("getpass.getpass", lambda _: "fixture-token")
@@ -397,6 +400,7 @@ def test_cli_setup_preserves_existing_custom_config(tmp_path, monkeypatch):
         "mi_fitness_mcp.auth.save_mi_fitness_token",
         lambda uid, tok: saved_tokens.update(user_id=uid, pass_token=tok),
     )
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_mi_fitness_token", lambda **_: (None, None))
 
     custom_db = tmp_path / "custom.db"
     cfg_mod.save_config(
@@ -420,3 +424,79 @@ def test_cli_setup_preserves_existing_custom_config(tmp_path, monkeypatch):
     assert loaded.default_lookback_days == 90
     assert loaded.http_timeout_seconds == 45.0
     assert saved_tokens == {"user_id": "u1", "pass_token": "tok2"}
+
+
+@pytest.fixture
+def default_account_store(tmp_path, monkeypatch):
+    from mi_fitness_mcp import config
+
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY_FILE", raising=False)
+    store = {}
+    monkeypatch.setattr(keyring, "get_password", lambda _service, key: store.get(key))
+    monkeypatch.setattr(keyring, "set_password", lambda _service, key, value: store.update({key: value}))
+    monkeypatch.setattr(keyring, "delete_password", lambda _service, key: store.pop(key, None))
+    return store
+
+
+@pytest.mark.parametrize("previous", [(None, None), ("old", None), ("old", "sample-old")])
+def test_cli_setup_restores_exact_default_if_config_write_fails(default_account_store, monkeypatch, previous):
+    from mi_fitness_mcp import auth, config, main
+
+    for suffix, value in zip(("user_id", "pass_token"), previous, strict=True):
+        if value is not None:
+            default_account_store[f"{auth.ACCOUNT_NAME}_{suffix}"] = value
+    config.save_config(config.Config(region="cn", mode="mi_fitness_cloud" if all(previous) else "not_configured"))
+    before = config.get_config_path().read_bytes()
+    args = SimpleNamespace(mode="mi_fitness_cloud", user_id="new", pass_token="sample-new", region="sg")
+
+    def fail(_src, _dst):
+        raise OSError("fixture replace failed")
+
+    with monkeypatch.context() as settings:
+        settings.setattr(config.os, "replace", fail)
+        with pytest.raises(OSError, match="fixture replace failed"):
+            main.cmd_setup(args)
+    assert auth.load_mi_fitness_token() == previous
+    assert config.get_config_path().read_bytes() == before
+    main.cmd_setup(args)
+    updated, user, token = auth.load_default_account()
+    assert (updated.region, user, token) == ("sg", "new", "sample-new")
+
+
+def test_default_account_snapshot_blocks_setup_between_reads(default_account_store, monkeypatch):
+    from mi_fitness_mcp import auth, config
+
+    auth.save_default_account("old", "sample-old", "cn")
+    read_config = config.load_config
+    config_read, proceed, writer_entered = threading.Event(), threading.Event(), threading.Event()
+
+    def pause_after_config(**kwargs):
+        current = read_config(**kwargs)
+        if not config_read.is_set():
+            assert config._CONFIG_LOCK.locked()
+            config_read.set()
+            assert proceed.wait(5)
+        return current
+
+    def write():
+        writer_entered.set()
+        auth.save_default_account("new", "sample-new", "sg")
+
+    monkeypatch.setattr(config, "load_config", pause_after_config)
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        reader = workers.submit(auth.load_default_account)
+        try:
+            assert config_read.wait(5)
+            writer = workers.submit(write)
+            assert writer_entered.wait(5)
+            with pytest.raises(TimeoutError):
+                writer.result(timeout=0.05)
+        finally:
+            proceed.set()
+        result, uid, token = reader.result(timeout=5)
+        assert (result.region, uid, token) == ("cn", "old", "sample-old")
+        writer.result(timeout=5)
+    result, uid, token = auth.load_default_account()
+    assert (result.region, uid, token) == ("sg", "new", "sample-new")

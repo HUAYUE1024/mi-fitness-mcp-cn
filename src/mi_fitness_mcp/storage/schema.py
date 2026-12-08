@@ -280,7 +280,7 @@ _TABLES = (
         "distance_m REAL NOT NULL DEFAULT 0, active_kcal REAL NOT NULL DEFAULT 0, "
         "total_kcal REAL, floors INTEGER, active_minutes INTEGER",
         "date",
-        "collected_at",
+        "date",
         extra_indexes=(("user_steps", "user_id, steps"),),
     ),
     _table(

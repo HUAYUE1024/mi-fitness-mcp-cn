@@ -15,7 +15,7 @@ import pytest
 from mi_fitness_mcp.adapters import mi_fitness_cloud as cloud
 from mi_fitness_mcp.models import DailyActivity
 from mi_fitness_mcp.services.analytics import AnalyticsService
-from mi_fitness_mcp.services.sync_service import SyncService
+from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
 from mi_fitness_mcp.storage import Database
 
 DAY = "2025-04-02"
@@ -152,7 +152,9 @@ async def test_repeat_cancel_drains_real_writer_before_releasing_sync(many, tmp_
         ],
     )
     db = Database(tmp_path / "cancel.db")
+    other_db = Database(db.db_path)
     service = SyncService(adapter, db)
+    other = SyncService(adapter, other_db)
     enter = threading.Event()
     release = threading.Event()
     write = service._persist_chunk
@@ -174,6 +176,8 @@ async def test_repeat_cancel_drains_real_writer_before_releasing_sync(many, tmp_
         assert db.get_sync_state("u", "daily_activity") is None
         with pytest.raises(RuntimeError, match="already in progress"):
             await service.sync_data_type("daily_activity", DAY, DAY)
+        with pytest.raises(SyncInProgressError, match="already in progress"):
+            await other.sync_many(["daily_activity"], DAY, DAY)
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
@@ -181,7 +185,73 @@ async def test_repeat_cancel_drains_real_writer_before_releasing_sync(many, tmp_
     assert db.count("daily_activity", "u", DAY, DAY) == 50
     assert not service.sync_in_progress
     assert not service._db_write_lock.locked()
+    assert (await other.sync_data_type("daily_activity", DAY, DAY))["skipped"] == 50
+    other_db.close()
     db.close()
+
+
+def test_database_sync_reservation_excludes_other_processes_only_for_matching_user(tmp_path):
+    path = tmp_path / "shared.db"
+    db = Database(path)
+    probe = """
+import sys
+from mi_fitness_mcp.security import FileLockBusyError
+from mi_fitness_mcp.storage import Database
+db = Database(sys.argv[1])
+try:
+    with db.sync_lock("other"):
+        print("other acquired")
+    try:
+        with db.sync_lock("u"):
+            print("u acquired")
+    except FileLockBusyError:
+        print("u busy")
+finally:
+    db.close()
+"""
+    with db.sync_lock("u"):
+        assert child(probe, path).splitlines() == ["other acquired", "u busy"]
+    assert child(probe, path).splitlines() == ["other acquired", "u acquired"]
+    db.close()
+
+
+async def test_independent_sync_is_rejected_before_it_can_fetch_an_overlapping_snapshot(tmp_path):
+    path = tmp_path / "shared.db"
+    original_db, other_db = Database(path), Database(path)
+    fetching, release = asyncio.Event(), asyncio.Event()
+    other_reads = []
+
+    async def earlier_rows(*_):
+        fetching.set()
+        await release.wait()
+        yield activity(1000)
+
+    def later_rows(*_):
+        other_reads.append(True)
+        return [activity(1800)]
+
+    def service(db, rows):
+        return SyncService(SimpleNamespace(
+            is_connected=lambda: True, get_user_id=lambda: "u",
+            get_available_data_types=lambda: ["daily_activity"], iter_daily_activity=rows,
+        ), db)
+
+    first, second = service(original_db, earlier_rows), service(other_db, later_rows)
+    task = asyncio.create_task(first.sync_data_type("daily_activity", DAY, DAY))
+    try:
+        await asyncio.wait_for(fetching.wait(), 5)
+        with pytest.raises(SyncInProgressError):
+            await second.sync_many(["daily_activity"], DAY, DAY)
+        assert not other_reads
+        release.set()
+        assert (await asyncio.wait_for(task, 5))["status"] == "ok"
+        assert (await second.sync_many(["daily_activity"], DAY, DAY))["records_updated"] == 1
+        assert original_db.query("daily_activity", "u", DAY, DAY, columns=("steps",)) == [{"steps": 1800}]
+    finally:
+        release.set()
+        await task
+        other_db.close()
+        original_db.close()
 
 
 async def test_late_401_uses_new_epoch_during_same_rate_limited_cohort(monkeypatch):

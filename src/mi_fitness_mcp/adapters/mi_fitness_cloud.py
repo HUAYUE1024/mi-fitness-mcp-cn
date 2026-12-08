@@ -992,11 +992,13 @@ class MiFitnessCloudAdapter(DataAdapter):
             return
             yield
 
-        # The cloud filters by collection time; a late upload can belong to the previous day.
-        last = date.fromisoformat(end_date)
-        fetch_end = (last + timedelta(days=1)).isoformat() if last < date.max else end_date
+        # The cloud filters by upload time in the region's clock. Include the
+        # complete device-local measurement days and one full next upload day.
+        first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        fetch_start = (first - timedelta(days=1)).isoformat() if first > date.min else start_date
+        fetch_end = (last + timedelta(days=min(2, (date.max - last).days))).isoformat()
         with _readonly_fetch():
-            records, calorie_records = await self._fetch_pair("steps", "calories", start_date, fetch_end)
+            records, calorie_records = await self._fetch_pair("steps", "calories", fetch_start, fetch_end)
         # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per local
         # 30-minute bucket to match Mi Fitness App's half-hour bar aggregation:
         # - Records without `sid` share the "" bucket so single-source streams still sum normally.

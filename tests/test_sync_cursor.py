@@ -46,30 +46,17 @@ def db(tmp_path):
     return Database(tmp_path / "s.db")
 
 
-@pytest.mark.parametrize("chunk_days", [1, 2])
-async def test_activity_totals_survive_uploads_after_midnight_and_followup_sync(db, monkeypatch, chunk_days):
-    first, second, third = "2026-04-01", "2026-04-02", "2026-04-03"
+def activity_upload(measured, uploaded, offset, **payload):
+    tz = timezone(timedelta(hours=offset))
+    return {
+        "sid": "band", "zone_offset": offset * 3600,
+        "time": int(datetime.fromisoformat(uploaded).replace(tzinfo=tz).timestamp()),
+        "value": {"time": int(datetime.fromisoformat(measured).replace(tzinfo=tz).timestamp()), **payload},
+    }
 
-    def row(measured, uploaded, **payload):
-        return {
-            "sid": "band", "zone_offset": 28800,
-            "time": int(datetime.fromisoformat(uploaded).timestamp()),
-            "value": {"time": int(datetime.fromisoformat(measured).timestamp()), **payload},
-        }
 
-    steps = [
-        row(f"{first}T12:00+08:00", f"{first}T12:05+08:00", steps=3000, distance=1800),
-        row(f"{first}T23:45+08:00", f"{second}T00:05+08:00", steps=200, distance=120),
-        row(f"{second}T12:00+08:00", f"{second}T12:05+08:00", steps=1500, distance=900),
-    ]
-    calories = [
-        {"sid": item["sid"], "time": item["time"], "zone_offset": item["zone_offset"],
-         "value": {"time": item["value"]["time"], "calories": kcal}}
-        for item, kcal in zip(steps, (100, 8, 50), strict=True)
-    ]
-    # The extended upload window must not create a calorie-only day outside the request.
-    calories.append(row(f"{third}T12:00+08:00", f"{third}T12:05+08:00", calories=60))
-    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+def activity_adapter(monkeypatch, region, steps, calories=()):
+    adapter = MiFitnessCloudAdapter(user_id="u1", region=region)
     adapter._connected, adapter._client = True, object()
     adapter._available_types = ["daily_activity"]
 
@@ -78,6 +65,24 @@ async def test_activity_totals_survive_uploads_after_midnight_and_followup_sync(
         return {"data_list": [item for item in records if payload["start_time"] <= item["time"] <= payload["end_time"]]}
 
     monkeypatch.setattr(adapter, "_request", request)
+    return adapter
+
+
+@pytest.mark.parametrize(("region", "offset"), [("cn", 8), ("sg", 8), ("us", -8)])
+@pytest.mark.parametrize("chunk_days", [1, 2])
+async def test_activity_windows_cover_device_day_and_late_uploads(db, monkeypatch, chunk_days, region, offset):
+    first, second, third = "2026-04-01", "2026-04-02", "2026-04-03"
+    steps = [
+        activity_upload(f"{first}T00:10", f"{first}T00:15", offset, steps=3000, distance=1800),
+        activity_upload(f"{first}T23:45", f"{second}T18:05", offset, steps=200, distance=120),
+        activity_upload(f"{second}T00:10", f"{second}T00:15", offset, steps=1500, distance=900),
+    ]
+    calories = [
+        {**item, "value": {"time": item["value"]["time"], "calories": kcal}}
+        for item, kcal in zip(steps, (100, 8, 50), strict=True)
+    ]
+    calories.append(activity_upload(f"{third}T12:00", f"{third}T12:05", offset, calories=60))
+    adapter = activity_adapter(monkeypatch, region, steps, calories)
     service = SyncService(adapter, db, chunk_days=chunk_days)
     expected = [
         {"date": first, "steps": 3200, "distance_m": 1920.0, "active_kcal": 108.0},
@@ -95,6 +100,36 @@ async def test_activity_totals_survive_uploads_after_midnight_and_followup_sync(
     assert retry["status"] == "ok"
     assert (retry["records_added"], retry["records_updated"], retry["records_skipped"]) == (0, 0, 1)
     assert stored() == expected
+
+
+@pytest.mark.parametrize("legacy_cursor", [False, True])
+async def test_incremental_activity_revisits_unfinished_days_without_reusing_raw_cache(db, monkeypatch, legacy_cursor):
+    first, second = "2026-04-01", "2026-04-02"
+    steps = [
+        activity_upload(f"{first}T12:00", f"{first}T12:05", 8, steps=3000),
+        activity_upload(f"{first}T23:45", f"{second}T00:05", 8, steps=200),
+    ]
+    service = SyncService(activity_adapter(monkeypatch, "cn", steps), db)
+
+    def total():
+        return db.query("daily_activity", "u1", first, first, columns=("steps",))[0]["steps"]
+
+    assert (await service.sync_data_type("daily_activity", first, first))["status"] == "ok"
+    assert total() == 3200
+    assert db.get_sync_state("u1", "daily_activity")["last_record_timestamp"] == first
+    if legacy_cursor:
+        db.update_sync_state("u1", "daily_activity", f"{second}T00:05:00+08:00")
+    steps.extend([
+        activity_upload(f"{first}T23:20", f"{second}T18:00", 8, steps=300),
+        activity_upload(f"{second}T12:00", f"{second}T12:05", 8, steps=1500),
+    ])
+
+    assert (await service.sync_data_type("daily_activity", end_date=second))["status"] == "ok"
+    assert total() == 3500
+    steps.append(activity_upload(f"{first}T23:20", f"{second}T19:00", 8, steps=100))
+    repeated = await service.sync_data_type("daily_activity", end_date=second)
+    assert repeated["start_date"] == first and repeated["status"] == "ok"
+    assert total() == 3600
 
 
 async def test_sync_rolls_back_records_if_cursor_write_fails(db):

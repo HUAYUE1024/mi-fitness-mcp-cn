@@ -166,8 +166,9 @@ def test_doctor_expands_database_home_path(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(config, "get_config_path", lambda: db_path)
-    monkeypatch.setattr(config, "load_config", lambda: config.Config(database_path=Path("~/fixture.db")))
-    monkeypatch.setattr("mi_fitness_mcp.auth.load_mi_fitness_token", lambda: (None, None))
+    monkeypatch.setattr(
+        "mi_fitness_mcp.auth.load_default_account", lambda: (config.Config(database_path=Path("~/fixture.db")), None, None),
+    )
     monkeypatch.setattr("mi_fitness_mcp.storage.Database", database)
     cli_module.cmd_doctor(SimpleNamespace())
     assert opened == [db_path]

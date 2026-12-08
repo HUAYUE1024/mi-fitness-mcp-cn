@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import logging
@@ -200,8 +201,12 @@ def _read_vault(passphrase: bytes) -> dict[str, str]:
     return dict(result)
 
 
+class FileLockBusyError(OSError):
+    """A nonblocking lock request conflicted with an existing holder."""
+
+
 @contextlib.contextmanager
-def file_lock(lock_path: Path) -> Iterator[None]:
+def file_lock(lock_path: Path, *, wait: bool = True) -> Iterator[None]:
     """Cross-process exclusive lock on a private, persistent lock file."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     with open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags, 0o600)) as lock_file:
@@ -217,7 +222,11 @@ def file_lock(lock_path: Path) -> Iterator[None]:
                     lock_file.seek(0)
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
-                except OSError:
+                except OSError as exc:
+                    if not wait:
+                        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                            raise FileLockBusyError("File lock is held") from exc
+                        raise
                     if time.monotonic() >= deadline:
                         raise
                     time.sleep(0.05)
@@ -230,7 +239,12 @@ def file_lock(lock_path: Path) -> Iterator[None]:
         else:
             import fcntl
 
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if not wait and exc.errno in (errno.EACCES, errno.EAGAIN):
+                    raise FileLockBusyError("File lock is held") from exc
+                raise
             try:
                 yield
             finally:
@@ -356,7 +370,7 @@ def store_secret(account: str, secret: str) -> bool:
     return store_secrets({account: secret})
 
 
-def load_secret(account: str) -> str | None:
+def load_secret(account: str, *, strict: bool = False) -> str | None:
     """Load a secret from the encrypted local vault (when configured) or the OS keyring."""
     if secret_vault_configured():
         try:
@@ -366,12 +380,16 @@ def load_secret(account: str) -> str | None:
             with _VAULT_LOCK, _vault_file_lock(_vault_path()):
                 return _read_vault(passphrase).get(account)
         except Exception:
+            if strict:
+                raise
             return None
     try:
         import keyring
 
         return keyring.get_password(SERVICE_NAME, account)
     except Exception:
+        if strict:
+            raise
         return None
 
 

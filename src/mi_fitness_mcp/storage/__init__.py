@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
 import sqlite3
 import threading
@@ -14,6 +15,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mi_fitness_mcp.security import file_lock
 from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
 
 if TYPE_CHECKING:
@@ -182,6 +184,12 @@ class Database:
             self._finalizer()
             self._observer = None
             self._local = threading.local()
+
+    def sync_lock(self, user_id: str) -> AbstractContextManager[None]:
+        """Reserve a user's cloud sync across services sharing this database."""
+        path = self.db_path.resolve()
+        account = hashlib.sha256(user_id.encode()).hexdigest()[:24]
+        return file_lock(path.with_name(f"{path.name}.sync-{account}.lock"), wait=False)
 
     def cache_token(self) -> tuple[int, int]:
         """Only compare PRAGMA data_version readings from the same observer connection."""

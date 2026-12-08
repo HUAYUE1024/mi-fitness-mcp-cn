@@ -502,6 +502,8 @@ async def _get_sync_status_tool(arguments: dict) -> dict:
 
 
 async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
+    from mi_fitness_mcp.services.sync_service import SyncInProgressError
+
     if not sync_service:
         return {"status": "error", "error": "Sync service not initialized"}
     data_types = _optional_str_list(arguments.get("data_types"), "data_types")
@@ -520,7 +522,7 @@ async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
             sync_id=sync_id,
         )
         return _compact_sync_result(raw)
-    except ValueError as exc:
+    except (ValueError, SyncInProgressError) as exc:
         return {"status": "error", "error": str(exc)}
 
 
@@ -1017,31 +1019,30 @@ async def main(demo: bool = False):
     db = adapter = sync_service = query_service = None
     pool = None
     try:
-        config = load_config()
         if demo:
+            config = load_config()
             configure_demo()
         else:
+            from mi_fitness_mcp.auth import load_default_account
             from mi_fitness_mcp.services.analytics import AnalyticsService
             from mi_fitness_mcp.storage import Database
 
+            config, user_id, pass_token = await asyncio.to_thread(load_default_account)
             db = Database(config.database_path)
-            if config.mode == "mi_fitness_cloud":
+            if user_id and pass_token:
                 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-                from mi_fitness_mcp.auth import load_mi_fitness_token
                 from mi_fitness_mcp.services.sync_service import SyncService
 
-                user_id, pass_token = await asyncio.to_thread(load_mi_fitness_token)
-                if user_id and pass_token:
-                    adapter = MiFitnessCloudAdapter(
-                        user_id=user_id, pass_token=pass_token, region=config.region
-                    )
-                    adapter.http_timeout = config.http_timeout_seconds
-                    adapter.request_retries = config.request_retries
-                    adapter.max_pages = config.max_pages
-                    # MCP stdio 必须先可用，状态/同步工具按需连接。
-                    sync_service = SyncService(
-                        adapter, db, config.default_lookback_days, config.sync_chunk_days
-                    )
+                adapter = MiFitnessCloudAdapter(
+                    user_id=user_id, pass_token=pass_token, region=config.region
+                )
+                adapter.http_timeout = config.http_timeout_seconds
+                adapter.request_retries = config.request_retries
+                adapter.max_pages = config.max_pages
+                # MCP stdio 必须先可用，状态/同步工具按需连接。
+                sync_service = SyncService(
+                    adapter, db, config.default_lookback_days, config.sync_chunk_days
+                )
             query_service = AnalyticsService(
                 db, (adapter.get_user_id() if adapter else None) or "unknown"
             )

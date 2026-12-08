@@ -12,6 +12,7 @@ __pycache__
 .env
 secrets.enc
 secrets.enc.lock
+*.sync-*.lock
 dist
 build
 tests

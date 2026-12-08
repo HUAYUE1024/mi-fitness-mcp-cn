@@ -148,11 +148,12 @@ async def test_activity_uses_measurement_bucket_at_midnight_and_ignores_sentinel
     assert item.collected_at.isoformat() == "2026-04-02T00:05:00+08:00"
 
 
-@pytest.mark.parametrize(("end", "fetch_end"), [
-    ("2026-04-01", "2026-04-02"),
-    ("9999-12-31", "9999-12-31"),
+@pytest.mark.parametrize(("day", "fetch_start", "fetch_end"), [
+    ("0001-01-01", "0001-01-01", "0001-01-03"),
+    ("2026-04-01", "2026-03-31", "2026-04-03"),
+    ("9999-12-31", "9999-12-30", "9999-12-31"),
 ])
-async def test_daily_activity_fetches_one_extra_upload_day_without_overflow(monkeypatch, end, fetch_end):
+async def test_daily_activity_pads_both_upload_boundaries_without_overflow(monkeypatch, day, fetch_start, fetch_end):
     adapter = MiFitnessCloudAdapter(user_id="fixture")
     adapter._connected, adapter._client = True, object()
     windows = {}
@@ -162,8 +163,8 @@ async def test_daily_activity_fetches_one_extra_upload_day_without_overflow(monk
         return []
 
     monkeypatch.setattr(adapter, "_fetch_key", fetch)
-    assert await _collect(adapter.iter_daily_activity(end, end)) == []
-    assert windows == {"steps": (end, fetch_end), "calories": (end, fetch_end)}
+    assert await _collect(adapter.iter_daily_activity(day, day)) == []
+    assert windows == {"steps": (fetch_start, fetch_end), "calories": (fetch_start, fetch_end)}
 
 
 @pytest.mark.parametrize("name", ["iter_spo2", "iter_stress", "iter_abnormal_heart_beat"])

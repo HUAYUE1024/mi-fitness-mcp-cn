@@ -1,43 +1,39 @@
-const KEY = 'mi_fitness_api_key';
-const ADMIN_KEY = 'mi_fitness_admin_key';
-let sessionKey = '';
-let useMemoryAdminKey = false;
-
 function emitAuth(type) {
   if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
     document.dispatchEvent(new CustomEvent(type));
   }
 }
 
-export const getKey = () => localStorage.getItem(KEY) || '';
-export function setKey(k) {
-  if (k === getKey()) return;
-  if (k) localStorage.setItem(KEY, k);
-  else localStorage.removeItem(KEY);
-  emitAuth('auth-changed');
-}
-
-export function getAdminKey() {
-  if (useMemoryAdminKey) return sessionKey;
-  try {
-    if (typeof sessionStorage !== 'undefined') return sessionStorage.getItem(ADMIN_KEY) || '';
-  } catch { /* session storage is unavailable */ }
-  return sessionKey;
-}
-
-export function setAdminKey(k) {
-  const previous = getAdminKey();
-  sessionKey = k;
-  useMemoryAdminKey = true;
-  try {
-    if (typeof sessionStorage !== 'undefined') {
-      if (k) sessionStorage.setItem(ADMIN_KEY, k);
-      else sessionStorage.removeItem(ADMIN_KEY);
-      useMemoryAdminKey = false;
+function browserKey(name, openStorage) {
+  let memory = '', memoryOnly = false;
+  const get = () => {
+    if (!memoryOnly) {
+      try {
+        const storage = openStorage();
+        if (storage) return storage.getItem(name) || '';
+      } catch { /* use this page's memory */ }
     }
-  } catch { /* keep the in-memory value */ }
-  if (k !== previous) emitAuth('auth-changed');
+    return memory;
+  };
+  const set = (key) => {
+    const previous = get();
+    memory = key;
+    memoryOnly = true;
+    try {
+      const storage = openStorage();
+      if (storage) {
+        if (key) storage.setItem(name, key);
+        else storage.removeItem(name);
+        memoryOnly = false;
+      }
+    } catch { /* use this page's memory */ }
+    if (key !== previous) emitAuth('auth-changed');
+  };
+  return { get, set };
 }
+
+export const { get: getKey, set: setKey } = browserKey('mi_fitness_api_key', () => globalThis.localStorage);
+export const { get: getAdminKey, set: setAdminKey } = browserKey('mi_fitness_admin_key', () => globalThis.sessionStorage);
 
 function keyHeaders(path) {
   const headers = {};

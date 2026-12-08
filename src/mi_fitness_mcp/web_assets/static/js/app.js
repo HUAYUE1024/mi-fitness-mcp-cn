@@ -59,7 +59,9 @@ function renderTools(view) {
 
 async function paintStatus() {
   const seq = ++statusSeq;
-  const res = await get('/api/status', { deep: false });
+  const res = await get('/api/status', { deep: false }).catch(() => ({
+    ok: false, data: null, error: '无法读取连接状态',
+  }));
   if (seq !== statusSeq) return;
   const previousMode = state.status?.mode;
   state.status = res.data;
@@ -110,7 +112,7 @@ function bind() {
   on($('#app'), 'click', '[data-theme-toggle]', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
-    localStorage.setItem('mi_fitness_theme', next);
+    try { localStorage.setItem('mi_fitness_theme', next); } catch { /* this page still has a theme */ }
     document.dispatchEvent(new CustomEvent('theme-changed'));
   });
   on($('#tools'), 'click', '[data-preset]', (e, b) => {

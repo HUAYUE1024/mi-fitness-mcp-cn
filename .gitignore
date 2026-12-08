@@ -38,6 +38,7 @@ tmp/
 config.json
 secrets.enc
 secrets.enc.lock
+*.sync-*.lock
 *.local.json
 *.sqlite
 *.sqlite-*
