@@ -1,0 +1,451 @@
+"""Read-only health queries and streaming exports."""
+
+import asyncio
+import json
+from collections.abc import AsyncIterator, Callable, Generator
+from contextlib import suppress
+from operator import itemgetter
+from typing import Annotated, Any
+
+import anyio
+from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi.responses import Response, StreamingResponse
+
+from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
+from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
+from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv
+from mi_fitness_mcp.services.query_service import (
+    AGGREGATIONS,
+    GRANULARITIES,
+    RAW_SAMPLE_COLUMNS,
+    SERIES_METRICS,
+)
+from mi_fitness_mcp.services.sync_service import (
+    _finish_worker_on_cancel,
+)
+from mi_fitness_mcp.storage import validate_date
+
+from . import _context as contexts
+
+STRESS_LEVELS = ["low", "medium", "high"]
+
+router = APIRouter()
+
+
+def _response_cache(request: Request) -> TTLCache:
+    cache_obj: TTLCache | None = getattr(request.app.state, "response_cache", None)
+    if cache_obj is None:
+        cache_obj = TTLCache("api_json", copy_on_read=False)
+        request.app.state.response_cache = cache_obj
+    return cache_obj
+
+
+def _json_default(value: Any) -> Any:
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
+
+
+def _json_bytes(payload: Any) -> bytes:
+    return json.dumps(
+        payload,
+        ensure_ascii=False,
+        allow_nan=False,
+        separators=(",", ":"),
+        default=_json_default,
+    ).encode("utf-8")
+
+
+async def _cached_json(
+    request: Request,
+    op: str,
+    params: dict[str, Any],
+    end_date: str | None,
+    compute: Callable[[AnalyticsService], dict[str, Any]],
+) -> Response:
+    """Serve pre-serialized JSON bytes from TTL/Singleflight cache; offload misses to a worker."""
+    ctx = await contexts._resolve_context_async(request)
+    qs = ctx.query_service
+    if qs is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
+    qs_ver = qs._cache_version() if hasattr(qs, "_cache_version") else "0"
+    clear_epoch = getattr(qs, "_clear_epoch", 0)
+    cache_key = make_cache_key(
+        "api_json",
+        f"{id(qs)}:{qs.user_id}",
+        f"{qs_ver}.{clear_epoch}",
+        op,
+        params,
+    )
+    ttl = ttl_for_date_range(end_date)
+    cache_obj = _response_cache(request)
+
+    def _build_bytes() -> bytes:
+        return _json_bytes(compute(qs))
+
+    async def _produce() -> bytes:
+        return await anyio.to_thread.run_sync(_build_bytes)
+
+    payload = await cache_obj.get_or_set_async(cache_key, _produce, ttl)
+    return Response(content=payload, media_type="application/json")
+
+
+def _listing(data: list) -> dict:
+    return {"status": "ok", "count": len(data), "data": data}
+
+
+def _check_limit(limit: int | None) -> int | None:
+    if limit is not None and limit < 0:
+        raise HTTPException(status_code=400, detail="limit 不能为负数")
+    if limit is not None and limit > MAX_SQLITE_LIMIT:
+        raise HTTPException(status_code=400, detail="limit 超出 SQLite 整数范围")
+    return limit
+
+
+Date = Annotated[str, Query(description="YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{2}$")]
+
+
+@router.get("/api/summary")
+async def get_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: _listing(qs.get_daily_summaries(start_date, end_date)),
+    )
+
+
+@router.get("/api/metric-series")
+async def get_metric_series(
+    request: Request,
+    metric: str,
+    start_date: Date,
+    end_date: Date,
+    granularity: str = "day",
+    aggregation: str | None = None,
+) -> Response:
+    if metric not in SERIES_METRICS:
+        raise HTTPException(status_code=400, detail=f"metric 必须是 {list(SERIES_METRICS)} 之一")
+    if granularity not in GRANULARITIES:
+        raise HTTPException(status_code=400, detail=f"granularity 必须是 {list(GRANULARITIES)} 之一")
+    if aggregation is not None and aggregation not in AGGREGATIONS:
+        raise HTTPException(status_code=400, detail=f"aggregation 必须是 {list(AGGREGATIONS)} 之一")
+    return await _cached_json(
+        request,
+        "metric_series",
+        {
+            "metric": metric,
+            "start_date": start_date,
+            "end_date": end_date,
+            "granularity": granularity,
+            "aggregation": aggregation,
+        },
+        end_date,
+        lambda qs: _listing(qs.get_metric_series(metric, start_date, end_date, granularity, aggregation)),
+    )
+
+
+@router.get("/api/heart-rate")
+async def get_heart_rate(
+    request: Request, start_date: Date, end_date: Date, sample_type: str | None = None, limit: int | None = None
+) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "heart_rate",
+        {"start_date": start_date, "end_date": end_date, "sample_type": sample_type, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_heart_rate_samples(start_date, end_date, sample_type, checked_limit)),
+    )
+
+
+@router.get("/api/sleep")
+async def get_sleep(request: Request, start_date: Date, end_date: Date, include_naps: bool = True) -> Response:
+    return await _cached_json(
+        request,
+        "sleep",
+        {"start_date": start_date, "end_date": end_date, "include_naps": include_naps},
+        end_date,
+        lambda qs: _listing(qs.get_sleep_sessions(start_date, end_date, include_naps)),
+    )
+
+
+@router.get("/api/workouts")
+async def get_workouts(
+    request: Request,
+    start_date: Date,
+    end_date: Date,
+    activity_types: Annotated[list[str] | None, Query()] = None,
+    min_duration: int | None = None,
+    min_distance_km: float | None = None,
+) -> Response:
+    return await _cached_json(
+        request,
+        "workouts",
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "activity_types": activity_types,
+            "min_duration": min_duration,
+            "min_distance_km": min_distance_km,
+        },
+        end_date,
+        lambda qs: _listing(
+            qs.get_workouts(start_date, end_date, activity_types, min_duration, min_distance_km)
+        ),
+    )
+
+
+@router.get("/api/body-measurements")
+async def get_body_measurements(
+    request: Request,
+    start_date: Date,
+    end_date: Date,
+    metrics: Annotated[list[str] | None, Query()] = None,
+    latest_only: bool = False,
+) -> Response:
+    return await _cached_json(
+        request,
+        "body_measurements",
+        {"start_date": start_date, "end_date": end_date, "metrics": metrics, "latest_only": latest_only},
+        end_date,
+        lambda qs: _listing(qs.get_body_measurements(start_date, end_date, metrics, latest_only)),
+    )
+
+
+@router.get("/api/spo2")
+async def get_spo2(request: Request, start_date: Date, end_date: Date, limit: int | None = None) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "spo2",
+        {"start_date": start_date, "end_date": end_date, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_spo2_samples(start_date, end_date, checked_limit)),
+    )
+
+
+@router.get("/api/stress")
+async def get_stress(
+    request: Request, start_date: Date, end_date: Date, level: str | None = None, limit: int | None = None
+) -> Response:
+    if level and level not in STRESS_LEVELS:
+        raise HTTPException(status_code=400, detail=f"level 必须是 {STRESS_LEVELS} 之一")
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "stress",
+        {"start_date": start_date, "end_date": end_date, "level": level, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_stress_samples(start_date, end_date, level, checked_limit)),
+    )
+
+
+@router.get("/api/abnormal-heart-beat")
+async def get_abnormal_heart_beat(
+    request: Request, start_date: Date, end_date: Date, limit: int | None = None
+) -> Response:
+    checked_limit = _check_limit(limit)
+    return await _cached_json(
+        request,
+        "abnormal_heart_beat",
+        {"start_date": start_date, "end_date": end_date, "limit": checked_limit},
+        end_date,
+        lambda qs: _listing(qs.get_abnormal_heart_beat_events(start_date, end_date, checked_limit)),
+    )
+
+
+@router.get("/api/coverage")
+async def get_coverage(request: Request, data_types: Annotated[list[str] | None, Query()] = None) -> Response:
+    return await _cached_json(
+        request,
+        "coverage",
+        {"data_types": data_types},
+        None,
+        lambda qs: _listing(qs.get_data_coverage(data_types)),
+    )
+
+
+# ---------------------------------------------------------------- 分析接口
+
+
+@router.get("/api/overview")
+async def get_overview(request: Request, date: str | None = None) -> Response:
+    """某天（默认今天）的健康快照：当日数据、昨晚睡眠、最新心率/血氧/压力/体重与近 7 天均值。"""
+    if date is not None:
+        validate_date(date, "date")
+    target_date = date or local_today_str()
+    return await _cached_json(
+        request,
+        "overview",
+        {"date": target_date},
+        target_date,
+        lambda qs: {"status": "ok", "data": qs.get_overview(target_date)},
+    )
+
+
+@router.get("/api/report")
+async def get_report(request: Request, start_date: Date, end_date: Date) -> Response:
+    """周报/月报：区间指标 + 与上一等长区间的对比。"""
+    return await _cached_json(
+        request,
+        "report",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_period_report(start_date, end_date)},
+    )
+
+
+@router.get("/api/sleep-summary")
+async def get_sleep_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "sleep_summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date)},
+    )
+
+
+@router.get("/api/heart-rate-summary")
+async def get_heart_rate_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    return await _cached_json(
+        request,
+        "heart_rate_summary",
+        {"start_date": start_date, "end_date": end_date},
+        end_date,
+        lambda qs: {"status": "ok", "data": qs.get_heart_rate_summary(start_date, end_date)},
+    )
+
+
+@router.get("/api/records")
+async def get_records(request: Request, step_goal: int = Query(8000, ge=1)) -> Response:
+    """历史个人纪录与步数目标连续达成天数。"""
+    return await _cached_json(
+        request,
+        "records",
+        {"step_goal": step_goal, "_today": local_today_str()},
+        None,
+        lambda qs: {"status": "ok", "data": qs.get_personal_records(step_goal)},
+    )
+
+
+@router.get("/api/gaps")
+async def get_gaps(
+    request: Request,
+    start_date: Date,
+    end_date: Date,
+    data_types: Annotated[list[str] | None, Query()] = None,
+) -> Response:
+    """区间内缺数据的日期（合并为连续区间）。"""
+    return await _cached_json(
+        request,
+        "gaps",
+        {"start_date": start_date, "end_date": end_date, "data_types": data_types},
+        end_date,
+        lambda qs: _listing(qs.find_data_gaps(start_date, end_date, data_types)),
+    )
+
+
+# ---------------------------------------------------------------- 导出
+
+
+class _ExportStream(StreamingResponse):
+    """Explicitly close the SQLite snapshot even when ASGI stops iterating."""
+
+    def __init__(self, chunks: Generator[bytes, None, None], **kwargs: Any):
+        self._chunks = chunks
+        self._read_job: asyncio.Future[bytes | None] | None = None
+        super().__init__(self._batches(), **kwargs)
+
+    async def _batches(self) -> AsyncIterator[bytes]:
+        loop = asyncio.get_running_loop()
+        while True:
+            self._read_job = loop.run_in_executor(None, next, self._chunks, None)
+            chunk = await asyncio.shield(self._read_job)
+            self._read_job = None
+            if chunk is None:
+                return
+            yield chunk
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # ASGI can cancel the await on next() while SQLite is still executing
+            # it. Drain that exact job before handing the generator to close().
+            with anyio.CancelScope(shield=True):
+                try:
+                    if self._read_job is not None:
+                        with suppress(Exception):
+                            await _finish_worker_on_cancel(self._read_job)
+                finally:
+                    self._read_job = None
+                    close = asyncio.get_running_loop().run_in_executor(None, self._chunks.close)
+                    await _finish_worker_on_cancel(close)
+
+
+_FIRST_COL = itemgetter(0)
+
+
+def _stream_samples(qs: AnalyticsService, data_type: str, start: str, end: str, format: str, headers: dict) -> Response:
+    columns = RAW_SAMPLE_COLUMNS[data_type]
+    is_json = format == "json"
+    snapshot = qs.db.export_rows(
+        data_type, qs.user_id, start, end, columns, include_count=is_json, as_json=is_json, as_csv=not is_json
+    )
+
+    def chunks() -> Generator[bytes, None, None]:
+        first = _FIRST_COL
+        with snapshot as (count, cursor):
+            if is_json:
+                yield f'{{"status":"ok","count":{count},"data":['.encode()
+                separator = ""
+                while rows := cursor.fetchmany(SAMPLE_BATCH):
+                    yield (separator + ",".join(map(first, rows))).encode()
+                    separator = ","
+                yield b"]}"
+            else:
+                rows = cursor.fetchmany(SAMPLE_BATCH)
+                if not rows:
+                    yield b"\xef\xbb\xbf\r\n"
+                    return
+                yield ("\ufeff" + ",".join(columns) + "\r\n").encode()
+                while rows:
+                    yield ("\r\n".join(map(first, rows)) + "\r\n").encode()
+                    rows = cursor.fetchmany(SAMPLE_BATCH)
+
+    media_type = "application/json" if is_json else "text/csv; charset=utf-8"
+    return _ExportStream(chunks(), media_type=media_type, headers=headers)
+
+
+@router.get("/api/export", response_model=None)
+async def export_data(
+    request: Request, data_type: str, start_date: Date, end_date: Date, format: str = "json"
+) -> Response:
+    """导出本地数据（JSON 或 CSV）。仅读本地 SQLite，不触发任何网络请求。"""
+    if data_type not in EXPORT_SOURCES:
+        raise HTTPException(status_code=400, detail=f"data_type 必须是 {sorted(EXPORT_SOURCES)} 之一")
+    if format not in ("json", "csv"):
+        raise HTTPException(status_code=400, detail="format 必须是 json 或 csv")
+    ctx = await contexts._resolve_context_async(request)
+    qs = ctx.query_service
+    if qs is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
+    headers = {} if format == "json" else {
+        "Content-Disposition": f'attachment; filename="mi_fitness_{data_type}_{start_date}_{end_date}.csv"'
+    }
+    if data_type in RAW_SAMPLE_COLUMNS:
+        return _stream_samples(qs, data_type, start_date, end_date, format, headers)
+
+    # Keep the existing aggregation/normalization for the low-frequency export sources.
+    def _build_low_freq() -> tuple[bytes, str]:
+        data = EXPORT_SOURCES[data_type](qs, start_date, end_date)
+        if format == "json":
+            return _json_bytes(_listing(data)), "application/json"
+        return _to_csv(data).encode("utf-8"), "text/csv; charset=utf-8"
+
+    content, media_type = await anyio.to_thread.run_sync(_build_low_freq)
+    return Response(content=content, media_type=media_type, headers=headers)

@@ -16,7 +16,7 @@ def client(tmp_path, monkeypatch):
     db_path = tmp_path / "web.db"
     generate_demo_data(Database(db_path), days=30)
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
-    monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
+    monkeypatch.setattr(api_module._context, "demo_database", lambda: Database(db_path))
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     app = create_app(demo=True)

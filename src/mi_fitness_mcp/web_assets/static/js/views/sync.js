@@ -163,9 +163,11 @@ export default {
       ${active && progress.length ? html`<div class="rows">${progress.map((c) => html`<div><span class="k">${NAMES[c.data_type]}</span><span class="v">已完成 ${num(c.completed_chunks)} 段 · ${c.start_date} 至 ${c.end_date}${c.status === 'incomplete' ? '不完整' : c.status === 'error' ? '失败' : ''}</span></div>`)}</div>` : ''}
       ${j.results ? html`<div class="rows">${j.results.map((r) => {
         const failed = r.chunks?.find((chunk) => ['error', 'incomplete'].includes(chunk.status));
+        const pending = r.unprocessed_range;
         return html`<div><span class="k">${NAMES[r.data_type] || r.data_type}</span><span class="v">
           ${r.status === 'ok' ? html`新增 ${num(r.added)}，更新 ${num(r.updated)}，未变 ${num(r.skipped)}` : html`<span class="down">${r.error || r.status}</span>`}
-          ${failed ? html`<br><small>${failed.start_date} 至 ${failed.end_date}</small> <button type="button" class="btn btn-sm" data-retry="${r.data_type}" data-start="${failed.start_date}" data-end="${failed.end_date}">只重试此段</button>` : ''}
+          ${pending ? html`<br><small>未处理 ${pending.start_date} 至 ${pending.end_date}</small>` : ''}
+          ${failed ? html`<br><small>失败 ${failed.start_date} 至 ${failed.end_date}</small> <button type="button" class="btn btn-sm" data-retry="${r.data_type}" data-start="${failed.start_date}" data-end="${pending?.end_date ?? failed.end_date}">${pending ? '继续同步剩余部分' : '只重试此段'}</button>` : ''}
         </span></div>`;
       })}</div>` : ''}
     </div>`);

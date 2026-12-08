@@ -78,7 +78,8 @@ def test_templating_escapes_untrusted_values():
 
 
 @pytest.mark.parametrize("failure", ["error", "incomplete"])
-def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path, failure):
+@pytest.mark.parametrize("has_tail", [False, True])
+def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, failure, has_tail):
     node = shutil.which("node")
     if node is None:
         pytest.skip("需要 node 来执行前端模块")
@@ -96,6 +97,8 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path, failure):
         globalThis.document = { createElement: element, body: { appendChild: (el) => el } };
         globalThis.setTimeout = () => 1;
         const failed = { start_date: '2026-04-01', end_date: '2026-04-07', status: process.argv[1] };
+        const pending = process.argv[2] === 'True' ? { start_date: '2026-04-08', end_date: '2026-04-21' } : null;
+        const retryEnd = pending?.end_date ?? failed.end_date;
         let checks = 0, finished = false;
         const posts = [];
         globalThis.fetch = async (url, request) => {
@@ -106,7 +109,7 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path, failure):
           } else if (url.startsWith('/api/sync/')) {
             checks++;
             data = finished ? { status: 'partial', results: [{ data_type: 'heart_rate',
-              status: 'partial', error: 'fixture', chunks: [failed] }] } : { status: 'running' };
+              status: 'partial', error: 'fixture', chunks: [failed], unprocessed_range: pending }] } : { status: 'running' };
           } else {
             data = url.startsWith('/api/status') ? { mode: 'mi_fitness_cloud' } : { data: [] };
           }
@@ -135,17 +138,19 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path, failure):
         await settle();
         assert.equal(checks, 2);
         assert.match(next.job.innerHTML, /data-retry="heart_rate"/);
+        assert.ok(next.job.innerHTML.includes('data-end="' + retryEnd + '"'));
+        if (pending) assert.match(next.job.innerHTML, /未处理.*2026-04-08.*2026-04-21/);
         finished = false;
-        const retry = { dataset: { retry: 'heart_rate', start: failed.start_date, end: failed.end_date },
+        const retry = { dataset: { retry: 'heart_rate', start: failed.start_date, end: retryEnd },
           classList: { add() {}, remove() {} },
           closest(selector) { return selector === '[data-retry]' ? this : null; } };
         next.clicks.forEach((fn) => fn({ target: retry }));
         await settle();
         assert.deepEqual(posts[1], { data_types: ['heart_rate'], start_date: failed.start_date,
-          end_date: failed.end_date, force_full_sync: true, background: true });
+          end_date: retryEnd, force_full_sync: true, background: true });
     """
     done = subprocess.run(
-        [node, "--input-type=module", "-e", script, failure], cwd=tmp_path,
+        [node, "--input-type=module", "-e", script, failure, str(has_tail)], cwd=tmp_path,
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr

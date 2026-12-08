@@ -6,6 +6,7 @@ import io
 import json
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime
 from types import SimpleNamespace
 
@@ -17,10 +18,23 @@ from mi_fitness_mcp import api as api_module
 from mi_fitness_mcp import auth
 from mi_fitness_mcp import config as config_module
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+from mi_fitness_mcp.api import _auth as auth_routes
+from mi_fitness_mcp.api import _context as api_context
+from mi_fitness_mcp.api import _queries as query_routes
+from mi_fitness_mcp.api import _sync as sync_routes
 from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import DEMO_USER_ID, generate_demo_data
 from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
 from mi_fitness_mcp.storage import Database
+
+
+def test_context_overflow_warns_without_evicting_active_syncs(caplog):
+    cap = api_context.MAX_USER_CONTEXTS
+    contexts = OrderedDict((i, api_context.UserContext("synthetic", "cn", sync_running=True)) for i in range(cap + 1))
+    state = SimpleNamespace(contexts=contexts, retired_contexts=[])
+    assert api_context._evict_excess_contexts_locked(state) == []
+    assert len(state.contexts) == cap + 1 and state.retired_contexts == []
+    assert len(caplog.records) == 1 and f"{cap + 1} > {cap}" in caplog.text
 
 
 @pytest.fixture
@@ -29,8 +43,8 @@ def client(tmp_path, monkeypatch):
     generate_demo_data(Database(db_path), days=30)
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.setattr(config_module, "get_config_path", lambda: tmp_path / "config.json")
-    monkeypatch.setattr(api_module, "demo_database", lambda: Database(db_path))
-    monkeypatch.setattr(api_module, "load_config", Config)
+    monkeypatch.setattr(api_context, "demo_database", lambda: Database(db_path))
+    monkeypatch.setattr(api_context, "load_config", Config)
     defaults = {}
     monkeypatch.setattr(auth, "load_secret", lambda key, **_: defaults.get(key))
     monkeypatch.setattr(auth, "store_secrets", lambda items: defaults.update(items) or True)
@@ -42,9 +56,9 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "delete_secrets", delete_default)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
-    monkeypatch.setattr(api_module, "store_api_key_secret", lambda k, t: True)
-    monkeypatch.setattr(api_module, "delete_api_key_secret", lambda k: None)
-    monkeypatch.setattr(api_module, "load_api_key_secret", lambda k: None)
+    monkeypatch.setattr(api_context, "store_api_key_secret", lambda k, t: True)
+    monkeypatch.setattr(api_context, "delete_api_key_secret", lambda k: None)
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: None)
     with TestClient(api_module.app, base_url="http://127.0.0.1") as c:
         yield c
 
@@ -108,8 +122,8 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
         writer.close()
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
-    monkeypatch.setattr(api_module, "load_config", Config)
-    monkeypatch.setattr(api_module, "demo_database", lambda: Database(path))
+    monkeypatch.setattr(api_context, "load_config", Config)
+    monkeypatch.setattr(api_context, "demo_database", lambda: Database(path))
     with TestClient(api_module.app, base_url="http://127.0.0.1") as http:
         overview = http.get("/api/overview", params={"date": end}).json()["data"]
         report = http.get("/api/report", params=interval).json()["data"]
@@ -196,8 +210,8 @@ def test_admin_key_required_when_configured(client, monkeypatch):
 
 
 def test_revoke_requires_a_unique_long_prefix(client):
-    api_module._create_key_record(client.app.state.db, "u1", "tok", "cn", "a")
-    api_module._create_key_record(client.app.state.db, "u2", "tok", "cn", "b")
+    auth_routes._create_key_record(client.app.state.db, "u1", "tok", "cn", "a")
+    auth_routes._create_key_record(client.app.state.db, "u2", "tok", "cn", "b")
     assert client.delete("/api/auth/keys/mif_").status_code == 400  # 过短：不会一次吊销全部
     keys = client.get("/api/auth/keys").json()["data"]
     assert all(not k["revoked"] for k in keys)
@@ -249,18 +263,18 @@ async def test_background_sync_reports_progress_for_its_account_only(monkeypatch
         await finish.wait()
         return {"status": "ok", "sync_id": sync_id, "results": []}
 
-    ctx = api_module.UserContext(
+    ctx = api_context.UserContext(
         "u1", "cn",
         adapter=SimpleNamespace(is_connected=lambda: True),
         sync_service=SimpleNamespace(sync_many=sync_many),
     )
-    other = api_module.UserContext("u2", "cn")
+    other = api_context.UserContext("u2", "cn")
     state = api_module.app.state
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
     monkeypatch.setattr(state, "context_lock", threading.Lock(), raising=False)
     monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
-    monkeypatch.setattr(api_module, "_resolve_context", lambda req: other if "X-Other" in req.headers else ctx)
+    monkeypatch.setattr(api_context, "_resolve_context", lambda req: other if "X-Other" in req.headers else ctx)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
     ) as http:
@@ -307,8 +321,8 @@ async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
     monkeypatch.setattr(state, "qr_sessions", {"fixture": {
         "status": "waiting", "created_at": time.time(), "expires_in": 60, "lp": "", "region": "cn",
     }}, raising=False)
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
-    monkeypatch.setattr(api_module, "_create_key_record", create)
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_create_key_record", create)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
     ) as http:
@@ -326,7 +340,7 @@ async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
 
 
 def test_list_keys_exposes_prefix_for_the_dashboard(client):
-    api_module._create_key_record(client.app.state.db, "u1", "tok", "cn", "lbl")
+    auth_routes._create_key_record(client.app.state.db, "u1", "tok", "cn", "lbl")
     item = client.get("/api/auth/keys").json()["data"][0]
     assert item["prefix"].startswith("mif_sk_") and "…" in item["key_masked"]
     assert "pass_token" not in item and "key" not in item
@@ -338,10 +352,10 @@ def test_concurrent_issued_key_uses_one_context(client, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
 
     state = client.app.state
-    key = api_module._create_key_record(state.db, "u1", "fixture", "cn", None)
+    key = auth_routes._create_key_record(state.db, "u1", "fixture", "cn", None)
     rendezvous = threading.Barrier(2)
     builds = []
-    build = api_module._build_context
+    build = api_context._build_context
 
     def get_secret(_key):
         rendezvous.wait(timeout=5)
@@ -352,8 +366,8 @@ def test_concurrent_issued_key_uses_one_context(client, monkeypatch):
         time.sleep(0.02)  # Let both request threads contend for the same context.
         return build(*args)
 
-    monkeypatch.setattr(api_module, "load_api_key_secret", get_secret)
-    monkeypatch.setattr(api_module, "_build_context", slow_build)
+    monkeypatch.setattr(api_context, "load_api_key_secret", get_secret)
+    monkeypatch.setattr(api_context, "_build_context", slow_build)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results = list(pool.map(
             lambda _: client.get("/api/overview", headers={"X-API-Key": key}), range(2)
@@ -365,17 +379,17 @@ def test_concurrent_issued_key_uses_one_context(client, monkeypatch):
 def test_keyring_failure_does_not_store_pass_token(client, monkeypatch):
     from fastapi import HTTPException
 
-    monkeypatch.setattr(api_module, "store_api_key_secret", lambda *_: False)
+    monkeypatch.setattr(api_context, "store_api_key_secret", lambda *_: False)
     db = client.app.state.db
     with pytest.raises(HTTPException) as exc:
-        api_module._create_key_record(db, "u1", "fixture", "cn", None)
+        auth_routes._create_key_record(db, "u1", "fixture", "cn", None)
     assert exc.value.status_code == 503
     with db._get_connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM api_keys").fetchone()[0] == 0
 
 
 
-@pytest.mark.parametrize("data_type", list(api_module.EXPORT_SOURCES))
+@pytest.mark.parametrize("data_type", list(query_routes.EXPORT_SOURCES))
 @pytest.mark.parametrize("fmt", ["csv", "json"])
 def test_export_bytes_match_materialized_reference(client, data_type, fmt):
     import hashlib
@@ -384,11 +398,11 @@ def test_export_bytes_match_materialized_reference(client, data_type, fmt):
 
     limits = window(client)
     service = client.app.state.default_context.query_service
-    rows = api_module.EXPORT_SOURCES[data_type](service, limits["start_date"], limits["end_date"])
+    rows = query_routes.EXPORT_SOURCES[data_type](service, limits["start_date"], limits["end_date"])
     if fmt == "csv":
-        expected = api_module._to_csv(rows).encode()
+        expected = query_routes._to_csv(rows).encode()
     else:
-        expected = JSONResponse(api_module._listing(rows)).body
+        expected = JSONResponse(query_routes._listing(rows)).body
     res = client.get("/api/export", params={**limits, "data_type": data_type, "format": fmt})
     assert res.status_code == 200
     assert hashlib.sha256(res.content).digest() == hashlib.sha256(expected).digest()
@@ -410,7 +424,7 @@ async def test_asgi_disconnect_closes_export_snapshot(tmp_path):
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
     db = Database(tmp_path / "export.db")
-    response = api_module._stream_samples(
+    response = query_routes._stream_samples(
         AnalyticsService(db, "u"), "heart_rate", "2025-04-01", "2025-04-01", "csv", {}
     )
     first = asyncio.Event()
@@ -459,7 +473,7 @@ async def test_export_drains_cancelled_read_before_closing_snapshot(tmp_path, mo
             yield count, PausedCursor(cursor)
 
     monkeypatch.setattr(db, "export_rows", paused_rows)
-    response = api_module._stream_samples(
+    response = query_routes._stream_samples(
         AnalyticsService(db, "fixture"), "heart_rate", "2025-04-01", "2025-04-01", "csv", {}
     )
 
@@ -616,9 +630,9 @@ def test_revoke_key_evicts_and_closes_cached_user_context(client, monkeypatch):
             closed.append(1)
 
     state = client.app.state
-    key = api_module._create_key_record(state.db, "u-rev", "secret-tok", "cn", "rev-test")
-    monkeypatch.setattr(api_module, "load_api_key_secret", lambda k: "secret-tok" if k == key else None)
-    ctx = state.contexts[("u-rev", "secret-tok", "cn")] = api_module.UserContext(
+    key = auth_routes._create_key_record(state.db, "u-rev", "secret-tok", "cn", "rev-test")
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: "secret-tok" if k == key else None)
+    ctx = state.contexts[("u-rev", "secret-tok", "cn")] = api_context.UserContext(
         "u-rev", "cn", adapter=FakeAdapter()
     )
 
@@ -646,7 +660,7 @@ async def test_post_sync_works_under_eager_task_factory(monkeypatch):
             await asyncio.sleep(0)
             return {"status": "ok", "results": []}
 
-        ctx = api_module.UserContext(
+        ctx = api_context.UserContext(
             "u-eager", "cn",
             adapter=SimpleNamespace(is_connected=lambda: True),
             sync_service=SimpleNamespace(sync_many=sync_many),
@@ -656,7 +670,7 @@ async def test_post_sync_works_under_eager_task_factory(monkeypatch):
         monkeypatch.setattr(state, "sync_tasks", {}, raising=False)
         monkeypatch.setattr(state, "context_lock", threading.Lock(), raising=False)
         monkeypatch.setattr(state, "config", SimpleNamespace(sync_type_timeout_seconds=5), raising=False)
-        monkeypatch.setattr(api_module, "_resolve_context", lambda _req: ctx)
+        monkeypatch.setattr(api_context, "_resolve_context", lambda _req: ctx)
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
         ) as http:
@@ -686,8 +700,8 @@ def test_demo_rejects_all_real_auth_entry_points(client, monkeypatch):
     def unexpected(*_):
         pytest.fail("demo attempted to use the cloud authentication client")
 
-    monkeypatch.setattr(api_module, "MiFitnessCloudAdapter", unexpected)
-    monkeypatch.setattr(api_module, "_get_qr_http_client", unexpected)
+    monkeypatch.setattr(api_context, "MiFitnessCloudAdapter", unexpected)
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", unexpected)
     assert client.post("/api/auth/keys", json={"user_id": "fixture", "pass_token": "fixture"}).status_code == 400
     assert client.post("/api/auth/qr/start").status_code == 400
     assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 400
@@ -700,8 +714,8 @@ def test_region_and_sync_request_validation_precede_side_effects(client, monkeyp
     def unexpected(*_):
         pytest.fail("rejected request reached the adapter or sync context")
 
-    monkeypatch.setattr(api_module, "_get_qr_http_client", unexpected)
-    monkeypatch.setattr(api_module, "_resolve_context", unexpected)
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", unexpected)
+    monkeypatch.setattr(api_context, "_resolve_context", unexpected)
     assert client.post("/api/auth/qr/start", params={"region": "not/a/region"}).status_code == 400
     assert client.post("/api/auth/keys", json={
         "user_id": "fixture", "pass_token": "fixture", "region": "not/a/region",
@@ -716,24 +730,24 @@ def test_sync_rejects_empty_selection_before_reserving_or_connecting(client, mon
     def unexpected(*_):
         pytest.fail("empty selection reached context resolution or synchronization")
 
-    monkeypatch.setattr(api_module, "_resolve_context", unexpected)
-    monkeypatch.setattr(api_module, "_run_sync", unexpected)
+    monkeypatch.setattr(api_context, "_resolve_context", unexpected)
+    monkeypatch.setattr(sync_routes, "_run_sync", unexpected)
     response = client.post("/api/sync", json={"data_types": [], "background": background})
     assert response.status_code == 400 and response.json() == {"detail": "data_types must not be empty"}
     assert not client.app.state.sync_tasks and not client.app.state.active_sync_users
 
 
 def test_overview_uses_the_date_in_its_cache_key(client, monkeypatch):
-    monkeypatch.setattr(api_module, "local_today_str", lambda: "2026-04-01")
+    monkeypatch.setattr(query_routes, "local_today_str", lambda: "2026-04-01")
     qs = client.app.state.default_context.query_service
     monkeypatch.setattr(qs, "get_overview", lambda as_of=None: {"date": as_of})
     assert client.get("/api/overview").json()["data"] == {"date": "2026-04-01"}
 
 
 def test_qr_client_has_the_same_user_agent_as_the_adapter(monkeypatch):
-    monkeypatch.setattr(api_module, "build_async_http_client", lambda **kw: kw)
-    assert api_module._get_qr_http_client(SimpleNamespace())["headers"] == {
-        "User-Agent": api_module.XIAOMI_USER_AGENT,
+    monkeypatch.setattr(auth_routes, "build_async_http_client", lambda **kw: kw)
+    assert auth_routes._get_qr_http_client(SimpleNamespace())["headers"] == {
+        "User-Agent": auth_routes.XIAOMI_USER_AGENT,
     }
 
 
@@ -751,7 +765,7 @@ def test_qr_start_rejects_invalid_provider_responses(client, monkeypatch, respon
     async def get(*_, **__):
         return httpx.Response(200, json=response)
 
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
     assert client.post("/api/auth/qr/start").status_code == 502
     assert not client.app.state.qr_sessions
 
@@ -763,7 +777,7 @@ def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch):
     async def get(*_, **__):
         return httpx.Response(200, json=[])
 
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
     assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 502
 
 
@@ -786,7 +800,7 @@ def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(c
             raise OSError("fixture readonly config")
         write_config(config)
 
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
     monkeypatch.setattr(config_module, "save_config", persist)
     response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
     assert response.status_code == 200 and response.json()["api_key"].startswith("mif_sk_")
@@ -826,7 +840,7 @@ def test_first_qr_does_not_replace_default_saved_after_server_start(
 
     seed_qr_session(state)
     state.qr_sessions["fixture"]["region"] = "cn"
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
     response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
     assert response.status_code == 200 and response.json()["user_id"] == "account-b"
     row = state.db.api_key_row(response.json()["api_key"])
@@ -851,7 +865,7 @@ def test_qr_can_complete_legacy_partial_setup_without_overwriting_the_same_accou
         return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "qr-token"})
 
     seed_qr_session(state)
-    monkeypatch.setattr(api_module, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
     assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).json()["api_key"]
     config, uid, token = auth.load_default_account()
     assert (config.mode, config.region, uid, token) == ("mi_fitness_cloud", "sg", "fixture-user", "original-token")
@@ -860,7 +874,7 @@ def test_qr_can_complete_legacy_partial_setup_without_overwriting_the_same_accou
 
 def test_revocation_during_context_resolution_does_not_recreate_context(client, monkeypatch):
     state = client.app.state
-    key = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
+    key = auth_routes._create_key_record(state.db, "fixture", "fixture", "cn", None)
 
     def revoke_while_loading(_key):
         with state.db._write_lock, state.db._get_connection() as conn:
@@ -868,7 +882,7 @@ def test_revocation_during_context_resolution_does_not_recreate_context(client, 
             conn.commit()
         return "fixture"
 
-    monkeypatch.setattr(api_module, "load_api_key_secret", revoke_while_loading)
+    monkeypatch.setattr(api_context, "load_api_key_secret", revoke_while_loading)
     response = client.get("/api/overview", headers={"X-API-Key": key})
     assert response.status_code == 401
     assert not state.contexts and state.secret_cache.get(key)[0] is False
@@ -876,8 +890,8 @@ def test_revocation_during_context_resolution_does_not_recreate_context(client, 
 
 def test_revocation_reads_sibling_secrets_outside_map_lock(client, monkeypatch):
     state = client.app.state
-    first = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
-    second = api_module._create_key_record(state.db, "fixture", "fixture", "cn", None)
+    first = auth_routes._create_key_record(state.db, "fixture", "fixture", "cn", None)
+    second = auth_routes._create_key_record(state.db, "fixture", "fixture", "cn", None)
     closed = []
 
     async def close():
@@ -887,10 +901,10 @@ def test_revocation_reads_sibling_secrets_outside_map_lock(client, monkeypatch):
         assert not state.context_lock.locked()
         return "fixture"
 
-    ctx = state.contexts[("fixture", "fixture", "cn")] = api_module.UserContext(
+    ctx = state.contexts[("fixture", "fixture", "cn")] = api_context.UserContext(
         "fixture", "cn", adapter=SimpleNamespace(close=close),
     )
-    monkeypatch.setattr(api_module, "load_api_key_secret", load)
+    monkeypatch.setattr(api_context, "load_api_key_secret", load)
     assert client.delete(f"/api/auth/keys/{first[:16]}").status_code == 200
     assert not closed and not ctx.retired
     assert client.delete(f"/api/auth/keys/{second[:16]}").status_code == 200
@@ -899,7 +913,7 @@ def test_revocation_reads_sibling_secrets_outside_map_lock(client, monkeypatch):
 
 def test_sync_reserves_context_before_awaiting_retired_cleanup(client, monkeypatch):
     state = client.app.state
-    ctx = api_module.UserContext("fixture", "cn", sync_service=object())
+    ctx = api_context.UserContext("fixture", "cn", sync_service=object())
     order = []
 
     async def drain(_):
@@ -910,15 +924,15 @@ def test_sync_reserves_context_before_awaiting_retired_cleanup(client, monkeypat
         order.append("sync")
         return {"status": "ok"}
 
-    monkeypatch.setattr(api_module, "_resolve_context", lambda _: ctx)
-    monkeypatch.setattr(api_module, "_drain_retired_contexts", drain)
-    monkeypatch.setattr(api_module, "_run_sync", sync)
+    monkeypatch.setattr(api_context, "_resolve_context", lambda _: ctx)
+    monkeypatch.setattr(api_context, "_drain_retired_contexts", drain)
+    monkeypatch.setattr(sync_routes, "_run_sync", sync)
     assert client.post("/api/sync", json={}).json() == {"status": "ok"}
     assert order == ["drain", "sync"] and not ctx.sync_running
     state.contexts["fixture"] = ctx
-    monkeypatch.setattr(api_module, "MAX_USER_CONTEXTS", 0)
+    monkeypatch.setattr(api_context, "MAX_USER_CONTEXTS", 0)
     with state.context_lock:
-        assert api_module._evict_excess_contexts_locked(state) == [ctx]
+        assert api_context._evict_excess_contexts_locked(state) == [ctx]
     assert ctx.retired
     assert client.post("/api/sync", json={}).status_code == 401
     assert order == ["drain", "sync"]
@@ -928,11 +942,11 @@ def test_foreground_sync_maps_cross_process_conflict_to_409(client, monkeypatch)
     async def busy(*_, **__):
         raise SyncInProgressError()
 
-    ctx = api_module.UserContext(
+    ctx = api_context.UserContext(
         "fixture", "cn", adapter=SimpleNamespace(is_connected=lambda: True),
         sync_service=SimpleNamespace(sync_many=busy),
     )
-    monkeypatch.setattr(api_module, "_resolve_context", lambda _: ctx)
+    monkeypatch.setattr(api_context, "_resolve_context", lambda _: ctx)
     result = client.post("/api/sync", json={})
     assert result.status_code == 409 and "in progress" in result.json()["detail"]
     assert not ctx.sync_running and not client.app.state.active_sync_users
@@ -942,12 +956,12 @@ def test_foreground_sync_maps_cross_process_conflict_to_409(client, monkeypatch)
 async def test_same_account_sync_and_status_share_reservation_across_credentials(tmp_path, monkeypatch, keyed_first):
     for name in ("MI_FITNESS_DEMO", "MI_FITNESS_API_KEY"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setattr(api_module, "load_default_account", lambda: (
+    monkeypatch.setattr(api_context, "load_default_account", lambda: (
         Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "sync.db"),
         "fixture", "default-token",
     ))
-    monkeypatch.setattr(api_module, "store_api_key_secret", lambda *_: True)
-    monkeypatch.setattr(api_module, "load_api_key_secret", lambda _: "issued-token")
+    monkeypatch.setattr(api_context, "store_api_key_secret", lambda *_: True)
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda _: "issued-token")
     started, finish = asyncio.Event(), asyncio.Event()
 
     async def run_sync(*_):
@@ -958,11 +972,11 @@ async def test_same_account_sync_and_status_share_reservation_across_credentials
     async def unexpected_health_check(*_):
         pytest.fail("the shared sync reservation must suppress cloud health checks on both paths")
 
-    monkeypatch.setattr(api_module, "_run_sync", run_sync)
-    monkeypatch.setattr(api_module.MiFitnessCloudAdapter, "health_check", unexpected_health_check)
-    async with api_module.lifespan(api_module.app):
+    monkeypatch.setattr(sync_routes, "_run_sync", run_sync)
+    monkeypatch.setattr(api_context.MiFitnessCloudAdapter, "health_check", unexpected_health_check)
+    async with api_context.lifespan(api_module.app):
         state = api_module.app.state
-        key = api_module._create_key_record(state.db, "fixture", "issued-token", "cn", None)
+        key = auth_routes._create_key_record(state.db, "fixture", "issued-token", "cn", None)
         keyed = {"X-API-Key": key}
         first, second = (keyed, {}) if keyed_first else ({}, keyed)
         async with httpx.AsyncClient(

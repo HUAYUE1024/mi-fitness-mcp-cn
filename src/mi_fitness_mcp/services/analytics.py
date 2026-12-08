@@ -54,7 +54,8 @@ def _circular_mean_minutes(values: list[int]) -> float:
     sin_sum = sum(math.sin(two_pi * m / 1440.0) for m in values)
     cos_sum = sum(math.cos(two_pi * m / 1440.0) for m in values)
     if math.hypot(sin_sum, cos_sum) < 1e-9:
-        return float(values[0])
+        # A zero resultant has no circular mean; use an order-independent convention.
+        return float(statistics.median(values))
     return (math.atan2(sin_sum, cos_sum) * 1440.0 / two_pi) % 1440.0
 
 

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from mi_fitness_mcp.adapters.base import IncompletePageError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.models import HeartRateSample
 from mi_fitness_mcp.services.sync_service import SyncService
@@ -292,7 +293,7 @@ async def test_corrupt_steps_block_whole_chunk_but_keep_previous_chunk_and_indep
     assert [c["status"] for c in activity["chunks"]] == ["ok", "incomplete"]
     assert activity["chunks"][1] == {
         "start_date": second, "end_date": end, "status": "incomplete", "error_code": "invalid_record",
-        "error": f"daily_activity {second}..{end}: invalid_json",
+        "error": f"daily_activity {second}..{end}: invalid_json (field=value, expected=JSON object, got=str)",
     }
     assert stress["status"] == "ok" and db.count("stress", "u1", first, end) == 1
     assert db.get_sync_state("u1", "stress")["last_record_timestamp"] == f"{bad_day}T12:00:00+08:00"
@@ -347,9 +348,64 @@ async def test_record_corruption_is_not_a_successful_empty_result(db, monkeypatc
     monkeypatch.setattr(adapter, "_request", request)
     result = await SyncService(adapter, db).sync_data_type(kind, day, day)
     assert (result["status"], result["added"], result["error_code"]) == ("incomplete", 0, "invalid_record")
-    assert result["error"] == f"{kind} {day}..{day}: {category}"
+    assert result["error"].startswith(f"{kind} {day}..{day}: {category} (field=")
     assert db.count(kind, "u1", day, day) == 0
     assert db.get_sync_state("u1", kind) is None
+
+
+@pytest.mark.parametrize(("kind", "key", "field", "value", "got"), [
+    ("daily_activity", "steps", "steps", "synthetic-secret-marker", "str"),
+    ("sleep", "sleep", "is_nap", 2, "int"),
+])
+async def test_invalid_record_has_safe_field_diagnostic_once(db, monkeypatch, caplog, kind, key, field, value, got):
+    day = "2026-04-15"
+    adapter = MiFitnessCloudAdapter(user_id="fixture", region="cn")
+    adapter._connected, adapter._client = True, object()
+    row = activity_upload(f"{day}T12:00", f"{day}T12:00", 8, **{field: value})
+    if key == "sleep":
+        row["value"]["bedtime"] = row["time"] - 3600
+
+    async def request(_base, _path, body):
+        return {"data_list": [row] if body["key"] == key else [], "has_more": False}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    result = await SyncService(adapter, db).sync_data_type(kind, day, day)
+    assert result["status"] == "incomplete" and result["error_code"] == "invalid_record"
+    assert f"field={field}, expected=" in result["error"] and f"got={got}" in result["error"]
+    assert [r.message for r in caplog.records if r.levelname == "WARNING"] == [result["error"]]
+    assert "synthetic-secret-marker" not in str(result) + caplog.text
+    assert db.count(kind, "fixture", day, day) == 0 and db.get_sync_state("fixture", kind) is None
+
+
+async def test_resume_from_third_of_seven_days_processes_the_unattempted_tail(db, monkeypatch):
+    base = datetime(2026, 4, 6, 12, tzinfo=TZ)
+    stamps = [base + timedelta(days=i) for i in range(7)]
+    days = [ts.date().isoformat() for ts in stamps]
+    adapter = CloudStub([sample(ts) for ts in stamps])
+    pull = adapter.iter_heart_rate
+    broken = True
+
+    async def fetch(start, end):
+        if broken and start == days[2]:
+            raise IncompletePageError("fixture incomplete")
+        async for row in pull(start, end):
+            yield row
+
+    monkeypatch.setattr(adapter, "iter_heart_rate", fetch)
+    service = SyncService(adapter, db, chunk_days=1)
+    job = await service.sync_many(["heart_rate"], days[0], days[-1])
+    result = job["results"][0]
+    assert job["status"] == result["status"] == "partial"
+    assert result["chunks"][-1]["status"] == "incomplete"
+    assert result["unprocessed_range"] == {"start_date": days[3], "end_date": days[-1]}
+    assert db.count("heart_rate", "u1", days[0], days[-1]) == 2
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == stamps[1].isoformat()
+    broken = False
+    resumed = await service.sync_data_type("heart_rate", result["chunks"][-1]["start_date"], result["unprocessed_range"]["end_date"])
+    assert resumed["status"] == "ok" and resumed["added"] == 5 and "unprocessed_range" not in resumed
+    assert [c["start_date"] for c in resumed["chunks"]] == days[2:]
+    assert db.count("heart_rate", "u1", days[0], days[-1]) == 7
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == stamps[-1].isoformat()
 
 
 async def test_sync_many_rejects_empty_selection_before_connection(db, monkeypatch):

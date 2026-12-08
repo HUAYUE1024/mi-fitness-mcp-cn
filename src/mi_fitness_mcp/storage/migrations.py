@@ -1,0 +1,160 @@
+"""Transactional SQLite schema creation and upgrades."""
+
+import contextlib
+import os
+import sqlite3
+import time
+from pathlib import Path
+
+from .schema import TABLES, Table
+
+LEGACY_TABLE_SUFFIX = "_legacy_v2"
+SCHEMA_VERSION = 7  # Preserve step-count provenance without rewriting old values.
+
+
+class StorageMigrations:
+    def _init_db(self) -> None:
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        fresh = not self.db_path.exists()
+        if fresh:
+            # Pre-create with 0600 before SQLite opens so -wal/-shm inherit restricted mode on POSIX.
+            with contextlib.suppress(FileExistsError, OSError):
+                os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
+        with self._get_connection() as conn:
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                return
+            if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                self._enable_wal(conn)
+            # DDL, row copy, cursor migration and schema version are one commit.
+            conn.execute("BEGIN IMMEDIATE")
+            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+                conn.rollback()  # Another process migrated while we waited for the writer.
+                return
+            for table in TABLES.values():
+                self._migrate_legacy_table(conn, table)
+                for index_name, ddl in table.index_specs():
+                    self._ensure_index(conn, index_name, ddl)
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sync_cursor (
+                    user_id TEXT NOT NULL,
+                    data_type TEXT NOT NULL,
+                    last_sync_at TIMESTAMP,
+                    last_record_timestamp TIMESTAMP,
+                    PRIMARY KEY (user_id, data_type)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS api_keys (
+                    key TEXT PRIMARY KEY,
+                    label TEXT,
+                    user_id TEXT NOT NULL,
+                    pass_token TEXT NOT NULL,
+                    region TEXT NOT NULL DEFAULT 'cn',
+                    created_at TEXT NOT NULL,
+                    last_used_at TEXT,
+                    revoked INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            self._migrate_legacy_cursor(conn)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.commit()
+        if fresh:
+            # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
+            for path in (
+                self.db_path,
+                Path(f"{self.db_path}-wal"),
+                Path(f"{self.db_path}-shm"),
+            ):
+                with contextlib.suppress(OSError):
+                    os.chmod(path, 0o600)
+
+    @staticmethod
+    def _ensure_index(conn: sqlite3.Connection, index_name: str, ddl: str) -> None:
+        """Create an index or atomically rebuild it if its column definition changed."""
+        existing = conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='index' AND name=?", (index_name,)
+        ).fetchone()
+        expected = ddl.replace("CREATE INDEX IF NOT EXISTS ", "CREATE INDEX ", 1)
+        if existing is not None and existing[0] != expected:
+            conn.execute(f"DROP INDEX {index_name}")
+        conn.execute(ddl)
+
+    @staticmethod
+    def _enable_wal(conn: sqlite3.Connection) -> None:
+        # A rollback-journal to WAL transition can return SQLITE_BUSY without
+        # honoring busy_timeout when another opener is reading the old schema.
+        deadline = time.monotonic() + 30
+        while True:
+            try:
+                conn.execute("PRAGMA journal_mode=WAL").fetchone()
+                return
+            except sqlite3.OperationalError as exc:
+                if (
+                    getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_BUSY
+                    or time.monotonic() >= deadline
+                ):
+                    raise
+                time.sleep(0.01)
+
+    @staticmethod
+    def _migrate_legacy_table(conn: sqlite3.Connection, table: Table) -> None:
+        """Migrate the old primary key or recover a table stranded by an earlier upgrade."""
+        info = conn.execute(f"PRAGMA table_info({table.name})").fetchall()
+        pk_cols = [r["name"] for r in sorted(info, key=lambda r: r["pk"]) if r["pk"]]
+        legacy = table.name + LEGACY_TABLE_SUFFIX
+        recovery = conn.execute(f"PRAGMA table_info({legacy})").fetchone() is not None
+        if info and pk_cols != ["user_id", "id"]:
+            if recovery:
+                # Two old-format copies: do not guess which backup to overwrite.
+                raise sqlite3.DatabaseError(f"Conflicting legacy tables: {table.name} and {legacy}")
+            conn.execute(f"ALTER TABLE {table.name} RENAME TO {legacy}")
+            recovery = True
+        conn.execute(table.ddl())
+        if (
+            pk_cols == ["user_id", "id"] and table.data_type == "daily_activity"
+            and not any(r["name"] == "steps_recorded" for r in info)
+        ):
+            conn.execute("ALTER TABLE daily_activity ADD COLUMN steps_recorded BOOLEAN")
+        if recovery:
+            columns = (*table.insert_columns, "created_at", "updated_at")
+            cols = ", ".join(columns)
+            select = cols
+            if table.data_type == "daily_activity":
+                legacy_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({legacy})")}
+                if "steps_recorded" not in legacy_cols:
+                    select = ", ".join("NULL" if name == "steps_recorded" else name for name in columns)
+            # A v4 app might have synced into the new table after an interrupted migration.
+            # Keep those newer rows on PK conflicts; other constraint errors roll back.
+            conn.execute(
+                f"INSERT INTO {table.name} ({cols}) SELECT {select} FROM {legacy} "
+                "WHERE 1 ON CONFLICT(user_id, id) DO NOTHING"
+            )
+            conn.execute(f"DROP TABLE {legacy}")
+
+    @staticmethod
+    def _migrate_legacy_cursor(conn: sqlite3.Connection) -> None:
+        """旧 sync_state 不区分账号：库里只有一个账号的数据时，把游标归给该账号，否则丢弃。"""
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_state'"
+        ).fetchone():
+            return
+        for row in conn.execute("SELECT * FROM sync_state").fetchall():
+            table = TABLES.get(row["data_type"])
+            if table is None:
+                continue
+            users = conn.execute(f"SELECT DISTINCT user_id FROM {table.name} LIMIT 2").fetchall()
+            if len(users) == 1:
+                conn.execute(
+                    "INSERT OR IGNORE INTO sync_cursor VALUES (?, ?, ?, ?)",
+                    (
+                        users[0]["user_id"],
+                        row["data_type"],
+                        row["last_sync_at"],
+                        row["last_record_timestamp"],
+                    ),
+                )
+        conn.execute("DROP TABLE sync_state")

@@ -23,6 +23,11 @@ class IncompletePageError(RuntimeError):
 class InvalidRecordError(RuntimeError):
     """A record cannot be decoded; the message is a fixed error category, never its payload."""
 
+    def __init__(self, category: str, *, field: str, expected: str, received: object):
+        super().__init__(category)
+        # Callers supply schema labels, not keys or values taken from the upstream response.
+        self.diagnostic = f"field={field}, expected={expected}, got={type(received).__name__}"
+
 
 class DataAdapter(ABC):
     """Abstract base class for data source adapters."""

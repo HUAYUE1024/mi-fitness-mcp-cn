@@ -12,7 +12,8 @@ from datetime import datetime, timedelta
 import pytest
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import _RAW_PAGE_CACHE_BYTES, _raw_page_weight
-from mi_fitness_mcp.api import _create_key_record, _migrate_key_secrets
+from mi_fitness_mcp.api._auth import _create_key_record
+from mi_fitness_mcp.api._context import _migrate_key_secrets
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.constants import HEART_RATE_ZONES
 from mi_fitness_mcp.models import (
@@ -510,8 +511,8 @@ def test_export_rows_as_json_matches_python_dumps_byte_for_byte(tmp_path):
 def test_api_key_write_helpers_serialize_with_db_write_lock(tmp_path, monkeypatch):
     """_create_key_record and _migrate_key_secrets must acquire db._write_lock cleanly."""
     secrets_store: dict[str, str] = {}
-    monkeypatch.setattr("mi_fitness_mcp.api.store_api_key_secret", lambda k, v: (secrets_store.__setitem__(k, v) or True))
-    monkeypatch.setattr("mi_fitness_mcp.api.delete_api_key_secret", lambda k: secrets_store.pop(k, None))
+    monkeypatch.setattr("mi_fitness_mcp.api._context.store_api_key_secret", lambda k, v: (secrets_store.__setitem__(k, v) or True))
+    monkeypatch.setattr("mi_fitness_mcp.api._context.delete_api_key_secret", lambda k: secrets_store.pop(k, None))
 
     db = Database(tmp_path / "keys.db")
     try:

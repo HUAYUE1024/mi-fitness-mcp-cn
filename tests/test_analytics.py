@@ -7,13 +7,20 @@ import pytest
 
 from mi_fitness_mcp.demo import DEMO_USER_ID, generate_demo_data
 from mi_fitness_mcp.models import DATA_TYPES, DailyActivity
-from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.analytics import AnalyticsService, _circular_mean_minutes
 from mi_fitness_mcp.services.query_service import SERIES_METRICS
 from mi_fitness_mcp.storage import Database
 
 END = date(2025, 6, 30)
 START = (END - timedelta(days=89)).isoformat()
 LAST = END.isoformat()
+
+
+def test_circular_mean_antipodal_fallback_is_deterministic():
+    assert _circular_mean_minutes([22 * 60, 10 * 60]) == _circular_mean_minutes([10 * 60, 22 * 60]) == 960.0
+    assert _circular_mean_minutes([22 * 60, 10 * 60, 4 * 60]) == pytest.approx(
+        _circular_mean_minutes([4 * 60, 22 * 60, 10 * 60])
+    )
 
 
 @pytest.fixture(scope="module")

@@ -18,6 +18,33 @@ async def _collect(async_iterable):
     return items
 
 
+@pytest.mark.parametrize(("duration", "segments", "total", "sleep", "reason"), [
+    (115, [(0, 70, 2), (70, 120, 5)], 120, 70, "stages"),
+    (35, [], 120, 110, "span_missing_stages"),
+    (0, [], 120, 110, "span_missing_stages"),
+    ("", [], 120, 110, "span_missing_stages"),
+    (115, [(0, 80, 2), (75, 120, 5)], 120, 110, "span_inconsistent_stages"),
+])
+async def test_sleep_duration_uses_complete_stages_or_span(monkeypatch, caplog, duration, segments, total, sleep, reason):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    adapter._connected, adapter._client = True, object()
+    base = 1775000000
+
+    async def fetch(*_):
+        return [{"time": base + 7200, "value": {
+            "bedtime": base, "wake_up_time": base + 7200, "awake_duration": 10, "duration": duration,
+            "items": [{"start_time": base + a * 60, "end_time": base + b * 60, "state": state}
+                      for a, b, state in reversed(segments)],
+        }}]
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    with caplog.at_level("DEBUG"):
+        (row,) = await _collect(adapter.iter_sleep_sessions("2026-04-01", "2026-04-02"))
+    assert (row.duration_minutes, row.time_asleep_minutes, row.time_awake_minutes) == (total, sleep, total - sleep)
+    assert f"method={reason}" in caplog.text
+    assert str(base) not in caplog.text
+
+
 def test_optional_number_helpers():
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
     assert adapter._optional_float(0) is None
@@ -593,11 +620,11 @@ def test_sleep_stage_unverified_code_logs_warning_once(caplog):
     import logging
 
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
-    MiFitnessCloudAdapter._UNVERIFIED_SLEEP_STAGE_WARNED.discard("1")
-    with caplog.at_level(logging.WARNING, logger="mi_fitness_mcp.adapters.mi_fitness_cloud"):
+    MiFitnessCloudAdapter._UNVERIFIED_SLEEP_STAGE_WARNED.discard(1)
+    with caplog.at_level(logging.WARNING):
         assert adapter._sleep_stage_name(1) == "light"
         assert adapter._sleep_stage_name(1) == "light"
-    warnings = [r for r in caplog.records if "stage code 1" in r.message]
+    warnings = [r for r in caplog.records if "unverified Mi Fitness sleep stage" in r.message]
     assert len(warnings) == 1
 
 

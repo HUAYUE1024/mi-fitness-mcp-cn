@@ -199,6 +199,9 @@ class SyncService:
                     failure_status, code = "incomplete", "invalid_record"
                     category = str(exc) if isinstance(exc, InvalidRecordError) else "invalid_record_fields"
                     message = f"{data_type} {chunk['start_date']}..{chunk['end_date']}: {category}"
+                    if isinstance(exc, InvalidRecordError):
+                        message += f" ({exc.diagnostic})"
+                    logger.warning("%s", message)
                 elif isinstance(exc, IncompletePageError):
                     failure_status, code, message = "incomplete", "incomplete_page", str(exc)
                 else:
@@ -222,6 +225,9 @@ class SyncService:
                     "chunks": chunks,
                     "error_code": code,
                     "error": message,
+                    **({"unprocessed_range": {
+                        "start_date": (chunk_end + timedelta(days=1)).date().isoformat(), "end_date": end_date,
+                    }} if chunk_end < end_dt else {}),
                 }
             for key in totals:
                 totals[key] += result[key]

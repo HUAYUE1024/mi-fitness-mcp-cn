@@ -1,0 +1,317 @@
+"""Shared HTTP account, authentication and database lifecycle."""
+
+import asyncio
+import hmac
+import logging
+import os
+import threading
+import time
+from collections import OrderedDict
+from contextlib import asynccontextmanager, suppress
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import anyio
+from fastapi import FastAPI, Header, HTTPException, Request
+
+from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+from mi_fitness_mcp.auth import load_default_account
+from mi_fitness_mcp.cache import TTLCache
+from mi_fitness_mcp.config import load_config
+from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
+from mi_fitness_mcp.security import (
+    delete_api_key_secret,
+    load_api_key_secret,
+    store_api_key_secret,
+)
+from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.sync_service import (
+    SyncService,
+)
+from mi_fitness_mcp.storage import Database
+
+logger = logging.getLogger(__name__)
+MAX_USER_CONTEXTS = 64
+API_KEY_SECRET_TTL_SECONDS = 300.0
+LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
+
+
+def _wants_html(request: Request) -> bool:
+    accept = request.headers.get("accept", "")
+    return "text/html" in accept.lower()
+
+
+@dataclass
+class UserContext:
+    """一套小米凭据对应的运行时上下文（适配器/服务/同步状态），按凭据缓存。"""
+
+    user_id: str
+    region: str
+    adapter: MiFitnessCloudAdapter | None = None
+    sync_service: SyncService | None = None
+    query_service: AnalyticsService | None = None
+    sync_running: bool = False
+    close_on_idle: bool = False
+    retired: bool = False
+
+
+def _active_sync_users(state: Any) -> set[str]:
+    """Access under context_lock; direct callers may not run the ASGI lifespan."""
+    users = getattr(state, "active_sync_users", None)
+    if users is None:
+        state.active_sync_users = users = set()
+    return users
+
+
+def _evict_excess_contexts_locked(state: Any) -> list[UserContext]:
+    """Keep cached UserContexts bounded; never evict contexts with active syncs."""
+    contexts = state.contexts
+    evicted: list[UserContext] = []
+    if len(contexts) <= MAX_USER_CONTEXTS:
+        return evicted
+    for key in list(contexts):
+        if len(contexts) <= MAX_USER_CONTEXTS:
+            break
+        candidate = contexts[key]
+        if candidate.sync_running:
+            continue
+        candidate.retired = True
+        evicted.append(contexts.pop(key))
+    if evicted:
+        retired = getattr(state, "retired_contexts", None)
+        if retired is not None:
+            retired.extend(evicted)
+    if len(contexts) > MAX_USER_CONTEXTS:
+        logger.warning(
+            "user contexts over cap (%d > %d) with all remaining contexts syncing; growth is temporary",
+            len(contexts), MAX_USER_CONTEXTS,
+        )
+    return evicted
+
+
+async def _close_contexts(state: Any, contexts: list[UserContext]) -> None:
+    for ctx in contexts:
+        if ctx.adapter is None:
+            continue
+        with state.context_lock:
+            if ctx.sync_running:
+                ctx.close_on_idle = True
+                continue
+        with anyio.CancelScope(shield=True), suppress(Exception):
+            await ctx.adapter.close()
+
+
+async def _drain_retired_contexts(state: Any) -> None:
+    retired = getattr(state, "retired_contexts", None)
+    if not retired:
+        return
+    with state.context_lock:
+        to_close = list(retired)
+        retired.clear()
+    await _close_contexts(state, to_close)
+
+
+def _build_context(db: Database, config, user_id: str, pass_token: str, region: str) -> UserContext:
+    adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=region)
+    adapter.http_timeout = config.http_timeout_seconds
+    adapter.request_retries = config.request_retries
+    adapter.max_pages = config.max_pages
+    return UserContext(
+        user_id=user_id,
+        region=region,
+        adapter=adapter,
+        sync_service=SyncService(adapter, db, config.default_lookback_days, config.sync_chunk_days),
+        query_service=AnalyticsService(db, user_id),
+    )
+
+
+def _migrate_key_secrets(db: Database) -> None:
+    """历史版本把 passToken 明文存在 api_keys 表：移入系统 keyring 并清空列，已吊销的一并清理。"""
+    with db._write_lock, db._get_connection() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
+            if store_api_key_secret(row["key"], row["pass_token"]):
+                conn.execute("UPDATE api_keys SET pass_token = '' WHERE key = ?", (row["key"],))
+        revoked = [r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 1")]
+        conn.commit()
+    for key in revoked:
+        delete_api_key_secret(key)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    demo = os.environ.get("MI_FITNESS_DEMO") == "1"
+    if demo:
+        config = load_config()
+        user_id = pass_token = None
+    else:
+        config, user_id, pass_token = await anyio.to_thread.run_sync(load_default_account)
+    db = demo_database() if demo else Database(config.database_path)
+    _migrate_key_secrets(db)
+
+    default_context = None
+    if demo:
+        default_context = UserContext(DEMO_USER_ID, "cn", query_service=AnalyticsService(db, DEMO_USER_ID))
+    elif user_id and pass_token:
+        default_context = _build_context(db, config, user_id, pass_token, config.region)
+
+    app.state.config = config
+    app.state.db = db
+    app.state.demo = demo
+    app.state.default_context = default_context
+    app.state.contexts = OrderedDict()
+    app.state.retired_contexts = []
+    app.state.context_lock = threading.Lock()
+    app.state.default_setup_lock = asyncio.Lock()
+    app.state.active_sync_users = set()
+    app.state.sync_tasks = {}
+    app.state.qr_sessions = {}
+    app.state.qr_failures = 0.0
+    app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
+    app.state.response_cache = TTLCache("api_json", copy_on_read=False)
+    app.state.key_last_touched = {}
+    app.state.qr_http_client = None
+    try:
+        yield
+    finally:
+        try:
+            tasks = [e.get("task") for e in app.state.sync_tasks.values() if e.get("task")]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            with app.state.context_lock:
+                contexts = [
+                    *app.state.contexts.values(),
+                    *app.state.retired_contexts,
+                    app.state.default_context,
+                ]
+                app.state.contexts.clear()
+                app.state.retired_contexts.clear()
+            for ctx in filter(None, contexts):
+                if ctx.adapter:
+                    with suppress(Exception):
+                        await ctx.adapter.close()
+            if app.state.qr_http_client is not None:
+                with suppress(Exception):
+                    await app.state.qr_http_client.aclose()
+                app.state.qr_http_client = None
+        finally:
+            if hasattr(db, "close"):
+                await asyncio.to_thread(db.close)
+
+
+def _secret_equals(provided: str | None, expected: str | None) -> bool:
+    return bool(provided and expected) and hmac.compare_digest(provided.encode(), expected.encode())
+
+
+async def _gate(request: Request, x_api_key: str | None = Header(default=None)) -> None:
+    """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性并缓存到 request.state。"""
+    # 浏览器打开仪表盘壳页面与容器 liveness 探针本身不含健康数据，放行以便在 UI 内输入 API Key 或供 Docker HEALTHCHECK 使用
+    if request.method == "GET" and (
+        request.url.path in ("/dashboard", "/healthz")
+        or (request.url.path == "/" and _wants_html(request))
+    ):
+        return
+    env_key = os.environ.get("MI_FITNESS_API_KEY")
+    if x_api_key is None:
+        if env_key:
+            raise HTTPException(status_code=401, detail="Missing X-API-Key header")
+        return
+    if _secret_equals(x_api_key, env_key):
+        return
+    row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, x_api_key)
+    if row is None or row["revoked"]:
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    request.state._api_key_row = dict(row)
+
+
+def _resolve_context(request: Request) -> UserContext:
+    """根据 X-API-Key 解析出对应用户上下文；静态 Key/无头 → 默认凭据。"""
+    state = request.app.state
+    header = request.headers.get("x-api-key")
+    ctx = state.default_context
+    if header and not _secret_equals(header, os.environ.get("MI_FITNESS_API_KEY")):
+        row = getattr(request.state, "_api_key_row", None)
+        if row is None:
+            db_row = state.db.api_key_row(header)
+            row = dict(db_row) if db_row is not None else None
+        if row is None or row["revoked"]:
+            raise HTTPException(status_code=401, detail="Invalid API key")
+        # passToken 优先读内存短 TTL 缓存 → 系统 keyring → DB 降级列
+        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        hit, cached_secret = (
+            secret_cache.get(header) if secret_cache is not None else (False, None)
+        )
+        if hit:
+            pass_token = cached_secret
+        else:
+            pass_token = load_api_key_secret(header) or row["pass_token"]
+            if pass_token and secret_cache is not None:
+                secret_cache.set(header, pass_token, API_KEY_SECRET_TTL_SECONDS)
+        if not pass_token:
+            raise HTTPException(status_code=401, detail="API key credentials unavailable")
+        cache_key = (row["user_id"], pass_token, row["region"])
+        with state.context_lock:
+            ctx = state.contexts.get(cache_key)
+        if ctx is None:
+            # Serialize a cache miss's publication against revocation, without
+            # reading credentials or SQLite under the context-map lock.
+            with state.db._write_lock:
+                current = state.db.api_key_row(header)
+                if current is None or current["revoked"]:
+                    if secret_cache is not None:
+                        secret_cache.delete(header)
+                    raise HTTPException(status_code=401, detail="Invalid API key")
+                with state.context_lock:
+                    ctx = state.contexts.get(cache_key)
+                    if ctx is None:
+                        ctx = _build_context(state.db, state.config, *cache_key)
+                        state.contexts[cache_key] = ctx
+                        _evict_excess_contexts_locked(state)
+        with state.context_lock:
+            if isinstance(state.contexts, OrderedDict) and state.contexts.get(cache_key) is ctx:
+                state.contexts.move_to_end(cache_key)
+            now_mono = time.monotonic()
+            touched = state.key_last_touched
+            should_touch = now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
+            if should_touch:
+                touched[header] = now_mono
+        if should_touch:
+            with state.db._write_lock, state.db._get_connection() as conn:
+                conn.execute(
+                    "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
+                    (datetime.now(UTC).isoformat(), header),
+                )
+                conn.commit()
+    if ctx is None or ctx.query_service is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
+    return ctx
+
+
+def _require_admin(request: Request) -> None:
+    env_key = os.environ.get("MI_FITNESS_ADMIN_KEY")
+    if env_key:
+        if not _secret_equals(request.headers.get("x-admin-key"), env_key):
+            raise HTTPException(status_code=401, detail="Invalid X-Admin-Key")
+        return
+    client_host = request.client.host if request.client else ""
+    if client_host not in ("127.0.0.1", "::1", "testclient"):
+        raise HTTPException(
+            status_code=403, detail="非本机调用管理端点需要先设置环境变量 MI_FITNESS_ADMIN_KEY"
+        )
+
+
+def _qs(request: Request) -> AnalyticsService:
+    return _resolve_context(request).query_service
+
+
+async def _resolve_context_async(request: Request) -> UserContext:
+    if request.headers.get("x-api-key"):
+        ctx = await anyio.to_thread.run_sync(_resolve_context, request)
+    else:
+        ctx = _resolve_context(request)
+    await _drain_retired_contexts(request.app.state)
+    return ctx

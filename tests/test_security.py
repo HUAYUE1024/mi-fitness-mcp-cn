@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import keyring
 import pytest
 
-from mi_fitness_mcp.api import _to_csv
 from mi_fitness_mcp.security import (
     default_allowed_hosts,
     delete_api_key_secret,
@@ -17,6 +16,7 @@ from mi_fitness_mcp.security import (
     load_api_key_secret,
     store_api_key_secret,
 )
+from mi_fitness_mcp.services.export import _to_csv
 
 
 def test_host_allowed_strips_ports():
