@@ -523,9 +523,12 @@ def test_overview_rejects_non_zero_padded_date(client):
 
 @pytest.mark.asyncio
 async def test_post_sync_works_under_eager_task_factory(monkeypatch):
+    eager_factory = getattr(asyncio, "eager_task_factory", None)
+    if eager_factory is None:
+        pytest.skip("asyncio.eager_task_factory requires Python 3.12+")
     loop = asyncio.get_running_loop()
     prev_factory = loop.get_task_factory()
-    loop.set_task_factory(asyncio.eager_task_factory)
+    loop.set_task_factory(eager_factory)
     try:
         async def sync_many(*_args, **_kwargs):
             await asyncio.sleep(0)
