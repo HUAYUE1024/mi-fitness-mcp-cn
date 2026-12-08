@@ -31,6 +31,23 @@ SERIES_METRICS: dict[str, tuple[str, str, str]] = {
     "body_fat_pct": ("body_measurements", "body_fat_pct", "latest"),
 }
 
+METRIC_UNITS = {
+    "steps": "steps",
+    "distance_m": "m",
+    "active_kcal": "kcal",
+    "sleep_minutes": "min",
+    "workout_minutes": "min",
+    "workout_kcal": "kcal",
+    "resting_heart_rate": "bpm",
+    "avg_heart_rate": "bpm",
+    "max_heart_rate": "bpm",
+    "spo2": "%",
+    "stress": "score (0-100)",
+    "weight_kg": "kg",
+    "bmi": "kg/m^2",
+    "body_fat_pct": "%",
+}
+
 GRANULARITIES: tuple[str, ...] = ("day", "week", "month")
 AGGREGATIONS: tuple[str, ...] = ("sum", "avg", "min", "max", "latest")
 HEART_RATE_ZONES: tuple[tuple[str, float, float], ...] = (

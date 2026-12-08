@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from operator import attrgetter
 from typing import Any, TypeVar
 
-from mi_fitness_mcp.adapters.base import DataAdapter
+from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.storage import Database
@@ -190,14 +190,17 @@ class SyncService:
                         await self._require_connection()
                     result = await self._sync_range(data_type, chunk["start_date"], chunk["end_date"], timeout)
             except Exception as exc:
+                failure_status = "error"
                 if isinstance(exc, TimeoutError):
                     code, message = "timeout", "Data type synchronization timed out"
+                elif isinstance(exc, IncompletePageError):
+                    failure_status, code, message = "incomplete", "incomplete_page", str(exc)
                 else:
                     code, message = type(exc).__name__, str(exc)
                 chunks.append(
                     {
                         **chunk,
-                        "status": "error",
+                        "status": failure_status,
                         "error_code": code,
                         "error": message,
                     }
@@ -205,7 +208,7 @@ class SyncService:
                 if on_progress:
                     on_progress({"data_type": data_type, **chunks[-1]})
                 return {
-                    "status": "partial" if any(c["status"] == "ok" for c in chunks) else "error",
+                    "status": "partial" if chunks[0]["status"] == "ok" else failure_status,
                     "data_type": data_type,
                     **totals,
                     "start_date": start_date,
@@ -354,6 +357,8 @@ class SyncService:
             status = "ok"
         elif succeeded or any(d["status"] == "partial" for d in details):
             status = "partial"
+        elif any(d["status"] == "incomplete" for d in details):
+            status = "incomplete"
         else:
             status = "error"
         return {

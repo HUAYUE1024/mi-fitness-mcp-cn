@@ -1,4 +1,6 @@
 import asyncio
+import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -25,6 +27,26 @@ async def test_background_sync_can_be_polled(monkeypatch):
 
 def test_unknown_background_sync_id():
     assert server._handle_get_sync_status({"sync_id": "missing"})["status"] == "error"
+
+
+async def test_sync_tool_marks_incomplete_or_partial_result_as_error_but_keeps_evidence(monkeypatch):
+    monkeypatch.setattr(server, "demo_mode", False)
+    monkeypatch.setattr(server, "sync_tasks", {})
+    monkeypatch.setattr(server, "sync_active", False)
+    for status in ("incomplete", "partial", "ok"):
+        payload = {"status": status, "results": []} if status == "ok" else {
+            "status": status, "results": [{"error_code": "incomplete_page"}],
+        }
+
+        async def finish(_arguments, result=payload):
+            return result
+
+        monkeypatch.setattr(server, "_run_sync_data", finish)
+        server.sync_tasks["fixture"] = payload
+        for name, arguments in (("sync_data", {}), ("get_sync_status", {"sync_id": "fixture"})):
+            result = await server._on_call_tool(None, SimpleNamespace(name=name, arguments=arguments))
+            assert result.is_error == (status != "ok")
+            assert json.loads(result.content[0].text) == payload
 
 
 @pytest.mark.asyncio

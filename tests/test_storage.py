@@ -3,8 +3,9 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
-from mi_fitness_mcp.models import HeartRateSample
+from mi_fitness_mcp.models import DailyActivity, HeartRateSample
 from mi_fitness_mcp.storage import Database, validate_date
+from mi_fitness_mcp.storage.schema import TABLES
 
 TZ = timezone(timedelta(hours=8))
 BASE = datetime(2025, 4, 1, tzinfo=TZ)
@@ -78,6 +79,46 @@ def test_coverage_counts_records_and_days(db):
     assert row["data_type"] == "heart_rate"
     assert (row["first_date"], row["last_date"]) == ("2025-04-01", "2025-04-02")
     assert (row["days_with_data"], row["record_count"]) == (2, 3)
+
+
+def test_v6_step_migration_preserves_legacy_rows_and_requires_evidence_for_zero(tmp_path):
+    path = tmp_path / "v6.db"
+    conn = sqlite3.connect(path)
+    try:
+        # v6 has the same composite key and stored values but no provenance column.
+        conn.execute(TABLES["daily_activity"].ddl().replace(", steps_recorded BOOLEAN", ""))
+        conn.executemany(
+            "INSERT INTO daily_activity (id, provider, source_type, user_id, date, steps, active_kcal) "
+            "VALUES (?, 'mi_fitness', 'cloud_session', 'u', ?, ?, ?)",
+            [("zero", "2026-04-06", 0, 90), ("positive", "2026-04-07", 6000, 250)],
+        )
+        conn.execute("PRAGMA user_version=6")
+        conn.commit()
+        before = conn.execute("SELECT id, steps, active_kcal, created_at, updated_at FROM daily_activity").fetchall()
+    finally:
+        conn.close()
+
+    db = Database(path)
+    try:
+        with db._get_connection() as conn:
+            after = [tuple(r) for r in conn.execute(
+                "SELECT id, steps, active_kcal, created_at, updated_at FROM daily_activity"
+            )]
+            assert before == after
+            assert all(r[0] is None for r in conn.execute("SELECT steps_recorded FROM daily_activity"))
+        assert db.daily_max_steps("u") == [("2026-04-07", 6000)]
+
+        def update(id, date, steps, kcal, recorded):
+            return DailyActivity(id=id, date=date, steps=steps, steps_recorded=recorded,
+                                 provider="mi_fitness", source_type="cloud_session", user_id="u",
+                                 distance_m=0, active_kcal=kcal)
+
+        db.upsert("daily_activity", [update("positive", "2026-04-07", 0, 280, False)])
+        db.upsert("daily_activity", [update("zero", "2026-04-06", 0, 90, True)])
+        assert db.daily_max_steps("u") == [("2026-04-06", 0), ("2026-04-07", 6000)]
+        assert db.daily_activity_days("u", "2026-04-07", "2026-04-07")[0]["active_kcal"] == 280
+    finally:
+        db.close()
 
 
 def test_legacy_database_is_migrated_without_data_loss(tmp_path):

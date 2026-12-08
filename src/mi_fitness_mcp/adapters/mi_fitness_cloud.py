@@ -21,7 +21,7 @@ from urllib.parse import urlencode
 
 import httpx
 
-from mi_fitness_mcp.adapters.base import DataAdapter
+from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError
 from mi_fitness_mcp.cache import (
     TTLCache,
     cache_enabled,
@@ -648,7 +648,12 @@ class MiFitnessCloudAdapter(DataAdapter):
                         content=urlencode(encrypted),
                     )
                     response.raise_for_status()
-                    body = await _decrypt_and_parse_json_async(signed_nonce, response.text)
+                    try:
+                        body = await _decrypt_and_parse_json_async(signed_nonce, response.text)
+                    except (ValueError, RecursionError) as exc:
+                        raise IncompletePageError("Upstream response is not a valid payload") from exc
+                if not isinstance(body, dict) or "code" not in body:
+                    raise IncompletePageError("Upstream response has no status envelope")
                 if body.get("code") != 0:
                     message = str(body.get("message", "unknown mi fitness error"))
                     if _is_authentication_error(body.get("code"), message):
@@ -657,7 +662,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                         raise MiFitnessRateLimitError(message)
                     raise RuntimeError(message)
                 res = body.get("result")
-                return res if isinstance(res, dict) else {}
+                if not isinstance(res, dict):
+                    raise IncompletePageError("Upstream success has no result object")
+                return res
             except Exception as exc:
                 last_error = exc
                 retryable = isinstance(exc, (httpx.TimeoutException, httpx.NetworkError))
@@ -704,7 +711,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 if attempt == self.request_retries - 1 or not retryable:
                     break
                 await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
-        if isinstance(last_error, MiFitnessAuthenticationError):
+        if isinstance(last_error, (MiFitnessAuthenticationError, IncompletePageError)):
             raise last_error
         raise RuntimeError(f"Mi Fitness request failed: {last_error}") from last_error
 
@@ -731,6 +738,36 @@ class MiFitnessCloudAdapter(DataAdapter):
         end_dt = datetime.fromisoformat(end_date + "T23:59:59").replace(tzinfo=tz)
         return int(start_dt.timestamp()), int(end_dt.timestamp())
 
+    async def _fetch_pages(
+        self, base_url: str, path: str, payload: dict[str, Any], field: str,
+    ) -> list[dict]:
+        """Return records only after an explicit terminal page."""
+        items: list[dict] = []
+        seen: set[str] = set()
+        cursor: str | None = None
+        for page in range(1, self.max_pages + 1):
+            params = payload if cursor is None else {**payload, "next_key": cursor}
+            result = await self._request(base_url, path, params)
+            batch = result.get(field) if isinstance(result, dict) else None
+            if not isinstance(batch, list) or any(
+                not isinstance(row, dict) or "time" not in row or "value" not in row for row in batch
+            ):
+                raise IncompletePageError(f"Page {page} has no valid {field} array")
+            has_more = result.get("has_more")
+            if type(has_more) not in (int, bool) or has_more not in (0, 1):
+                raise IncompletePageError(f"Page {page} has no valid has_more marker")
+            items.extend(batch)
+            if not has_more:
+                return items
+            token = result.get("next_key")
+            if not ((isinstance(token, str) and token.strip()) or type(token) is int):
+                raise IncompletePageError(f"Page {page} indicates more data but has no next cursor")
+            cursor = str(token)
+            if cursor in seen:
+                raise IncompletePageError(f"Pagination cursor loop detected on page {page}")
+            seen.add(cursor)
+        raise IncompletePageError("Pagination exceeded the configured page limit before a terminal page")
+
     async def _fetch_key(
         self, key: str, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
@@ -752,36 +789,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             start_time, end_time = self._date_range_to_timestamps(
                 start_date, end_date, region_name
             )
-            next_key = None
-            items: list[dict] = []
-
-            seen_keys: set[str] = set()
-            page = 0
-            while True:
-                page += 1
-                if page > self.max_pages:
-                    raise RuntimeError("Mi Fitness pagination exceeded safety limit")
-                payload: dict[str, Any] = {
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "key": key,
-                }
-                if next_key:
-                    payload["next_key"] = next_key
-
-                result = await self._request(
-                    base_url, "/app/v1/data/get_fitness_data_by_time", payload
-                )
-                items.extend(result.get("data_list") or [])
-                if not result.get("has_more") or not result.get("next_key"):
-                    break
-                candidate = str(result.get("next_key"))
-                if candidate in seen_keys:
-                    raise RuntimeError("Mi Fitness pagination cursor loop detected")
-                seen_keys.add(candidate)
-                next_key = candidate
-
-            return items
+            return await self._fetch_pages(
+                base_url, "/app/v1/data/get_fitness_data_by_time",
+                {"start_time": start_time, "end_time": end_time, "key": key}, "data_list",
+            )
 
         return await self._cloud_cache.get_or_set_async(
             cache_key,
@@ -800,6 +811,9 @@ class MiFitnessCloudAdapter(DataAdapter):
                 right = group.create_task(self._fetch_key(second, start_date, end_date))
         except ExceptionGroup as exc:
             # Preserve the existing sync error type/message after draining the peer.
+            for error in exc.exceptions:
+                if isinstance(error, IncompletePageError):
+                    raise error from None
             raise exc.exceptions[0] from None
         return left.result(), right.result()
 
@@ -873,36 +887,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             start_time, end_time = self._date_range_to_timestamps(
                 start_date, end_date, region_name
             )
-            next_key = None
-            items: list[dict] = []
-
-            seen_keys: set[str] = set()
-            page = 0
-            while True:
-                page += 1
-                if page > self.max_pages:
-                    raise RuntimeError("Mi Fitness sport pagination exceeded safety limit")
-                payload: dict[str, Any] = {
-                    "start_time": start_time,
-                    "end_time": end_time,
-                    "limit": 50,
-                }
-                if next_key:
-                    payload["next_key"] = next_key
-
-                result = await self._request(
-                    base_url, "/app/v1/data/get_sport_records_by_time", payload
-                )
-                items.extend(result.get("sport_records") or [])
-                if not result.get("has_more") or not result.get("next_key"):
-                    break
-                candidate = str(result.get("next_key"))
-                if candidate in seen_keys:
-                    raise RuntimeError("Mi Fitness sport pagination cursor loop detected")
-                seen_keys.add(candidate)
-                next_key = candidate
-
-            return items
+            return await self._fetch_pages(
+                base_url, "/app/v1/data/get_sport_records_by_time",
+                {"start_time": start_time, "end_time": end_time, "limit": 50}, "sport_records",
+            )
 
         return await self._cloud_cache.get_or_set_async(
             cache_key,
@@ -1016,6 +1004,7 @@ class MiFitnessCloudAdapter(DataAdapter):
         step_buckets: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0.0]))
         )
+        step_days: set[str] = set()
         for item in records:
             payload = self._parse_value(item)
             collected_at = self._record_datetime(item)
@@ -1027,7 +1016,10 @@ class MiFitnessCloudAdapter(DataAdapter):
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
             acc = step_buckets[date_str][bucket][sid]
-            acc[0] += self._parse_non_negative_int(payload.get("steps")) or 0
+            steps = self._parse_non_negative_float(payload.get("steps"))
+            if steps is not None and steps.is_integer():
+                step_days.add(date_str)
+                acc[0] += int(steps)
             acc[1] += self._parse_non_negative_float(payload.get("distance")) or 0.0
             acc[2] += self._parse_non_negative_float(payload.get("calories")) or 0.0
             daily_meta[date_str]["timezone"] = item.get("zone_name") or daily_meta[date_str]["timezone"]
@@ -1084,6 +1076,7 @@ class MiFitnessCloudAdapter(DataAdapter):
                 collected_at=meta["collected_at"],
                 date=date_str,
                 steps=steps_total,
+                steps_recorded=date_str in step_days,
                 distance_m=distance_total,
                 active_kcal=active_kcal_total,
             )

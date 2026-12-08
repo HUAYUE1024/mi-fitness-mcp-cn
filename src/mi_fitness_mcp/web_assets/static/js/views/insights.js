@@ -52,11 +52,13 @@ export default {
         ${r ? html`<div>
           ${coverage ? html`<p class="muted" style="margin-top:0">
             活动记录：本期 ${num(coverage.current.activity_days)}/${r.period.days} 天，上期 ${num(coverage.previous.activity_days)}/${r.period.days} 天。
+            <br>步数记录：本期有效 ${num(coverage.current.steps_days)} 天、缺 ${num(coverage.current.steps_missing_days)} 天，上期有效 ${num(coverage.previous.steps_days)} 天。
             <br>本期 / 上期：睡眠 ${num(coverage.current.sleep_days)} / ${num(coverage.previous.sleep_days)} 天，
             心率 ${num(coverage.current.heart_rate_samples)} / ${num(coverage.previous.heart_rate_samples)} 条，
             血氧 ${num(coverage.current.spo2_samples)} / ${num(coverage.previous.spo2_samples)} 条，
             压力 ${num(coverage.current.stress_samples)} / ${num(coverage.previous.stress_samples)} 条。
             ${!coverage.activity_comparable ? html`<br><strong>活动记录未覆盖两个完整周期，不显示活动指标的变化百分比。</strong>` : ''}
+            ${coverage.steps_comparable === false ? html`<br><strong>步数记录未覆盖两个完整周期，不显示步数变化百分比。</strong>` : ''}
           </p>` : ''}
           <div class="compare"><span class="h">指标</span><span class="h">本期</span><span class="h">上期</span><span class="h">变化</span></div>
           ${ROWS.map(([key, label, unit, lowerIsBetter]) => html`<div class="compare"><span class="muted">${label}</span><b>${num(r.metrics[key])}${r.metrics[key] != null ? unit : ''}</b><span class="prev num">${num(r.previous_metrics[key])}${r.previous_metrics[key] != null ? unit : ''}</span>${delta(r.metrics[key], key in (r.change_pct || {}) ? r.previous_metrics[key] : null, { invert: lowerIsBetter })}</div>`)}

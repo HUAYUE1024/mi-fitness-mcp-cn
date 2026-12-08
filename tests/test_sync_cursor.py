@@ -62,7 +62,10 @@ def activity_adapter(monkeypatch, region, steps, calories=()):
 
     async def request(_base_url, _path, payload):
         records = steps if payload["key"] == "steps" else calories
-        return {"data_list": [item for item in records if payload["start_time"] <= item["time"] <= payload["end_time"]]}
+        return {
+            "data_list": [item for item in records if payload["start_time"] <= item["time"] <= payload["end_time"]],
+            "has_more": False,
+        }
 
     monkeypatch.setattr(adapter, "_request", request)
     return adapter
@@ -158,6 +161,85 @@ async def test_sync_rolls_back_records_if_cursor_write_fails(db):
     assert db.count("heart_rate", "u1", day, day) == 1
     assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == stamp.isoformat()
     assert db.cache_token()[0] == write_seq + 1
+
+
+@pytest.mark.parametrize(("kind", "field"), [("spo2", "data_list"), ("workouts", "sport_records")])
+@pytest.mark.parametrize("failure", ["no_cursor", "cycle", "missing_records", "missing_marker"])
+async def test_incomplete_page_does_not_publish_a_chunk_and_retry_deduplicates(db, monkeypatch, kind, field, failure):
+    first, second = "2026-04-06", "2026-04-07"
+    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = [kind]
+    repaired = False
+
+    def sample_at(day, hour):
+        stamp = int(datetime.fromisoformat(f"{day}T{hour}:00:00+08:00").timestamp())
+        value = {"spo2": 97} if kind == "spo2" else {"start_time": stamp, "duration": 1200}
+        return {"time": stamp, "zone_offset": 28_800, "sid": "fixture", "value": value}
+
+    async def request(_base, path, payload):
+        expected = "get_fitness_data_by_time" if kind == "spo2" else "get_sport_records_by_time"
+        assert path.endswith(expected)
+        day = datetime.fromtimestamp(payload["start_time"], TZ).date().isoformat()
+        assert day in (first, second)
+        if day == first:
+            if not payload.get("next_key"):
+                return {field: [sample_at(first, "10")], "has_more": True, "next_key": "first-page"}
+            assert payload["next_key"] == "first-page"
+            return {field: [sample_at(first, "11")], "has_more": False}
+        if not payload.get("next_key"):
+            page = {field: [sample_at(second, "10")], "has_more": True}
+            if repaired or failure != "no_cursor":
+                page["next_key"] = "second-page"
+            return page
+        assert payload["next_key"] == "second-page"
+        if repaired:
+            return {field: [], "has_more": False}  # Explicit empty terminal page.
+        defects = {
+            "cycle": {field: [], "has_more": True, "next_key": "second-page"},
+            "missing_records": {"renamed_records": [], "has_more": False},
+            "missing_marker": {field: []},
+        }
+        return defects[failure]
+
+    monkeypatch.setattr(adapter, "_request", request)
+    service = SyncService(adapter, db, chunk_days=1)
+    failed = await service.sync_many([kind], first, second)
+    assert failed["status"] == "partial" and failed["records_added"] == 2
+    chunks = failed["results"][0]["chunks"]
+    assert [c["status"] for c in chunks] == ["ok", "incomplete"]
+    assert chunks[1]["error_code"] == "incomplete_page"
+    assert db.count(kind, "u1", first, second) == 2
+    cursor = db.get_sync_state("u1", kind)["last_record_timestamp"]
+    assert cursor == f"{first}T11:00:00+08:00"
+    isolated = await service.sync_many([kind], second, second)
+    assert isolated["status"] == "incomplete" and isolated["records_added"] == 0
+    assert db.count(kind, "u1", second, second) == 0
+    assert db.get_sync_state("u1", kind)["last_record_timestamp"] == cursor
+
+    repaired = True
+    result = await service.sync_many([kind], first, second, force_full=True)
+    assert result["status"] == "ok"
+    assert (result["records_added"], result["records_updated"], result["records_skipped"]) == (1, 0, 2)
+    assert db.count(kind, "u1", first, second) == 3
+    assert db.get_sync_state("u1", kind)["last_record_timestamp"] == f"{second}T10:00:00+08:00"
+
+
+@pytest.mark.parametrize(("kind", "field"), [("spo2", "data_list"), ("workouts", "sport_records")])
+async def test_explicit_empty_page_is_success_without_inventing_records_or_cursor(db, monkeypatch, kind, field):
+    adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = [kind]
+
+    async def empty(*_):
+        return {field: [], "has_more": False}
+
+    monkeypatch.setattr(adapter, "_request", empty)
+    day = "2026-04-06"
+    result = await SyncService(adapter, db).sync_many([kind], day, day)
+    assert result["status"] == "ok" and result["records_added"] == 0
+    assert result["results"][0]["chunks"][0]["status"] == "ok"
+    assert db.count(kind, "u1", day, day) == 0 and db.get_sync_state("u1", kind) is None
 
 
 async def test_sync_many_rejects_empty_selection_before_connection(db, monkeypatch):

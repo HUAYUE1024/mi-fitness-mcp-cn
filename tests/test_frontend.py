@@ -77,7 +77,8 @@ def test_templating_escapes_untrusted_values():
     assert done.returncode == 0, done.stderr
 
 
-def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
+@pytest.mark.parametrize("failure", ["error", "incomplete"])
+def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path, failure):
     node = shutil.which("node")
     if node is None:
         pytest.skip("需要 node 来执行前端模块")
@@ -94,7 +95,7 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
         const element = () => ({ dataset: {}, setAttribute() {}, append() {} });
         globalThis.document = { createElement: element, body: { appendChild: (el) => el } };
         globalThis.setTimeout = () => 1;
-        const failed = { start_date: '2026-04-01', end_date: '2026-04-07', status: 'error' };
+        const failed = { start_date: '2026-04-01', end_date: '2026-04-07', status: process.argv[1] };
         let checks = 0, finished = false;
         const posts = [];
         globalThis.fetch = async (url, request) => {
@@ -144,7 +145,83 @@ def test_sync_view_resumes_and_retries_only_failed_chunk(tmp_path):
           end_date: failed.end_date, force_full_sync: true, background: true });
     """
     done = subprocess.run(
-        [node, "--input-type=module", "-e", script], cwd=tmp_path,
+        [node, "--input-type=module", "-e", script, failure], cwd=tmp_path,
+        capture_output=True, text=True, encoding="utf-8", timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+
+
+@pytest.mark.parametrize("result", ["plotted", "empty", "incomplete"])
+def test_first_sync_only_navigates_for_a_successful_nonempty_chart(tmp_path, result):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    shutil.copytree(STATIC / "js", tmp_path / "js")
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = """
+        import assert from 'node:assert/strict';
+        const mode = process.argv[1];
+        const date = '2026-04-06', end = '2026-04-12';
+        const posts = [], probes = [];
+        globalThis.location = { hash: '#sync' };
+        globalThis.document = {
+          createElement: () => ({ dataset: {}, setAttribute() {}, append() {} }),
+          body: { appendChild: (el) => el },
+        };
+        globalThis.setTimeout = () => 1;
+        globalThis.fetch = async (url, request) => {
+          let data;
+          if (url.startsWith('/api/status')) data = { mode: 'mi_fitness_cloud', user_id: 'fixture' };
+          else if (url === '/api/coverage') data = { data: [] };
+          else if (url === '/api/sync') {
+            posts.push(JSON.parse(request.body));
+            data = { sync_id: 'job' };
+          } else if (url === '/api/sync/job') {
+            const status = mode === 'incomplete' ? mode : 'ok';
+            data = { status, results: [{ status, data_type: 'daily_activity', added: Number(mode !== 'empty'),
+              updated: 0, skipped: 0, chunks: [{ status, start_date: date, end_date: end }] }] };
+          } else {
+            probes.push(url);
+            const metric = new URL(url, 'http://localhost').searchParams.get('metric');
+            data = { data: metric === 'active_kcal' ? [{ date, value: 42 }] : [] };
+          }
+          return { status: 200, text: async () => JSON.stringify(data) };
+        };
+        const { default: sync } = await import('./js/views/sync.js');
+        const { state } = await import('./js/state.js');
+        state.view = 'sync';
+        state.firstSync = { step: 'range', userId: 'fixture' };
+        const handlers = {}, job = {};
+        const root = { isConnected: true, contains: () => true, querySelector: () => job,
+          addEventListener: (kind, handler) => (handlers[kind] ??= []).push(handler) };
+        sync.init(root);
+        await sync.load(root);
+        assert.match(root.innerHTML, /首次同步/);
+        assert.equal(posts.length, 0);
+        for (const [id, value] of [['sync-start', date], ['sync-end', end]]) {
+          handlers.input[0]({ target: { id, value } });
+        }
+        const button = { classList: { add() {}, remove() {} },
+          closest(selector) { return selector === '[data-run]' ? this : null; } };
+        for (const click of handlers.click) click({ target: button });
+        for (let i = 0; i < 80; i++) await Promise.resolve();
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].start_date, date);
+        assert.equal(posts[0].end_date, end);
+        if (mode === 'plotted') {
+          assert.equal(location.hash, 'trends');
+          assert.equal(state.nextTrendMetric, 'active_kcal');
+          assert.deepEqual(state.range, { start: date, end, preset: 'custom' });
+          assert.equal(probes.length, 2);
+        } else {
+          assert.equal(location.hash, '#sync');
+          assert.equal(state.firstSync.step, 'range');
+          assert.equal(probes.length, 0);
+          assert.match(job.innerHTML, mode === 'empty' ? /没有读到可绘制的指标/ : /只重试此段/);
+        }
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script, result], cwd=tmp_path,
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr

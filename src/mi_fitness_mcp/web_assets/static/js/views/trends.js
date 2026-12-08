@@ -22,6 +22,11 @@ export default {
   range: true,
 
   init(root) {
+    if (state.nextTrendMetric) {
+      ui.metric = state.nextTrendMetric;
+      ui.gran = 'day';
+      state.nextTrendMetric = null;
+    }
     root.addEventListener('change', (e) => {
       if (e.target.id === 'metric') { ui.metric = e.target.value; this.load(root); }
     });

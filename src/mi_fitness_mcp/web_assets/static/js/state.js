@@ -24,15 +24,17 @@ export const state = {
   range: saved?.preset && saved.preset !== 'custom' ? compute(saved.preset) : saved?.start ? saved : compute('30'),
   status: null,
   coverage: [],
+  firstSync: null,
+  nextTrendMetric: null,
 };
 
 const subs = new Set();
 export const subscribe = (fn) => { subs.add(fn); return () => subs.delete(fn); };
 
-export function setRange(next) {
+export function setRange(next, { notify = true } = {}) {
   state.range = next.preset && next.preset !== 'custom' ? compute(next.preset) : { ...next, preset: 'custom' };
   try { localStorage.setItem(RANGE_KEY, JSON.stringify(state.range)); } catch { /* keep the current range */ }
-  subs.forEach((fn) => fn(state.range));
+  if (notify) subs.forEach((fn) => fn(state.range));
 }
 
 export const clampDay = (d) => (d > todayStr() ? todayStr() : d);

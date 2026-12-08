@@ -16,6 +16,10 @@ from mi_fitness_mcp.models import (
 )
 
 
+class IncompletePageError(RuntimeError):
+    """The upstream did not prove that the requested page sequence was complete."""
+
+
 class DataAdapter(ABC):
     """Abstract base class for data source adapters."""
 

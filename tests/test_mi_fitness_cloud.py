@@ -290,7 +290,7 @@ async def test_cloud_raw_page_budget_evicts_and_never_caches_oversized_response(
     async def request(_base, _path, payload):
         k = payload["key"]
         requests.append(k)
-        return {"data_list": [{"time": 1, "value": "a" * (4000 if k == "large" else 1500)}]}
+        return {"data_list": [{"time": 1, "value": "a" * (4000 if k == "large" else 1500)}], "has_more": False}
 
     monkeypatch.setattr(adapter, "_request", request)
 

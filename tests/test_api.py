@@ -1,8 +1,12 @@
 """REST API: auth gate, key lifecycle guards, analytics endpoints (demo database, no network)."""
 
 import asyncio
+import csv
+import io
+import json
 import threading
 import time
+from datetime import datetime
 from types import SimpleNamespace
 
 import httpx
@@ -12,9 +16,10 @@ from fastapi.testclient import TestClient
 from mi_fitness_mcp import api as api_module
 from mi_fitness_mcp import auth
 from mi_fitness_mcp import config as config_module
+from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.config import Config
-from mi_fitness_mcp.demo import generate_demo_data
-from mi_fitness_mcp.services.sync_service import SyncInProgressError
+from mi_fitness_mcp.demo import DEMO_USER_ID, generate_demo_data
+from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
 from mi_fitness_mcp.storage import Database
 
 
@@ -62,6 +67,93 @@ def test_analytics_endpoints_return_data(client):
     assert client.get("/api/heart-rate-summary", params=w).json()["data"]["days"]
     assert client.get("/api/records").json()["data"]["step_goal"] == 8000
     assert client.get("/api/gaps", params=w).json()["count"] == 5
+
+
+async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp(tmp_path, monkeypatch):
+    from mi_fitness_mcp import server
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    start, end = "2026-04-06", "2026-04-12"
+    interval = {"start_date": start, "end_date": end}
+    path = tmp_path / "trusted-week.db"
+    adapter = MiFitnessCloudAdapter(user_id=DEMO_USER_ID, region="cn")
+    adapter._connected, adapter._client = True, object()
+    adapter._available_types = ["daily_activity"]
+
+    def row(day, value):
+        return {
+            "time": int(datetime.fromisoformat(f"{day}T12:00:00+08:00").timestamp()),
+            "zone_offset": 28_800, "sid": "fixture", "value": value,
+        }
+
+    async def request(_base, _path, payload):
+        rows = (
+            [row(start, {"steps": 0}), row("2026-04-07", {"steps": 6000}), row(end, {"steps": -1})]
+            if payload["key"] == "steps" else [row(end, {"calories": 50})]
+        )
+        return {"data_list": rows, "has_more": False}
+
+    monkeypatch.setattr(adapter, "_request", request)
+    writer = Database(path)
+    try:
+        result = await SyncService(adapter, writer).sync_many(["daily_activity"], start, end)
+        assert result["status"] == "ok" and result["records_added"] == 3
+        assert writer.query(
+            "daily_activity", DEMO_USER_ID, start, end, columns=("date", "steps_recorded"),
+        ) == [
+            {"date": start, "steps_recorded": 1}, {"date": "2026-04-07", "steps_recorded": 1},
+            {"date": end, "steps_recorded": 0},
+        ]
+    finally:
+        writer.close()
+    monkeypatch.setenv("MI_FITNESS_DEMO", "1")
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.setattr(api_module, "load_config", Config)
+    monkeypatch.setattr(api_module, "demo_database", lambda: Database(path))
+    with TestClient(api_module.app, base_url="http://127.0.0.1") as http:
+        overview = http.get("/api/overview", params={"date": end}).json()["data"]
+        report = http.get("/api/report", params=interval).json()["data"]
+        days = http.get("/api/summary", params=interval).json()["data"]
+        assert [(d["date"], d["steps"]) for d in days] == [(start, 0), ("2026-04-07", 6000), (end, None)]
+        assert overview["today"]["active_kcal"] == 50 and overview["today"]["steps"] is None
+        week, coverage = overview["last_7_days"], report["coverage"]["current"]
+        assert (week["avg_steps"], week["days_with_data"], week["missing_days"]) == (3000, 2, 5)
+        assert (report["metrics"]["avg_daily_steps"], coverage["steps_days"], coverage["steps_missing_days"]) == (3000, 2, 5)
+        series = http.get("/api/metric-series", params={
+            **interval, "metric": "steps", "granularity": "week", "aggregation": "avg",
+        }).json()["data"]
+        assert series == [{"date": start, "value": 3000}]
+        export = {**interval, "data_type": "daily_activity"}
+        assert [row["steps"] for row in http.get("/api/export", params={**export, "format": "json"}).json()["data"]] == [0, 6000, None]
+        text = http.get("/api/export", params={**export, "format": "csv"}).text
+        assert [row["steps"] for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff")))] == ["0", "6000", ""]
+        monkeypatch.setattr(server, "query_service", AnalyticsService(http.app.state.db, DEMO_USER_ID))
+        for name, args, expected, metric in (
+            ("get_health_overview", {"date": end}, overview, "avg_steps"),
+            ("get_period_report", interval, report, "avg_daily_steps"),
+            ("query_metric_series", {**interval, "metric": "steps", "granularity": "week", "aggregation": "avg"},
+             {"metric": "steps", "series": series, "count": 1}, "steps"),
+        ):
+            response = await server._on_call_tool(None, SimpleNamespace(name=name, arguments=args))
+            assert not response.is_error and response.structured_content == json.loads(response.content[0].text)
+            data = response.structured_content["data"]
+            assert {k: data[k] for k in expected} == expected
+            assert data["evidence"][metric] == {
+                **interval, "data_through": "2026-04-07", "unit": "steps/day",
+                "coverage": {"days_in_range": 7, "observed_days": 2, "missing_days": 5, "ratio": 2 / 7},
+            }
+        for args, is_error in (
+            ({"metric": "steps", "start_date": "2026-04-08", "end_date": end}, False),
+            ({"metric": "invalid", **interval}, True),
+        ):
+            response = await server._on_call_tool(None, SimpleNamespace(name="query_metric_series", arguments=args))
+            assert response.is_error == is_error
+            assert response.structured_content == json.loads(response.content[0].text)
+            if not is_error:
+                data = response.structured_content["data"]
+                assert data["count"] == 0 and data["series"] == []
+                assert data["evidence"]["steps"]["data_through"] is None
+                assert data["evidence"]["steps"]["coverage"]["missing_days"] == 5
 
 
 def test_metric_series_validation_and_new_metrics(client):

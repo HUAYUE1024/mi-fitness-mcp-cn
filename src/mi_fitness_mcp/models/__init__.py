@@ -28,6 +28,7 @@ class DailyActivity(BaseEntity):
 
     date: str = Field(description="Date in YYYY-MM-DD format")
     steps: int = Field(ge=0, description="Number of steps")
+    steps_recorded: bool = Field(True, description="Whether the source actually supplied a step count")
     distance_m: float = Field(ge=0, description="Distance in meters")
     active_kcal: float = Field(ge=0, description="Active calories burned")
     total_kcal: float | None = Field(None, ge=0, description="Total calories")

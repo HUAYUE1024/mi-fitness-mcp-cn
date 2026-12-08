@@ -20,8 +20,20 @@ export default {
 
   init(root) {
     on(root, 'click', '[data-qr]', () => this.startQr(root));
+    on(root, 'click', '[data-check-connection]', (e, button) => busy(button, async () => {
+      const flow = state.firstSync, key = getKey();
+      if (flow?.step !== 'check' || !key) return;
+      const res = await get('/api/status', { deep: true });
+      if (!root.isConnected || getKey() !== key || state.firstSync !== flow) return;
+      if (res.ok && res.data?.connected && res.data.user_id) {
+        state.firstSync = { step: 'range', userId: res.data.user_id };
+      } else {
+        flow.error = res.error || res.data?.error || '尚未连通，请核对扫码区域后重试。';
+      }
+      await this.load(root);
+    }));
     on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
-    on(root, 'click', '[data-clear-key]', () => { setKey(''); this.load(root); });
+    on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; setKey(''); this.load(root); });
     on(root, 'click', '[data-clear-admin-key]', () => { setAdminKey(''); this.load(root); });
     on(root, 'click', '[data-revoke]', async (e, b) => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
@@ -33,7 +45,10 @@ export default {
       if (['browser-api-key', 'browser-admin-key'].includes(e.target.id)) {
         e.preventDefault();
         const value = String(new FormData(e.target).get('key') ?? '').trim();
-        if (e.target.id === 'browser-api-key') setKey(value);
+        if (e.target.id === 'browser-api-key') {
+          if (value !== getKey()) state.firstSync = null;
+          setKey(value);
+        }
         else setAdminKey(value);
         this.load(root);
         return;
@@ -50,7 +65,7 @@ export default {
     });
   },
 
-  reveal(root, key) {
+  reveal(root, key, fromQr = false) {
     const m = modal(html`<h2 class="card-title" style="margin-bottom:6px">API Key 已生成</h2>
       <p class="muted" style="margin-bottom:16px">完整的 Key 只显示这一次，请现在保存。</p>
       <input class="input mono" readonly value="${key}" aria-label="API Key">
@@ -59,7 +74,12 @@ export default {
         <button class="btn btn-primary" data-use>在此浏览器中使用</button></div>`, { onClose: () => this.load(root) });
     m.el.querySelector('input').addEventListener('focus', (e) => e.target.select());
     m.el.querySelector('[data-copy]').addEventListener('click', () => copy(key, 'Key 已复制'));
-    m.el.querySelector('[data-use]').addEventListener('click', () => { setKey(key); toast('已保存到此浏览器', 'ok'); m.close(); });
+    m.el.querySelector('[data-use]').addEventListener('click', () => {
+      state.firstSync = fromQr ? { step: 'check' } : null;
+      setKey(key);
+      toast('已保存到此浏览器', 'ok');
+      m.close();
+    });
   },
 
   async startQr(root) {
@@ -112,7 +132,7 @@ export default {
         this.stopQr();
         m.close();
         if (r.raw.api_key) {
-          this.reveal(root, r.raw.api_key);
+          this.reveal(root, r.raw.api_key, true);
         } else {
           toast(r.raw.note || '已确认，但没有拿到凭据', 'info', '扫码完成');
           this.load(root);
@@ -154,7 +174,14 @@ export default {
     if (!root.isConnected || seq !== ui.seq) return;
     const keys = res.ok ? res.data : [];
     const demo = state.status?.mode === 'demo';
+    const flow = state.firstSync;
     root.innerHTML = String(html`
+      ${!demo && flow && getKey() ? html`<section class="card">
+        <div class="card-head"><div><h2>首次同步</h2><p>扫码后检查连接，再选择范围并同步，最后查看首张图表。</p></div></div>
+        ${flow.step === 'check' ? html`<button type="button" class="btn btn-primary" data-check-connection>检查连接</button>
+          ${flow.error ? html`<p class="down" role="status" style="margin-top:10px">${flow.error}</p>` : ''}`
+          : html`<a class="btn btn-primary" data-first-sync href="#sync">${flow.step === 'syncing' ? '查看同步进度' : '连接正常，去选同步范围'}</a>`}
+      </section>` : ''}
       <div class="grid g-main">
         <section class="card">
           <div class="card-head"><div><h2>API Key</h2><p>为程序或脚本发放独立的访问凭据，可随时吊销</p></div>

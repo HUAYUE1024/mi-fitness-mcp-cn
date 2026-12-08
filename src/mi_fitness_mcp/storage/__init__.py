@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mi_fitness_mcp.security import file_lock
-from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
+from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, STEP_OBSERVED, TABLES, Table
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
@@ -26,7 +26,7 @@ _MULTI_USER_PROBE_CHUNK = 400  # 2 bound params per row stays far below SQLite l
 _SQLITE_MMAP_BYTES = 134_217_728  # 128 MiB memory-mapped I/O for fast covering index scans
 _DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 6  # Upgrade high-frequency sample time/filtered indexes in-place to covering indexes.
+SCHEMA_VERSION = 7  # Preserve step-count provenance without rewriting old values.
 
 
 def _close_tracked_connections(
@@ -231,7 +231,6 @@ class Database:
                 return
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
-                conn.execute(table.ddl())
                 for index_name, ddl in table.index_specs():
                     self._ensure_index(conn, index_name, ddl)
             conn.execute(
@@ -313,13 +312,24 @@ class Database:
                 raise sqlite3.DatabaseError(f"Conflicting legacy tables: {table.name} and {legacy}")
             conn.execute(f"ALTER TABLE {table.name} RENAME TO {legacy}")
             recovery = True
+        conn.execute(table.ddl())
+        if (
+            pk_cols == ["user_id", "id"] and table.data_type == "daily_activity"
+            and not any(r["name"] == "steps_recorded" for r in info)
+        ):
+            conn.execute("ALTER TABLE daily_activity ADD COLUMN steps_recorded BOOLEAN")
         if recovery:
-            conn.execute(table.ddl())
-            cols = ", ".join((*table.insert_columns, "created_at", "updated_at"))
+            columns = (*table.insert_columns, "created_at", "updated_at")
+            cols = ", ".join(columns)
+            select = cols
+            if table.data_type == "daily_activity":
+                legacy_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({legacy})")}
+                if "steps_recorded" not in legacy_cols:
+                    select = ", ".join("NULL" if name == "steps_recorded" else name for name in columns)
             # A v4 app might have synced into the new table after an interrupted migration.
             # Keep those newer rows on PK conflicts; other constraint errors roll back.
             conn.execute(
-                f"INSERT INTO {table.name} ({cols}) SELECT {cols} FROM {legacy} "
+                f"INSERT INTO {table.name} ({cols}) SELECT {select} FROM {legacy} "
                 "WHERE 1 ON CONFLICT(user_id, id) DO NOTHING"
             )
             conn.execute(f"DROP TABLE {legacy}")
@@ -1085,15 +1095,28 @@ class Database:
             row = conn.execute(sql, params).fetchone()
         return int(row["n"]), int(row["mins"]), float(row["kcal"])
 
+    def daily_activity_days(self, user_id: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
+        """Merge devices by maximum, retaining NULL for days without observed steps."""
+        where, params = self._range_filter(TABLES["daily_activity"], user_id, start_date, end_date, None)
+        with self._get_connection() as conn:
+            rows = conn.execute(
+                f"SELECT date, MAX(CASE WHEN {STEP_OBSERVED} THEN steps END) AS steps, "
+                "MAX(distance_m) AS distance_m, MAX(active_kcal) AS active_kcal, "
+                "MAX(total_kcal) AS total_kcal, MAX(floors) AS floors, MAX(active_minutes) AS active_minutes "
+                f"FROM daily_activity WHERE {where} GROUP BY date ORDER BY date",
+                params,
+            ).fetchall()
+        return [{k: v for k, v in dict(row).items() if k == "steps" or v is not None} for row in rows]
+
     def daily_max_steps(self, user_id: str) -> list[tuple[str, int]]:
         """Fetch deduplicated daily max steps across all history in one indexed scan."""
         with self._get_connection() as conn:
             rows = conn.execute(
                 "SELECT date, MAX(steps) AS steps FROM daily_activity "
-                "WHERE user_id = ? GROUP BY date ORDER BY date",
+                f"WHERE user_id = ? AND {STEP_OBSERVED} GROUP BY date ORDER BY date",
                 (user_id,),
             ).fetchall()
-        return [(r["date"], int(r["steps"] or 0)) for r in rows]
+        return [(r["date"], int(r["steps"])) for r in rows]
 
     def get_data_coverage(
         self, user_id: str, data_types: Sequence[str] | None = None

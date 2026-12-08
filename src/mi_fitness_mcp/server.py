@@ -38,12 +38,58 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_STRUCTURED_TOOLS = frozenset({"get_health_overview", "get_period_report", "query_metric_series"})
+_SYNC_RESULT_TOOLS = frozenset({"sync_data", "get_sync_status"})
+_METRIC_EVIDENCE_SCHEMA = {
+    "type": "object",
+    "required": ["start_date", "end_date", "data_through", "unit", "coverage"],
+    "properties": {
+        "start_date": {"type": "string", "format": "date"},
+        "end_date": {"type": "string", "format": "date"},
+        "data_through": {"type": ["string", "null"], "format": "date"},
+        "unit": {"type": "string"},
+        "coverage": {
+            "type": "object",
+            "required": ["days_in_range", "observed_days", "missing_days", "ratio"],
+            "properties": {
+                "days_in_range": {"type": "integer", "minimum": 1},
+                "observed_days": {"type": "integer", "minimum": 0},
+                "missing_days": {"type": "integer", "minimum": 0},
+                "ratio": {"type": "number", "minimum": 0, "maximum": 1},
+            },
+        },
+    },
+}
+_TRUSTED_OUTPUT = {
+    "type": "object",
+    "required": ["status"],
+    "properties": {
+        "status": {"enum": ["ok", "error"]},
+        "data": {
+            "type": "object",
+            "required": ["evidence"],
+            "properties": {"evidence": {"type": "object", "additionalProperties": _METRIC_EVIDENCE_SCHEMA}},
+        },
+        "error": {"type": "string"},
+    },
+    "if": {"properties": {"status": {"const": "ok"}}},
+    "then": {"required": ["data"]},
+}
+
+
 async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
     return ListToolsResult(tools=await list_tools())
 
 
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
-    return CallToolResult(content=await call_tool(params.name, params.arguments))
+    content = await call_tool(params.name, params.arguments)
+    if params.name in _STRUCTURED_TOOLS:
+        payload = json.loads(content[0].text)
+        return CallToolResult(content=content, structured_content=payload, is_error=payload["status"] == "error")
+    if params.name in _SYNC_RESULT_TOOLS:
+        status = json.loads(content[0].text)["status"]
+        return CallToolResult(content=content, is_error=status in {"error", "incomplete", "partial", "cancelled"})
+    return CallToolResult(content=content)
 
 
 app = Server(
@@ -169,7 +215,10 @@ class ToolSpec:
         schema: dict[str, Any] = {"type": "object", "properties": self.properties}
         if self.required:
             schema["required"] = list(self.required)
-        return Tool(name=name, description=self.description, input_schema=schema)
+        return Tool(
+            name=name, description=self.description, input_schema=schema,
+            output_schema=_TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None,
+        )
 
 
 TOOLS: dict[str, ToolSpec] = {}
@@ -592,7 +641,7 @@ def _handle_get_daily_summary(arguments: dict) -> dict:
     ("metric", "start_date", "end_date"),
 )
 def _handle_query_metric_series(arguments: dict) -> dict:
-    series = _need_query().get_metric_series(
+    series, evidence = _need_query().get_metric_series_with_evidence(
         arguments["metric"],
         arguments["start_date"],
         arguments["end_date"],
@@ -600,7 +649,8 @@ def _handle_query_metric_series(arguments: dict) -> dict:
         arguments.get("aggregation"),
         force_refresh=bool(arguments.get("force_refresh", False)),
     )
-    return _ok({"metric": arguments["metric"], "series": series, "count": len(series)})
+    metric = arguments["metric"]
+    return _ok({"metric": metric, "series": series, "count": len(series), "evidence": {metric: evidence}})
 
 
 @tool(

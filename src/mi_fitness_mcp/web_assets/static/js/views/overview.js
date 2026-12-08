@@ -67,13 +67,13 @@ export default {
           <div class="mini-stats">
             <div><b class="num">${t ? num(t.distance_m / 1000, 2) : '—'}</b><span>公里</span></div>
             <div><b class="num">${t ? num(t.active_kcal) : '—'}</b><span>活动千卡</span></div>
-            <div><b class="num">${num(o.last_7_days.avg_steps)}</b><span>近 7 天日均步数</span></div>
+            <div><b class="num">${num(o.last_7_days.avg_steps)}</b><span>近 7 天日均步数 · 有效 ${num(o.last_7_days.days_with_data)} 天，缺 ${num(o.last_7_days.missing_days)} 天</span></div>
           </div>
         </div>
       </section>
 
       <div class="grid g-4">
-        ${card('steps', `${r?.coverage?.current.activity_days ?? m.days_with_activity ?? 0} 天有记录`, num(m.avg_daily_steps), spark(vals(steps), METRICS.steps.color), delta(m.avg_daily_steps, prevOf(r, 'avg_daily_steps')))}
+        ${card('steps', `有效 ${num(r?.coverage?.current.steps_days)} 天，缺 ${num(r?.coverage?.current.steps_missing_days)} 天`, num(m.avg_daily_steps), spark(vals(steps), METRICS.steps.color), delta(m.avg_daily_steps, prevOf(r, 'avg_daily_steps')))}
         ${card('resting_heart_rate', `最近 ${num(o.latest_heart_rate)} bpm`, num(o.resting_heart_rate), spark(vals(rhr), METRICS.resting_heart_rate.color), delta(m.avg_resting_heart_rate, prevOf(r, 'avg_resting_heart_rate'), { invert: true }))}
         ${card('sleep_minutes', asleep ? `昨晚 ${duration(asleep)}` : '昨晚无记录', asleep ? (asleep / 60).toFixed(1) : '—', spark(vals(sleepS), METRICS.sleep_minutes.color), delta(m.avg_sleep_minutes, prevOf(r, 'avg_sleep_minutes')))}
         ${card('spo2', `区间最低 ${num(m.min_spo2)}%`, num(o.latest_spo2), spark(vals(spo2), METRICS.spo2.color), delta(m.avg_spo2, prevOf(r, 'avg_spo2')))}
@@ -110,7 +110,8 @@ export default {
 function prevOf(r, key) { return key in (r?.change_pct || {}) ? r.previous_metrics[key] : null; }
 
 function heroLine(t, goal, night) {
-  if (!t || !t.steps) return '这一天还没有活动记录';
+  if (t?.steps == null) return '这一天还没有步数记录';
+  if (t.steps === 0) return '这一天记录为 0 步';
   const pct = Math.round((t.steps / goal) * 100);
   if (pct >= 100) return `步数目标已完成，达成 ${pct}%`;
   return `距离 ${num(goal)} 步目标还差 ${num(goal - t.steps)} 步`;

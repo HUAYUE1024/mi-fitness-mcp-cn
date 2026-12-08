@@ -1,12 +1,17 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { get, getKey, post } from '../lib/api.js';
-import { num } from '../lib/format.js';
+import { addDays, num, todayStr } from '../lib/format.js';
 import { empty, on, toast, busy } from '../lib/ui.js';
-import { state } from '../state.js';
+import { setRange, state } from '../state.js';
 
 const TYPES = [['daily_activity', '每日活动'], ['heart_rate', '心率'], ['sleep', '睡眠'], ['workouts', '运动'], ['body_measurements', '体成分'], ['spo2', '血氧'], ['stress', '压力'], ['abnormal_heart_beat', '异常心跳']];
 const NAMES = Object.fromEntries(TYPES);
+const CHARTS = {
+  daily_activity: ['steps', 'active_kcal', 'distance_m'], heart_rate: ['avg_heart_rate', 'resting_heart_rate'],
+  sleep: ['sleep_minutes'], workouts: ['workout_minutes'], body_measurements: ['weight_kg', 'body_fat_pct', 'bmi'],
+  spo2: ['spo2'], stress: ['stress'],
+};
 const JOB_KEY = 'mi_fitness_sync_job';
 const ui = { picked: new Set(TYPES.map((t) => t[0])), full: false, start: '', end: '', job: null, timer: null, key: null };
 const running = (job) => ['queued', 'running'].includes(job?.status);
@@ -58,8 +63,15 @@ export default {
     });
     on(root, 'click', '[data-run]', (e, b) => busy(b, async () => {
       if (!ui.picked.size) return toast('至少选择一类数据', 'error');
+      const flow = state.firstSync;
+      if (flow?.step === 'range' && (!ui.start || !ui.end)) return toast('请选择开始和结束日期', 'error');
+      if (ui.start && ui.end && ui.start > ui.end) return toast('开始日期不能晚于结束日期', 'error');
       const body = { data_types: [...ui.picked], start_date: ui.start || null, end_date: ui.end || null, force_full_sync: ui.full };
-      if (await startSync(body)) this.poll(root);
+      if (!(await startSync(body))) return;
+      if (flow?.step === 'range' && state.firstSync === flow) {
+        Object.assign(flow, { step: 'syncing', jobId: ui.job.id, start: body.start_date, end: body.end_date });
+      }
+      this.poll(root);
     }));
     on(root, 'click', '[data-retry]', (e, b) => busy(b, async () => {
       const { retry, start, end } = b.dataset;
@@ -88,13 +100,45 @@ export default {
         ui.timer = setTimeout(tick, 1500);
       } else {
         saveJobId('');
+        const flow = state.firstSync;
+        if (flow?.jobId === job && flow.step === 'syncing') {
+          const completed = ui.job;
+          if (completed.status === 'ok' && await this.openFirstChart(flow, current)) return;
+          if (!root.isConnected || state.firstSync !== flow || ui.key !== getKey() || ui.job !== completed) return;
+          flow.step = 'range';
+          if (completed.status === 'ok') {
+            completed.nextMessage = '此范围没有读到可绘制的指标。可调整范围再试，或到「数据」查看本地记录。';
+          }
+        }
         if (ui.job.status === 'ok' || ui.job.status === 'partial') {
-          toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', '同步完成');
+          toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', ui.job.status === 'ok' ? '同步完成' : '部分完成');
           void this.load(root);
         }
       }
     };
     tick();
+  },
+
+  async openFirstChart(flow, current) {
+    const { start, end } = flow;
+    const populated = new Set((ui.job.results || [])
+      .filter((r) => r.status === 'ok' && r.added + r.updated + r.skipped > 0)
+      .map((r) => r.data_type));
+    for (const [type, metrics] of Object.entries(CHARTS)) {
+      if (!populated.has(type)) continue;
+      for (const metric of metrics) {
+        const res = await get('/api/metric-series', { metric, start_date: start, end_date: end });
+        if (!current() || state.firstSync !== flow) return false;
+        if (!res.ok || !Array.isArray(res.data) || !res.data.length) continue;
+        setRange({ start, end, preset: 'custom' }, { notify: false });
+        toast('已打开本次同步范围', 'ok', '同步完成');
+        state.nextTrendMetric = metric;
+        state.firstSync = null;
+        location.hash = 'trends';
+        return true;
+      }
+    }
+    return false;
   },
 
   cleanup() {
@@ -109,13 +153,16 @@ export default {
     if (!j) { el.innerHTML = ''; return; }
     const active = running(j);
     const progress = Object.values(j.progress || {});
+    const title = { ok: '同步完成', partial: '部分完成', incomplete: '上游数据不完整' }[j.status] || '同步失败';
+    const status = { ok: '成功', partial: '部分成功', incomplete: '不完整' }[j.status] || '失败';
     el.innerHTML = String(html`<div class="card" style="background:var(--surface-2);box-shadow:none">
-      <div class="card-head" style="margin-bottom:${j.results || progress.length ? 14 : 0}px"><div><h2>${active ? '同步进行中' : j.status === 'ok' ? '同步完成' : j.status === 'partial' ? '部分完成' : '同步失败'}</h2>
+      <div class="card-head" style="margin-bottom:${j.results || progress.length ? 14 : 0}px"><div><h2>${active ? '同步进行中' : title}</h2>
         <p>${j.error || j.pollError || (active ? '后台按类型和日期分块同步。' : `新增 ${num(j.records_added)} 条，更新 ${num(j.records_updated)} 条，未变化 ${num(j.records_skipped)} 条`)}</p></div>
-        <span class="chip ${active ? 'chip-warn' : j.status === 'ok' ? 'chip-up' : 'chip-down'}">${active ? '运行中' : j.status === 'ok' ? '成功' : j.status === 'partial' ? '部分成功' : '失败'}</span></div>
-      ${active && progress.length ? html`<div class="rows">${progress.map((c) => html`<div><span class="k">${NAMES[c.data_type]}</span><span class="v">已完成 ${num(c.completed_chunks)} 段 · ${c.start_date} 至 ${c.end_date}${c.status === 'error' ? '失败' : ''}</span></div>`)}</div>` : ''}
+        <span class="chip ${active ? 'chip-warn' : j.status === 'ok' ? 'chip-up' : 'chip-down'}">${active ? '运行中' : status}</span></div>
+      ${j.nextMessage ? html`<p class="muted" role="status">${j.nextMessage}</p>` : ''}
+      ${active && progress.length ? html`<div class="rows">${progress.map((c) => html`<div><span class="k">${NAMES[c.data_type]}</span><span class="v">已完成 ${num(c.completed_chunks)} 段 · ${c.start_date} 至 ${c.end_date}${c.status === 'incomplete' ? '不完整' : c.status === 'error' ? '失败' : ''}</span></div>`)}</div>` : ''}
       ${j.results ? html`<div class="rows">${j.results.map((r) => {
-        const failed = r.chunks?.find((chunk) => chunk.status === 'error');
+        const failed = r.chunks?.find((chunk) => ['error', 'incomplete'].includes(chunk.status));
         return html`<div><span class="k">${NAMES[r.data_type] || r.data_type}</span><span class="v">
           ${r.status === 'ok' ? html`新增 ${num(r.added)}，更新 ${num(r.updated)}，未变 ${num(r.skipped)}` : html`<span class="down">${r.error || r.status}</span>`}
           ${failed ? html`<br><small>${failed.start_date} 至 ${failed.end_date}</small> <button type="button" class="btn btn-sm" data-retry="${r.data_type}" data-start="${failed.start_date}" data-end="${failed.end_date}">只重试此段</button>` : ''}
@@ -138,18 +185,27 @@ export default {
     const s = st.data || {}, c = cov.ok ? cov.data : [];
     const demo = s.mode === 'demo';
     const cmap = Object.fromEntries(c.map((x) => [x.data_type, x]));
-    ui.start ||= ''; ui.end ||= '';
+    const flow = state.firstSync;
+    if (flow?.userId && st.ok && flow.userId !== s.user_id) state.firstSync = null;
+    const first = !demo && ['range', 'syncing'].includes(state.firstSync?.step);
+    const needsCheck = state.firstSync?.step === 'check';
+    if (first && !flow.prefilled) {
+      ui.end = todayStr();
+      ui.start = addDays(ui.end, -6);
+      flow.prefilled = true;
+    }
 
     root.innerHTML = String(html`
       <div class="grid g-main">
         <section class="card">
-          <div class="card-head"><div><h2>开始同步</h2><p>不填日期时，会从上次同步的位置继续；第一次同步默认拉取最近 30 天。</p></div></div>
-          ${demo ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('sync'))}<b>演示模式不连接小米云</b><p>当前看到的是合成数据，所以无需同步。用自己的账号启动后，这里就可以拉取真实数据。</p></div>` : html`
+          <div class="card-head"><div><h2>${first ? '首次同步：选择日期范围' : '开始同步'}</h2><p>${first ? '已完成连接检查。确认日期后手动开始；同步成功且有可绘制的数据时，会打开首张图表。' : '不填日期时，会从上次同步的位置继续；第一次同步默认拉取最近 30 天。'}</p></div></div>
+          ${demo ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('sync'))}<b>演示模式不连接小米云</b><p>当前看到的是合成数据，所以无需同步。用自己的账号启动后，这里就可以拉取真实数据。</p></div>`
+          : needsCheck ? html`<a class="btn btn-primary" href="#access">先检查扫码连接</a>` : html`
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span class="label muted" style="font-size:12px;font-weight:550">数据类型</span><button class="btn btn-ghost btn-sm" data-all>全选 / 清空</button></div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${TYPES.map(([k, n]) => html`<button type="button" class="toggle-chip" data-pick="${k}" aria-pressed="${String(ui.picked.has(k))}">${n}</button>`)}</div>
             <div class="form-row" style="margin-bottom:18px">
-              <div class="field"><label for="sync-start">开始日期（可选）</label><input id="sync-start" class="input" type="date" value="${ui.start}"></div>
-              <div class="field"><label for="sync-end">结束日期（可选）</label><input id="sync-end" class="input" type="date" value="${ui.end}"></div>
+              <div class="field"><label for="sync-start">开始日期${first ? '' : '（可选）'}</label><input id="sync-start" class="input" type="date" value="${ui.start}" ${first ? raw('required') : ''}></div>
+              <div class="field"><label for="sync-end">结束日期${first ? '' : '（可选）'}</label><input id="sync-end" class="input" type="date" value="${ui.end}" ${first ? raw('required') : ''}></div>
             </div>
             <label class="check" style="margin-bottom:22px"><input id="sync-full" type="checkbox" ${ui.full ? raw('checked') : ''}> 忽略断点，重新拉取（数据量大时较慢）</label>
             <div><button class="btn btn-primary" data-run>${raw(icon('sync'))}开始同步</button></div>`}
@@ -172,6 +228,6 @@ export default {
           : empty('本地库还是空的', '完成一次同步后，这里会显示每类数据的覆盖范围。', 'data')}
       </section>`);
     this.paintJob(root);
-    if (running(ui.job)) this.poll(root);
+    if (running(ui.job) || (first && flow.step === 'syncing' && flow.jobId === ui.job?.id)) this.poll(root);
   },
 };

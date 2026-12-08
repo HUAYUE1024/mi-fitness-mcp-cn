@@ -172,7 +172,8 @@ async def cmd_sync_async(args):
             print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}")
         else:
             print(f"❌ {item['data_type']}: {item.get('error', item['status'])}")
-    print(f"\n同步完成：新增 {result['records_added']}，更新 {result['records_updated']}（{result['status']}）")
+    title = {"ok": "同步完成", "partial": "部分完成", "incomplete": "同步不完整"}.get(result["status"], "同步失败")
+    print(f"\n{title}：新增 {result['records_added']}，更新 {result['records_updated']}（{result['status']}）")
     if result["status"] != "ok":
         sys.exit(2)
 
@@ -224,7 +225,7 @@ def cmd_overview(args):
     print(f"🫁 血氧 {_fmt(data['latest_spo2'], '%')}   🧠 压力 {_fmt(data['latest_stress'])}")
     if weight:
         print(f"⚖️  体重      {weight['weight_kg']} kg   BMI {_fmt(weight['bmi'])}   体脂 {_fmt(weight['body_fat_pct'], '%')}")
-    print(f"\n近 7 天：日均 {_fmt(week['avg_steps'])} 步，最佳 {_fmt(week['best_steps'])} 步，{week['days_with_data']} 天有数据，运动 {week['workouts']} 次")
+    print(f"\n近 7 天：日均 {_fmt(week['avg_steps'])} 步，最佳 {_fmt(week['best_steps'])} 步，步数有效 {week['days_with_data']} 天、缺失 {week['missing_days']} 天，运动 {week['workouts']} 次")
 
 
 def _arrow(change):
@@ -252,6 +253,7 @@ def cmd_report(args):
     coverage = report["coverage"]
     current, previous = coverage["current"], coverage["previous"]
     print(f"活动记录：本期 {current['activity_days']}/{p['days']} 天，上期 {previous['activity_days']}/{p['days']} 天")
+    print(f"步数记录：本期有效 {current['steps_days']} 天、缺失 {current['steps_missing_days']} 天，上期有效 {previous['steps_days']} 天")
     if not coverage["activity_comparable"]:
         print("活动记录未覆盖两个完整周期，不显示活动指标的变化百分比。")
     rows = [

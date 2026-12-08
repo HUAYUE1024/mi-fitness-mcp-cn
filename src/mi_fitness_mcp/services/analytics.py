@@ -13,15 +13,29 @@ from mi_fitness_mcp.services.query_service import (
     _pct_change,
     _round,
     _ts_sort_key,
+    metric_evidence,
 )
 from mi_fitness_mcp.storage import validate_date
 from mi_fitness_mcp.storage.schema import TABLES
 
 DEFAULT_GAP_TYPES = ("daily_activity", "heart_rate", "sleep", "spo2", "stress")
 ALL_TIME = ("1970-01-01", "2100-01-01")
-_ACTIVITY_METRICS = {
-    "total_steps", "avg_daily_steps", "total_distance_km", "total_active_kcal", "days_with_activity",
-}
+_STEP_METRICS = {"total_steps", "avg_daily_steps", "days_with_activity"}
+_ACTIVITY_METRICS = {"total_distance_km", "total_active_kcal"}
+
+
+def _step_stats(activity: list[dict[str, Any]], start: str, end: str) -> dict[str, Any]:
+    observed = [row for row in activity if row["steps"] is not None]
+    values = [row["steps"] for row in observed]
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    return {
+        "total_steps": sum(values) if values else None,
+        "avg_steps": round(statistics.fmean(values)) if values else None,
+        "best_steps": max(values, default=None),
+        "days_with_data": len(values),
+        "missing_days": days - len(values),
+        "data_through": observed[-1]["date"] if observed else None,
+    }
 
 
 def _minutes_of_day(iso: str) -> int:
@@ -135,11 +149,16 @@ class AnalyticsService(QueryService):
             activity_comparable = min(
                 current_coverage["activity_days"], previous_coverage["activity_days"]
             ) == length
+            steps_comparable = min(current_coverage["steps_days"], previous_coverage["steps_days"]) == length
+            evidence = metric_evidence(
+                start_date, end_date, "steps", current_coverage["steps_days"], current_coverage["steps_data_through"],
+            )
             changes = {
                 key: _pct_change(value, previous.get(key))
                 for key, value in current.items()
                 if isinstance(value, (int, float)) and not key.endswith("_change")
                 and (activity_comparable or key not in _ACTIVITY_METRICS)
+                and (steps_comparable or key not in _STEP_METRICS)
             }
             return {
                 "period": {"start_date": start_date, "end_date": end_date, "days": length},
@@ -147,10 +166,12 @@ class AnalyticsService(QueryService):
                 "metrics": current,
                 "previous_metrics": previous,
                 "change_pct": {k: v for k, v in changes.items() if v is not None},
+                "evidence": {"total_steps": evidence, "avg_daily_steps": {**evidence, "unit": "steps/day"}},
                 "coverage": {
                     "current": current_coverage,
                     "previous": previous_coverage,
                     "activity_comparable": activity_comparable,
+                    "steps_comparable": steps_comparable,
                 },
                 "sleep": self._summarize_sleep_sessions(current_sleeps),
             }
@@ -170,10 +191,10 @@ class AnalyticsService(QueryService):
         *,
         sleeps: list[dict[str, Any]] | None = None,
         force_refresh: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, int]]:
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
         uid = self.user_id
         activity = self.get_daily_summaries(start_date, end_date, force_refresh=force_refresh)
-        active_days = [d for d in activity if d["steps"] > 0]
+        steps = _step_stats(activity, start_date, end_date)
         if sleeps is None:
             sleeps = self.get_sleep_sessions(
                 start_date,
@@ -196,13 +217,11 @@ class AnalyticsService(QueryService):
         if len(weights) > 1:
             weights.sort(key=lambda r: _ts_sort_key(r["timestamp"]))
         metrics = {
-            "total_steps": sum(d["steps"] for d in activity) if activity else None,
-            "avg_daily_steps": (
-                round(statistics.fmean(d["steps"] for d in activity)) if activity else None
-            ),
+            "total_steps": steps["total_steps"],
+            "avg_daily_steps": steps["avg_steps"],
             "total_distance_km": round(sum(d["distance_m"] for d in activity) / 1000, 2) if activity else None,
             "total_active_kcal": round(sum(d["active_kcal"] for d in activity)) if activity else None,
-            "days_with_activity": len(active_days),
+            "days_with_activity": sum(d["steps"] is not None and d["steps"] > 0 for d in activity),
             "avg_sleep_minutes": (
                 round(statistics.fmean(s["time_asleep_minutes"] for s in sleeps))
                 if sleeps
@@ -225,6 +244,9 @@ class AnalyticsService(QueryService):
         }
         coverage = {
             "activity_days": len({day["date"] for day in activity}),
+            "steps_days": steps["days_with_data"],
+            "steps_missing_days": steps["missing_days"],
+            "steps_data_through": steps["data_through"],
             "sleep_days": len({session["end_at"][:10] for session in sleeps}),
             "heart_rate_samples": hr_count,
             "resting_heart_rate_samples": resting_count,
@@ -250,7 +272,7 @@ class AnalyticsService(QueryService):
                 week_start, day, force_refresh=force_refresh
             )
             today = next((d for d in week_days if d["date"] == day), None)
-            week_steps = [d["steps"] for d in week_days if d["steps"] > 0]
+            steps = _step_stats(week_days, week_start, day)
 
             night = next(
                 (
@@ -298,6 +320,7 @@ class AnalyticsService(QueryService):
             latest_body = (
                 max(body, key=lambda r: _ts_sort_key(r["timestamp"])) if body else None
             )
+            evidence = metric_evidence(week_start, day, "steps", steps["days_with_data"], steps["data_through"])
             return {
                 "date": day,
                 "today": today,
@@ -307,10 +330,13 @@ class AnalyticsService(QueryService):
                 "latest_spo2": latest("spo2", "spo2_pct"),
                 "latest_stress": latest("stress", "stress_score"),
                 "latest_weight": latest_body,
+                "evidence": {
+                    "avg_steps": {**evidence, "unit": "steps/day"}, "total_steps": evidence,
+                },
                 "last_7_days": {
-                    "avg_steps": round(statistics.fmean(week_steps)) if week_steps else None,
-                    "best_steps": max(week_steps, default=None),
-                    "days_with_data": len(week_steps),
+                    **steps,
+                    "start_date": week_start,
+                    "end_date": day,
                     "workouts": self.db.count("workouts", self.user_id, week_start, day),
                 },
             }

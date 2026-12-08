@@ -22,6 +22,8 @@ COMMON_COLUMNS = (
     "timezone",
     "collected_at",
 )
+# NULL denotes a legacy row: a positive count is evidence, a legacy zero is not.
+STEP_OBSERVED = "COALESCE(steps_recorded, steps > 0)"
 _META_DDL = (
     "id TEXT NOT NULL, provider TEXT NOT NULL, source_type TEXT NOT NULL, "
     "source_record_id TEXT, user_id TEXT NOT NULL, device_id TEXT, "
@@ -143,13 +145,18 @@ class Table:
         insert_cols = COMMON_COLUMNS + field_names
         all_cols = frozenset(insert_cols + ("created_at", "updated_at"))
         mutable = [c for c in insert_cols if c not in ("id", "user_id")]
+        updates = {c: f"excluded.{c}" for c in mutable}
+        if self.data_type == "daily_activity":
+            # A calorie-only fetch must not erase a previously observed step count.
+            for c in ("steps", "steps_recorded"):
+                updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
         row_ph = "(" + ", ".join("?" * len(insert_cols)) + ")"
         insert_prefix = f"INSERT INTO {self.name} ({', '.join(insert_cols)}) VALUES "
         upsert_sql = (
             f"{insert_prefix}{row_ph} "
             f"ON CONFLICT(user_id, id) DO UPDATE SET "
-            f"{', '.join(f'{c} = excluded.{c}' for c in mutable)}, updated_at = CURRENT_TIMESTAMP "
-            f"WHERE ({', '.join(mutable)}) IS NOT ({', '.join(f'excluded.{c}' for c in mutable)})"
+            f"{', '.join(f'{c} = {value}' for c, value in updates.items())}, updated_at = CURRENT_TIMESTAMP "
+            f"WHERE ({', '.join(mutable)}) IS NOT ({', '.join(updates.values())})"
         )
         # Keep multi-row INSERT parameter counts safely below SQLite's 32766 bound-variable limit.
         multi_batch = min(500, 30_000 // len(insert_cols))
@@ -278,7 +285,7 @@ _TABLES = (
         "daily_activity",
         "date TEXT NOT NULL, steps INTEGER NOT NULL DEFAULT 0, "
         "distance_m REAL NOT NULL DEFAULT 0, active_kcal REAL NOT NULL DEFAULT 0, "
-        "total_kcal REAL, floors INTEGER, active_minutes INTEGER",
+        "total_kcal REAL, floors INTEGER, active_minutes INTEGER, steps_recorded BOOLEAN",
         "date",
         "date",
         extra_indexes=(("user_steps", "user_id, steps"),),

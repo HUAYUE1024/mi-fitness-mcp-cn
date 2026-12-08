@@ -3,7 +3,7 @@
 import json
 from collections.abc import Callable
 from contextlib import suppress
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 
 from mi_fitness_mcp.cache import TTLCache, make_cache_key, ttl_for_date_range
@@ -12,6 +12,7 @@ from mi_fitness_mcp.constants import (
     GRANULARITIES,
     HEART_RATE_ZONES,
     MAX_SQLITE_LIMIT,
+    METRIC_UNITS,
     OPTIONAL_BODY_FIELDS,
     SERIES_METRICS,
 )
@@ -19,15 +20,6 @@ from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
 
 T = TypeVar("T")
-_DAILY_COLS = (
-    "date",
-    "steps",
-    "distance_m",
-    "active_kcal",
-    "total_kcal",
-    "floors",
-    "active_minutes",
-)
 _SLEEP_BASE_COLS = (
     "sleep_id",
     "start_at",
@@ -88,7 +80,7 @@ def _date(value: str) -> datetime:
 
 
 def _day(dt: datetime) -> str:
-    return dt.strftime("%Y-%m-%d")
+    return dt.date().isoformat()
 
 
 def _validate_range(start_date: str, end_date: str) -> None:
@@ -96,6 +88,19 @@ def _validate_range(start_date: str, end_date: str) -> None:
     validate_date(end_date, "end_date")
     if start_date > end_date:
         raise ValueError("start_date must not be after end_date")
+
+
+def metric_evidence(
+    start: str, end: str, unit: str, observed_days: int, data_through: str | None,
+) -> dict[str, Any]:
+    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    return {
+        "start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
+        "coverage": {
+            "days_in_range": days, "observed_days": observed_days, "missing_days": days - observed_days,
+            "ratio": observed_days / days,
+        },
+    }
 
 
 def _validate_limit(limit: int | None) -> None:
@@ -184,27 +189,11 @@ class QueryService:
         """每日活动。多台设备同日记录取各列最大值，避免手环+手表的步数重复累加。"""
         _validate_range(start_date, end_date)
 
-        def _compute() -> list[dict[str, Any]]:
-            days: dict[str, dict[str, Any]] = {}
-            for record in self.db.query(
-                "daily_activity", self.user_id, start_date, end_date, columns=_DAILY_COLS
-            ):
-                day = days.setdefault(
-                    record["date"],
-                    {"date": record["date"], "steps": 0, "distance_m": 0.0, "active_kcal": 0.0},
-                )
-                for key in ("steps", "distance_m", "active_kcal"):
-                    day[key] = max(day[key], record[key] or 0)
-                for key in ("total_kcal", "floors", "active_minutes"):
-                    if record.get(key) is not None:
-                        day[key] = max(day.get(key) or 0, record[key])
-            return list(days.values())
-
         return self._cached(
             "daily_summaries",
             {"s": start_date, "e": end_date},
             end_date,
-            _compute,
+            lambda: self.db.daily_activity_days(self.user_id, start_date, end_date),
             force_refresh=force_refresh,
         )
 
@@ -500,6 +489,22 @@ class QueryService:
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         """任意指标的时间序列。aggregation 缺省时用指标自然的方式（步数求和、心率取平均…）。"""
+        series, _ = self.get_metric_series_with_evidence(
+            metric, start_date, end_date, granularity, aggregation, force_refresh=force_refresh,
+        )
+        return series
+
+    def get_metric_series_with_evidence(
+        self,
+        metric: str,
+        start_date: str,
+        end_date: str,
+        granularity: str = "day",
+        aggregation: str | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+        """Build the series and its observed-day coverage from the same daily values."""
         _validate_range(start_date, end_date)
         if metric not in SERIES_METRICS:
             raise ValueError(f"metric 必须是 {sorted(SERIES_METRICS)} 之一")
@@ -508,7 +513,7 @@ class QueryService:
         if aggregation is not None and aggregation not in AGGREGATIONS:
             raise ValueError(f"aggregation 必须是 {AGGREGATIONS} 之一")
 
-        def _compute() -> list[dict[str, Any]]:
+        def _compute() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             data_type, column, natural = SERIES_METRICS[metric]
             is_resting = metric == "resting_heart_rate"
             if granularity == "day":
@@ -530,8 +535,10 @@ class QueryService:
                 is_resting=is_resting,
                 force_refresh=force_refresh,
             )
+            unit = "steps/day" if metric == "steps" and granularity != "day" and aggregation == "avg" else METRIC_UNITS[metric]
+            evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
             if granularity == "day":
-                return [{"date": d, "value": _round(v, 2)} for d, v in daily]
+                return [{"date": d, "value": _round(v, 2)} for d, v in daily], evidence
 
             buckets: dict[str, list[float]] = {}
             for day, value in daily:
@@ -546,7 +553,7 @@ class QueryService:
             return [
                 {"date": k, "value": _round(_combine(v, how), 2)}
                 for k, v in sorted(buckets.items())
-            ]
+            ], evidence
 
         return self._cached(
             "metric_series",
@@ -573,6 +580,7 @@ class QueryService:
                 for s in self.get_daily_summaries(
                     start_date, end_date, force_refresh=force_refresh
                 )
+                if s[column] is not None
             ]
         where = {"sample_type": "resting"} if is_resting else None
         if how == "latest":
