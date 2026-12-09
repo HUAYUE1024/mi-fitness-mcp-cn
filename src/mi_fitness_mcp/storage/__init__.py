@@ -11,7 +11,7 @@ from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from mi_fitness_mcp.security import file_lock
 from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
@@ -21,9 +21,12 @@ from .migrations import SCHEMA_VERSION as SCHEMA_VERSION
 from .migrations import StorageMigrations
 from .queries import StorageQueries
 from .queries import validate_date as validate_date
+from .sleep import write_sleep_sessions
 
 if TYPE_CHECKING:
     from pydantic import BaseModel
+
+    from mi_fitness_mcp.models import SleepSession
 
 __all__ = ["COMMON_COLUMNS", "TABLES", "Database", "validate_date"]
 
@@ -217,6 +220,8 @@ class Database(StorageMigrations, StorageQueries):
         records: Iterable[BaseModel],
         sync_cursor: tuple[str, datetime | str] | None = None,
     ) -> dict[str, int]:
+        if data_type == "sleep":
+            return self._upsert_sleep(cast("Iterable[SleepSession]", records), sync_cursor)
         table = TABLES[data_type]
         unique: dict[tuple[str, str], BaseModel] = {}
         total = 0
@@ -270,6 +275,26 @@ class Database(StorageMigrations, StorageQueries):
                 self._write_sync_cursor(conn, user_id, data_type, last_record_ts)
             conn.commit()
             if stats["added"] or stats["updated"] or sync_cursor is not None:
+                self._write_seq += 1
+        return stats
+
+    def _upsert_sleep(
+        self,
+        records: Iterable[SleepSession],
+        sync_cursor: tuple[str, datetime | str] | None,
+    ) -> dict[str, int]:
+        batch = list(records)
+        if not batch and sync_cursor is None:
+            return {"added": 0, "updated": 0, "skipped": 0}
+        with self._write_lock, self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            before = conn.total_changes
+            stats = write_sleep_sessions(conn, batch)
+            if sync_cursor is not None:
+                user_id, last_record_ts = sync_cursor
+                self._write_sync_cursor(conn, user_id, "sleep", last_record_ts)
+            conn.commit()
+            if conn.total_changes != before:
                 self._write_seq += 1
         return stats
 
