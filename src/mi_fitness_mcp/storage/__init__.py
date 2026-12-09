@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mi_fitness_mcp.security import file_lock
-from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES, Table
+from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES
 
 from .migrations import LEGACY_TABLE_SUFFIX as LEGACY_TABLE_SUFFIX
 from .migrations import SCHEMA_VERSION as SCHEMA_VERSION
@@ -331,10 +331,6 @@ class Database(StorageMigrations, StorageQueries):
                 [part for key, _ in sub for part in key],
             ).fetchone()[0]
         return existing
-
-    @staticmethod
-    def _upsert_sql(table: Table) -> str:
-        return table.upsert_sql
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None

@@ -131,25 +131,27 @@ async def _dense_sync(db, trace: bool) -> dict[str, Any]:
 
     a = Offline(user_id=DEMO_USER_ID, region="cn")
     write_ms = []
-    original = db.upsert
+    writer = "upsert_with_cursor" if hasattr(db, "upsert_with_cursor") else "upsert"
+    original = getattr(db, writer)
 
-    def measured(*args):
+    def measured(*args, **kwargs):
         t0 = time.perf_counter()
-        result = original(*args)
+        result = original(*args, **kwargs)
         write_ms.append((time.perf_counter() - t0) * 1000)
         return result
 
-    db.upsert = measured
+    setattr(db, writer, measured)
     mem = _Memory(trace)
     t0 = time.perf_counter()
     try:
         result = await SyncService(a, db).sync_data_type("heart_rate", START, STOP)
         total = (time.perf_counter() - t0) * 1000
     finally:
-        db.upsert = original
+        setattr(db, writer, original)
         usage = mem.finish()
         await a.close()
     assert result["status"] == "ok" and result["added"] == SAMPLES, result
+    assert write_ms, "Did not observe the sync writer"
     db_ms = sum(write_ms)
     return {
         "elapsed_ms": round(total, 3), "upsert_ms": round(db_ms, 3),
@@ -445,8 +447,10 @@ def _http_fixture(kind: str, argument: str):
         from mi_fitness_mcp.config import Config
 
         os.environ["MI_FITNESS_DEMO"] = "1"
-        api.load_config = lambda: Config(database_path=Path(argument))
-        api.demo_database = lambda: Database(Path(argument))
+        path = Path(argument).resolve(strict=True)
+        context = getattr(api, "_context", api)  # Also benchmark the pre-split API.
+        context.load_config = lambda: Config(database_path=path, logs_path=path.with_suffix(".log"))
+        context.demo_database = lambda: Database(path)
         export = getattr(Database, "export_rows", None)
 
         class MeasuredCursor:
@@ -500,9 +504,11 @@ def _http_fixture(kind: str, argument: str):
     def publish(data):
         print(json.dumps(data), flush=True)
 
-    publish({"url": f"http://127.0.0.1:{port}", "stream": hasattr(Database, "export_rows")})
     memory = None
     try:
+        if api.app.state.db.db_path != path:
+            raise RuntimeError("Benchmark did not open its synthetic database")
+        publish({"url": f"http://127.0.0.1:{port}", "stream": hasattr(Database, "export_rows")})
         for command in sys.stdin:
             match command.strip():
                 case "clear":
@@ -738,8 +744,9 @@ if __name__ == "__main__":
         from mi_fitness_mcp.main import main
         from mi_fitness_mcp.storage import Database
 
-        config.load_config = lambda: config.Config(database_path=Path(value))
-        demo.demo_database = lambda: Database(Path(value))
+        path = Path(value).resolve(strict=True)
+        config.load_config = lambda: config.Config(database_path=path, logs_path=path.with_suffix(".log"))
+        demo.demo_database = lambda: Database(path)
         main(["serve", "--demo"])
     else:
         _http_fixture(mode, value)

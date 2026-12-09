@@ -287,11 +287,11 @@ def test_upsert_fast_multi_row_insert_mixed_users_and_compiled_encode(tmp_path):
 
 
 def test_indexed_days_multi_year_dense_and_stress_spo2_skip_scans(tmp_path):
-    """Ranges >1024 days keep skip-scan when dense and fall back when sparse; stress/spo2 also skip-scan."""
+    """Long dense ranges use one day-seek query, while small sparse ranges scan."""
     db_dense = Database(tmp_path / "dense_3yr.db")
     db_sparse = Database(tmp_path / "sparse_3yr.db")
     try:
-        # 1,100-day span with dense 32-day head, mid, and tail windows (~1,100 rows each).
+        # Three windows of samples in a 1,100-day span.
         d0 = datetime(2023, 1, 1, 0, 0)
         dense_rows: list[HeartRateSample] = []
         for offset_days in (*range(0, 32), *range(535, 567), *range(1068, 1100)):
@@ -342,9 +342,7 @@ def test_indexed_days_multi_year_dense_and_stress_spo2_skip_scans(tmp_path):
                 conn.set_trace_callback(None)
         assert len(days) == 96
         assert days == sorted({row.timestamp.date().isoformat() for row in dense_rows})
-        probes = [q for q in trace_dense if "OFFSET 1023" in q]
-        assert len(probes) == 3
-        assert all(q.count("timestamp >=") == q.count("timestamp <") == 1 for q in probes)
+        assert sum("WITH RECURSIVE days" in q for q in trace_dense) == 3
         assert stress_days == ["2023-01-01", "2023-01-02", "2023-01-03"]
         assert spo2_days == ["2023-01-01", "2023-01-02", "2023-01-03"]
         assert not any("SELECT DISTINCT" in q for q in trace_dense)
@@ -361,7 +359,7 @@ def test_indexed_days_multi_year_dense_and_stress_spo2_skip_scans(tmp_path):
                 sparse_days = db_sparse.distinct_dates("heart_rate", "u1", start_s, end_s)
             finally:
                 conn.set_trace_callback(None)
-        assert len(sparse_days) == 1100
+        assert sparse_days == [row.timestamp.date().isoformat() for row in sparse_rows]
         assert any("SELECT DISTINCT" in q for q in trace_sparse)
     finally:
         db_dense.close()

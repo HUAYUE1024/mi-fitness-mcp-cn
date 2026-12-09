@@ -7,6 +7,27 @@ from types import SimpleNamespace
 
 import pytest
 
+from mi_fitness_mcp.demo import DEMO_USER_ID
+from mi_fitness_mcp.storage import Database
+
+
+async def test_extended_benchmark_measures_the_cursor_transaction(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import benchmark_extended
+
+    first, last = "2024-02-28", "2024-02-29"
+    monkeypatch.setattr(benchmark_extended, "START", first)
+    monkeypatch.setattr(benchmark_extended, "STOP", last)
+    monkeypatch.setattr(benchmark_extended, "SAMPLES", 2 * 1441)
+    db = Database(tmp_path / "bench.db")
+    try:
+        result = await benchmark_extended._dense_sync(db, trace=False)
+        assert result["rows"] == db.count("heart_rate", DEMO_USER_ID, first, last) == 2 * 1441
+        assert result["upsert_ms"] > 0 and result["upsert_rows_s"] > 0
+        assert db.get_sync_state(DEMO_USER_ID, "heart_rate")["last_record_timestamp"].startswith(last)
+    finally:
+        db.close()
+
 
 def test_extended_comparison_exits_nonzero_on_contract_mismatches(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))

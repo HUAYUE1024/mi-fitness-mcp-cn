@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import date, datetime, timedelta
+from datetime import date, timedelta
 from typing import Any
 
 from .schema import STEP_OBSERVED, TABLES, Table
@@ -34,7 +34,7 @@ def _after_day_prefix(day: str) -> str:
 
 
 def _next_day(value: str) -> str:
-    day = datetime.strptime(value, "%Y-%m-%d").date()
+    day = date.fromisoformat(value)
     return _after_day_prefix(day.isoformat()) if day == date.max else (day + timedelta(days=1)).isoformat()
 
 
@@ -229,87 +229,52 @@ class StorageQueries:
         lower: str | None = None,
         upper: str | None = None,
         *,
-        record_count: int | None = None,
+        dense_only: bool = False,
+        sample_floor: int = 0,
     ) -> list[str] | None:
-        """Use ordered seeks only with the time index and a sufficiently dense range."""
+        """Walk populated day prefixes using the (user_id, timestamp) index."""
         column, index = table.time_col, table.time_index
-        indexed_source = f"FROM {table.name} INDEXED BY {index} WHERE user_id = ?"
-        source = indexed_source
-        params = [user_id]
+        source = f"FROM {table.name} INDEXED BY {index} WHERE user_id = :uid"
         if upper is not None:
-            source += f" AND {column} < ?"
-            params.append(upper)
-        bounded_source, bounded_params = source, params
-        if lower is not None:
-            bounded_source += f" AND {column} >= ?"
-            bounded_params = [*params, lower]
-        prefix = f"SELECT substr({column}, 1, 10) {bounded_source}"
-        first_sql = prefix + f" ORDER BY {column} LIMIT 1"
+            source += f" AND {column} < :upper"
+        bounded = source + (f" AND {column} >= :lower" if lower is not None else "")
+        params = {"uid": user_id, "lower": lower, "upper": upper}
+        first_day = f"SELECT substr(MIN({column}), 1, 10)"
+        probe = f"SELECT 1 {bounded} LIMIT 1 OFFSET :offset"
+        # SQL equivalent of _after_day_prefix. The shape guard stops recursion
+        # at a legacy malformed prefix, which triggers the ordinary scan below.
         try:
-            row = conn.execute(first_sql, bounded_params).fetchone()
+            if sample_floor and conn.execute(
+                probe, {**params, "offset": sample_floor - 1},
+            ).fetchone() is None:
+                return None
+            days = [row[0] for row in conn.execute(
+                f"""
+                WITH RECURSIVE days(day) AS (
+                    {first_day} {bounded}
+                    UNION ALL
+                    SELECT ({first_day} {source}
+                            AND {column} >= substr(day, 1, 9) || char(unicode(substr(day, 10, 1)) + 1))
+                    FROM days WHERE day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+                )
+                SELECT day FROM days WHERE day IS NOT NULL ORDER BY day
+                """,
+                params,
+            )]
         except sqlite3.OperationalError as exc:
             if str(exc) == f"no such index: {index}":
-                return None  # Repeated ORDER BY without this index would scan the range per day.
+                return None
             raise
-        if row is None:
-            return []
-        last = conn.execute(prefix + f" ORDER BY {column} DESC LIMIT 1", bounded_params).fetchone()[0]
         try:
-            first_date, last_date = date.fromisoformat(row[0]), date.fromisoformat(last)
+            if any(date.fromisoformat(day).isoformat() != day for day in days):
+                return None
         except (TypeError, ValueError):
             return None
-        if first_date.isoformat() != row[0] or last_date.isoformat() != last:
+        # Grouped statistics still need every sample; avoid a query per day on sparse data.
+        if dense_only and len(days) > 1 and conn.execute(
+            probe, {**params, "offset": 32 * len(days) - 1},
+        ).fetchone() is None:
             return None
-        if row[0] == last:
-            return [last]
-        # Average density heuristic: exact offset probe up to 1,024 days (~2.8 years),
-        # and three O(1) 32-day window probes (head/mid/tail) beyond that so multi-year
-        # dense histories keep skip-scans while wide sparse histories fall back cleanly.
-        span = (last_date - first_date).days + 1
-        needed = 32 * span
-        if record_count is not None:
-            if record_count < needed:
-                return None
-        elif span <= 1024:
-            if (
-                conn.execute(
-                    f"SELECT 1 {bounded_source} LIMIT 1 OFFSET ?",
-                    [*bounded_params, needed - 1],
-                ).fetchone()
-                is None
-            ):
-                return None
-        else:
-            head_end = _after_day_prefix((first_date + timedelta(days=31)).isoformat())
-            mid_date = first_date + timedelta(days=span // 2)
-            mid_start = (mid_date - timedelta(days=15)).isoformat()
-            mid_end = _after_day_prefix((mid_date + timedelta(days=16)).isoformat())
-            tail_start = (last_date - timedelta(days=31)).isoformat()
-            tail_end = _after_day_prefix(last_date.isoformat())
-            for win_start, win_end in (
-                (first_date.isoformat(), head_end), (mid_start, mid_end), (tail_start, tail_end),
-            ):
-                lo = max(lower, win_start) if lower is not None else win_start
-                hi = min(upper, win_end) if upper is not None else win_end
-                if conn.execute(
-                    f"SELECT 1 {indexed_source} AND {column} >= ? AND {column} < ? LIMIT 1 OFFSET 1023",
-                    (user_id, lo, hi),
-                ).fetchone() is None:
-                    return None
-
-        # Only one lower bound: two predicates can make SQLite traverse from
-        # the original range start instead of moving the index cursor each day.
-        seek = f"SELECT substr({column}, 1, 10) {source} AND {column} >= ? ORDER BY {column} LIMIT 1"
-        days = []
-        while row is not None:
-            day = row[0]
-            try:
-                if date.fromisoformat(day).isoformat() != day:
-                    return None
-            except (TypeError, ValueError):
-                return None
-            days.append(day)
-            row = conn.execute(seek, [*params, _after_day_prefix(day)]).fetchone()
         return days
 
     def _daily_rows(
@@ -318,7 +283,7 @@ class StorageQueries:
         """Aggregate populated days without sorting the entire sample range."""
         user_id, lower, upper = params
         with self._read_snapshot() as conn:
-            days = self._indexed_days(conn, table, user_id, lower, upper)
+            days = self._indexed_days(conn, table, user_id, lower, upper, dense_only=True)
             if days is None:
                 return conn.execute(fallback, [*bounds, *params]).fetchall()
             col = table.time_col
@@ -390,23 +355,21 @@ class StorageQueries:
         uid, lower, upper = params
         bounds = [bound for _, low, high in edges for bound in (low, high)]
         type_index = table.filtered_range_index("sample_type")
+        stats = (
+            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
+            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max"
+        )
+        with_resting = stats + ", MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
+        for i in range(len(edges)):
+            with_resting += (
+                f", SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
+            )
 
         with self._read_snapshot() as conn:
-            days_list = self._indexed_days(conn, table, uid, lower, upper)
+            days_list = self._indexed_days(conn, table, uid, lower, upper, dense_only=True)
             if days_list is None:
-                zone_exprs = ", ".join(
-                    f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
-                    for i in range(len(edges))
-                )
-                stats = (
-                    "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-                    "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
-                    "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
-                )
-                if zone_exprs:
-                    stats += ", " + zone_exprs
                 raw_rows = conn.execute(
-                    f"SELECT substr(timestamp, 1, 10) AS bucket, {stats} "
+                    f"SELECT substr(timestamp, 1, 10) AS bucket, {with_resting} "
                     f"FROM {table.name} WHERE {where_sql} GROUP BY bucket ORDER BY bucket",
                     [*bounds, *params],
                 ).fetchall()
@@ -417,6 +380,8 @@ class StorageQueries:
 
             # Fast path: isolate rare resting/non-passive rows via the covering (user_id, sample_type,
             # timestamp, bpm) index so the dense per-day loop evaluates zero sample_type comparisons.
+            day_stats = with_resting
+            resting_by_day = non_passive_zones = None
             if type_index:
                 try:
                     resting_by_day = {
@@ -429,7 +394,7 @@ class StorageQueries:
                             params,
                         ).fetchall()
                     }
-                    non_passive_zones = [0] * len(edges)
+                    all_zone_exprs = ""
                     if edges:
                         all_zone_exprs = ", ".join(
                             f"SUM(CASE WHEN bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
@@ -455,49 +420,14 @@ class StorageQueries:
                             [uid, uid, *bounds, *params],
                         ).fetchone()
                         non_passive_zones = [int(n or 0) for n in np_row]
-                        day_stats = (
-                            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-                            f"ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, {all_zone_exprs}"
-                        )
-                    else:
-                        day_stats = (
-                            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-                            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max"
-                        )
-                    day_sql = (
-                        f"SELECT ? AS bucket, {day_stats} FROM {table.name} "
-                        f"WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
-                    )
-                    raw_rows = [
-                        conn.execute(
-                            day_sql,
-                            [day, *bounds, uid, max(lower, day), min(upper, _after_day_prefix(day))],
-                        ).fetchone()
-                        for day in days_list
-                    ]
-                    return self._format_heart_rate_summary(
-                        raw_rows,
-                        edges,
-                        resting_by_day=resting_by_day,
-                        non_passive_zones=non_passive_zones,
-                    )
+                    day_stats = stats + (", " + all_zone_exprs if edges else "")
                 except sqlite3.OperationalError as exc:
                     if str(exc) != f"no such index: {type_index}":
                         raise
+                    resting_by_day = None
 
-            zone_exprs = ", ".join(
-                f"SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
-                for i in range(len(edges))
-            )
-            stats = (
-                "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-                "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max, "
-                "MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
-            )
-            if zone_exprs:
-                stats += ", " + zone_exprs
             day_sql = (
-                f"SELECT ? AS bucket, {stats} FROM {table.name} "
+                f"SELECT ? AS bucket, {day_stats} FROM {table.name} "
                 f"WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
             )
             raw_rows = [
@@ -507,7 +437,9 @@ class StorageQueries:
                 ).fetchone()
                 for day in days_list
             ]
-            return self._format_heart_rate_summary(raw_rows, edges)
+            return self._format_heart_rate_summary(
+                raw_rows, edges, resting_by_day=resting_by_day, non_passive_zones=non_passive_zones,
+            )
 
     @staticmethod
     def _format_heart_rate_summary(
@@ -644,8 +576,8 @@ class StorageQueries:
                     ).fetchone()[0]
                     if not count:
                         continue
-                    # Keep the legacy aggregate for small/sparse histories; its temp set is cheap.
-                    if count >= 4096 and (days := self._indexed_days(conn, table, user_id, record_count=count)):
+                    # Keep one aggregate for small histories; its temp set is cheap.
+                    if count >= 4096 and (days := self._indexed_days(conn, table, user_id)):
                         results.append({
                             "data_type": data_type, "first_date": days[0], "last_date": days[-1],
                             "days_with_data": len(days), "record_count": count,
@@ -673,7 +605,13 @@ class StorageQueries:
         end = _next_day(end_date)
         with self._read_snapshot() as conn:
             if data_type in _DENSE_SKIP_TABLES:
-                days = self._indexed_days(conn, table, user_id, start_date, end)
+                # ponytail: a bounded probe keeps genuinely small/sparse ranges on
+                # SELECT DISTINCT. Revisit with day summaries if wide sparse reads dominate.
+                span = (date.fromisoformat(end_date) - date.fromisoformat(start_date)).days
+                days = self._indexed_days(
+                    conn, table, user_id, start_date, end,
+                    sample_floor=min(4096, span + 2) if span > 0 else 0,
+                )
                 if days is not None:
                     return days
             rows = conn.execute(

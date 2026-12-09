@@ -106,8 +106,8 @@ def test_day_seeks_and_export_count_use_one_read_snapshot(tmp_path, monkeypatch)
     db.upsert("heart_rate", [hr("a", day1 + "T01:00:00+08:00", 70)])
     original = db._indexed_days
 
-    def interrupted(*args):
-        days = original(*args)
+    def interrupted(*args, **kwargs):
+        days = original(*args, **kwargs)
         writer.upsert("heart_rate", [
             hr("a", day1 + "T01:00:00+08:00", 95), hr("b", day2 + "T01:00:00+08:00", 82),
         ])
