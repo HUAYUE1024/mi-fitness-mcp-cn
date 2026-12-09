@@ -211,8 +211,14 @@ class Database(StorageMigrations, StorageQueries):
         last_record_ts: datetime | str | None = None,
     ) -> dict[str, int]:
         """Commit a synchronized chunk and its cursor in one transaction."""
+        def account_records() -> Iterator[BaseModel]:
+            for record in records:
+                if record.user_id != user_id:
+                    raise ValueError("Synchronized rows must belong to the cursor's account")
+                yield record
+
         cursor = (user_id, last_record_ts) if last_record_ts is not None else None
-        return self._upsert(data_type, records, cursor)
+        return self._upsert(data_type, account_records(), cursor)
 
     def _upsert(
         self,

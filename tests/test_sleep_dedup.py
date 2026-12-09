@@ -3,7 +3,7 @@
 import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone, tzinfo
 
 import pytest
 
@@ -60,6 +60,121 @@ def _sync(monkeypatch, db, records):
 
 def _rows(db, day=DAY):
     return db.query("sleep", "fixture", day, day)
+
+
+def _session(key, start, minutes, stages=(), *, user="fixture"):
+    return SleepSession(
+        id=key, sleep_id=key, provider="mi_fitness", source_type="cloud_session", user_id=user,
+        start_at=start, end_at=start + timedelta(minutes=minutes), duration_minutes=minutes,
+        time_asleep_minutes=minutes, time_awake_minutes=0,
+        stages=[{"stage": name, "minutes": length} for name, length in stages],
+    )
+
+
+@pytest.mark.parametrize("full_first", [False, True])
+def test_review_matches_same_instant_with_disjoint_local_date_windows(db, full_first):
+    original = datetime.fromisoformat("2026-04-01T23:30:00-12:00")
+    shifted = original.astimezone(timezone(timedelta(hours=14)))
+    assert (shifted.date() - original.date()).days == 2
+    short = _session("short", original, 25)
+    full = _session("full", shifted, 480, [("deep", 180), ("light", 300)])
+    first, second = (full, short) if full_first else (short, full)
+    assert db.upsert("sleep", [first])["added"] == 1
+    assert db.upsert("sleep", [second]) == {"added": 0, "updated": int(not full_first), "skipped": int(full_first)}
+    assert db.query("sleep", "fixture", "2026-04-01", "2026-04-03", columns=("id",)) == [{"id": "full"}]
+    assert db.upsert("sleep", [short, full]) == {"added": 0, "updated": 0, "skipped": 2}
+
+
+def test_review_long_span_replay_matches_by_bedtime_not_wake_window(db):
+    start = datetime(2026, 4, 2, 23, 30, tzinfo=ZONE)
+    full = _session("full", start, 48 * 60)
+    short = _session("short", start, 20)
+    db.upsert("sleep", [full])
+    assert db.upsert("sleep", [short]) == {"added": 0, "updated": 0, "skipped": 1}
+    assert db.count("sleep", "fixture", DAY, "2026-04-05") == 1
+
+
+def test_review_distinct_instants_in_a_repeated_wall_clock_hour_are_not_merged(db):
+    class FoldZone(tzinfo):
+        def utcoffset(self, stamp):
+            return timedelta(hours=-4 - stamp.fold)
+
+    zone = FoldZone()
+    one = datetime(2026, 11, 1, 1, 30, tzinfo=zone)
+    two = one.replace(fold=1)
+    assert one == two and one.astimezone(UTC) != two.astimezone(UTC)
+    rows = [
+        _session(key, stamp, 40).model_copy(update={"end_at": stamp.astimezone(UTC) + timedelta(minutes=40)})
+        for key, stamp in [("first", one), ("second", two)]
+    ]
+    assert db.upsert("sleep", rows)["added"] == 2
+    assert db.count("sleep", "fixture", "2026-11-01", "2026-11-01") == 2
+
+
+@pytest.mark.parametrize("weak_minutes", [1, 481])
+def test_review_rem_does_not_replace_nearly_complete_stages_with_inconsistent_totals(db, weak_minutes):
+    start = datetime(2026, 4, 2, 1, tzinfo=ZONE)
+    # Independently displayed stage lengths are rounded down to minutes.
+    full = _session("full", start, 480, [("deep", 180), ("light", 299)])
+    weak = _session("rem-only", start, 480, [("rem", weak_minutes)])
+    db.upsert("sleep", [full])
+    assert db.upsert("sleep", [weak]) == {"added": 0, "updated": 0, "skipped": 1}
+    assert _rows(db)[0]["id"] == "full"
+
+
+def test_review_invalid_legacy_time_preserves_unrelated_rows_and_exact_id_can_repair(db):
+    start = datetime(2026, 4, 2, 1, tzinfo=ZONE)
+    old = _session("legacy", start, 50, [("deep", 20), ("light", 20), ("rem", 10)])
+    db.upsert("sleep", [old])
+    with db._get_connection() as conn:
+        conn.execute("UPDATE sleep_sessions SET start_at = ? WHERE id = ?", (f"{DAY}Tfixture-only", old.id))
+        conn.commit()
+
+    assert db.upsert("sleep", [_session("unrelated", start + timedelta(hours=5), 30)])["added"] == 1
+    entries = {period["id"]: period["start_at"] for period in _rows(db)}
+    assert entries["legacy"] == f"{DAY}Tfixture-only"
+    repaired = _session("legacy", start, 50)
+    assert db.upsert("sleep", [repaired]) == {"added": 0, "updated": 1, "skipped": 0}
+    assert {period["id"]: period["start_at"] for period in _rows(db)}["legacy"] == start.isoformat()
+
+
+def test_review_inverted_interval_never_beats_existing_valid_id(db):
+    start = datetime(2026, 4, 2, 1, tzinfo=ZONE)
+    valid = _session("same", start, 60)
+    reversed_end = _session("same", start, 60, [("rem", 60)]).model_copy(update={
+        "end_at": start - timedelta(seconds=1),
+    })
+    assert db.upsert("sleep", [valid])["added"] == 1
+    assert db.upsert("sleep", [reversed_end]) == {"added": 0, "updated": 0, "skipped": 1}
+    assert _rows(db)[0]["end_at"] == valid.end_at.isoformat()
+
+
+def test_review_weak_id_correction_does_not_link_two_independent_bedtimes(db):
+    first = datetime(2026, 4, 2, 1, tzinfo=ZONE)
+    second = first + timedelta(days=1)
+    db.upsert("sleep", [_session("a", first, 420)])
+    bridge = _session("a", second, 20)
+    full = _session("b", second, 480, [("deep", 180), ("light", 300)])
+    assert db.upsert("sleep", [bridge, full]) == {"added": 1, "updated": 0, "skipped": 1}
+    assert db.upsert("sleep", [full, bridge]) == {"added": 0, "updated": 0, "skipped": 2}
+    assert db.query("sleep", "fixture", DAY, NEXT_DAY, columns=("id",)) == [{"id": "a"}, {"id": "b"}]
+
+
+@pytest.mark.parametrize("cursor", [None, "2026-04-03"])
+def test_review_mixed_account_sleep_chunk_is_atomic_even_without_checkpoint(db, cursor):
+    start = datetime(2026, 4, 2, 1, tzinfo=ZONE)
+    first = _session("ours", start, 60)
+    second = _session("other", start, 60, user="other")
+    db.update_sync_state("fixture", "sleep", start)
+    saved = db.get_sync_state("fixture", "sleep")
+    version = db.cache_token()
+    for records in ((first, second), (second, first)):
+        with pytest.raises(ValueError, match="cursor's account"):
+            db.upsert_with_cursor("sleep", iter(records), "fixture", cursor)
+        assert db.get_sync_state("fixture", "sleep") == saved
+        assert db.get_sync_state("other", "sleep") is None
+        assert _rows(db) == [] and db.count("sleep", "other", DAY, DAY) == 0
+        assert db.cache_token() == version
 
 
 @pytest.fixture
