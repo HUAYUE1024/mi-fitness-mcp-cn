@@ -125,6 +125,7 @@ Both the web dashboard (powered by locally vendored `Chart.js`, zero external CD
 - Schema v7 adds nullable step provenance without rewriting historical rows or requiring a network connection. Legacy positive counts remain valid; a legacy zero is unknown until a sync provides explicit step evidence. Unknown steps are `null` in JSON and blank in CSV; real zeros are still `0`.
 - Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. The sync page shows any unattempted range and can continue from the failed chunk through the original end date. Retrying is idempotent. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified.
 - `get_health_overview`, `get_period_report`, and `query_metric_series` expose structured output alongside the original JSON text. Evidence for step averages/totals and the selected series includes units, range, and coverage. `data_through` is the last observed local date within the range, not a sync checkpoint; valid empty output is not an error.
+- Overnight sleep revisions may show up on different dates. Sync reconciles matching IDs or valid bedtimes within an account and retains the better-supported record. To reconcile existing duplicates, re-sync the affected range. There is no schema migration or bulk rewrite on startup.
 
 ---
 
