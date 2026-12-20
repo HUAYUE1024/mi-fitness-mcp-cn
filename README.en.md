@@ -99,7 +99,11 @@ mi-fitness-mcp sync --start-date 2026-01-01 -v
 
 ## Personal agents: dot, Muse, Grok Bot and Gorkbot
 
+**1.0.1 source checkout:** `uv sync --locked --extra all --extra dev`. Stop older processes and back up the DB and vault before the offline schema v9 upgrade. Legacy keys retain their vault addresses but SQLite now stores a prefix and digest, not a bearer. A successful empty day advances sync without adding samples. No historical proof is inferred. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account; if the ticket region conflicts, try password login. SOCKS support is installed; invalid proxy settings fail closed.
+
 For cloud agents, preview **Insights → 给 Agent** and copy only the selected aggregate, or run `mi-fitness-mcp brief --demo --days 7 --metrics steps sleep`. Remove `--demo` to read the default local account. Review the JSON before sharing. It contains dates, values, units and coverage, not account IDs or raw rows. Do not give agents login credentials or expose your local REST port as a remote MCP server.
+
+Ask for specific `metrics` and use `start_date` or `days`, never both. For current-only data pass `compare="none"`; use `include_baseline=true` independently to compare with the 30/90 days before the start. Ongoing and future days are not missing or in the coverage denominator. Week/month labels are not the actual bounds; read each point's `start_date` and `end_date`. Agent daily series and charts are limited to 31 days per window. Prefer `structuredContent`; in agent mode text is a short summary unless `MI_FITNESS_MCP_TEXT=json`. Keep one stdio process alive.
 
 For a client that can spawn local stdio processes, use the [agent example](mcp-server-config.example.json) with your installed Python's absolute path. Start in demo mode. `serve --agent` only exposes coverage, health context, period reports, personal insights and metric series, and checks the same allowlist on direct calls. This is a tool boundary, not an OS sandbox. These workflows are not certified native integrations.
 
@@ -134,7 +138,7 @@ Both the web dashboard (powered by locally vendored `Chart.js`, zero external CD
 
 The activity ring uses the selected end date and an 8,000-step goal. A missing reading is not 0%. Latest seven-day readings need not be from that day. Change charts locally, open metric cards for details, or apply a custom date pair. The floating navigation moves to the bottom on mobile. The dashboard respects reduced motion and supports light and dark modes.
 
-`GET /api/personal-insights?end_date=2026-04-12&window=30` and MCP `get_personal_insights` compare one day to the **previous** 30 or 90 days. Means require seven observed days. Pair sleep or steps with same-day stress, and exercise with next-day sleep, within that historical window. Sleep includes naps by wake date; missing workouts are not zero. Pearson r requires at least seven pairs and variation in both series. Associations are descriptive, not causal.
+`GET /api/personal-insights?end_date=2026-04-12&window=30` and MCP `get_personal_insights` compare one day to the **previous** 30 or 90 days. Means require seven observed days. Pair sleep or steps with same-day stress, and exercise with next-day sleep, within that historical window. Sleep uses mean main-session minutes per wake date, excluding naps. Only fully synced closed days can prove zero logged workouts. Descriptive Pearson r requires at least 14 pairs and variation in both series. Associations are descriptive, not causal.
 
 Preview missing dates in Insights. `POST /api/sync` with `gaps_only: true` requires explicit dates (1–90 days), an explicit subset of daily activity, heart rate, sleep, SpO2 or stress and no full-sync flag. It checks again under the sync reservation, fetches only whole days missing that type and preserves the incremental cursor. Use normal date-range sync for partial days. Legitimately empty days can remain missing.
 
@@ -162,7 +166,7 @@ Weekly and monthly views can show totals or observed-day averages for steps, dis
 - Schema v7 adds nullable step provenance without rewriting historical rows or requiring a network connection. Legacy positive counts remain valid; a legacy zero is unknown until a sync provides explicit step evidence. Unknown steps are `null` in JSON and blank in CSV; real zeros are still `0`.
 - Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. The sync page shows any unattempted range and can continue from the failed chunk through the original end date. Retrying is idempotent. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified.
 - `get_health_overview`, `get_period_report`, and `query_metric_series` expose structured output alongside the original JSON text. Evidence for step averages/totals and the selected series includes units, range, and coverage. `data_through` is the last observed local date within the range, not a sync checkpoint; valid empty output is not an error.
-- Overnight sleep revisions may show up on different dates. Sync reconciles matching IDs or valid bedtimes within an account and retains the better-supported record. To reconcile existing duplicates, re-sync the affected range. There is no schema migration or bulk rewrite on startup.
+- Overnight sleep revisions may show up on different dates. Sync reconciles matching IDs or valid bedtimes within an account and retains the better-supported record. To reconcile existing duplicates, re-sync the affected range. This reconciliation requires no bulk rewrite.
 
 ---
 

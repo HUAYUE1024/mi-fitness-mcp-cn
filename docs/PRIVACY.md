@@ -43,6 +43,8 @@
 
 **浏览器端同样零外链**：Web 仪表盘不引用任何外部 CDN（图表库 `Chart.js` 已完整打包在本地 `web_assets/static/vendor/` 目录内，字体全部使用系统字体栈）——打开页面不会向任何第三方发出请求，断网也能完整渲染。
 
+密码和扫码登录复用配置中的随机设备标识。每张二维码票据独享内存 Cookie 和轮询状态，不写入本地库。
+
 **最小化出站请求头**：发往小米的请求不携带脚本指纹（覆盖默认 `python-httpx/*` User-Agent 为浏览器 UA，与 Cookie 登录来源一致），请求体只含协议必需字段。可用以下命令自行复核：
 
 ```bash
@@ -57,7 +59,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 | 健康数据（8 类） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
 | 小米 passToken（setup 凭据） | 桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无 keyring 的 Linux/Docker 通过 `MI_FITNESS_SECRET_KEY(_FILE)` 存入本地 `secrets.enc` | OS 级加密或 AES-256-GCM（Scrypt 派生，`0600` 权限，永不明文落盘） |
 | API Key 对应的 passToken | 同上（桌面端系统 keyring，无头 Linux/Docker 走本地 AES-256-GCM 加密库；旧版 SQLite 明文启动时自动迁移并清空） | OS 级加密或 AES-256-GCM |
-| `api_keys.key`（`mif_sk_*`）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 可随时吊销的本地 API 访问密钥，受数据库文件权限保护（类 Unix 下新建库为 `0600`；不含小米 `passToken`） |
+| `api_keys.key`（16 位展示前缀和 SHA-256 摘要）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 不保存可直接使用的访问密钥；旧备份及 WAL 仍可能保留旧值，受数据库文件权限保护（类 Unix 下新建库为 `0600`；不含小米 `passToken`） |
 | 配置 | `<用户配置目录>/mi-fitness-mcp/config.json` | 不含凭据 |
 | 仓库内 | 无任何上述文件（`.gitignore` 排除 `.venv/ *.db .env config.json` 等） | — |
 
@@ -72,7 +74,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 | 本机其他进程读取 | 同机运行的任何程序请求本地 API | 设置环境变量 `MI_FITNESS_API_KEY` 强制鉴权；管理端点即使在本机也必须设置 `MI_FITNESS_ADMIN_KEY` |
 | 凭据落盘明文 | SQLite 被复制/同步盘上传 | passToken 全部走系统 keyring；`api_keys` 表启动时自动迁移历史明文并清空 |
 | 日志泄密 | 终端/日志文件留下查询参数（日期等） | `api` 命令默认关闭 uvicorn 访问日志 |
-| 扫码端点滥用 | 他人把他的账号"登录"到你的服务器 | 扫码/Key 管理端点要求 `X-Admin-Key`（未设则仅限 127.0.0.1） |
+| 扫码端点滥用 | 他人把他的账号"登录"到你的服务器 | 扫码/Key 管理端点要求 `X-Admin-Key`（未设置则管理端点关闭；非本机还需 HTTPS） |
 
 环境变量开关（见 `.env.example`）：`MI_FITNESS_ALLOWED_HOSTS`（Host 白名单，非回环绑定时 CLI 自动设置）、`MI_FITNESS_CORS_ORIGINS`（显式放开跨域来源，不支持 `*`）。
 
