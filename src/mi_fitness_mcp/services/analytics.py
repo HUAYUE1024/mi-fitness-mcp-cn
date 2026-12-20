@@ -18,6 +18,7 @@ from mi_fitness_mcp.services.query_service import (
     _day,
     _pct_change,
     _round,
+    main_sleep_by_day,
     metric_evidence,
 )
 from mi_fitness_mcp.storage import validate_date
@@ -27,14 +28,18 @@ from mi_fitness_mcp.storage.schema import TABLES
 DEFAULT_GAP_TYPES = ("daily_activity", "heart_rate", "sleep", "spo2", "stress")
 DEFAULT_CONTEXT_METRICS = ("sleep", "steps", "heart_rate", "stress", "spo2")
 ALL_TIME = ("1970-01-01", "2100-01-01")
-_STEP_METRICS = {"total_steps", "avg_daily_steps", "days_with_activity"}
-_ACTIVITY_METRICS = {"total_distance_km", "total_active_kcal"}
+_CHART_GROUP = {"steps": "steps", "sleep_minutes": "sleep", "avg_heart_rate": "heart_rate",
+                "workout_minutes": "workouts"}
 
 
-def _quality_label(observed_days: int, days_in_range: int) -> str:
-    if observed_days <= 0:
+def _quality_label(coverage: dict) -> str:
+    if coverage.get("future_days") == coverage["days_in_range"]:
+        return "future"
+    if coverage.get("in_progress_days") and not coverage["missing_days"]:
+        return "in_progress"
+    if not coverage["observed_days"]:
         return "empty"
-    return "complete" if observed_days >= days_in_range else "partial"
+    return "complete" if coverage["observed_days"] == coverage["days_in_range"] else "partial"
 
 
 def _rich_evidence(
@@ -48,7 +53,7 @@ def _rich_evidence(
     sample_count: int | None = None,
 ) -> dict[str, Any]:
     ev = metric_evidence(start, end, unit, observed_days, data_through)
-    ev["quality"] = _quality_label(observed_days, ev["coverage"]["days_in_range"])
+    ev["quality"] = _quality_label(ev["coverage"])
     if source is not None:
         ev["source"] = source
     if sample_count is not None:
@@ -59,14 +64,15 @@ def _rich_evidence(
 def _step_stats(activity: list[dict[str, Any]], start: str, end: str) -> dict[str, Any]:
     observed = [row for row in activity if row["steps"] is not None]
     values = [row["steps"] for row in observed]
-    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    through = observed[-1]["date"] if observed else None
+    coverage = metric_evidence(start, end, "steps", len(values), through)["coverage"]
     return {
         "total_steps": sum(values) if values else None,
         "avg_steps": round(statistics.fmean(values)) if values else None,
         "best_steps": max(values, default=None),
         "days_with_data": len(values),
-        "missing_days": days - len(values),
-        "data_through": observed[-1]["date"] if observed else None,
+        "missing_days": coverage["missing_days"],
+        "data_through": through,
     }
 
 
@@ -166,105 +172,69 @@ class AnalyticsService(QueryService):
 
     def get_period_report(
         self, start_date: str, end_date: str, *, force_refresh: bool = False, for_dashboard: bool = False,
-        chart_metric: str | None = None,
+        chart_metric: str | None = None, metrics: list[str] | None = None, compare: bool = True,
     ) -> dict[str, Any]:
-        """某段时间的健康指标，并与紧邻的、等长的上一段对比（周报/月报）。"""
-        start = _date(validate_date(start_date, "start_date"))
-        end = _date(validate_date(end_date, "end_date"))
-        if start > end:
-            raise ValueError("start_date must not be after end_date")
+        """Read only requested groups. A single chart also scopes its report by default."""
+        start = date.fromisoformat(validate_date(start_date, "start_date"))
+        end = date.fromisoformat(validate_date(end_date, "end_date"))
         length = (end - start).days + 1
-        prior = _previous_period(start_date, length)
-        if chart_metric is not None:
-            if chart_metric not in (*REPORT_CHARTS, "all"):
-                raise ValueError("unsupported chart_metric")
-            if length > 366:
-                raise ValueError("chart_metric supports at most 366 days per period")
+        limit = 366 if chart_metric else 3660
+        if not 1 <= length <= limit:
+            raise ValueError(f"period must contain 1–{limit} days")
+        if chart_metric is not None and chart_metric not in (*REPORT_CHARTS, "all"):
+            raise ValueError("unsupported chart_metric")
+        group = _CHART_GROUP.get(chart_metric)
+        all_activity = metrics is None and group is None
+        if metrics is None:
+            metrics = [group] if group else list(HEALTH_CONTEXT_METRICS)
+        if not metrics or not set(metrics) <= HEALTH_CONTEXT_METRICS.keys() or group and group not in metrics:
+            raise ValueError("invalid metrics or chart_metric not selected")
+        wanted = tuple(dict.fromkeys(metrics))
+        prior = _previous_period(start_date, length) if compare else None
 
         def _compute() -> dict[str, Any]:
-            current_sleeps = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, force_refresh=force_refresh
-            )
-            # Only the current period is also plotted. This is a read-plan
-            # hint, not a different report or a separate cache entry.
-            current, current_coverage = self._period_metrics(
-                start_date, end_date, sleeps=current_sleeps, force_refresh=force_refresh,
-                daily_samples=for_dashboard,
-            )
-            previous, previous_coverage = self._period_metrics(
-                **prior, force_refresh=force_refresh
-            )
-            activity_comparable = min(
-                current_coverage["activity_days"], previous_coverage["activity_days"]
-            ) == length
-            steps_comparable = min(current_coverage["steps_days"], previous_coverage["steps_days"]) == length
-            evidence = metric_evidence(
-                start_date, end_date, "steps", current_coverage["steps_days"], current_coverage["steps_data_through"],
-            )
-            full_evidence: dict[str, Any] = {
-                "total_steps": evidence,
-                "avg_daily_steps": {**evidence, "unit": "steps/day"},
-                **self._build_report_evidence(
-                    start_date, end_date, current_coverage, sleeps=current_sleeps, force_refresh=force_refresh
-                ),
-            }
-            changes = {
-                key: _pct_change(value, previous.get(key))
-                for key, value in current.items()
-                if isinstance(value, (int, float)) and not key.endswith("_change")
-                and (activity_comparable or key not in _ACTIVITY_METRICS)
-                and (steps_comparable or key not in _STEP_METRICS)
-            }
-            return {
-                "period": {"start_date": start_date, "end_date": end_date, "days": length},
-                "previous_period": prior,
-                "metrics": current,
-                "previous_metrics": previous,
-                "change_pct": {k: v for k, v in changes.items() if v is not None},
-                "evidence": full_evidence,
-                "coverage": {
-                    "current": current_coverage,
-                    "previous": previous_coverage,
-                    "activity_comparable": activity_comparable,
-                    "steps_comparable": steps_comparable,
-                },
-                "sleep": self._summarize_sleep_sessions(current_sleeps),
-            }
+            options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh}
+            current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard)
+            cov = {"current": current["coverage"]}
+            result = {**current, "coverage": cov, "change_pct": {},
+                      "period": {"start_date": start_date, "end_date": end_date, "days": length}}
+            if prior:
+                previous = self._period_metrics(**prior, **options, summary=False)
+                cov["previous"] = previous["coverage"]
+                result.update(previous_period=prior, previous_metrics=previous["metrics"])
+                for key, value in current["metrics"].items():
+                    if key.endswith("_change") or value is None:
+                        continue
+                    comparable = all(_quality_label(window["evidence"][key]["coverage"]) == "complete"
+                                     for window in (current, previous))
+                    change = _pct_change(value, previous["metrics"][key]) if comparable else None
+                    if change is not None:
+                        result["change_pct"][key] = change
+                for name, key in (("steps", "total_steps"), ("activity", "total_distance_km")):
+                    if key in current["metrics"]:
+                        cov[name + "_comparable"] = all(
+                            _quality_label(w["evidence"][key]["coverage"]) == "complete" for w in (current, previous)
+                        )
+            return result
 
         report = self._cached(
-            "period_report",
-            {"s": start_date, "e": end_date},
-            end_date,
-            _compute,
-            force_refresh=force_refresh,
+            "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity, "compare": compare},
+            end_date, _compute, force_refresh=force_refresh,
         )
         if chart_metric is None:
             return report
-
-        # One read across both windows per metric. Keep the cached plain report unchanged.
-        first = date.fromisoformat(prior["start_date"])
-        dates = [(first + timedelta(days=i)).isoformat() for i in range(length * 2)]
+        first = date.fromisoformat(prior["start_date"]) if prior else start
+        dates = [(first + timedelta(days=i)).isoformat() for i in range((end - first).days + 1)]
         daily = {}
         for metric, aggregation in REPORT_CHARTS.items():
-            if chart_metric not in ("all", metric):
+            if chart_metric not in ("all", metric) or _CHART_GROUP[metric] not in wanted:
                 continue
-            if metric == "sleep_minutes":
-                # Unlike query_metric_series (total sleep), reports exclude naps.
-                nights: dict[str, list[int]] = {}
-                for session in self.get_sleep_sessions(
-                    dates[0], end_date, include_naps=False, include_stages=False, force_refresh=force_refresh,
-                ):
-                    nights.setdefault(session["end_at"][:10], []).append(session["time_asleep_minutes"])
-                values = {day: round(statistics.fmean(minutes)) for day, minutes in nights.items()}
-            else:
-                points, _ = self.get_metric_series_with_evidence(
-                    metric, dates[0], end_date, force_refresh=force_refresh,
-                )
-                values = {p["date"]: p["value"] for p in points}
+            points, _ = self.get_metric_series_with_evidence(metric, dates[0], end_date, force_refresh=force_refresh)
+            values = {p["date"]: p["value"] for p in points}
             series = [values.get(day) for day in dates]
             daily[metric] = {
                 "unit": METRIC_UNITS[metric], "aggregation": aggregation,
-                "previous": series[:length], "current": series[length:],
+                "previous": series[:-length], "current": series[-length:],
             }
         return {**report, "daily": daily}
 
@@ -299,81 +269,93 @@ class AnalyticsService(QueryService):
         }
 
     def _period_metrics(
-        self,
-        start_date: str,
-        end_date: str,
-        *,
-        sleeps: list[dict[str, Any]] | None = None,
-        daily_samples: bool = False,
-        force_refresh: bool = False,
-    ) -> tuple[dict[str, Any], dict[str, Any]]:
-        uid = self.user_id
-        activity = self.get_daily_summaries(start_date, end_date, force_refresh=force_refresh)
-        steps = _step_stats(activity, start_date, end_date)
-        if sleeps is None:
-            sleeps = self.get_sleep_sessions(
-                start_date,
-                end_date,
-                include_naps=False,
-                include_stages=False,
-                force_refresh=force_refresh,
+        self, start_date: str, end_date: str, *, wanted: tuple[str, ...], activity: bool,
+        daily_samples: bool = False, force_refresh: bool = False, summary: bool = True,
+    ) -> dict[str, Any]:
+        uid, start, end = self.user_id, start_date, end_date
+        values, cov, evidence = {}, {}, {}
+        result = {"metrics": values, "coverage": cov, "evidence": evidence}
+
+        def put(key, value, unit, days, **meta):
+            values[key] = value
+            evidence[key] = _rich_evidence(start, end, unit, len(days), max(days, default=None), **meta)
+
+        if "steps" in wanted:
+            rows = self.get_daily_summaries(start, end, force_refresh=force_refresh)
+            stats = _step_stats(rows, start, end)
+            days = [r["date"] for r in rows if r["steps"] is not None]
+            cov.update(steps_days=len(days), steps_missing_days=stats["missing_days"],
+                       steps_data_through=stats["data_through"])
+            for key, field, unit in (("total_steps", "total_steps", "steps"), ("avg_daily_steps", "avg_steps", "steps/day")):
+                values[key] = stats[field]
+                evidence[key] = metric_evidence(start, end, unit, len(days), stats["data_through"])
+            put("days_with_activity", sum((r["steps"] or 0) > 0 for r in rows) if days else None, "days", days)
+            if activity:
+                dates = {r["date"] for r in rows}
+                cov["activity_days"] = len(dates)
+                put("total_distance_km", round(sum(d["distance_m"] for d in rows) / 1000, 2) if rows else None,
+                    "km", dates)
+                put("total_active_kcal", round(sum(d["active_kcal"] for d in rows)) if rows else None, "kcal", dates)
+        if "sleep" in wanted:
+            sessions = self.get_sleep_sessions(
+                start, end, include_naps=False, include_stages=summary, force_refresh=force_refresh,
             )
-        workout_count, workout_minutes, workout_kcal = self.db.period_workout_stats(
-            uid, start_date, end_date
-        )
-        heart = self._range_parts(
-            "period_heart", start_date, end_date,
-            lambda a, b: self.db.period_heart_rate_totals(uid, a, b),
-            data_type="heart_rate", force_refresh=force_refresh,
-        )
-        hr_count, resting_count = sum(r[2] for r in heart), sum(r[3] for r in heart)
-        avg_hr = self.db.sample_mean(sum(r[0] for r in heart), hr_count)
-        avg_resting_hr = self.db.sample_mean(sum(r[1] for r in heart), resting_count)
-        spo2 = self._sample_stats("spo2", start_date, end_date, daily=daily_samples, force_refresh=force_refresh)
-        stress = self._sample_stats("stress", start_date, end_date, daily=daily_samples, force_refresh=force_refresh)
-        weights = self.db.query(
-            "body_measurements", uid, start_date, end_date, columns=("timestamp", "weight_kg")
-        )
-        if len(weights) > 1:
+            nights = main_sleep_by_day(sessions)
+            cov["sleep_days"] = len(nights)
+            mean = round(statistics.fmean(nights.values())) if nights else None
+            put("avg_sleep_minutes", mean, "min/night", nights)
+            evidence["avg_sleep_minutes"]["aggregation"] = REPORT_CHARTS["sleep_minutes"]
+            if summary:
+                result["sleep"] = self._summarize_sleep_sessions(sessions)
+                if sessions:
+                    result["sleep"]["avg_asleep_minutes"] = mean
+        if "heart_rate" in wanted:
+            heart = self._range_parts(
+                "period_heart", start, end, lambda a, b: self.db.period_heart_rate_totals(uid, a, b),
+                data_type="heart_rate", force_refresh=force_refresh,
+            )
+            for i, key in enumerate(("heart_rate", "resting_heart_rate")):
+                count = cov[key + "_samples"] = sum(r[i + 2] for r in heart)
+                days = []
+                if count:
+                    if i:
+                        days = [r["bucket"] for r in self._daily_stats(
+                            "heart_rate", "bpm", start, end, is_resting=True, force_refresh=force_refresh
+                        ) if start <= r["bucket"] <= end]
+                    else:
+                        days = self._valid_days_in_range("heart_rate", start, end)
+                source = ("resting" if count else "none") if i else "all_samples"
+                put("avg_" + key, self.db.sample_mean(sum(r[i] for r in heart), count), "bpm", days,
+                    source=source, sample_count=count)
+        for key, unit in (("spo2", "%"), ("stress", "score")):
+            if key not in wanted:
+                continue
+            stats = self._sample_stats(key, start, end, daily=daily_samples, force_refresh=force_refresh)
+            count = cov[key + "_samples"] = stats["count"]
+            days = self._valid_days_in_range(key, start, end) if count else []
+            put("avg_" + key, stats["avg"], unit, days, sample_count=count)
+            if key == "spo2":
+                put("min_spo2", stats["min"], unit, days, sample_count=count)
+        if "workouts" in wanted:
+            count, minutes, kcal = self.db.period_workout_stats(uid, start, end)
+            synced = set(self.db.synced_days(uid, "workouts", start, end))
+            recorded = self._valid_days_in_range("workouts", start, end) if count else []
+            days = synced.union(recorded)
+            complete = len(synced) == (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+            source = "device_recorded" if count else "synced_empty" if complete else (
+                "partial_sync" if synced else "no_sync_evidence"
+            )
+            for name, value, unit in (("count", count, "sessions"), ("minutes", minutes, "min"), ("kcal", round(kcal), "kcal")):
+                put("workout_" + name, value if count or complete else None, unit, days, source=source)
+            cov.update(workout_synced_days=len(synced), workout_recorded_days=len(recorded))
+        if "weight" in wanted:
+            weights = self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
             weights.sort(key=lambda r: timestamp_key(r["timestamp"]))
-        metrics = {
-            "total_steps": steps["total_steps"],
-            "avg_daily_steps": steps["avg_steps"],
-            "total_distance_km": round(sum(d["distance_m"] for d in activity) / 1000, 2) if activity else None,
-            "total_active_kcal": round(sum(d["active_kcal"] for d in activity)) if activity else None,
-            "days_with_activity": sum(d["steps"] is not None and d["steps"] > 0 for d in activity),
-            "avg_sleep_minutes": (
-                round(statistics.fmean(s["time_asleep_minutes"] for s in sleeps))
-                if sleeps
-                else None
-            ),
-            "avg_heart_rate": avg_hr,
-            "avg_resting_heart_rate": avg_resting_hr,
-            "avg_spo2": spo2["avg"],
-            "min_spo2": spo2["min"],
-            "avg_stress": stress["avg"],
-            "workout_count": workout_count,
-            "workout_minutes": workout_minutes,
-            "workout_kcal": round(workout_kcal),
-            "weight_kg_end": weights[-1]["weight_kg"] if weights else None,
-            "weight_kg_change": (
-                round(weights[-1]["weight_kg"] - weights[0]["weight_kg"], 2)
-                if len(weights) > 1
-                else None
-            ),
-        }
-        coverage = {
-            "activity_days": len({day["date"] for day in activity}),
-            "steps_days": steps["days_with_data"],
-            "steps_missing_days": steps["missing_days"],
-            "steps_data_through": steps["data_through"],
-            "sleep_days": len({session["end_at"][:10] for session in sleeps}),
-            "heart_rate_samples": hr_count,
-            "resting_heart_rate_samples": resting_count,
-            "spo2_samples": spo2["count"],
-            "stress_samples": stress["count"],
-        }
-        return metrics, coverage
+            days = {w["timestamp"][:10] for w in weights}
+            put("weight_kg_end", weights[-1]["weight_kg"] if weights else None, "kg", days)
+            put("weight_kg_change", round(weights[-1]["weight_kg"] - weights[0]["weight_kg"], 2)
+                if len(weights) > 1 else None, "kg", days)
+        return result
 
     def _valid_days_in_range(self, data_type: str, start_date: str, end_date: str) -> list[str]:
         valid: list[str] = []
@@ -384,104 +366,6 @@ class AnalyticsService(QueryService):
             except (TypeError, ValueError):
                 continue
         return sorted(set(valid))
-
-    def _build_report_evidence(
-        self,
-        start_date: str,
-        end_date: str,
-        cov: dict[str, Any],
-        *,
-        sleeps: list[dict[str, Any]] | None = None,
-        force_refresh: bool = False,
-    ) -> dict[str, Any]:
-        """Build per-metric structured evidence using fast indexed day lookups."""
-        act_days = self._valid_days_in_range("daily_activity", start_date, end_date) if cov["activity_days"] else []
-        if sleeps is not None:
-            sleep_days = sorted({
-                d
-                for s in sleeps
-                if (d := str(s.get("end_at", ""))[:10])
-                and len(d) == 10
-                and start_date <= d <= end_date
-            })
-        elif cov["sleep_days"]:
-            main_sleeps = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, force_refresh=force_refresh
-            )
-            sleep_days = sorted({
-                d
-                for s in main_sleeps
-                if (d := str(s.get("end_at", ""))[:10])
-                and len(d) == 10
-                and start_date <= d <= end_date
-            })
-        else:
-            sleep_days = []
-        hr_days = self._valid_days_in_range("heart_rate", start_date, end_date) if cov["heart_rate_samples"] else []
-        spo2_days = self._valid_days_in_range("spo2", start_date, end_date) if cov["spo2_samples"] else []
-        stress_days = self._valid_days_in_range("stress", start_date, end_date) if cov["stress_samples"] else []
-        workout_days = self._valid_days_in_range("workouts", start_date, end_date)
-        weight_days = self._valid_days_in_range("body_measurements", start_date, end_date)
-
-        act_through = act_days[-1] if act_days else None
-        sleep_through = sleep_days[-1] if sleep_days else None
-        hr_through = hr_days[-1] if hr_days else None
-        spo2_through = spo2_days[-1] if spo2_days else None
-        stress_through = stress_days[-1] if stress_days else None
-        workout_through = workout_days[-1] if workout_days else None
-        weight_through = weight_days[-1] if weight_days else None
-
-        resting_samples = cov["resting_heart_rate_samples"]
-        resting_rows = (
-            self._daily_stats(
-                "heart_rate", "bpm", start_date, end_date, is_resting=True, force_refresh=force_refresh
-            )
-            if resting_samples
-            else []
-        )
-        valid_resting_days: list[str] = []
-        for row in resting_rows:
-            bucket = row.get("bucket")
-            try:
-                if isinstance(bucket, str) and date.fromisoformat(bucket).isoformat() == bucket and start_date <= bucket <= end_date:
-                    valid_resting_days.append(bucket)
-            except ValueError:
-                continue
-        resting_days = len(valid_resting_days)
-        resting_through = valid_resting_days[-1] if valid_resting_days else None
-
-        return {
-            "total_distance_km": _rich_evidence(start_date, end_date, "km", len(act_days), act_through),
-            "total_active_kcal": _rich_evidence(start_date, end_date, "kcal", len(act_days), act_through),
-            "avg_sleep_minutes": _rich_evidence(start_date, end_date, "min/night", len(sleep_days), sleep_through),
-            "avg_heart_rate": _rich_evidence(
-                start_date, end_date, "bpm", len(hr_days), hr_through, sample_count=cov["heart_rate_samples"],
-            ),
-            "avg_resting_heart_rate": _rich_evidence(
-                start_date,
-                end_date,
-                "bpm",
-                resting_days,
-                resting_through,
-                source="resting" if resting_samples else "none",
-                sample_count=resting_samples,
-            ),
-            "avg_spo2": _rich_evidence(
-                start_date, end_date, "%", len(spo2_days), spo2_through, sample_count=cov["spo2_samples"],
-            ),
-            "min_spo2": _rich_evidence(
-                start_date, end_date, "%", len(spo2_days), spo2_through, sample_count=cov["spo2_samples"],
-            ),
-            "avg_stress": _rich_evidence(
-                start_date, end_date, "score", len(stress_days), stress_through, sample_count=cov["stress_samples"],
-            ),
-            "workout_count": _rich_evidence(
-                start_date, end_date, "sessions", len(workout_days), workout_through,
-            ),
-            "weight_kg_end": _rich_evidence(
-                start_date, end_date, "kg", len(weight_days), weight_through,
-            ),
-        }
 
     def get_overview(
         self, as_of: str | None = None, *, force_refresh: bool = False
@@ -554,7 +438,9 @@ class AnalyticsService(QueryService):
                     **steps,
                     "start_date": week_start,
                     "end_date": day,
-                    "workouts": self.db.count("workouts", self.user_id, week_start, day),
+                    "workouts": self.db.count("workouts", self.user_id, week_start, day) or (
+                        0 if len(self.db.synced_days(self.user_id, "workouts", week_start, day)) == 7 else None
+                    ),
                 },
             }
 
@@ -568,6 +454,7 @@ class AnalyticsService(QueryService):
 
     def get_personal_insights(
         self, end_date: str, window: int = 30, *, force_refresh: bool = False, steps_only: bool = False,
+        selected: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Compare a day to observed days strictly before it. Pair by calendar date, never row index."""
         if type(window) is not int or window not in (30, 90):
@@ -581,7 +468,7 @@ class AnalyticsService(QueryService):
         def compute() -> dict[str, Any]:
             baseline, evidence, history = {}, {}, {}
             minimum = 7
-            metrics = ("steps",) if steps_only else ("steps", "sleep_minutes", "stress", "workout_minutes")
+            metrics = ("steps",) if steps_only else selected or ("steps", "sleep_minutes", "stress", "workout_minutes")
             for metric in metrics:
                 points, meta = self.get_metric_series_with_evidence(
                     metric, first, end_date, force_refresh=force_refresh,
@@ -590,6 +477,8 @@ class AnalyticsService(QueryService):
                 current = values.pop(end_date, None)
                 history[metric] = values
                 evidence[metric] = metric_evidence(first, last, meta["unit"], len(values), max(values, default=None))
+                if metric == "sleep_minutes":
+                    evidence[metric]["aggregation"] = REPORT_CHARTS[metric]
                 mean = statistics.fmean(values.values()) if len(values) >= minimum else None
                 baseline[metric] = {
                     "value": current, "mean": _round(mean),
@@ -604,6 +493,8 @@ class AnalyticsService(QueryService):
                 ("steps", "stress", 0),
                 ("workout_minutes", "sleep_minutes", 1),
             ):
+                if left not in history or right not in history:
+                    continue
                 x, y = [], []
                 for key, value in history[left].items():
                     paired = (date.fromisoformat(key) + timedelta(days=lag)).isoformat()
@@ -623,11 +514,11 @@ class AnalyticsService(QueryService):
             return {
                 "date": end_date, "window": window, "min_days": minimum,
                 "baseline": baseline, "evidence": evidence, "associations": associations,
-                "note": "仅为历史相关性，不代表因果。睡眠按醒来日汇总，含小睡；没有运动记录的日期不计为零。",
+                "note": "仅为历史相关性，不代表因果。仅按醒来日计算主睡眠；仅已完成同步的完整日才可确认运动为零。",
             }
 
         return self._cached(
-            "personal_insights", {"d": end_date, "w": window, "steps": steps_only}, end_date, compute,
+            "personal_insights", {"d": end_date, "w": window, "steps": steps_only, "selected": selected}, end_date, compute,
             force_refresh=force_refresh,
         )
 
@@ -721,7 +612,7 @@ class AnalyticsService(QueryService):
         end_date: str,
         data_types: list[str] | None = None,
         *,
-        force_refresh: bool = False,
+        force_refresh: bool = False, primary_only: bool = False,
     ) -> list[dict[str, Any]]:
         """每类数据在区间内没有任何记录的日期，合并成连续区间，帮助判断是没戴还是没同步。"""
         if data_types is not None and not data_types:
@@ -740,7 +631,13 @@ class AnalyticsService(QueryService):
             report = []
             for data_type in wanted:
                 present = set()
-                for day in self.db.distinct_dates(data_type, self.user_id, start_date, end_date):
+                if primary_only and data_type in ("daily_activity", "sleep"):
+                    metric = "steps" if data_type == "daily_activity" else "sleep_minutes"
+                    points = self.get_metric_series(metric, start_date, end_date, force_refresh=force_refresh)
+                    dates = (p["date"] for p in points)
+                else:
+                    dates = self.db.distinct_dates(data_type, self.user_id, start_date, end_date)
+                for day in dates:
                     try:
                         parsed = date.fromisoformat(day)
                     except (TypeError, ValueError):
@@ -771,7 +668,7 @@ class AnalyticsService(QueryService):
 
         return self._cached(
             "data_gaps",
-            {"s": start_date, "e": end_date, "t": list(wanted)},
+            {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only},
             end_date,
             _compute,
             force_refresh=force_refresh,
@@ -781,7 +678,9 @@ class AnalyticsService(QueryService):
         self,
         *,
         end_date: str | None = None,
-        days: int = 30,
+        start_date: str | None = None,
+        days: int | None = None,
+        include_baseline: bool | None = None,
         metrics: list[str] | None = None,
         compare: str = "previous_period",
         detail: str = "compact",
@@ -789,6 +688,16 @@ class AnalyticsService(QueryService):
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Single-call multi-metric health bundle designed to cut AI round-trips and tokens."""
+        anchor = validate_date(local_today_str() if end_date is None else end_date, "end_date")
+        end_dt = date.fromisoformat(anchor)
+        if start_date is not None:
+            if days is not None:
+                raise ValueError("use start_date or days, not both")
+            days = (end_dt - date.fromisoformat(validate_date(start_date, "start_date"))).days + 1
+        elif days is None:
+            days = 30
+        if include_baseline is None:
+            include_baseline = compare == "previous_period"
         if type(days) is not int or not 1 <= days <= 365:
             raise ValueError("days must be an integer between 1 and 365")
         if compare not in ("previous_period", "none"):
@@ -807,85 +716,22 @@ class AnalyticsService(QueryService):
         else:
             wanted = DEFAULT_CONTEXT_METRICS
 
-        anchor = validate_date(end_date or local_today_str(), "end_date")
-        end_dt = date.fromisoformat(anchor)
-        if end_dt.toordinal() <= days:
+        if end_dt.toordinal() < days:
             raise ValueError("end_date is out of supported bounds for requested days")
         start = (end_dt - timedelta(days=days - 1)).isoformat()
 
         def _compute() -> dict[str, Any]:
-            steps_only = wanted == ("steps",) and detail != "full"
-            if steps_only:
-                # Full detail also includes cross-metric coverage and associations.
-                def steps_for(first: str, last: str) -> dict[str, Any]:
-                    rows = self.get_daily_summaries(first, last, force_refresh=force_refresh)
-                    return _step_stats(rows, first, last)
-
-                period_info = {"start_date": start, "end_date": anchor, "days": days}
-                previous_period_info = None
-                stats = steps_for(start, anchor)
-                rep_metrics = {"avg_daily_steps": stats["avg_steps"], "total_steps": stats["total_steps"]}
-                rep_evidence = {"avg_daily_steps": metric_evidence(
-                    start, anchor, "steps/day", stats["days_with_data"], stats["data_through"]
-                )}
-                rep_prev, rep_change = {}, {}
-                if compare == "previous_period":
-                    previous_period_info = _previous_period(start, days)
-                    prev = steps_for(previous_period_info["start_date"], previous_period_info["end_date"])
-                    rep_prev["avg_daily_steps"] = prev["avg_steps"]
-                    change = _pct_change(stats["avg_steps"], prev["avg_steps"])
-                    if not stats["missing_days"] and not prev["missing_days"] and change is not None:
-                        rep_change["avg_daily_steps"] = change
-            elif compare == "previous_period":
-                report = self.get_period_report(start, anchor, force_refresh=force_refresh)
-                period_info = report["period"]
-                previous_period_info = report["previous_period"]
-                rep_metrics = report["metrics"]
-                rep_prev = report["previous_metrics"]
-                rep_change = report["change_pct"]
-                rep_evidence = report["evidence"]
-                rep_coverage = report["coverage"]
-                rep_sleep = report["sleep"]
-            else:
-                current_sleeps = self.get_sleep_sessions(
-                    start, anchor, include_naps=False, force_refresh=force_refresh
-                )
-                rep_metrics, current_cov = self._period_metrics(
-                    start, anchor, sleeps=current_sleeps, force_refresh=force_refresh
-                )
-                period_info = {"start_date": start, "end_date": anchor, "days": days}
-                previous_period_info = None
-                rep_prev = {}
-                rep_change = {}
-                steps_ev = metric_evidence(
-                    start, anchor, "steps", current_cov["steps_days"], current_cov["steps_data_through"],
-                )
-                rep_evidence = {
-                    "total_steps": steps_ev,
-                    "avg_daily_steps": {**steps_ev, "unit": "steps/day"},
-                    **self._build_report_evidence(
-                        start, anchor, current_cov, sleeps=current_sleeps, force_refresh=force_refresh
-                    ),
-                }
-                rep_coverage = {"current": current_cov}
-                rep_sleep = self._summarize_sleep_sessions(current_sleeps)
-
+            report = self.get_period_report(
+                start, anchor, metrics=list(wanted), compare=compare == "previous_period", force_refresh=force_refresh,
+            )
+            rep_metrics, rep_evidence = report["metrics"], report["evidence"]
+            rep_change = report["change_pct"]
+            rep_prev = report.get("previous_metrics", {})
             insights = None
-            sleep_baseline_mean: float | None = None
-            if end_dt.toordinal() > baseline_window:
-                insights = self.get_personal_insights(
-                    anchor, baseline_window, force_refresh=force_refresh, steps_only=steps_only,
-                )
-                if "sleep" in wanted:
-                    b_first = (end_dt - timedelta(days=baseline_window)).isoformat()
-                    b_last = (end_dt - timedelta(days=1)).isoformat()
-                    base_sleeps = self.get_sleep_sessions(
-                        b_first, b_last, include_naps=False, force_refresh=force_refresh
-                    )
-                    if len(base_sleeps) >= 7:
-                        sleep_baseline_mean = _round(
-                            statistics.fmean(s["time_asleep_minutes"] for s in base_sleeps)
-                        )
+            allowed = {"steps": "steps", "sleep": "sleep_minutes", "stress": "stress", "workouts": "workout_minutes"}
+            selected = tuple(allowed[name] for name in wanted if name in allowed)
+            if include_baseline and selected and date.fromisoformat(start).toordinal() > baseline_window:
+                insights = self.get_personal_insights(start, baseline_window, force_refresh=force_refresh, selected=selected)
             baseline = insights["baseline"] if insights else {}
 
             selected_metrics: dict[str, Any] = {}
@@ -915,10 +761,10 @@ class AnalyticsService(QueryService):
                     "missing_days": ev["coverage"]["missing_days"],
                     "coverage": round(ev["coverage"]["ratio"], 3),
                     "data_through": ev["data_through"],
-                    "quality": ev.get("quality") or _quality_label(
-                        ev["coverage"]["observed_days"], ev["coverage"]["days_in_range"]
-                    ),
+                    "quality": _quality_label(ev["coverage"]),
                 }
+                if "aggregation" in ev:
+                    entry["aggregation"] = ev["aggregation"]
                 if "source" in ev:
                     entry["source"] = ev["source"]
                 if compare == "previous_period":
@@ -933,11 +779,7 @@ class AnalyticsService(QueryService):
                                 "current": val,
                                 "previous": rep_prev.get(rep_key),
                             })
-                if name == "sleep" and sleep_baseline_mean is not None:
-                    entry["baseline_mean"] = sleep_baseline_mean
-                    if val is not None:
-                        entry["baseline_delta"] = _round(val - sleep_baseline_mean)
-                elif base_key and base_key in baseline:
+                if base_key and base_key in baseline:
                     b_mean = baseline[base_key].get("mean")
                     if b_mean is not None:
                         entry["baseline_mean"] = b_mean
@@ -961,28 +803,32 @@ class AnalyticsService(QueryService):
                 selected_metrics[name] = entry
 
             result: dict[str, Any] = {
-                "period": period_info,
+                "period": report["period"],
                 "detail": detail,
                 "metrics": selected_metrics,
                 "highlights": highlights,
                 "evidence": evidence,
             }
-            if compare == "previous_period" and previous_period_info is not None:
-                result["previous_period"] = previous_period_info
+            if "previous_period" in report:
+                result["previous_period"] = report["previous_period"]
+            if insights:
+                result["baseline_period"] = _previous_period(start, baseline_window)
+                result["baseline_evidence"] = insights["evidence"]
             if "sleep" in wanted and detail != "summary":
-                result["sleep"] = rep_sleep
-            if gap_types:
-                gaps = self.find_data_gaps(start, anchor, gap_types, force_refresh=force_refresh)
+                result["sleep"] = report["sleep"]
+            if gap_types and detail != "summary" and start < local_today_str():
+                last = min(anchor, (date.fromisoformat(local_today_str()) - timedelta(days=1)).isoformat())
+                gaps = self.find_data_gaps(start, last, gap_types, force_refresh=force_refresh, primary_only=True)
                 result["gaps"] = [
                     {
                         "data_type": g["data_type"],
                         "missing_days": g["missing_days"],
-                        **({} if detail == "summary" else {"ranges": g["gaps"]}),
+                        "ranges": g["gaps"],
                     }
                     for g in gaps
                 ]
             if detail == "full":
-                result["coverage"] = rep_coverage
+                result["coverage"] = report["coverage"]
                 if insights:
                     result["baseline_window"] = baseline_window
                     result["associations"] = insights["associations"]
@@ -992,7 +838,7 @@ class AnalyticsService(QueryService):
             "health_context",
             {
                 "e": anchor, "d": days, "m": list(wanted),
-                "c": compare, "dt": detail, "bw": baseline_window,
+                "c": compare, "dt": detail, "bw": baseline_window, "baseline": include_baseline,
             },
             anchor,
             _compute,

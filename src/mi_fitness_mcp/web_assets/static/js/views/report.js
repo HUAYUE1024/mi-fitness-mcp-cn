@@ -36,7 +36,7 @@ function value(metric, v) {
 
 // No session rows is not evidence of a measured zero-minute workout.
 function metricValue(metrics, key) {
-  return key.startsWith('workout_') && !metrics.workout_count ? null : metrics[key];
+  return metrics[key] ?? null;
 }
 
 function summary(r) {

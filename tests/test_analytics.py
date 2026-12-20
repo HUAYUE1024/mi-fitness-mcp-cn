@@ -149,10 +149,11 @@ def test_steps_only_context_matches_full_without_unrelated_reads(svc, compare, m
     def unexpected(*args, **kwargs):
         pytest.fail("steps-only request read unrelated data")
 
-    monkeypatch.setattr(svc, "_period_metrics", unexpected)
+    monkeypatch.setattr(svc.db, "period_workout_stats", unexpected)
+    monkeypatch.setattr(svc.db, "period_heart_rate_totals", unexpected)
     monkeypatch.setattr(svc, "get_sleep_sessions", unexpected)
     monkeypatch.setattr(svc, "_daily_stats", unexpected)
-    for detail in ("compact", "summary"):
+    for detail in ("full", "compact", "summary"):
         result = svc.get_health_context(**args, detail=detail)
         for key in ("period", "metrics", "evidence", "highlights"):
             assert result[key] == full[key]
@@ -374,7 +375,8 @@ def test_metric_series_respects_day_and_week_aggregation(tmp_path):
     assert day_min == [{"date": "2026-04-06", "value": 88}, {"date": "2026-04-07", "value": 98}]
 
     week_min = svc.get_metric_series("spo2", "2026-04-06", "2026-04-07", "week", "min")
-    assert week_min == [{"date": "2026-04-06", "value": 88}]
+    assert week_min == [{"date": "2026-04-06", "value": 88, "observed_days": 2,
+                         "start_date": "2026-04-06", "end_date": "2026-04-07"}]
 
     # avg_heart_rate with aggregation='min' must NOT secretly filter to sample_type='resting'.
     hr_min = svc.get_metric_series("avg_heart_rate", "2026-04-06", "2026-04-06", "day", "min")
@@ -514,3 +516,63 @@ def test_personal_insights_pair_exercise_with_next_wake_day(svc):
     wakes = {row["date"] for row in sleep}
     expected = sum((date.fromisoformat(r["date"]) + timedelta(days=1)).isoformat() in wakes for r in workouts)
     assert result["associations"][2]["pairs"] == expected > 0
+
+
+
+def test_workout_zero_requires_all_days_and_same_account(tmp_path):
+    db = Database(tmp_path / "proof.db")
+    try:
+        svc = AnalyticsService(db, "a")
+        first, last = "2025-06-01", "2025-06-02"
+        for uid, day, source, value in (
+            ("b", first, "no_sync_evidence", None),
+            ("a", first, "partial_sync", None),
+            ("a", last, "synced_empty", 0),
+        ):
+            db.upsert_with_cursor("workouts", [], uid, completed=(day, day))
+            report = svc.get_period_report(first, last, chart_metric="workout_minutes")
+            assert report["evidence"]["workout_count"]["source"] == source
+            assert report["metrics"] == dict.fromkeys(("workout_count", "workout_minutes", "workout_kcal"), value)
+            ctx = svc.get_health_context(start_date=first, end_date=last, compare="none", metrics=["workouts"])
+            assert ctx["metrics"]["workouts"]["value"] == value
+        assert report["daily"]["workout_minutes"]["current"] == [0, 0]
+    finally:
+        db.close()
+
+
+def test_context_history_is_disjoint_opt_in_and_scoped(svc):
+    args = {"start_date": "2025-06-01", "end_date": LAST, "compare": "none", "metrics": ["steps", "sleep"], "detail": "full"}
+    plain = svc.get_health_context(**args)
+    assert not ({"baseline_period", "associations", "previous_period"} & plain.keys())
+    assert "heart_rate_samples" not in plain["coverage"]["current"]
+    result = svc.get_health_context(**args, include_baseline=True)
+    assert result["baseline_period"]["start_date"] == "2025-05-02"
+    assert result["baseline_period"]["end_date"] == "2025-05-31"
+    assert not result["associations"]
+    for name, metric in [("steps", "steps"), ("sleep", "sleep_minutes")]:
+        prior = svc.get_metric_series(metric, "2025-05-02", "2025-05-31")
+        assert result["metrics"][name]["baseline_mean"] == pytest.approx(
+            sum(p["value"] for p in prior) / len(prior), abs=0.051
+        )
+    assert result["metrics"]["sleep"]["aggregation"] == "mean_main_sleep_by_wake_date"
+
+
+def test_ongoing_future_and_partial_month(svc, monkeypatch):
+    from mi_fitness_mcp.services import query_service
+
+    monkeypatch.setattr(query_service, "local_today_str", lambda: LAST)
+    points, ev = svc.get_metric_series_with_evidence("steps", "2025-06-29", "2025-07-02", "month", force_refresh=True)
+    assert points[0]["start_date"] == "2025-06-29" and points[0]["end_date"] == LAST
+    cov = ev["coverage"]
+    assert cov["complete_days"] == cov["denominator_days"] == cov["in_progress_days"] == 1
+    assert cov["missing_days"] == 0 and cov["future_days"] == 2
+    today = svc.get_health_context(days=1, end_date=LAST, metrics=["steps"], force_refresh=True)
+    assert today["metrics"]["steps"]["quality"] == "in_progress"
+    assert "change_pct" not in today["metrics"]["steps"]
+
+
+def test_partial_prior_never_produces_changes_or_highlights(svc):
+    last = (date.fromisoformat(START) + timedelta(days=30)).isoformat()
+    result = svc.get_health_context(end_date=last, days=30, include_baseline=False)
+    assert all("change_pct" not in e for e in result["metrics"].values())
+    assert not result["highlights"] and "baseline_period" not in result

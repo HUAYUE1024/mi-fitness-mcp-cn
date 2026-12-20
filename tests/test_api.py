@@ -81,7 +81,11 @@ def test_report_chart_and_field_coverage_are_opt_in_and_cache_isolated(client):
     for metric in ("steps", "workout_minutes", "avg_heart_rate", "sleep_minutes"):
         chart = client.get("/api/report", params={**w, "chart_metric": metric}).json()["data"]
         daily = chart.pop("daily")
-        assert chart == report and set(daily) == {metric}
+        assert set(daily) == {metric}
+        assert chart["metrics"].items() < report["metrics"].items()
+        if metric == "sleep_minutes":
+            assert set(chart["metrics"]) == {"avg_sleep_minutes"}
+            assert set(chart["coverage"]["current"]) == {"sleep_days"}
         assert len(daily[metric]["previous"]) == len(daily[metric]["current"]) == report["period"]["days"]
     assert client.get("/api/report", params={**w, "chart_metric": "bpm"}).status_code == 400
     assert client.get("/api/report", params=w).json()["data"] == report
@@ -227,7 +231,7 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
             **interval, "metric": "steps", "granularity": "week", "aggregation": "avg",
         }).json()
         series = trend["data"]
-        assert series == [{"date": start, "value": 3000}]
+        assert series == [{"date": start, "value": 3000, "observed_days": 2, **interval}]
         assert trend["count"] == 1
         assert trend["evidence"]["steps"] == report["evidence"]["avg_daily_steps"]
         export = {**interval, "data_type": "daily_activity"}

@@ -15,7 +15,7 @@ DATA_TYPES: tuple[str, ...] = (
 
 # Agent name -> period statistic, baseline series, gap source.
 HEALTH_CONTEXT_METRICS = {
-    "sleep": ("avg_sleep_minutes", None, "sleep"),
+    "sleep": ("avg_sleep_minutes", "sleep_minutes", "sleep"),
     "steps": ("avg_daily_steps", "steps", "daily_activity"),
     "heart_rate": ("avg_resting_heart_rate", None, "heart_rate"),
     "stress": ("avg_stress", "stress", "stress"),
@@ -36,7 +36,7 @@ SERIES_METRICS: dict[str, tuple[str, str, str]] = {
     "steps": ("daily_activity", "steps", "sum"),
     "distance_m": ("daily_activity", "distance_m", "sum"),
     "active_kcal": ("daily_activity", "active_kcal", "sum"),
-    "sleep_minutes": ("sleep", "time_asleep_minutes", "sum"),
+    "sleep_minutes": ("sleep", "time_asleep_minutes", "avg"),
     "workout_minutes": ("workouts", "duration_minutes", "sum"),
     "workout_kcal": ("workouts", "calories_kcal", "sum"),
     "resting_heart_rate": ("heart_rate", "bpm", "min"),

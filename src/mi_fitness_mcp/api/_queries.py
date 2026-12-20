@@ -329,15 +329,18 @@ async def personal_insights(request: Request, end_date: Date, window: int = 30) 
 
 @router.get("/api/report")
 async def get_report(
-    request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None,
+    request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None, metrics: str | None = None,
 ) -> Response:
     """周报/月报：区间指标 + 与上一等长区间的对比。"""
     return await _cached_json(
         request,
         "report",
-        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric},
+        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric, "metrics": metrics},
         end_date,
-        lambda qs: {"status": "ok", "data": qs.get_period_report(start_date, end_date, chart_metric=chart_metric)},
+        lambda qs: {"status": "ok", "data": qs.get_period_report(
+            start_date, end_date, chart_metric=chart_metric,
+            metrics=[m.strip() for m in metrics.split(",")] if metrics is not None else None,
+        )},
     )
 
 

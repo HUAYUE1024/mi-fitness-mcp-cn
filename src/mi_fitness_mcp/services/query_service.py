@@ -8,7 +8,13 @@ from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 
-from mi_fitness_mcp.cache import TTLCache, cache_enabled, make_cache_key, ttl_for_date_range
+from mi_fitness_mcp.cache import (
+    TTLCache,
+    cache_enabled,
+    local_today_str,
+    make_cache_key,
+    ttl_for_date_range,
+)
 from mi_fitness_mcp.constants import (
     AGGREGATIONS,
     GRANULARITIES,
@@ -98,15 +104,30 @@ def _validate_range(start_date: str, end_date: str) -> None:
 def metric_evidence(
     start: str, end: str, unit: str, observed_days: int, data_through: str | None,
 ) -> dict[str, Any]:
-    days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-    observed = max(0, min(observed_days, days))
-    return {
-        "start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-        "coverage": {
-            "days_in_range": days, "observed_days": observed, "missing_days": days - observed,
-            "ratio": observed / days,
-        },
+    first, last = date.fromisoformat(start), date.fromisoformat(end)
+    days = (last - first).days + 1
+    today = date.fromisoformat(local_today_str())
+    closed = min(days, max(0, (today - first).days))
+    ongoing = int(first <= today <= last)
+    observed = min(observed_days, closed + ongoing)
+    complete = min(closed, observed - int(bool(ongoing and data_through == today.isoformat())))
+    coverage = {
+        "days_in_range": days, "observed_days": observed, "missing_days": closed - complete,
+        "ratio": complete / closed if closed else 0.0,
     }
+    if closed != days:
+        coverage.update(complete_days=complete, in_progress_days=ongoing, future_days=days - closed - ongoing,
+                        denominator_days=closed)
+    return {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
+            "coverage": coverage}
+
+
+def main_sleep_by_day(sessions: list[dict]) -> dict[str, int]:
+    """Mean main-session minutes per wake date. Callers request non-naps only."""
+    nights: dict[str, list[int]] = {}
+    for session in sessions:
+        nights.setdefault(session["end_at"][:10], []).append(session["time_asleep_minutes"])
+    return {day: round(sum(v) / len(v)) for day, v in nights.items()}
 
 
 def _validate_limit(limit: int | None) -> None:
@@ -716,9 +737,11 @@ class QueryService:
                     data_type, column, daily_how, start_date, end_date, force_refresh=force_refresh,
                 )
             unit = METRIC_UNITS[metric]
-            if natural == "sum" and granularity != "day" and aggregation == "avg":
+            if (natural == "sum" or metric == "sleep_minutes") and granularity != "day" and aggregation == "avg":
                 unit += "/day"
             evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
+            if metric == "sleep_minutes":
+                evidence["aggregation"] = "mean_main_sleep_by_wake_date"
             if is_resting:
                 source = "all_heart_rate_fallback" if fallback else "resting"
                 evidence["source"] = source if daily else None
@@ -734,10 +757,18 @@ class QueryService:
                     key = day[:7] + "-01"
                 buckets.setdefault(key, []).append(value)
             how = aggregation or natural
-            return [
-                {"date": k, "value": _round(_combine(v, how), 2)}
-                for k, v in sorted(buckets.items())
-            ], evidence
+            points = []
+            for key, values in sorted(buckets.items()):
+                day = date.fromisoformat(key)
+                if granularity == "week":
+                    stop = date.fromordinal(min(day.toordinal() + 6, date.max.toordinal()))
+                else:
+                    stop = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+                points.append({
+                    "date": key, "start_date": max(key, start_date), "end_date": min(stop.isoformat(), end_date),
+                    "observed_days": len(values), "value": _round(_combine(values, how), 2),
+                })
+            return points, evidence
 
         return self._cached(
             "metric_series",
@@ -766,6 +797,16 @@ class QueryService:
                 )
                 if s[column] is not None
             ]
+        if data_type == "sleep" and column == "time_asleep_minutes":
+            sessions = self.get_sleep_sessions(
+                start_date, end_date, include_naps=False, include_stages=False, force_refresh=force_refresh,
+            )
+            return sorted(main_sleep_by_day(sessions).items())
+        if data_type == "workouts" and how != "latest":
+            rows = self._daily_stats(data_type, column, start_date, end_date, force_refresh=force_refresh)
+            values = dict.fromkeys(self.db.synced_days(self.user_id, data_type, start_date, end_date), 0)
+            values.update((r["bucket"], r[how]) for r in rows)
+            return sorted(values.items())
         if how == "latest":
             where = {"sample_type": "resting"} if is_resting else None
             params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}
