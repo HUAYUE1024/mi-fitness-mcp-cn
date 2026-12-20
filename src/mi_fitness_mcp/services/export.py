@@ -8,6 +8,7 @@ from sqlite3 import Cursor
 from typing import Any
 
 from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.storage.queries import csv_cell
 
 SAMPLE_BATCH = 1024
 EXPORT_SOURCES = {
@@ -31,7 +32,7 @@ def _to_csv(rows: list[dict[str, Any]]) -> str:
     for row in rows:
         writer.writerow(
             {
-                k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else v)
+                k: (json.dumps(v, ensure_ascii=False) if isinstance(v, (list, dict)) else csv_cell(v))
                 for k, v in row.items()
             }
         )
@@ -47,7 +48,7 @@ def iter_sample_csv(cursor: Cursor, columns: tuple[str, ...]) -> Iterator[str]:
     while rows:
         buf.seek(0)
         buf.truncate(0)
-        writer.writerows(rows)
+        writer.writerows(map(csv_cell, row) for row in rows)
         yield buf.getvalue()
         rows = cursor.fetchmany(SAMPLE_BATCH)
 

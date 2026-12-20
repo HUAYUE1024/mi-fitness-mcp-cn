@@ -701,3 +701,33 @@ def test_storage_strict_iso_date_export_guards_and_empty_bucket_counts(tmp_path)
         assert db.bucket_counts("heart_rate", "u1", "2026-04-01", "2026-04-01", "bpm", ()) == {}
     finally:
         db.close()
+
+
+
+def test_csv_formula_protection_matches_streams_and_preserves_numbers(tmp_path):
+    import csv
+    import io
+
+    from mi_fitness_mcp.services.export import _to_csv, iter_sample_csv
+
+    fields = ["=1+2", "  @test", "-text", "+a,b", "\ttext", '\r"quoted"', "normal"]
+    expected = ["'" + v for v in fields[:-1]] + ["normal"]
+    flat = _to_csv([{"label": v, "number": -2} for v in fields])
+    assert list(csv.reader(io.StringIO(flat)))[1:] == [[v, "-2"] for v in expected]
+    db = Database(tmp_path / "csv.db")
+    try:
+        with db._get_connection() as conn:
+            conn.executemany(
+                "INSERT INTO heart_rate_samples (id, provider, source_type, user_id, timestamp, bpm, sample_type) "
+                "VALUES (?, 'mi_fitness', 'cloud_session', 'u', '2025-01-01T12:00:00', 72, ?)", enumerate(fields),
+            )
+            conn.commit()
+        args = ("heart_rate", "u", "2025-01-01", "2025-01-01", ("sample_type", "bpm"))
+        with db.export_rows(*args, as_csv=True) as (_, cur):
+            rest = [row[0] for row in cur]
+        with db.export_rows(*args) as (_, cur):
+            cli = "".join(iter_sample_csv(cur, args[-1]))
+        assert list(csv.reader(io.StringIO("\r\n".join(rest)))) == [[v, "72"] for v in expected]
+        assert list(csv.reader(io.StringIO(cli)))[1:] == [[v, "72"] for v in expected]
+    finally:
+        db.close()

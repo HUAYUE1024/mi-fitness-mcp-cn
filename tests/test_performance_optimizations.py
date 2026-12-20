@@ -216,7 +216,14 @@ async def test_rate_limit_detection_and_retry_after_parsing():
     assert _is_rate_limit_error(0, "Too many requests, try again later")
     assert not _is_rate_limit_error(0, "invalid param")
     assert _parse_retry_after("5") == 5.0
-    assert _parse_retry_after("999") == 30.0
+    import time
+
+    assert _parse_retry_after("999") == 999.0
+    assert _parse_retry_after("inf") is None
+    adapter = MiFitnessCloudAdapter(user_id="u", region="cn")
+    adapter._record_cooldown(999)
+    adapter._record_cooldown(1)
+    assert adapter._cooldown_until - time.monotonic() > 990
     assert _parse_retry_after(None) is None
 
 

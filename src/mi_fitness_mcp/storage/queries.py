@@ -17,6 +17,25 @@ from .schema import STEP_OBSERVED, TABLES, Table
 _DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
 
 
+def csv_cell(value: Any) -> Any:
+    """Escape spreadsheet formulas only in text; leave true numeric values numeric."""
+    if isinstance(value, str) and (
+        value.startswith(("\t", "\r", "\n"))
+        or value.lstrip(" \t\r\n\v\f\ufeff\u00a0").startswith(("=", "+", "-", "@", "＝", "＋", "－", "＠"))
+    ):
+        return "'" + value
+    return value
+
+
+def _csv_text(value: str | None) -> str:
+    if value is None:
+        return ""
+    text = str(csv_cell(value))
+    if '"' in text or "," in text or "\n" in text or "\r" in text:
+        return '"' + text.replace('"', '""') + '"'
+    return text
+
+
 def timestamp_key(iso: str) -> tuple[bool, datetime, str]:
     """Compare instants exactly; keep legacy naive/unparseable values in lexical order."""
     try:
@@ -235,15 +254,10 @@ class StorageQueries:
             select = f"json_object({json_args})"
         elif as_csv:
             numeric = table._numeric_columns
+            # SQLite's flexible typing allows text even in numeric columns.
             parts = [
-                f"coalesce({col},'')"
-                if col in numeric
-                else (
-                    f"CASE WHEN {col} IS NULL THEN '' "
-                    f"WHEN instr({col},',') OR instr({col},'\"') "
-                    f"OR instr({col},char(10)) OR instr({col},char(13)) "
-                    f"THEN '\"'||replace({col},'\"','\"\"')||'\"' ELSE {col} END"
-                )
+                f"CASE WHEN typeof({col})='text' THEN csv_text({col}) ELSE coalesce({col},'') END"
+                if col in numeric else f"csv_text({col})"
                 for col in columns
             ]
             if len(parts) == 1 and columns[0] in numeric:
@@ -269,6 +283,8 @@ class StorageQueries:
                 self._active_leases += 1
                 self._export_leases_by_tid[owner_tid] = self._export_leases_by_tid.get(owner_tid, 0) + 1
             try:
+                if as_csv:
+                    conn.create_function("csv_text", 1, _csv_text, deterministic=True)
                 conn.execute("BEGIN")
                 count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
                 sql = f"SELECT {select} {source} ORDER BY {table.time_col} ASC, rowid ASC"
