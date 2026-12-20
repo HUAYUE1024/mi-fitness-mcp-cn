@@ -76,7 +76,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 
 ## Quick Setup (Your Own Account)
 
-Upgrading from 0.8.x to 1.0.0? Run `uv tool upgrade mi-fitness-mcp` or `python -m pip install -U "mi-fitness-mcp[all]"` in the original environment. Check `mi-fitness-mcp --version` and restart the dashboard and MCP client. The existing SQLite database is reused.
+**[Upgrade to 1.0.1](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1)**: Stop old processes and back up the database, configuration and credential vault first. Run `uv tool upgrade mi-fitness-mcp` or `python -m pip install -U "mi-fitness-mcp[all]==1.0.1"` in the original environment. Check `mi-fitness-mcp --version` and configure the required keys before restarting the dashboard and MCP client. The first database open upgrades to schema v9 offline.
 
 ```bash
 uv tool install "mi-fitness-mcp[all]"   # or: pip install "mi-fitness-mcp[all]"

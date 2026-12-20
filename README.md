@@ -26,9 +26,9 @@
 
 ---
 
-**1.0 快速入口：** [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**1.0.1 快速入口：** [完整更新说明](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
-> **从 0.8.x 升级到 1.0.0**：使用 `uv tool upgrade mi-fitness-mcp` 或在原 Python 环境运行 `python -m pip install -U "mi-fitness-mcp[all]"`，再用 `mi-fitness-mcp --version` 确认版本。重启仪表盘和 MCP 客户端即可使用账号密码登录、`brief`、`serve --agent` 和区间大屏。沿用现有 SQLite 库，无需重新同步。
+> **升级到 1.0.1**：先停旧进程并备份数据库、配置和凭据库。使用 `uv tool upgrade mi-fitness-mcp` 或在原环境运行 `python -m pip install -U "mi-fitness-mcp[all]==1.0.1"`，用 `mi-fitness-mcp --version` 确认版本。首次打开数据库将离线升级至 schema v9。非回环监听（含 Docker）必须设置 `MI_FITNESS_API_KEY`，Web 登录和密钥管理还需独立的 `MI_FITNESS_ADMIN_KEY`。重启仪表盘和 MCP 客户端。
 
 ## 零配置体验（不需要小米账号）
 
