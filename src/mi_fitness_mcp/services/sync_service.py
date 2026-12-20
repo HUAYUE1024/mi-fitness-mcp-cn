@@ -144,7 +144,9 @@ class SyncService:
 
         if start_dt is None:
             state = None if force_full else self.db.get_sync_state(self.user_id, data_type)
-            cursor = state and (state.get("completed_through") or state.get("last_record_timestamp"))
+            cursor = state and max(
+                state.get("completed_through") or "", (state.get("last_record_timestamp") or "")[:10],
+            )
             if cursor:
                 last = datetime.fromisoformat(cursor).toordinal()
                 # Daily activity can receive the previous day's data throughout today.

@@ -34,7 +34,7 @@ function value(metric, v) {
   return num(v, metric === 'avg_heart_rate' ? 1 : 0);
 }
 
-// No session rows is not evidence of a measured zero-minute workout.
+// Only the server knows whether a zero is backed by complete sync evidence.
 function metricValue(metrics, key) {
   return metrics[key] ?? null;
 }
@@ -55,7 +55,7 @@ function summary(r) {
       <p>本期 / 上期：活动 ${c.current.activity_days} / ${c.previous.activity_days} 天，步数 ${c.current.steps_days} / ${c.previous.steps_days} 天，
       主睡眠 ${c.current.sleep_days} / ${c.previous.sleep_days} 天，心率 ${num(c.current.heart_rate_samples)} / ${num(c.previous.heart_rate_samples)} 条，
       血氧 ${num(c.current.spo2_samples)} / ${num(c.previous.spo2_samples)} 条，压力 ${num(c.current.stress_samples)} / ${num(c.previous.stress_samples)} 条。</p>
-      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按主睡眠记录计算，不含小睡。</p>
+      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。只有两个周期数据都完整才显示变化率。</p>
     </div>` : ''}
   </section>`;
 }
@@ -150,15 +150,18 @@ export function reportBoard(r) {
 
 function previewBrief(r, metric) {
   const [key, title] = CHARTS[metric];
-  const ev = r.evidence[metric === 'workout_minutes' ? 'workout_count' : key];
-  const { observed_days, missing_days } = ev.coverage;
+  const ev = r.evidence[key] ?? r.evidence.workout_count;
+  const { observed_days, missing_days, in_progress_days, future_days, complete_days, denominator_days } = ev.coverage;
   const summary = JSON.stringify({
-    schema: 'mi-fitness.brief.v1', source: state.status?.mode === 'demo' ? 'demo' : 'local',
+    schema: 'mi-fitness.brief.v1', source: state.status?.mode === 'demo' ? 'demo' : state.status?.mode ? 'local' : 'unknown',
     period: r.period,
     metrics: { [key]: {
       value: metricValue(r.metrics, key), unit: metric === 'workout_minutes' ? 'min' : ev.unit,
       observed_days, missing_days, data_through: ev.data_through,
-      quality: observed_days === 0 ? 'empty' : missing_days ? 'partial' : 'complete',
+      in_progress_days, future_days, complete_days, denominator_days,
+      source: ev.source, aggregation: ev.aggregation,
+      quality: ev.quality ?? (future_days === r.period.days ? 'future' : in_progress_days && !missing_days
+        ? 'in_progress' : !observed_days ? 'empty' : missing_days || future_days ? 'partial' : 'complete'),
     } },
   }, null, 2);
   const dialog = modal(html`<h2 class="card-title">给 Agent · ${title}</h2>

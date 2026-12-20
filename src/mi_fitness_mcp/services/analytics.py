@@ -7,6 +7,7 @@ from typing import Any
 
 from mi_fitness_mcp.cache import cache_enabled, local_today_str
 from mi_fitness_mcp.constants import (
+    BASELINE_SERIES,
     HEALTH_CONTEXT_METRICS,
     METRIC_UNITS,
     REPORT_CHARTS,
@@ -132,11 +133,11 @@ class AnalyticsService(QueryService):
         avg_wake = _circular_mean_minutes(wake_mins)
         bed_offsets = [((m - avg_bed + 720.0) % 1440.0) - 720.0 for m in bed_mins]
         scores = [s["sleep_score"] for s in sessions if s.get("sleep_score")]
+        nightly = main_sleep_by_day(sessions)
         return {
-            "nights": len(sessions),
-            "avg_asleep_minutes": round(
-                statistics.fmean(s["time_asleep_minutes"] for s in sessions)
-            ),
+            "nights": len(nightly),
+            "aggregation": REPORT_CHARTS["sleep_minutes"],
+            "avg_asleep_minutes": round(statistics.fmean(nightly.values())),
             "avg_duration_minutes": round(
                 statistics.fmean(s["duration_minutes"] for s in sessions)
             ),
@@ -147,7 +148,7 @@ class AnalyticsService(QueryService):
             "stage_share_pct": (
                 {n: round(m / staged * 100, 1) for n, m in stage_minutes.items()} if staged else {}
             ),
-            "short_nights_under_6h": sum(1 for s in sessions if s["time_asleep_minutes"] < 360),
+            "short_nights_under_6h": sum(v < 360 for v in nightly.values()),
         }
 
     def get_sleep_summary(
@@ -307,8 +308,6 @@ class AnalyticsService(QueryService):
             evidence["avg_sleep_minutes"]["aggregation"] = REPORT_CHARTS["sleep_minutes"]
             if summary:
                 result["sleep"] = self._summarize_sleep_sessions(sessions)
-                if sessions:
-                    result["sleep"]["avg_asleep_minutes"] = mean
         if "heart_rate" in wanted:
             heart = self._range_parts(
                 "period_heart", start, end, lambda a, b: self.db.period_heart_rate_totals(uid, a, b),
@@ -467,7 +466,7 @@ class AnalyticsService(QueryService):
 
         def compute() -> dict[str, Any]:
             baseline, evidence, history = {}, {}, {}
-            minimum = 7
+            minimum, min_pairs = 7, 14
             metrics = ("steps",) if steps_only else selected or ("steps", "sleep_minutes", "stress", "workout_minutes")
             for metric in metrics:
                 points, meta = self.get_metric_series_with_evidence(
@@ -502,7 +501,7 @@ class AnalyticsService(QueryService):
                         x.append(value)
                         y.append(history[right][paired])
                 reason = None
-                if len(x) < minimum:
+                if len(x) < min_pairs:
                     reason = "too_few_pairs"
                 elif min(x) == max(x) or min(y) == max(y):
                     reason = "constant"
@@ -512,9 +511,9 @@ class AnalyticsService(QueryService):
                     "reason": reason,
                 })
             return {
-                "date": end_date, "window": window, "min_days": minimum,
+                "date": end_date, "window": window, "min_days": minimum, "min_pairs": min_pairs,
                 "baseline": baseline, "evidence": evidence, "associations": associations,
-                "note": "仅为历史相关性，不代表因果。仅按醒来日计算主睡眠；仅已完成同步的完整日才可确认运动为零。",
+                "note": "相关系数仅描述历史样本，未经显著性检验，不代表因果。",
             }
 
         return self._cached(
@@ -698,6 +697,8 @@ class AnalyticsService(QueryService):
             days = 30
         if include_baseline is None:
             include_baseline = compare == "previous_period"
+        if type(include_baseline) is not bool:
+            raise ValueError("include_baseline must be a boolean")
         if type(days) is not int or not 1 <= days <= 365:
             raise ValueError("days must be an integer between 1 and 365")
         if compare not in ("previous_period", "none"):
@@ -728,8 +729,7 @@ class AnalyticsService(QueryService):
             rep_change = report["change_pct"]
             rep_prev = report.get("previous_metrics", {})
             insights = None
-            allowed = {"steps": "steps", "sleep": "sleep_minutes", "stress": "stress", "workouts": "workout_minutes"}
-            selected = tuple(allowed[name] for name in wanted if name in allowed)
+            selected = tuple(BASELINE_SERIES[name] for name in wanted if name in BASELINE_SERIES)
             if include_baseline and selected and date.fromisoformat(start).toordinal() > baseline_window:
                 insights = self.get_personal_insights(start, baseline_window, force_refresh=force_refresh, selected=selected)
             baseline = insights["baseline"] if insights else {}
@@ -832,6 +832,8 @@ class AnalyticsService(QueryService):
                 if insights:
                     result["baseline_window"] = baseline_window
                     result["associations"] = insights["associations"]
+                    if insights["associations"]:
+                        result["association_note"] = insights["note"]
             return result
 
         return self._cached(

@@ -131,6 +131,7 @@ def test_daily_comparison_aligns_windows_excludes_naps_and_preserves_gaps(tmp_pa
         assert r["daily"]["sleep_minutes"]["current"] == [300, None]
         assert r["daily"]["sleep_minutes"]["previous"] == [None, 420]
         assert r["metrics"]["avg_sleep_minutes"] == 300
+        assert r["sleep"]["avg_asleep_minutes"] == 300 and r["sleep"]["nights"] == 1
         assert r["daily"]["workout_minutes"]["current"] == [None, None]
         year = svc.get_period_report("2024-01-01", "2024-12-31", chart_metric="steps")
         assert len(year["daily"]["steps"]["current"]) == 366
@@ -503,7 +504,8 @@ def test_personal_baseline_excludes_target_and_pairs_only_shared_days(tmp_path):
     }
     assert result["baseline"]["stress"]["delta"] is None
     sleep, steps, workout = result["associations"]
-    assert steps["pairs"] == 7 and steps["pearson_r"] == -1
+    assert steps["pairs"] == 7 and steps["pearson_r"] is None
+    assert result["min_pairs"] == 14 and steps["reason"] == "too_few_pairs"
     assert sleep["pearson_r"] is None and workout["reason"] == "too_few_pairs"
     assert svc.get_personal_insights("2025-06-07")["baseline"]["steps"]["mean"] is None
     db.close()

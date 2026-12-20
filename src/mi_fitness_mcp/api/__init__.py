@@ -92,7 +92,7 @@ def _allowed_origin(scope, host: str) -> bool:
     scheme = scope["scheme"]
     authority = host.lower().removesuffix(":443" if scheme == "https" else ":80")
     if origins[0] == f"{scheme}://{authority}":
-        return True
+        return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
     return origins[0] in _CORS_ORIGINS and (
         scope["method"] == "OPTIONS" or bool(headers.get("x-api-key"))
     )

@@ -70,7 +70,7 @@ _METRIC_EVIDENCE_SCHEMA = {
         "data_through": {"type": ["string", "null"], "format": "date"},
         "unit": {"type": "string"},
         "source": {"type": ["string", "null"]},
-        "quality": {"type": "string", "enum": ["complete", "partial", "empty"]},
+        "quality": {"type": "string", "enum": ["complete", "partial", "empty", "in_progress", "future"]},
         "sample_count": {"type": "integer", "minimum": 0},
         "coverage": {
             "type": "object",
@@ -216,7 +216,7 @@ async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
         if params.name == "get_health_context":
             for key, item in data["metrics"].items():
                 value = "未知" if item["value"] is None else f'{item["value"]} {item["unit"]}'
-                parts.append(f'{key}: {value}（实测 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
+                parts.append(f'{key}: {value}（覆盖 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
         elif "count" in data:
             parts.append(f'{data["count"]} 个点')
         else:

@@ -24,6 +24,12 @@ HEALTH_CONTEXT_METRICS = {
     "weight": ("weight_kg_end", None, "body_measurements"),
 }
 
+BASELINE_SERIES = {
+    key: series for key, (_, series, _) in HEALTH_CONTEXT_METRICS.items() if series is not None
+}
+# Count and minutes must not be compared to one another.
+BASELINE_SERIES["workouts"] = "workout_minutes"
+
 REPORT_CHARTS = {
     "steps": "recorded_daily_steps",
     "workout_minutes": "sum_by_start_date",

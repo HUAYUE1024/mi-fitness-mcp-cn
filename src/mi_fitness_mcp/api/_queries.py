@@ -332,6 +332,8 @@ async def get_report(
     request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None, metrics: str | None = None,
 ) -> Response:
     """周报/月报：区间指标 + 与上一等长区间的对比。"""
+    if set(request.query_params) - {"start_date", "end_date", "metrics", "chart_metric"}:
+        raise HTTPException(400, "unknown report parameter")
     return await _cached_json(
         request,
         "report",

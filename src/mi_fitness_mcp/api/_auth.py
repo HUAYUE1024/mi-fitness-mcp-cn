@@ -75,7 +75,8 @@ async def _close_qr(session: dict) -> None:
     session.pop("lp", None)
     client = session.pop("client", None)
     if client is not None:
-        await client.aclose()
+        with suppress(httpx.HTTPError):
+            await client.aclose()
 
 
 class CreateKeyRequest(BaseModel):
@@ -315,7 +316,8 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
             active_rows = conn.execute(
                 "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
             ).fetchall()
-            matches = [r for r in active_rows if r["key"][:16].startswith(key_prefix) or r["key"] == api_key_id(key_prefix)]
+            identifier = api_key_id(key_prefix)
+            matches = [r for r in active_rows if r["key"][:16].startswith(key_prefix) or r["key"] == identifier]
             if not matches:
                 conn.rollback()
                 raise HTTPException(status_code=404, detail="没有匹配的 Key")
@@ -435,7 +437,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
             raise HTTPException(409, "扫码票据与所选区域不符，请检查账号区域和网络出口，或改用密码登录")
         qr_resp = await client.get(qr_url)
         qr_resp.raise_for_status()
-        if not 0 < expires_in <= 3600:
+        if not 0 < expires_in <= 3600 or not qr_resp.content:
             raise ValueError("invalid expiry")
         if len(state.qr_sessions) >= QR_MAX_SESSIONS:
             raise HTTPException(429, "扫码会话过多，请稍后再试")

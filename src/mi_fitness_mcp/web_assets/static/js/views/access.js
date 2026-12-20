@@ -180,7 +180,7 @@ export default {
     const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
     let left = ttl;
     const m = modal(html`<h2 class="card-title" style="margin-bottom:4px">扫码登录</h2>
-      <p class="muted" id="qr-msg" style="margin-bottom:16px">手机打开「设置 → 小米账号」扫一扫，在手机上确认。</p>
+      <p class="muted" id="qr-msg" style="margin-bottom:16px">手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
       <div style="display:grid;place-items:center;padding:14px;border-radius:12px;background:#fff;margin-bottom:14px"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
       <div style="display:flex;justify-content:space-between;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span><button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button></div>
       <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => { ui.qr = null; this.stopQr(); } });

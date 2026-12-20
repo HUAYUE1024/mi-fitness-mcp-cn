@@ -89,6 +89,9 @@ def test_report_chart_and_field_coverage_are_opt_in_and_cache_isolated(client):
             assert set(chart["coverage"]["current"]) == {"sleep_days"}
         assert len(daily[metric]["previous"]) == len(daily[metric]["current"]) == report["period"]["days"]
     assert client.get("/api/report", params={**w, "chart_metric": "bpm"}).status_code == 400
+    assert client.get("/api/report", params={**w, "metric": "sleep"}).status_code == 400
+    scoped = client.get("/api/report", params={**w, "metrics": "sleep,steps"}).json()["data"]
+    assert set(scoped["metrics"]) == {"avg_sleep_minutes", "avg_daily_steps", "total_steps", "days_with_activity"}
     assert client.get("/api/report", params=w).json()["data"] == report
     row, = client.get("/api/coverage?data_types=heart_rate&include_fields=true").json()["data"]
     assert row["field_counts"] == {"bpm": row["record_count"]}
@@ -1309,6 +1312,7 @@ def test_local_is_not_admin_and_browser_origin_enforced(client, monkeypatch):
         {"Origin": "null"},
         {"Origin": "http://127.0.0.1:3000"},
         {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "cross-site", "Origin": "http://127.0.0.1"},
         {"X-Forwarded-For": "127.0.0.1"},
     ):
         assert client.get("/api/info", headers=headers).status_code == 403

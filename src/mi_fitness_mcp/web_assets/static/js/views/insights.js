@@ -25,7 +25,7 @@ function comparisons(res) {
         <span>${num(m.mean, 1)}<br><small class="faint">${d.evidence[k].coverage.observed_days} 天</small></span>
         <b>${m.delta > 0 ? '+' : ''}${num(m.delta, 1)}</b></div>`;
     })}
-    <div class="card-head"><div><h2>共同变化</h2><p>历史期内至少 ${d.min_days} 天才计算均值或相关系数。r 接近 1 为同向，接近 -1 为反向。</p></div></div>
+    <div class="card-head"><div><h2>共同变化</h2><p>均值至少需 ${d.min_days} 天，相关系数至少需 ${d.min_pairs} 对数据，仅供描述。r 接近 1 为同向，接近 -1 为反向。</p></div></div>
     <dl class="rows">${d.associations.map((a) => html`<div><dt>${MEASURES[a.left][0]}与${a.lag_days ? '次日' : '同日'}${MEASURES[a.right][0]}</dt>
       <dd>${a.pearson_r == null ? a.reason === 'constant' ? '数值恒定' : '配对不足' : `r = ${num(a.pearson_r, 2)}`} · ${a.pairs} 对</dd></div>`)}</dl>
     <p class="muted">${d.note}</p>`;

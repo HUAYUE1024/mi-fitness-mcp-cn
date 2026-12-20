@@ -606,6 +606,8 @@ async def test_empty_month_resumes_from_boundary_without_faking_samples(db):
     cloud.calls.clear()
     await service.sync_many(["heart_rate"], end_date=last)
     assert cloud.calls == [(last, last)]
+    with db._get_connection() as conn:
+        assert conn.execute("SELECT last_record_timestamp FROM sync_cursor").fetchone()[0] is None
     assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] is None
 
 

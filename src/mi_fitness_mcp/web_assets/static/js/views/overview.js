@@ -29,7 +29,7 @@ function metricTile(key, value, detail, points) {
   const sleep = key === 'sleep_minutes';
   return html`<a href="${sleep ? '#sleep' : '#trends'}" class="card metric" style="--c:${color}" data-trend="${sleep ? '' : key}">
     <div class="metric-head"><span>${icon(symbol)}${name}</span>${icon('next')}</div>
-    <div class="metric-number" title="${sleep ? '趋势为每日睡眠总时长，含小睡' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
+    <div class="metric-number" title="${sleep ? '趋势为醒来日主睡眠均值，不含小睡' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
       ${raw(spark(points, color))}
     </div>
     <small>${detail}</small>

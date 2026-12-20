@@ -482,3 +482,17 @@ async def test_agent_strict_range_selectors_and_legacy_text(demo_server, monkeyp
     series = {**window, "end_date": "2025-07-02", "metric": "steps"}
     assert (await call("query_metric_series", series))["error_code"] == "invalid_argument"
     assert (await call("query_metric_series", {**series, "granularity": "week"}))["status"] == "ok"
+
+
+
+async def test_explicit_metrics_scope_insights_and_schema_matches_today(demo_server):
+    from types import SimpleNamespace
+
+    today = (await call("get_health_context", {"metrics": ["sleep"], "days": 1}))["data"]["period"]["end_date"]
+    data = (await call("get_personal_insights", {"end_date": today, "metrics": ["sleep"]}))["data"]
+    assert set(data["baseline"]) == set(data["evidence"]) == {"sleep_minutes"}
+    assert data["associations"] == []
+    params = SimpleNamespace(name="get_health_context", arguments={"metrics": ["sleep"], "days": 1})
+    reply = await server._on_call_tool(None, params)
+    quality = reply.structured_content["data"]["evidence"]["sleep"]["quality"]
+    assert quality == "in_progress" and quality in server._METRIC_EVIDENCE_SCHEMA["properties"]["quality"]["enum"]

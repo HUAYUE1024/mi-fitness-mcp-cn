@@ -396,9 +396,9 @@ class Database(StorageMigrations, StorageQueries):
             VALUES (?, ?, CURRENT_TIMESTAMP, ?)
             ON CONFLICT(user_id, data_type) DO UPDATE SET
                 last_sync_at = CURRENT_TIMESTAMP,
-                last_record_timestamp = MAX(
+                last_record_timestamp = NULLIF(MAX(
                     COALESCE(last_record_timestamp, ''), COALESCE(excluded.last_record_timestamp, '')
-                )
+                ), '')
             """,
             (user_id, data_type, ts),
         )
