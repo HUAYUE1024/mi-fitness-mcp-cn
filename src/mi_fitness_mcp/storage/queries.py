@@ -7,12 +7,23 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from .schema import STEP_OBSERVED, TABLES, Table
 
 _DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
+
+
+def timestamp_key(iso: str) -> tuple[bool, datetime, str]:
+    """Compare instants exactly; keep legacy naive/unparseable values in lexical order."""
+    try:
+        stamp = datetime.fromisoformat(iso)
+        if stamp.tzinfo is not None:
+            return True, stamp, iso
+    except (TypeError, ValueError):
+        pass
+    return False, datetime.min, str(iso or "")
 
 
 def validate_date(value: str, name: str = "date") -> str:
@@ -39,6 +50,14 @@ def _next_day(value: str) -> str:
 
 
 class StorageQueries:
+    def has_time_index(self, data_type: str) -> bool:
+        """Don't turn a missing index into a full table scan per month."""
+        with self._get_connection() as conn:
+            return conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?",
+                (TABLES[data_type].time_index,),
+            ).fetchone() is not None
+
     @staticmethod
     def _select_clause(table: Table, columns: Sequence[str] | None) -> str:
         if not columns:
@@ -80,11 +99,30 @@ class StorageQueries:
         limit: int | None = None,
         descending: bool = False,
         columns: Sequence[str] | None = None,
+        after: tuple[str, int] | None = None,
+        include_rowid: bool = False,
     ) -> list[dict[str, Any]]:
         """按日期闭区间读取。时间列保存本地时区 ISO 串，字符串区间比较即可走 (user_id, 时间) 索引。"""
         table = TABLES[data_type]
         select_cols = self._select_clause(table, columns)
+        if include_rowid:
+            select_cols = f"rowid AS _cursor_rowid, {select_cols}"
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
+        if after is not None:
+            cursor_ts, cursor_rowid = after
+            next_day = _next_day(end_date)
+            if descending:
+                if cursor_ts < next_day:
+                    # Tighten the single upper bound so SQLite seeks directly from cursor_ts.
+                    where_sql = where_sql.replace(f"{table.time_col} < ?", f"{table.time_col} <= ?", 1)
+                    params[2] = cursor_ts
+                where_sql += f" AND ({table.time_col}, rowid) < (?, ?)"
+            else:
+                # Tighten the single lower bound so SQLite seeks directly from cursor_ts.
+                if cursor_ts > start_date:
+                    params[1] = cursor_ts
+                where_sql += f" AND ({table.time_col}, rowid) > (?, ?)"
+            params.extend((cursor_ts, int(cursor_rowid)))
         order = "DESC" if descending else "ASC"
         tail = f"WHERE {where_sql} ORDER BY {table.time_col} {order}, rowid {order}"
         if limit is not None:
@@ -103,6 +141,72 @@ class StorageQueries:
                 else:
                     return [dict(row) for row in cursor]
             return [dict(row) for row in conn.execute(f"SELECT {select_cols} FROM {table.name} {tail}", params)]
+
+    def query_latest(
+        self,
+        data_type: str,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        *,
+        columns: Sequence[str],
+        where: dict[str, Any] | None = None,
+        daily_metric: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """Latest row in the range, or latest non-null metric per local day."""
+        table = TABLES[data_type]
+        col = table.time_col
+        select = self._select_clause(table, columns)
+        if col not in columns:
+            raise ValueError(f"latest query must include {col}")
+        where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
+        if daily_metric is not None:
+            if daily_metric not in table.field_names:
+                raise ValueError(f"{data_type} 没有字段 {daily_metric!r}")
+            where_sql += f" AND {daily_metric} IS NOT NULL"
+        sql = f"SELECT rowid, {select} FROM {table.name} WHERE {where_sql}"
+
+        def candidates(conn: sqlite3.Connection) -> Iterator[sqlite3.Row]:
+            if daily_metric is None:
+                ranges = [(start_date, params[2])]
+            else:
+                days = (
+                    self._indexed_days(conn, table, *params, dense_only=True)
+                    if data_type in _DENSE_SKIP_TABLES and not where else None
+                )
+                if days is None:
+                    # Sparse, filtered, malformed legacy dates or missing index.
+                    yield from conn.execute(sql, params)
+                    return
+                ranges = [(d, _after_day_prefix(d)) for d in days]
+
+            for lower, upper in ranges:
+                bounds = [user_id, lower, upper, *params[3:]]
+                head = conn.execute(f"{sql} ORDER BY {col} DESC, rowid DESC LIMIT 1", bounds).fetchone()
+                if not head:
+                    continue
+                stamp = head[col]
+                aware, dt, _ = timestamp_key(stamp)
+                if not aware or dt.isoformat() != stamp:
+                    yield from conn.execute(sql, bounds)
+                    continue
+                yield head
+                # Same ISO shape, fractional seconds and offset: lexical order
+                # is instant order. Only exceptions need exact Python comparison.
+                # Offsets are <24h, so no contender can be >2 local days earlier.
+                bounds[1] = max(lower, date.fromordinal(max(1, dt.toordinal() - 2)).isoformat())
+                pattern = "????-??-??T??:??:??" + stamp[19:]
+                yield from conn.execute(f"{sql} AND {col} NOT GLOB ?", [*bounds, pattern])
+
+        winners: dict[str, tuple[tuple, sqlite3.Row]] = {}
+        with self._read_snapshot() as conn:
+            for row in candidates(conn):
+                stamp = row[col]
+                day = stamp[:10] if daily_metric is not None else ""
+                rank = (timestamp_key(stamp), row[0])
+                if day not in winners or rank > winners[day][0]:
+                    winners[day] = (rank, row)
+        return [{c: winners[d][1][c] for c in columns} for d in sorted(winners)]
 
     def export_rows(
         self,
@@ -184,6 +288,15 @@ class StorageQueries:
 
         return snapshot()
 
+    @staticmethod
+    def _stats_sql(column: str) -> str:
+        # Reuse the same SUM/COUNT accumulators instead of a third AVG step
+        # for every sample. COUNT(column) also excludes NULL on optional fields.
+        return (
+            f"COUNT({column}) AS count, SUM({column}) AS sum, MIN({column}) AS min, "
+            f"ROUND(1.0 * SUM({column}) / COUNT({column}), 1) AS avg, MAX({column}) AS max"
+        )
+
     def aggregate(
         self,
         data_type: str,
@@ -204,10 +317,7 @@ class StorageQueries:
         if group not in (None, "day", "hour"):
             raise ValueError("group 必须是 None、'day' 或 'hour'")
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, where)
-        stats = (
-            f"COUNT({column}) AS count, SUM({column}) AS sum, MIN({column}) AS min, "
-            f"ROUND(AVG({column}), 1) AS avg, MAX({column}) AS max"
-        )
+        stats = self._stats_sql(column)
         if group is None:
             sql = f"SELECT {stats} FROM {table.name} WHERE {where_sql}"
         else:
@@ -355,10 +465,7 @@ class StorageQueries:
         uid, lower, upper = params
         bounds = [bound for _, low, high in edges for bound in (low, high)]
         type_index = table.filtered_range_index("sample_type")
-        stats = (
-            "COUNT(bpm) AS count, SUM(bpm) AS sum, MIN(bpm) AS min, "
-            "ROUND(AVG(bpm), 1) AS avg, MAX(bpm) AS max"
-        )
+        stats = self._stats_sql("bpm")
         with_resting = stats + ", MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
         for i in range(len(edges)):
             with_resting += (
@@ -396,10 +503,12 @@ class StorageQueries:
                     }
                     all_zone_exprs = ""
                     if edges:
-                        all_zone_exprs = ", ".join(
-                            f"SUM(CASE WHEN bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
-                            for i in range(len(edges))
+                        zone_count = (
+                            "COUNT(*) FILTER (WHERE bpm >= ? AND bpm < ?)"
+                            if sqlite3.sqlite_version_info >= (3, 30, 0)
+                            else "SUM(CASE WHEN bpm >= ? AND bpm < ? THEN 1 ELSE 0 END)"
                         )
+                        all_zone_exprs = ", ".join(f"{zone_count} AS z_{i}" for i in range(len(edges)))
                         # Seek to each distinct type, including values from older imports.
                         # An equality on type lets the same index bound timestamp as well.
                         np_row = conn.execute(
@@ -441,20 +550,15 @@ class StorageQueries:
                 raw_rows, edges, resting_by_day=resting_by_day, non_passive_zones=non_passive_zones,
             )
 
-    @staticmethod
+    @classmethod
     def _format_heart_rate_summary(
+        cls,
         raw_rows: list[sqlite3.Row],
         edges: tuple[tuple[str, float, float], ...],
         *,
         resting_by_day: dict[str, int | None] | None = None,
         non_passive_zones: list[int] | None = None,
     ) -> dict[str, Any]:
-        if not raw_rows:
-            return {
-                "days": [],
-                "overall": {"count": 0, "sum": None, "min": None, "avg": None, "max": None},
-                "zone_samples": {name: 0 for name, _, _ in edges},
-            }
         days = [
             {
                 "date": r["bucket"],
@@ -470,15 +574,6 @@ class StorageQueries:
             }
             for r in raw_rows
         ]
-        total_count = sum(int(r["count"]) for r in raw_rows)
-        total_sum = sum(int(r["sum"]) for r in raw_rows)
-        overall = {
-            "count": total_count,
-            "sum": total_sum,
-            "min": min(r["min"] for r in raw_rows),
-            "avg": round(total_sum / total_count, 1) if total_count else None,
-            "max": max(r["max"] for r in raw_rows),
-        }
         zone_samples = {
             name: max(
                 0,
@@ -487,12 +582,39 @@ class StorageQueries:
             )
             for i, (name, _, _) in enumerate(edges)
         }
-        return {"days": days, "overall": overall, "zone_samples": zone_samples}
+        return {"days": days, "overall": cls.heart_rate_overall(raw_rows), "zone_samples": zone_samples}
+
+    @staticmethod
+    def heart_rate_overall(rows: Sequence[sqlite3.Row | dict[str, Any]]) -> dict[str, Any]:
+        """Combine days or months using sample counts, ignoring empty blocks."""
+        populated = [r for r in rows if r["count"]]
+        count = sum(r["count"] for r in populated)
+        total = sum(r["sum"] for r in populated)
+        return {
+            "count": count, "sum": total if count else None,
+            "min": min((r["min"] for r in populated), default=None),
+            "avg": round(total / count, 1) if count else None,
+            "max": max((r["max"] for r in populated), default=None),
+        }
+
+    def sample_mean(self, total: float, count: int) -> float | None:
+        """Match SQLite ROUND(AVG(column), 1), including halfway cases like 60.25."""
+        if not count:
+            return None
+        with self._get_connection() as conn:
+            return conn.execute("SELECT ROUND(? * 1.0 / ?, 1)", (total, count)).fetchone()[0]
 
     def period_heart_rate_stats(
         self, user_id: str, start_date: str, end_date: str
     ) -> tuple[float | None, float | None, int, int]:
         """Single-snapshot averages and sample counts, overall and resting."""
+        total, resting, n, nr = self.period_heart_rate_totals(user_id, start_date, end_date)
+        return self.sample_mean(total, n), self.sample_mean(resting, nr), n, nr
+
+    def period_heart_rate_totals(
+        self, user_id: str, start_date: str, end_date: str
+    ) -> tuple[float, float, int, int]:
+        """Keep exact sums for combining disjoint periods before rounding."""
         table = TABLES["heart_rate"]
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         type_index = table.filtered_range_index("sample_type")
@@ -500,13 +622,13 @@ class StorageQueries:
             if type_index:
                 try:
                     resting = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1), COUNT(*) FROM {table.name} INDEXED BY {type_index} "
+                        f"SELECT TOTAL(bpm), COUNT(*) FROM {table.name} INDEXED BY {type_index} "
                         f"WHERE user_id = ? AND sample_type = 'resting' "
                         f"AND timestamp >= ? AND timestamp < ?",
                         params,
                     ).fetchone()
                     overall = conn.execute(
-                        f"SELECT ROUND(AVG(bpm), 1), COUNT(*) FROM {table.name} WHERE {where_sql}",
+                        f"SELECT TOTAL(bpm), COUNT(*) FROM {table.name} WHERE {where_sql}",
                         params,
                     ).fetchone()
                     return overall[0], resting[0], overall[1], resting[1]
@@ -514,8 +636,7 @@ class StorageQueries:
                     if str(exc) != f"no such index: {type_index}":
                         raise
             row = conn.execute(
-                f"SELECT ROUND(AVG(bpm), 1), "
-                f"ROUND(AVG(CASE WHEN sample_type = 'resting' THEN bpm END), 1), "
+                f"SELECT TOTAL(bpm), TOTAL(CASE WHEN sample_type = 'resting' THEN bpm END), "
                 f"COUNT(bpm), COUNT(CASE WHEN sample_type = 'resting' THEN bpm END) "
                 f"FROM {table.name} WHERE {where_sql}",
                 params,
@@ -561,7 +682,7 @@ class StorageQueries:
         return [(r["date"], int(r["steps"])) for r in rows]
 
     def get_data_coverage(
-        self, user_id: str, data_types: Sequence[str] | None = None
+        self, user_id: str, data_types: Sequence[str] | None = None, *, include_fields: bool = False,
     ) -> list[dict[str, Any]]:
         """每类数据的首/末日期、有数据的天数与记录条数。"""
         results = []
@@ -594,6 +715,26 @@ class StorageQueries:
                 ).fetchone()
                 if row["first_date"]:
                     results.append({"data_type": data_type, **dict(row)})
+            if include_fields:
+                for item in results:
+                    table = TABLES[item["data_type"]]
+                    counts = {}
+                    optional = []
+                    for field, spec in table.fields:
+                        if not spec.startswith(("INTEGER", "REAL")):
+                            continue
+                        if field == "steps":
+                            optional.append(f"COUNT(CASE WHEN {STEP_OBSERVED} THEN steps END) AS steps")
+                        elif "NOT NULL" in spec:
+                            # All dense sample metrics are required; don't scan those tables again.
+                            counts[field] = item["record_count"]
+                        else:
+                            optional.append(f"COUNT({field}) AS {field}")
+                    if optional:
+                        counts.update(conn.execute(
+                            f"SELECT {', '.join(optional)} FROM {table.name} WHERE user_id = ?", (user_id,),
+                        ).fetchone())
+                    item["field_counts"] = counts
         return results
 
     def distinct_dates(

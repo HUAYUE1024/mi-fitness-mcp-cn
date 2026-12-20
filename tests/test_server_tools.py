@@ -10,11 +10,11 @@ from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.storage import Database
 
 EXPECTED_TOOLS = {
-    "get_connection_status", "sync_data", "get_sync_status", "get_profile", "get_daily_summary",
+    "get_connection_status", "sync_data", "get_sync_status", "cancel_sync", "get_profile", "get_daily_summary",
     "query_metric_series", "query_heart_rate", "query_body_measurements", "query_sleep",
     "query_workouts", "query_spo2", "query_stress", "query_abnormal_heart_beat", "get_data_coverage",
-    "get_health_overview", "get_period_report", "get_sleep_summary", "get_heart_rate_summary",
-    "get_personal_records", "find_data_gaps",
+    "get_health_overview", "get_health_context", "get_period_report", "get_sleep_summary", "get_heart_rate_summary",
+    "get_personal_records", "find_data_gaps", "get_personal_insights",
 }
 
 
@@ -45,6 +45,25 @@ async def test_every_tool_is_registered_with_a_valid_schema():
 
 
 @pytest.mark.asyncio
+async def test_agent_profile_filters_discovery_and_direct_calls_even_after_cache_hit(demo_server, monkeypatch):
+    coverage = (await call("get_data_coverage"))["data"]["coverage"]
+    day = max(item["last_date"] for item in coverage)
+    dates = {"start_date": day, "end_date": day}
+    assert (await call("query_heart_rate", dates))["status"] == "ok"
+    monkeypatch.setattr(server, "agent_mode", True)
+    tools = await server.list_tools()
+    assert {t.name for t in tools} == {
+        "get_health_context", "get_data_coverage", "get_period_report", "get_personal_insights", "query_metric_series",
+    }
+    assert all(t.output_schema and t.annotations.read_only_hint and not t.annotations.open_world_hint for t in tools)
+    for name in EXPECTED_TOOLS - {t.name for t in tools}:
+        assert (await call(name, dates))["error_code"] == "unknown_tool"
+    assert (await call("get_health_context", {"days": 7, "metrics": ["steps"]}))["data_mode"] == "demo"
+    monkeypatch.setattr(server, "query_service", None)
+    assert (await call("get_data_coverage"))["error_code"] == "not_configured"
+
+
+@pytest.mark.asyncio
 async def test_metric_enum_matches_what_the_service_supports():
     from mi_fitness_mcp.services.query_service import SERIES_METRICS
 
@@ -58,6 +77,9 @@ async def test_overview_and_report_tools(demo_server):
     assert overview["status"] == "ok" and overview["data"]["last_7_days"]["days_with_data"] > 0
     coverage = (await call("get_data_coverage"))["data"]["coverage"]
     last = max(c["last_date"] for c in coverage)
+    insight = await call("get_personal_insights", {"end_date": last, "window": 90})
+    assert insight["data"]["evidence"]["steps"]["coverage"]["days_in_range"] == 90
+    assert (await call("get_personal_insights", {"end_date": last, "window": 7}))["status"] == "error"
     first = last[:8] + "01"
     report = await call("get_period_report", {"start_date": first, "end_date": last})
     assert "metrics" in report["data"]
@@ -83,7 +105,12 @@ async def test_cache_version_failure_becomes_tool_error(demo_server, monkeypatch
         raise RuntimeError("fixture database unavailable")
 
     monkeypatch.setattr(server.query_service, "_cache_version", unavailable)
-    assert await call("get_health_overview") == {"status": "error", "error": "fixture database unavailable"}
+    assert await call("get_health_overview") == {
+        "status": "error",
+        "error": "fixture database unavailable",
+        "error_code": "internal_error",
+        "retryable": False,
+    }
 
 
 @pytest.mark.parametrize("value", [None, ""])
@@ -147,12 +174,15 @@ async def test_mcp_cold_reads_use_two_workers_and_hot_hit_does_not_submit(monkey
     started, release = threading.Event(), threading.Event()
     main_thread = threading.get_ident()
     monkeypatch.setattr(server, "query_service", Query())
-    args = {"start_date": "2025-04-01", "end_date": "2025-04-02"}
     server.clear_caches()
     with ThreadPoolExecutor(max_workers=2) as pool:
         monkeypatch.setattr(server, "_query_pool", pool)
-        tasks = [asyncio.create_task(server.call_tool("get_heart_rate_summary", {**args, "force_refresh": True}))
-                 for _ in range(4)]
+        # Distinct cold queries fan out across both query pool workers.
+        ranges = [
+            {"start_date": f"2025-04-0{i}", "end_date": f"2025-04-0{i + 1}"}
+            for i in range(1, 5)
+        ]
+        tasks = [asyncio.create_task(server.call_tool("get_heart_rate_summary", r)) for r in ranges]
         try:
             assert await asyncio.to_thread(started.wait, 5)
             assert len(calls) == 2
@@ -161,9 +191,261 @@ async def test_mcp_cold_reads_use_two_workers_and_hot_hit_does_not_submit(monkey
             release.set()
         outcomes = await asyncio.wait_for(asyncio.gather(*tasks), 5)
         assert len(calls) == 4 and len(set(calls)) == 2
-        cached = await server.call_tool("get_heart_rate_summary", args)
-        assert cached[0].text in [r[0].text for r in outcomes] and len(calls) == 4
+        cached = await server.call_tool("get_heart_rate_summary", ranges[0])
+        assert cached[0].text == outcomes[0][0].text and len(calls) == 4
     server.clear_caches()
+
+
+async def test_concurrent_force_refresh_coalesces_on_same_snapshot(monkeypatch):
+    import asyncio
+
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    class Query:
+        user_id = "fixture"
+
+        def get_heart_rate_summary(self, *args, **kwargs):
+            nonlocal calls
+            calls += 1
+            return {"days": [{"date": "2025-04-01", "avg": 70}], "overall": {"count": 1}}
+
+    async def slow_handler(args):
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"status": "ok", "data": {"days": [], "evidence": {}}}
+
+    monkeypatch.setattr(server, "query_service", Query())
+    orig_spec = server.TOOLS["get_heart_rate_summary"]
+    monkeypatch.setitem(
+        server.TOOLS,
+        "get_heart_rate_summary",
+        server.ToolSpec(orig_spec.description, orig_spec.properties, orig_spec.required, slow_handler),
+    )
+    server.clear_caches()
+    args = {"start_date": "2025-04-01", "end_date": "2025-04-02", "force_refresh": True}
+    tasks = [asyncio.create_task(server.call_tool("get_heart_rate_summary", args)) for _ in range(8)]
+    await asyncio.wait_for(started.wait(), 3)
+    await asyncio.sleep(0.01)
+    release.set()
+    results = await asyncio.wait_for(asyncio.gather(*tasks), 3)
+    assert calls == 1
+    assert len({r[0].text for r in results}) == 1
+    assert server.get_cache_stats()["mcp_response"]["coalesced"] >= 7
+    server.clear_caches()
+
+
+@pytest.mark.asyncio
+async def test_unified_is_error_and_strict_argument_validation(demo_server):
+    from types import SimpleNamespace
+
+    async def invoke(name, arguments=None):
+        return await server._on_call_tool(None, SimpleNamespace(name=name, arguments=arguments))
+
+    # P0-1: Every tool sets is_error=True on error, and False on valid empty data.
+    missing_date = await invoke("get_daily_summary", {})
+    assert missing_date.is_error is True
+    assert json.loads(missing_date.content[0].text)["error_code"] == "invalid_argument"
+
+    reversed_hr = await invoke("get_heart_rate_summary", {"start_date": "2025-04-05", "end_date": "2025-04-01"})
+    assert reversed_hr.is_error is True and reversed_hr.structured_content["status"] == "error"
+
+    empty_hr = await invoke("query_heart_rate", {"start_date": "2000-01-01", "end_date": "2000-01-02"})
+    assert empty_hr.is_error is False
+    assert json.loads(empty_hr.content[0].text)["data"]["count"] == 0
+
+    # P0-2: Reject float limits, boolean flags as int, invalid enums, and empty lists.
+    float_limit = await invoke("query_heart_rate", {"start_date": "2020-01-01", "end_date": "2030-01-01", "limit": 1.9})
+    assert float_limit.is_error is True and "integer" in json.loads(float_limit.content[0].text)["error"]
+
+    bad_sample_type = await invoke(
+        "query_heart_rate", {"start_date": "2020-01-01", "end_date": "2030-01-01", "sample_type": "bogus"}
+    )
+    assert bad_sample_type.is_error is True
+
+    bad_level = await invoke(
+        "query_stress", {"start_date": "2020-01-01", "end_date": "2030-01-01", "level": "extreme"}
+    )
+    assert bad_level.is_error is True
+
+    bad_fields = await invoke(
+        "query_heart_rate", {"start_date": "2020-01-01", "end_date": "2030-01-01", "fields": ["nope"]}
+    )
+    assert bad_fields.is_error is True
+
+
+@pytest.mark.asyncio
+async def test_cursor_pagination_and_truncation_signals_even_with_explicit_limit(demo_server):
+    coverage = (await call("get_data_coverage", {"data_types": ["heart_rate"]}))["data"]["coverage"][0]
+    start, end = coverage["first_date"], coverage["last_date"]
+
+    page1 = (await call("query_heart_rate", {"start_date": start, "end_date": end, "limit": 5}))["data"]
+    assert page1["count"] == 5
+    assert page1["has_more"] is True
+    assert page1["truncated"] is True
+    assert page1["limit_applied"] == 5
+    assert page1["total_available"] > 5
+    assert page1["next_cursor"]
+
+    page2 = (await call("query_heart_rate", {
+        "start_date": start, "end_date": end, "limit": 5, "cursor": page1["next_cursor"],
+    }))["data"]
+    assert page2["count"] == 5
+    assert page1["samples"][-1]["timestamp"] <= page2["samples"][0]["timestamp"]
+    assert page1["samples"] != page2["samples"]
+
+    # Invalid or cross-tool cursor is rejected.
+    bad = await call("query_spo2", {"start_date": start, "end_date": end, "cursor": page1["next_cursor"]})
+    assert bad["status"] == "error" and bad["error_code"] == "invalid_argument"
+
+
+@pytest.mark.asyncio
+async def test_token_optimization_detail_modes_and_health_context(demo_server):
+    from types import SimpleNamespace
+
+    coverage = (await call("get_data_coverage"))["data"]["coverage"]
+    first = min(c["first_date"] for c in coverage)
+    last = max(c["last_date"] for c in coverage)
+
+    full_series = await server.call_tool("query_metric_series", {
+        "metric": "steps", "start_date": first, "end_date": last, "detail": "full",
+    })
+    compact_series = await server.call_tool("query_metric_series", {
+        "metric": "steps", "start_date": first, "end_date": last, "detail": "compact",
+    })
+    summary_series = await server.call_tool("query_metric_series", {
+        "metric": "steps", "start_date": first, "end_date": last, "detail": "summary",
+    })
+    assert len(compact_series[0].text) < len(full_series[0].text)
+    assert len(summary_series[0].text) < len(compact_series[0].text)
+
+    # One-call get_health_context with structured output + full evidence
+    ctx_res = await server._on_call_tool(None, SimpleNamespace(
+        name="get_health_context",
+        arguments={"end_date": last, "days": 30, "detail": "compact"},
+    ))
+    assert not ctx_res.is_error
+    ctx = ctx_res.structured_content
+    assert ctx == json.loads(ctx_res.content[0].text)
+    assert set(ctx["data"]["metrics"]) == {"sleep", "steps", "heart_rate", "stress", "spo2"}
+    assert set(ctx["data"]["evidence"]) == {"sleep", "steps", "heart_rate", "stress", "spo2"}
+
+    window = {"start_date": first, "end_date": last}
+    result = await call("get_period_report", {**window, "detail": "summary", "chart_metric": "steps"})
+    assert set(result["data"]["daily"]) == {"steps"}
+    assert "previous_period" in result["data"]
+    assert "daily" not in (await call("get_period_report", window))["data"]
+    assert (await call("get_period_report", {**window, "chart_metric": "unknown"}))["error_code"] == "invalid_argument"
+    fields = (await call("get_data_coverage", {"include_fields": True, "data_types": ["workouts"]}))["data"]
+    workouts, = fields["coverage"]
+    assert workouts["field_counts"]["duration_minutes"] == workouts["record_count"]
+    assert "field_counts" not in coverage[0]
+    short = (await call("query_workouts", {**window, "detail": "compact"}))["data"]["workouts"]
+    assert short and all("duration_minutes" in w and "workout_id" not in w for w in short)
+    projected = await call("query_workouts", {**window, "detail": "compact", "fields": ["workout_id"]})
+    assert all(set(w) == {"workout_id"} for w in projected["data"]["workouts"])
+
+    # All analytics tools provide structured_content with evidence
+    for tool_name, tool_args in (
+        ("get_sleep_summary", {"start_date": first, "end_date": last}),
+        ("get_heart_rate_summary", {"start_date": first, "end_date": last, "detail": "summary"}),
+        ("get_personal_records", {}),
+        ("find_data_gaps", {"start_date": first, "end_date": last}),
+    ):
+        res = await server._on_call_tool(None, SimpleNamespace(name=tool_name, arguments=tool_args))
+        assert not res.is_error and res.structured_content is not None
+        assert "evidence" in res.structured_content["data"]
+
+    # Rich report evidence covers beyond just steps
+    report = (await call("get_period_report", {"start_date": first, "end_date": last}))["data"]
+    assert {"total_steps", "avg_daily_steps", "avg_sleep_minutes", "avg_heart_rate", "avg_spo2", "avg_stress"} <= set(
+        report["evidence"]
+    )
+    assert "tools" in server.get_cache_stats()
+
+
+@pytest.mark.asyncio
+async def test_sync_preview_only_and_cancel_sync(demo_server):
+    coverage = (await call("get_data_coverage"))["data"]["coverage"]
+    last = max(c["last_date"] for c in coverage)
+    preview = await call("sync_data", {
+        "start_date": last, "end_date": last, "preview_only": True, "data_types": ["daily_activity"],
+    })
+    assert preview["status"] == "ok" and preview["data"]["preview"] is True
+    missing_cancel = await call("cancel_sync", {"sync_id": "missing"})
+    assert missing_cancel["status"] == "error" and missing_cancel["error_code"] == "not_found"
+
+
+@pytest.mark.asyncio
+async def test_review_regressions_queued_cancel_per_key_cache_cursor_and_context(demo_server, monkeypatch):
+    import asyncio
+
+    from mi_fitness_mcp.cache import TTLCache
+    from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
+    from mi_fitness_mcp.services.query_service import metric_evidence
+
+    # 1) P0-1: Cancelling a queued background sync before it starts must release sync_active & mark cancelled.
+    monkeypatch.setattr(server, "demo_mode", False)
+
+    async def slow_sync(*_, **__):
+        await asyncio.sleep(10)
+        return {"status": "ok"}
+
+    monkeypatch.setattr(server, "_run_sync_data", slow_sync)
+    accepted = await call("sync_data", {"background": True})
+    assert accepted["status"] == "accepted" and server.sync_active is True
+    # Cancel immediately before event loop steps _background_sync.
+    cancelled = await call("cancel_sync", {"sync_id": accepted["sync_id"]})
+    assert cancelled["status"] == "ok" and cancelled["cancelled"] is True and cancelled["job_status"] == "cancelled"
+    assert server.sync_active is False
+
+    # 2) P1-2: TTLCache concurrent force_refresh on distinct keys preserves both fresh values.
+    c = TTLCache("review_per_key")
+    c.set("k2", "stale2", 60)
+    c.set("k3", "stale3", 60)
+    gate = asyncio.Event()
+
+    async def refresh_k2():
+        return "fresh2"
+
+    async def refresh_k3():
+        await gate.wait()
+        return "fresh3"
+
+    t3 = asyncio.create_task(c.get_or_set_async("k3", refresh_k3, 60, force_refresh=True))
+    await asyncio.sleep(0)
+    assert await c.get_or_set_async("k2", refresh_k2, 60, force_refresh=True) == "fresh2"
+    gate.set()
+    assert await t3 == "fresh3"
+    assert c.get("k2") == (True, "fresh2")
+    assert c.get("k3") == (True, "fresh3")
+
+    # 3) P1-3 & P2-5: limit == MAX_SQLITE_LIMIT does not overflow, and cursor is bound to filter/date scope.
+    coverage = (await call("get_data_coverage"))["data"]["coverage"]
+    last = max(item["last_date"] for item in coverage)
+    first = min(item["first_date"] for item in coverage)
+    big_limit = await call("query_heart_rate", {"start_date": last, "end_date": last, "limit": MAX_SQLITE_LIMIT})
+    assert big_limit["status"] == "ok"
+    p1 = await call("query_heart_rate", {"start_date": first, "end_date": last, "limit": 2})
+    bad_scope = await call("query_heart_rate", {
+        "start_date": last, "end_date": last, "limit": 2, "cursor": p1["data"]["next_cursor"],
+    })
+    assert bad_scope["status"] == "error" and bad_scope["error_code"] == "invalid_argument"
+
+    # 4) P1-4: metric_evidence clamps observed_days so malformed legacy timestamps never break schema bounds.
+    ev = metric_evidence("2024-02-29", "2024-03-01", "bpm", 3, "2024-03-01")
+    assert ev["coverage"]["observed_days"] == 2
+    assert ev["coverage"]["missing_days"] == 0
+    assert ev["coverage"]["ratio"] == 1.0
+
+    # 5) P1-1 & P3-1: get_health_context workouts has no unit-mismatched baseline_mean, and compare="none" works near date.min.
+    ctx = (await call("get_health_context", {"days": 7, "end_date": last, "metrics": ["steps", "workouts"], "compare": "none"}))["data"]
+    assert "baseline_mean" not in ctx["metrics"]["workouts"]
+    assert "previous_period" not in ctx
+    near_min = await call("get_health_context", {"days": 7, "end_date": "0001-01-10", "compare": "none"})
+    assert near_min["status"] == "ok"
 
 
 @pytest.mark.asyncio

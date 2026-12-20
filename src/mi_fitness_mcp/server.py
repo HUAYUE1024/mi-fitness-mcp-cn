@@ -6,17 +6,20 @@ import asyncio
 import json
 import logging
 import os
+import threading
+import time
 import uuid
+from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from mcp.server import Server
-from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool
+from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAnnotations
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.cache import (
@@ -33,6 +36,8 @@ from mi_fitness_mcp.mcp_queries import (
     FORCE_REFRESH,
     RANGE,
     _optional_str_list,
+    _strict_bool,
+    _strict_str,
     register_query_tools,
 )
 
@@ -41,8 +46,21 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_STRUCTURED_TOOLS = frozenset({"get_health_overview", "get_period_report", "query_metric_series"})
-_SYNC_RESULT_TOOLS = frozenset({"sync_data", "get_sync_status"})
+_AGENT_TOOLS = frozenset({
+    "get_health_context", "get_period_report", "get_data_coverage", "query_metric_series", "get_personal_insights",
+})
+_STRUCTURED_TOOLS = frozenset({
+    "get_data_coverage",
+    "get_health_overview",
+    "get_health_context",
+    "get_period_report",
+    "get_personal_insights",
+    "query_metric_series",
+    "get_sleep_summary",
+    "get_heart_rate_summary",
+    "get_personal_records",
+    "find_data_gaps",
+})
 _METRIC_EVIDENCE_SCHEMA = {
     "type": "object",
     "required": ["start_date", "end_date", "data_through", "unit", "coverage"],
@@ -51,6 +69,9 @@ _METRIC_EVIDENCE_SCHEMA = {
         "end_date": {"type": "string", "format": "date"},
         "data_through": {"type": ["string", "null"], "format": "date"},
         "unit": {"type": "string"},
+        "source": {"type": ["string", "null"]},
+        "quality": {"type": "string", "enum": ["complete", "partial", "empty"]},
+        "sample_count": {"type": "integer", "minimum": 0},
         "coverage": {
             "type": "object",
             "required": ["days_in_range", "observed_days", "missing_days", "ratio"],
@@ -74,10 +95,111 @@ _TRUSTED_OUTPUT = {
             "properties": {"evidence": {"type": "object", "additionalProperties": _METRIC_EVIDENCE_SCHEMA}},
         },
         "error": {"type": "string"},
+        "error_code": {"type": "string"},
+        "retryable": {"type": "boolean"},
     },
     "if": {"properties": {"status": {"const": "ok"}}},
     "then": {"required": ["data"]},
 }
+
+_MCP_CACHE_MAX_BYTES = 8 * 1024 * 1024
+_MCP_CACHE_MAX_ENTRY_BYTES = 256 * 1024
+_DEFAULT_QUERY_TIMEOUT_SECONDS = 30.0
+
+
+def _mcp_entry_weight(item: Any) -> int:
+    text = item[1] if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], str) else str(item)
+    size = len(text.encode("utf-8"))
+    if size > _MCP_CACHE_MAX_ENTRY_BYTES:
+        return _MCP_CACHE_MAX_BYTES + 1  # Skip caching oversized raw payloads.
+    return max(1, size)
+
+
+def _query_timeout_seconds() -> float | None:
+    raw = os.environ.get("MI_FITNESS_QUERY_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return _DEFAULT_QUERY_TIMEOUT_SECONDS
+    try:
+        val = float(raw.strip())
+        return val if val > 0 else None
+    except ValueError:
+        return _DEFAULT_QUERY_TIMEOUT_SECONDS
+
+
+def _error(message: str, *, code: str = "internal_error", retryable: bool = False) -> dict[str, Any]:
+    return {
+        "status": "error",
+        "error": message,
+        "error_code": code,
+        "retryable": retryable,
+    }
+
+
+class _NotConfiguredError(RuntimeError):
+    """Raised when the local query service has not been initialized."""
+
+
+def _classify_error(exc: BaseException) -> tuple[str, str, bool]:
+    if isinstance(exc, _NotConfiguredError):
+        return "not_configured", str(exc), False
+    if isinstance(exc, KeyError):
+        return "invalid_argument", f"Missing required parameter: {exc}", False
+    if isinstance(exc, (ValueError, TypeError)):
+        return "invalid_argument", str(exc), False
+    if isinstance(exc, TimeoutError):
+        return "timeout", "Query timed out", True
+    if type(exc).__name__ == "SyncInProgressError":
+        return "sync_in_progress", str(exc), True
+    return "internal_error", str(exc), False
+
+
+class _ToolStats:
+    """Thread-safe per-tool latency, response size, and error telemetry."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._by_tool: dict[str, dict[str, Any]] = {}
+
+    def record(self, name: str, elapsed_ms: float, payload_bytes: int, is_error: bool) -> None:
+        with self._lock:
+            entry = self._by_tool.get(name)
+            if entry is None:
+                entry = {
+                    "calls": 0,
+                    "errors": 0,
+                    "total_bytes": 0,
+                    "latencies_ms": deque(maxlen=128),
+                }
+                self._by_tool[name] = entry
+            entry["calls"] += 1
+            if is_error:
+                entry["errors"] += 1
+            entry["total_bytes"] += payload_bytes
+            entry["latencies_ms"].append(elapsed_ms)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._by_tool.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        with self._lock:
+            out: dict[str, Any] = {}
+            for name, entry in self._by_tool.items():
+                lats = sorted(entry["latencies_ms"])
+                calls = entry["calls"]
+                p50 = lats[len(lats) // 2] if lats else 0.0
+                p95 = lats[min(len(lats) - 1, int(len(lats) * 0.95))] if lats else 0.0
+                out[name] = {
+                    "calls": calls,
+                    "errors": entry["errors"],
+                    "avg_bytes": round(entry["total_bytes"] / calls) if calls else 0,
+                    "p50_ms": round(p50, 2),
+                    "p95_ms": round(p95, 2),
+                }
+            return out
+
+
+_tool_stats = _ToolStats()
 
 
 async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
@@ -85,19 +207,22 @@ async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
 
 
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
-    content = await call_tool(params.name, params.arguments)
+    payload, text = await _call_tool_payload(params.name, params.arguments)
+    content = [TextContent(type="text", text=text)]
+    is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
     if params.name in _STRUCTURED_TOOLS:
-        payload = json.loads(content[0].text)
-        return CallToolResult(content=content, structured_content=payload, is_error=payload["status"] == "error")
-    if params.name in _SYNC_RESULT_TOOLS:
-        status = json.loads(content[0].text)["status"]
-        return CallToolResult(content=content, is_error=status in {"error", "incomplete", "partial", "cancelled"})
-    return CallToolResult(content=content)
+        return CallToolResult(content=content, structured_content=payload, is_error=is_error)
+    return CallToolResult(content=content, is_error=is_error)
 
 
 app = Server(
     "mi-fitness-mcp",
     version=__version__,
+    instructions=(
+        "Local Xiaomi fitness history. Start with get_health_context using only requested metrics and days. "
+        "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
+        "and data_through. Missing is not zero. Never ask for login secrets. Do not diagnose from these data."
+    ),
     on_list_tools=_on_list_tools,
     on_call_tool=_on_call_tool,
 )
@@ -108,11 +233,17 @@ adapter = None
 sync_service = None
 query_service = None
 demo_mode = False
+agent_mode = False
+_lazy_credentials: tuple[str, str] | None = None
 sync_tasks: dict[str, dict[str, Any]] = {}
 sync_active = False
 MAX_SYNC_TASKS = 100
 DEFAULT_SAMPLE_LIMIT = 500
-_mcp_response_cache = TTLCache("mcp_json", copy_on_read=False)
+_mcp_response_cache = TTLCache(
+    "mcp_json",
+    copy_on_read=False,
+    budget=(_MCP_CACHE_MAX_BYTES, _mcp_entry_weight),
+)
 _query_pool: ThreadPoolExecutor | None = None
 _CACHEABLE_TOOLS = frozenset(
     {
@@ -127,13 +258,42 @@ _CACHEABLE_TOOLS = frozenset(
         "query_abnormal_heart_beat",
         "get_data_coverage",
         "get_health_overview",
+        "get_health_context",
         "get_period_report",
         "get_sleep_summary",
         "get_heart_rate_summary",
+        "get_personal_insights",
         "get_personal_records",
         "find_data_gaps",
     }
 )
+
+
+def _ensure_cloud_services() -> None:
+    """Materialize cloud adapter and SyncService lazily on first cloud/sync tool call."""
+    global adapter, sync_service, _lazy_credentials
+    if demo_mode or (adapter is not None and sync_service is not None):
+        return
+    if config is None or db is None or _lazy_credentials is None:
+        return
+    user_id, pass_token = _lazy_credentials
+    if not (user_id and pass_token):
+        return
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.services.sync_service import SyncService
+
+    if adapter is None:
+        built = MiFitnessCloudAdapter(
+            user_id=user_id, pass_token=pass_token, region=config.region
+        )
+        built.http_timeout = config.http_timeout_seconds
+        built.request_retries = config.request_retries
+        built.max_pages = config.max_pages
+        adapter = built
+    if sync_service is None:
+        sync_service = SyncService(
+            adapter, db, config.default_lookback_days, config.sync_chunk_days
+        )
 
 
 def _default_sample_limit() -> int | None:
@@ -159,8 +319,11 @@ def clear_caches() -> None:
 
 
 def get_cache_stats() -> dict[str, Any]:
-    """Return observability metrics for every active cache layer."""
-    stats: dict[str, Any] = {"mcp_response": _mcp_response_cache.stats()}
+    """Return observability metrics for every active cache layer and tool telemetry."""
+    stats: dict[str, Any] = {
+        "mcp_response": _mcp_response_cache.stats(),
+        "tools": _tool_stats.snapshot(),
+    }
     if query_service is not None and hasattr(query_service, "cache_stats"):
         stats["query_service"] = query_service.cache_stats()
     if adapter is not None and hasattr(adapter, "cache_stats"):
@@ -214,9 +377,17 @@ class ToolSpec:
         schema: dict[str, Any] = {"type": "object", "properties": self.properties}
         if self.required:
             schema["required"] = list(self.required)
+        output = _TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None
+        if name == "get_data_coverage":
+            output = {"type": "object", "required": ["status"], "properties": {
+                "status": {"enum": ["ok", "error"]},
+                "data": {"type": "object", "required": ["coverage"], "properties": {"coverage": {"type": "array"}}},
+            }}
         return Tool(
             name=name, description=self.description, input_schema=schema,
-            output_schema=_TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None,
+            output_schema=output,
+            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+            if name in _AGENT_TOOLS else None,
         )
 
 
@@ -236,8 +407,12 @@ def tool(
     return register
 
 
+def _enabled(name: str) -> bool:
+    return not agent_mode or name in _AGENT_TOOLS
+
+
 async def list_tools() -> list[Tool]:
-    return [spec.tool(name) for name, spec in TOOLS.items()]
+    return [spec.tool(name) for name, spec in TOOLS.items() if _enabled(name)]
 
 
 def _serialize(payload: dict[str, Any]) -> str:
@@ -249,22 +424,42 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
         return None
     if name == "get_health_overview":
         return arguments.get("date") or local_today_str()
+    if name == "get_health_context":
+        return arguments.get("end_date") or local_today_str()
     return arguments.get("end_date") or arguments.get("date")
 
 
-async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
-    spec = TOOLS.get(name)
-    args = arguments or {}
+async def _call_tool_payload(
+    name: str, arguments: dict[str, Any] | None
+) -> tuple[dict[str, Any], str]:
+    t0 = time.perf_counter()
+    # Enforce the same allowlist on direct calls, before any cache lookup.
+    spec = TOOLS.get(name) if _enabled(name) else None
     if spec is None:
-        return [TextContent(type="text", text=_serialize({"status": "error", "error": f"Unknown tool: {name}"}))]
+        payload = _error(f"Unknown tool: {name}", code="unknown_tool", retryable=False)
+        text = _serialize(payload)
+        _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), True)
+        return payload, text
 
+    if arguments is not None and not isinstance(arguments, dict):
+        payload = _error("Tool arguments must be a JSON object", code="invalid_argument", retryable=False)
+        text = _serialize(payload)
+        _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), True)
+        return payload, text
+
+    args = arguments or {}
     try:
-        force_refresh = bool(args.get("force_refresh", False))
+        force_refresh = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
+        timeout = _query_timeout_seconds()
         if name in _CACHEABLE_TOOLS and query_service is not None:
             qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
             clear_epoch = getattr(query_service, "_clear_epoch", 0)
             cache_params = {k: v for k, v in args.items() if k != "force_refresh"}
-            if name == "get_personal_records" or (name == "get_health_overview" and not cache_params.get("date")):
+            if (
+                name == "get_personal_records"
+                or (name == "get_health_overview" and not cache_params.get("date"))
+                or (name == "get_health_context" and not cache_params.get("end_date"))
+            ):
                 cache_params["_today"] = local_today_str()
             cache_key = make_cache_key(
                 "mcp_json",
@@ -275,38 +470,65 @@ async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextCon
             )
             ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
 
-            async def _run_and_encode() -> str:
+            async def _run_and_encode() -> tuple[dict[str, Any], str]:
                 if iscoroutinefunction(spec.handler):
-                    return _serialize(await spec.handler(args))
+                    res = await spec.handler(args)
+                    return res, _serialize(res)
 
-                def read() -> str:
-                    return _serialize(spec.handler(args))
+                def read() -> tuple[dict[str, Any], str]:
+                    qs_db = getattr(query_service, "db", None)
+                    deadline_ctx = (
+                        qs_db.query_deadline(timeout)
+                        if qs_db is not None and hasattr(qs_db, "query_deadline")
+                        else nullcontext()
+                    )
+                    with deadline_ctx:
+                        res = spec.handler(args)
+                        return res, _serialize(res)
 
                 if _query_pool is None:
                     return read()
-                return await asyncio.get_running_loop().run_in_executor(_query_pool, read)
+                fut = asyncio.get_running_loop().run_in_executor(_query_pool, read)
+                if timeout is not None:
+                    return await asyncio.wait_for(fut, timeout=timeout)
+                return await fut
 
-            text = await _mcp_response_cache.get_or_set_async(
-                cache_key, _run_and_encode, ttl, force_refresh=force_refresh
+            payload, text = await _mcp_response_cache.get_or_set_async(
+                cache_key,
+                _run_and_encode,
+                ttl,
+                force_refresh=force_refresh,
+                coalesce_refresh=True,
             )
-            return [TextContent(type="text", text=text)]
+            is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
+            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+            return payload, text
 
         result = spec.handler(args)
         if isinstance(result, Awaitable):
             result = await result
-    except (ValueError, KeyError) as exc:
-        message = f"Missing required parameter: {exc}" if isinstance(exc, KeyError) else str(exc)
-        result = {"status": "error", "error": message}
     except Exception as exc:
-        logger.exception("Mi Fitness tool error")
-        result = {"status": "error", "error": str(exc)}
-    return [TextContent(type="text", text=_serialize(result))]
+        code, message, retryable = _classify_error(exc)
+        if code == "internal_error":
+            logger.exception("Mi Fitness tool error")
+        result = _error(message, code=code, retryable=retryable)
+
+    text = _serialize(result)
+    is_err = result.get("status") in {"error", "incomplete", "partial", "cancelled"}
+    _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+    return result, text
+
+
+async def call_tool(name: str, arguments: dict[str, Any] | None) -> list[TextContent]:
+    _, text = await _call_tool_payload(name, arguments)
+    return [TextContent(type="text", text=text)]
 
 
 def _ok(data: dict[str, Any]) -> dict[str, Any]:
     return {
         "status": "ok",
         "source": "cache",
+        "data_mode": "demo" if demo_mode else "local",
         "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
         "timezone": config.timezone if config else "UTC",
         "data": data,
@@ -315,7 +537,9 @@ def _ok(data: dict[str, Any]) -> dict[str, Any]:
 
 def _need_query() -> AnalyticsService:
     if query_service is None:
-        raise ValueError("Query service not initialized")
+        if agent_mode:
+            raise _NotConfiguredError("Set up and sync locally, then restart the agent server, or use --demo")
+        raise _NotConfiguredError("Query service not initialized")
     return query_service
 
 
@@ -348,7 +572,8 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
             "message": "Server not configured.",
         }
 
-    force = bool(args.get("force_refresh", False))
+    _ensure_cloud_services()
+    force = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
     connected = False
     syncing = bool(sync_active or (sync_service and sync_service.sync_in_progress))
     if adapter is not None:
@@ -401,8 +626,23 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
 async def _background_sync(sync_id: str, arguments: dict) -> None:
     global sync_active
     try:
-        sync_tasks[sync_id].update(status="running", started_at=datetime.now(UTC).isoformat())
-        sync_tasks[sync_id] = await _run_sync_data(arguments, sync_id)
+        progress: dict[str, Any] = {}
+        sync_tasks[sync_id].update(
+            status="running", started_at=datetime.now(UTC).isoformat(), progress=progress,
+        )
+
+        def on_progress(chunk: dict[str, Any]) -> None:
+            dt = chunk["data_type"]
+            done = progress.get(dt, {}).get("completed_chunks", 0)
+            progress[dt] = {**chunk, "completed_chunks": done + (chunk.get("status") == "ok")}
+
+        if _run_sync_data is _DEFAULT_RUN_SYNC_DATA:
+            result = await _run_sync_data(arguments, sync_id, on_progress=on_progress)
+        else:
+            result = await _run_sync_data(arguments, sync_id)
+        if progress and "progress" not in result:
+            result = {**result, "progress": progress}
+        sync_tasks[sync_id] = result
     except asyncio.CancelledError:
         sync_tasks[sync_id] = {"sync_id": sync_id, "status": "cancelled"}
         raise
@@ -413,6 +653,7 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
             "status": "error",
             "error_code": type(exc).__name__,
             "error": str(exc),
+            "retryable": False,
         }
     finally:
         sync_active = False
@@ -420,7 +661,7 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
 
 @tool(
     "sync_data",
-    "Sync Mi Fitness cloud data into local SQLite (incremental by default; last 30 days on first run). Set background=true for wide ranges and poll get_sync_status.",
+    "Sync Mi Fitness cloud data into local SQLite. Supports gaps_only, preview_only (no cloud calls), and background jobs.",
     {
         "data_types": {
             "type": "array",
@@ -430,25 +671,79 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
         **RANGE,
         "force_full_sync": {
             "type": "boolean",
-            "description": "Ignore cursor; re-fetch range",
+            "description": "Ignore cursor and re-fetch range",
+        },
+        "gaps_only": {
+            "type": "boolean",
+            "default": False,
+            "description": "Sync only missing whole-day gaps (1-90 days, core 5 types)",
+        },
+        "preview_only": {
+            "type": "boolean",
+            "default": False,
+            "description": "Preview missing-day gaps locally without connecting to cloud",
         },
         "background": {
             "type": "boolean",
             "default": False,
             "description": "Run async and return sync_id",
         },
-        **FORCE_REFRESH,
     },
 )
 async def _handle_sync_data(arguments: dict) -> dict:
     global sync_active
+    from mi_fitness_mcp.storage import validate_date
+
+    preview_only = _strict_bool(arguments.get("preview_only"), "preview_only", default=False)
+    gaps_only = _strict_bool(arguments.get("gaps_only"), "gaps_only", default=False)
+    background = _strict_bool(arguments.get("background"), "background", default=False)
+    force_full = _strict_bool(arguments.get("force_full_sync"), "force_full_sync", default=False)
+    if not force_full and arguments.get("force_refresh") is not None:
+        force_full = _strict_bool(arguments.get("force_refresh"), "force_refresh", default=False)
+
+    start_arg = arguments.get("start_date")
+    end_arg = arguments.get("end_date")
+    if start_arg is not None:
+        if not isinstance(start_arg, str):
+            raise ValueError("start_date must be a YYYY-MM-DD string")
+        validate_date(start_arg, "start_date")
+    if end_arg is not None:
+        if not isinstance(end_arg, str):
+            raise ValueError("end_date must be a YYYY-MM-DD string")
+        validate_date(end_arg, "end_date")
+    if start_arg is not None and end_arg is not None and start_arg > end_arg:
+        raise ValueError("start_date must not be after end_date")
+
+    data_types = _optional_str_list(arguments.get("data_types"), "data_types")
+    if data_types is not None and not data_types:
+        raise ValueError("data_types must not be empty")
+    if gaps_only:
+        from mi_fitness_mcp.services.sync_service import validate_gap_request
+
+        validate_gap_request(data_types, start_arg, end_arg, force_full)
+
+    if preview_only:
+        qs = _need_query()
+        if not start_arg or not end_arg:
+            raise ValueError("preview_only requires explicit start_date and end_date")
+        gaps = qs.find_data_gaps(start_arg, end_arg, data_types)
+        return _ok({
+            "preview": True,
+            "start_date": start_arg,
+            "end_date": end_arg,
+            "gaps_only": gaps_only,
+            "missing_days_total": sum(g["missing_days"] for g in gaps),
+            "gaps": gaps,
+        })
+
     if demo_mode:
-        return {"status": "error", "error": "演示模式不连接小米云，无需同步"}
+        return _error("演示模式不连接小米云，无需同步", code="not_configured", retryable=False)
+
     if sync_active:  # 检查与占位之间没有 await，前台/后台预占是原子的
-        return {"status": "error", "error": "Another synchronization is in progress"}
+        return _error("Another synchronization is in progress", code="sync_in_progress", retryable=True)
     sync_active = True
 
-    if arguments.get("background"):
+    if background:
         try:
             _prune_sync_tasks()
             sync_id = str(uuid.uuid4())
@@ -457,9 +752,19 @@ async def _handle_sync_data(arguments: dict) -> dict:
                 "status": "queued",
                 "created_at": datetime.now(UTC).isoformat(),
             }
-            sync_tasks[sync_id]["task"] = asyncio.create_task(
+            task = asyncio.create_task(
                 _background_sync(sync_id, {**arguments, "background": False})
             )
+            sync_tasks[sync_id]["task"] = task
+
+            def _on_sync_done(done_task: asyncio.Task[None], *, _sid: str = sync_id) -> None:
+                global sync_active
+                entry = sync_tasks.get(_sid)
+                if done_task.cancelled() and (entry is None or entry.get("status") in {"queued", "running"}):
+                    sync_tasks[_sid] = {"sync_id": _sid, "status": "cancelled"}
+                sync_active = False
+
+            task.add_done_callback(_on_sync_done)
             return {"status": "accepted", "sync_id": sync_id}
         except Exception:
             sync_active = False
@@ -471,15 +776,16 @@ async def _handle_sync_data(arguments: dict) -> dict:
 
 
 def _handle_get_sync_status(arguments: dict) -> dict:
-    state = sync_tasks.get(arguments.get("sync_id"))
+    sync_id = _strict_str(arguments.get("sync_id"), "sync_id")
+    state = sync_tasks.get(sync_id)
     if state is None:
-        return {"status": "error", "error": "Unknown sync_id"}
+        return _error("Unknown sync_id", code="not_found", retryable=False)
     return {key: value for key, value in state.items() if key != "task"}
 
 
 @tool(
     "get_sync_status",
-    "Get progress and result of a background sync job.",
+    "Get live progress and result of a background sync job.",
     {"sync_id": {"type": "string", "description": "Job ID from sync_data"}},
     ("sync_id",),
 )
@@ -487,37 +793,90 @@ async def _get_sync_status_tool(arguments: dict) -> dict:
     return _handle_get_sync_status(arguments)
 
 
-async def _run_sync_data(arguments: dict, sync_id: str | None = None) -> dict:
-    from mi_fitness_mcp.services.sync_service import SyncInProgressError
+@tool(
+    "cancel_sync",
+    "Cancel an active background sync job by sync_id.",
+    {"sync_id": {"type": "string", "description": "Job ID from sync_data"}},
+    ("sync_id",),
+)
+async def _handle_cancel_sync(arguments: dict) -> dict:
+    sync_id = _strict_str(arguments.get("sync_id"), "sync_id")
+    state = sync_tasks.get(sync_id)
+    if state is None:
+        return _error("Unknown sync_id", code="not_found", retryable=False)
+    task = state.get("task")
+    if task is None or task.done():
+        return {"status": "ok", "sync_id": sync_id, "cancelled": False, "job_status": state.get("status")}
+    task.cancel()
+    with suppress(asyncio.CancelledError, Exception):
+        await task
+    final_status = sync_tasks.get(sync_id, {}).get("status")
+    return {
+        "status": "ok",
+        "sync_id": sync_id,
+        "cancelled": final_status == "cancelled",
+        "job_status": final_status,
+    }
 
+
+async def _run_sync_data(
+    arguments: dict,
+    sync_id: str | None = None,
+    *,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
+) -> dict:
+    from mi_fitness_mcp.services.sync_service import SyncInProgressError, validate_gap_request
+
+    _ensure_cloud_services()
     if not sync_service:
-        return {"status": "error", "error": "Sync service not initialized"}
+        return _error("Sync service not initialized", code="not_configured", retryable=False)
     data_types = _optional_str_list(arguments.get("data_types"), "data_types")
     if data_types == []:
-        return {"status": "error", "error": "data_types must not be empty"}
+        return _error("data_types must not be empty", code="invalid_argument", retryable=False)
+    gaps_only = _strict_bool(arguments.get("gaps_only"), "gaps_only", default=False)
+    force = _strict_bool(arguments.get("force_full_sync"), "force_full_sync", default=False)
+    if not force and arguments.get("force_refresh") is not None:
+        force = _strict_bool(arguments.get("force_refresh"), "force_refresh", default=False)
+    if gaps_only:
+        validate_gap_request(data_types, arguments.get("start_date"), arguments.get("end_date"), force)
     if not adapter.is_connected() and not await adapter.connect():
-        return {"status": "error", "error": getattr(adapter, "last_error", None) or "Not connected"}
-    force = bool(arguments.get("force_full_sync", False) or arguments.get("force_refresh", False))
+        return _error(
+            getattr(adapter, "last_error", None) or "Not connected",
+            code="connection_failed",
+            retryable=True,
+        )
     try:
+        kwargs: dict[str, Any] = {
+            "timeout_seconds": config.sync_type_timeout_seconds,
+            "sync_id": sync_id,
+            "gaps_only": gaps_only,
+        }
+        if on_progress is not None:
+            kwargs["on_progress"] = on_progress
         raw = await sync_service.sync_many(
             data_types or None,
             arguments.get("start_date"),
             arguments.get("end_date"),
             force,
-            timeout_seconds=config.sync_type_timeout_seconds,
-            sync_id=sync_id,
+            **kwargs,
         )
         return _compact_sync_result(raw)
-    except (ValueError, SyncInProgressError) as exc:
-        return {"status": "error", "error": str(exc)}
+    except SyncInProgressError as exc:
+        return _error(str(exc), code="sync_in_progress", retryable=True)
+    except ValueError as exc:
+        return _error(str(exc), code="invalid_argument", retryable=False)
+
+
+_DEFAULT_RUN_SYNC_DATA = _run_sync_data
 
 
 @tool("get_profile", "Get account user ID and configured timezone.")
 async def _handle_get_profile(_: dict | None = None) -> dict:
     if demo_mode:
         return _ok({"profile": {"user_id": "demo", "timezone": "Asia/Shanghai", "devices": []}})
+    _ensure_cloud_services()
     if not adapter or not adapter.is_connected():
-        return {"status": "error", "error": "Not connected to data source"}
+        return _error("Not connected to data source", code="not_connected", retryable=True)
     return {
         "status": "ok",
         "source": config.mode if config else "unknown",
@@ -549,49 +908,46 @@ def configure_demo() -> None:
     demo_mode = True
 
 
-async def main(demo: bool = False):
-    global config, db, adapter, sync_service, query_service, demo_mode, _query_pool
+async def main(demo: bool = False, *, agent: bool = False):
+    global config, db, adapter, sync_service, query_service, demo_mode, _query_pool, _lazy_credentials
+    global agent_mode
     from mcp.server.stdio import stdio_server
 
     from mi_fitness_mcp.config import load_config
 
+    agent_mode = agent
     demo_mode = False
     db = adapter = sync_service = query_service = None
+    _lazy_credentials = None
     pool = None
     try:
         if demo:
-            config = load_config()
+            try:
+                config = load_config(initialize=False)
+            except TypeError:
+                config = load_config()
             configure_demo()
         else:
             from mi_fitness_mcp.auth import load_default_account
             from mi_fitness_mcp.services.analytics import AnalyticsService
             from mi_fitness_mcp.storage import Database
 
-            config, user_id, pass_token = await asyncio.to_thread(load_default_account)
-            db = Database(config.database_path)
-            if user_id and pass_token:
-                from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-                from mi_fitness_mcp.services.sync_service import SyncService
-
-                adapter = MiFitnessCloudAdapter(
-                    user_id=user_id, pass_token=pass_token, region=config.region
-                )
-                adapter.http_timeout = config.http_timeout_seconds
-                adapter.request_retries = config.request_retries
-                adapter.max_pages = config.max_pages
-                # MCP stdio 必须先可用，状态/同步工具按需连接。
-                sync_service = SyncService(
-                    adapter, db, config.default_lookback_days, config.sync_chunk_days
-                )
-            query_service = AnalyticsService(
-                db, (adapter.get_user_id() if adapter else None) or "unknown"
-            )
+            if agent:
+                config, user_id, _ = await asyncio.to_thread(load_default_account, local_only=True)
+            else:
+                config, user_id, pass_token = await asyncio.to_thread(load_default_account)
+                if user_id and pass_token:
+                    _lazy_credentials = (user_id, pass_token)
+            if user_id or not agent:
+                db = Database(config.database_path)
+                query_service = AnalyticsService(db, user_id or "unknown")
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
         _query_pool = pool
         async with stdio_server() as (read_stream, write_stream):
             await app.run(read_stream, write_stream, app.create_initialization_options())
     finally:
         _query_pool = None
+        _lazy_credentials = None
         try:
             pending = [s.get("task") for s in sync_tasks.values() if s.get("task") is not None]
             for task in pending:
@@ -605,6 +961,7 @@ async def main(demo: bool = False):
                 with suppress(Exception):
                     await adapter.close()
         finally:
+            agent_mode = False
             if db and hasattr(db, "close"):
                 db.close()
 

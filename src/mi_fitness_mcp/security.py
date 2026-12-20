@@ -18,6 +18,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import tempfile
 import threading
 import time
@@ -31,16 +32,32 @@ logger = logging.getLogger(__name__)
 SERVICE_NAME = "mi-fitness-mcp"
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 _XIAOMI_DOMAINS = ("xiaomi.com", "io.mi.com")
+_DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+_UNKNOWN_SECRET = object()
 _VAULT_AAD = b"mi-fitness-mcp:vault:v1"
 _VAULT_LOCK = threading.Lock()
 _DERIVED_KEY_CACHE: OrderedDict[tuple[bytes, bytes], bytes] = OrderedDict()
 _VAULT_SNAPSHOT: tuple[Path, bytes, bytes, dict[str, str]] | None = None
 
 
+def _is_valid_hostname(host: str) -> bool:
+    if not host or len(host) > 253:
+        return False
+    labels = host.split(".")
+    return all(_DNS_LABEL_RE.fullmatch(label) is not None for label in labels)
+
+
 def xiaomi_https_url(value: str) -> str:
-    """Validate cloud-supplied redirects with the same URL parser as the HTTP client."""
+    """Validate cloud-supplied redirects strictly across RFC 3986 and WHATWG browser URL parsers."""
     from httpx import URL, InvalidURL
 
+    if not isinstance(value, str) or not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+        raise ValueError("小米返回了无效的登录地址")
+    if "://" not in value:
+        raise ValueError("小米返回了无效的登录地址")
+    authority = value.split("://", 1)[1].split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    if "@" in authority or "\\" in authority:
+        raise ValueError("小米返回了非白名单的登录地址")
     try:
         url = URL(value)
     except (InvalidURL, TypeError) as exc:
@@ -49,6 +66,10 @@ def xiaomi_https_url(value: str) -> str:
     if (
         url.scheme != "https"
         or url.userinfo
+        or b"@" in url.netloc
+        or b"\\" in url.netloc
+        or url.port not in (None, 443)
+        or not _is_valid_hostname(host)
         or not any(host == domain or host.endswith("." + domain) for domain in _XIAOMI_DOMAINS)
     ):
         raise ValueError("小米返回了非白名单的登录地址")
@@ -341,20 +362,22 @@ def store_secrets(items: dict[str, str]) -> bool:
     try:
         import keyring
 
-        previous: dict[str, str | None] = {}
+        previous: dict[str, Any] = {}
         written: list[str] = []
         try:
             for account, secret in items.items():
                 try:
                     previous[account] = keyring.get_password(SERVICE_NAME, account)
                 except Exception:
-                    previous[account] = None
+                    previous[account] = _UNKNOWN_SECRET
                 keyring.set_password(SERVICE_NAME, account, secret)
                 written.append(account)
             return True
         except Exception:
             for account in reversed(written):
-                old = previous.get(account)
+                old = previous.get(account, _UNKNOWN_SECRET)
+                if old is _UNKNOWN_SECRET:
+                    continue
                 with contextlib.suppress(Exception):
                     if old is None:
                         keyring.delete_password(SERVICE_NAME, account)
@@ -370,27 +393,38 @@ def store_secret(account: str, secret: str) -> bool:
     return store_secrets({account: secret})
 
 
-def load_secret(account: str, *, strict: bool = False) -> str | None:
-    """Load a secret from the encrypted local vault (when configured) or the OS keyring."""
+def load_secrets(accounts: Iterable[str], *, strict: bool = False) -> dict[str, str | None]:
+    """Load multiple secrets in one vault lock/read when using the encrypted local vault."""
+    targets = list(accounts)
+    if not targets:
+        return {}
     if secret_vault_configured():
         try:
             passphrase = _vault_passphrase()
             if not passphrase:
-                return None
+                if strict:
+                    raise ValueError("Secret vault passphrase is empty")
+                return dict.fromkeys(targets)
             with _VAULT_LOCK, _vault_file_lock(_vault_path()):
-                return _read_vault(passphrase).get(account)
+                data = _read_vault(passphrase)
+                return {account: data.get(account) for account in targets}
         except Exception:
             if strict:
                 raise
-            return None
+            return dict.fromkeys(targets)
     try:
         import keyring
 
-        return keyring.get_password(SERVICE_NAME, account)
+        return {account: keyring.get_password(SERVICE_NAME, account) for account in targets}
     except Exception:
         if strict:
             raise
-        return None
+        return dict.fromkeys(targets)
+
+
+def load_secret(account: str, *, strict: bool = False) -> str | None:
+    """Load a secret from the encrypted local vault (when configured) or the OS keyring."""
+    return load_secrets((account,), strict=strict)[account]
 
 
 def delete_secrets(accounts: Iterable[str]) -> None:

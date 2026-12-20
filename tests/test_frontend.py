@@ -79,7 +79,8 @@ def test_templating_escapes_untrusted_values():
 
 @pytest.mark.parametrize("failure", ["error", "incomplete"])
 @pytest.mark.parametrize("has_tail", [False, True])
-def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, failure, has_tail):
+@pytest.mark.parametrize("gaps_only", [False, True])
+def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, failure, has_tail, gaps_only):
     node = shutil.which("node")
     if node is None:
         pytest.skip("需要 node 来执行前端模块")
@@ -99,6 +100,7 @@ def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, fail
         const failed = { start_date: '2026-04-01', end_date: '2026-04-07', status: process.argv[1] };
         const pending = process.argv[2] === 'True' ? { start_date: '2026-04-08', end_date: '2026-04-21' } : null;
         const retryEnd = pending?.end_date ?? failed.end_date;
+        const gapsOnly = process.argv[3] === 'True';
         let checks = 0, finished = false;
         const posts = [];
         globalThis.fetch = async (url, request) => {
@@ -108,7 +110,7 @@ def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, fail
             data = { sync_id: String(posts.length), status: 'accepted' };
           } else if (url.startsWith('/api/sync/')) {
             checks++;
-            data = finished ? { status: 'partial', results: [{ data_type: 'heart_rate',
+            data = finished ? { status: 'partial', gaps_only: gapsOnly, results: [{ data_type: 'heart_rate',
               status: 'partial', error: 'fixture', chunks: [failed], unprocessed_range: pending }] } : { status: 'running' };
           } else {
             data = url.startsWith('/api/status') ? { mode: 'mi_fitness_cloud' } : { data: [] };
@@ -147,10 +149,10 @@ def test_sync_view_resumes_from_failed_chunk_through_original_end(tmp_path, fail
         next.clicks.forEach((fn) => fn({ target: retry }));
         await settle();
         assert.deepEqual(posts[1], { data_types: ['heart_rate'], start_date: failed.start_date,
-          end_date: retryEnd, force_full_sync: true, background: true });
+          end_date: retryEnd, ...(gapsOnly ? { gaps_only: true } : { force_full_sync: true }), background: true });
     """
     done = subprocess.run(
-        [node, "--input-type=module", "-e", script, failure, str(has_tail)], cwd=tmp_path,
+        [node, "--input-type=module", "-e", script, failure, str(has_tail), str(gaps_only)], cwd=tmp_path,
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr
@@ -405,6 +407,104 @@ def _run_module_test(tmp_path, script):
         capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_report_draws_isolated_zero_and_does_not_bridge_missing_days(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        const { reportBoard } = await import('./js/views/report.js');
+        const report = {
+          period: { start_date: '2024-03-01', end_date: '2024-03-03' },
+          previous_period: { start_date: '2024-02-27', end_date: '2024-02-29' },
+          metrics: { avg_daily_steps: 3000 }, previous_metrics: {}, change_pct: {},
+          daily: { steps: { current: [0, null, 6000], previous: [null, null, null] } },
+        };
+        const board = String(reportBoard(report));
+        assert.match(board, /有效 2 \/ 3 天/);
+        assert.match(board, />3,000<\/b>/);
+        assert.equal((board.match(/class="current-line"/g) || []).length, 2);
+        assert.match(board, /M0 200.00h0/);
+        assert.doesNotMatch(board, /NaN|Infinity|undefined/);
+        report.daily.steps.current.fill(null);
+        assert.match(String(reportBoard(report)), /暂无每日步数记录/);
+    """)
+
+
+def test_activity_ring_and_spark_preserve_unknowns_and_measurements(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { ring, spark } = await import('./js/lib/charts.js');
+        assert.match(ring(null, 8000), /暂无记录/);
+        assert.doesNotMatch(ring(null, 8000), /class="progress"|<b>0%/);
+        assert.match(ring(0, 8000), /<b>0%/);
+        assert.doesNotMatch(ring(0, 8000), /class="progress"/);
+        assert.match(ring(7999, 8000), /<b>99%/);
+        assert.match(ring(10000, 8000), /<b>125%/);
+        const points = [1, 2, 4, 5].map(i => ({date:'2026-04-0' + i, value:i}));
+        assert.equal(spark(points, '#fff').match(/stroke-linecap/g).length, 2);
+        assert.equal(spark(points.slice(0, 1), '#fff'), '');
+    """)
+
+
+def test_trends_coverage_aggregation_and_resting_proxy(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { default: trends } = await import('./js/views/trends.js');
+        const { default: overview } = await import('./js/views/overview.js');
+        const { state } = await import('./js/state.js');
+        state.range = { start: '2026-04-06', end: '2026-04-12' };
+        const clicks = [];
+        const root = {
+          isConnected: true, contains: () => true, querySelector: id => id.startsWith('#c-') ? {} : null,
+          addEventListener(type, fn) { if (type === 'click') clicks.push(fn); },
+        };
+        const calls = [];
+        globalThis.fetch = async (url) => {
+          const params = new URL(url, 'http://localhost').searchParams;
+          const metric = params.get('metric');
+          calls.push(params);
+          const fallback = metric === 'resting_heart_rate';
+          const evidence = {
+            coverage: { observed_days: 2, days_in_range: 7, missing_days: 5 },
+            data_through: '2026-04-07', source: fallback ? 'all_heart_rate_fallback' : undefined,
+          };
+          const value = params.get('aggregation') === 'avg' ? 3000 : 6000;
+          const data = url.startsWith('/api/dashboard')
+            ? { overview: { date: state.range.end, today: { steps: 7999 }, last_7_days: {} },
+                report: { metrics: {} },
+                series: { steps: [], resting_heart_rate: [], sleep_minutes: [], spo2: [], stress: [] },
+                evidence: { resting_heart_rate: { source: 'all_heart_rate_fallback' } } }
+            : [{ date: state.range.start, value }];
+          return { status: 200, text: async () => JSON.stringify({ data, evidence: { [metric]: evidence } }) };
+        };
+        trends.init(root);
+        const click = async (attr, dataset) => {
+          const button = { dataset, closest: (s) => s === attr ? button : null };
+          clicks.forEach(fn => fn({ target: button }));
+          await new Promise(setImmediate);
+        };
+        await click('[data-seg]', { seg: 'week' });
+        assert.match(root.innerHTML, /有效日均/);
+        await click('[data-aggregate]', { aggregate: 'avg' });
+        assert.equal(calls.at(-1).get('aggregation'), 'avg');
+        assert.match(root.innerHTML, /3,000 步/);
+        assert.match(root.innerHTML, /有效 2 \/ 7 天 · 缺 5 天 · 最后记录 2026-04-07/);
+        await click('[data-seg]', { seg: 'day' });
+        assert.equal(calls.at(-1).has('aggregation'), false);
+        assert.doesNotMatch(root.innerHTML, /统计方式/);
+        state.nextTrendMetric = 'resting_heart_rate';
+        trends.init(root);
+        await trends.load(root);
+        assert.match(root.innerHTML, /没有静息心率记录/);
+        assert.match(root.innerHTML, /最低心率（非静息）/);
+        const before = calls.length;
+        await overview.load(root);
+        assert.equal(calls.length, before + 1);
+        assert.equal(calls.at(-1).get('compact'), 'true');
+        assert.match(root.innerHTML, /每日最低心率/);
+        assert.match(root.innerHTML, /还差 1 步/);
+    """)
 
 
 def test_access_forms_and_scoped_key_headers(tmp_path):
@@ -672,6 +772,16 @@ def test_charts_destroy_on_view_switch_and_prune_disconnected(tmp_path):
         chart(makeEl(), [{ label: 'A', value: 0 }, { label: 'B', value: 0 }], { type: 'line' });
         assert.equal(latest.options.scales.y.suggestedMin, 0);
         assert.ok(latest.options.scales.y.suggestedMax > 0);
+        const sparse = [{ date: '2024-02-28', value: 0 }, { date: '2024-03-01', value: 42 }];
+        chart(makeEl(), sparse, { dailyRange: { start: '2024-02-27', end: '2024-03-02' } });
+        assert.deepEqual(latest.data.datasets[0].data, [null, 0, null, 42, null]);
+        assert.equal(latest.data.labels[2], '2/29');
+        assert.equal(latest.data.datasets[0].spanGaps, false);
+        globalThis.matchMedia = query => ({matches: query === '(prefers-reduced-motion: reduce)'});
+        chart(makeEl(), sparse, { dailyRange: { start: '0001-01-01', end: '9999-12-31' } });
+        assert.equal(latest.options.animation, false);
+        assert.equal(latest.data.labels.length, 5);
+        assert.match(latest.data.labels[0], /缺 .* 天/);
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,
@@ -890,4 +1000,498 @@ def test_sync_view_works_when_session_storage_is_denied(tmp_path):
         await sync.load(root);
         for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.match(jobBox.innerHTML, /同步完成/);
+    """)
+
+
+def test_api_client_get_cache_dedup_invalidation_and_exclusions(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const store = new Map();
+        globalThis.localStorage = {
+          getItem: (k) => store.get(k) || '',
+          setItem: (k, v) => store.set(k, v),
+          removeItem: (k) => store.delete(k),
+        };
+        globalThis.sessionStorage = {
+          getItem: () => '',
+          setItem() {},
+          removeItem() {},
+        };
+        let calls = 0, releaseSlow;
+        globalThis.fetch = async (url, init) => {
+          calls++;
+          if (url === '/api/slow') {
+            await new Promise((r) => { releaseSlow = r; });
+            return new Response(JSON.stringify({ data: { v: calls } }));
+          }
+          if (url === '/api/fail') {
+            return new Response(JSON.stringify({ detail: 'boom' }), { status: 500 });
+          }
+          return new Response(JSON.stringify({ data: { url, calls, method: init.method } }));
+        };
+        const { get, post, setKey, seedCache } = await import('./js/lib/api.js');
+
+        // Repeated GET hits cache.
+        const a1 = await get('/api/overview');
+        const a2 = await get('/api/overview');
+        assert.equal(calls, 1);
+        assert.deepEqual(a1.data, a2.data);
+
+        // Concurrent in-flight GETs deduplicate.
+        const p1 = get('/api/slow');
+        const p2 = get('/api/slow');
+        releaseSlow();
+        const [s1, s2] = await Promise.all([p1, p2]);
+        assert.equal(calls, 2);
+        assert.deepEqual(s1.data, s2.data);
+
+        // Non-cacheable endpoints and errors are never cached.
+        await get('/api/status');
+        await get('/api/status');
+        assert.equal(calls, 4);
+        const f1 = await get('/api/fail');
+        const f2 = await get('/api/fail');
+        assert.equal(f1.ok, false);
+        assert.equal(f2.ok, false);
+        assert.equal(calls, 6);
+
+        // seedCache primes GET without fetching.
+        seedCache('/api/metric-series', { metric: 'steps' }, { ok: true, status: 200, data: { seeded: true } });
+        const seeded = await get('/api/metric-series', { metric: 'steps' });
+        assert.equal(seeded.data.seeded, true);
+        assert.equal(calls, 6);
+
+        // setKey and POST invalidate cache.
+        setKey('token-1');
+        await get('/api/overview');
+        assert.equal(calls, 7);
+        await post('/api/sync', { data_types: ['steps'] });
+        await get('/api/overview');
+        assert.equal(calls, 9);
+
+        // In-flight GET started before clearCache() must not repopulate cache after invalidation.
+        const { clearCache } = await import('./js/lib/api.js');
+        const staleP = get('/api/slow');
+        clearCache();
+        releaseSlow();
+        await staleP;
+        const freshP = get('/api/slow');
+        releaseSlow();
+        await freshP;
+        assert.equal(calls, 11);
+    """)
+
+
+def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        globalThis.sessionStorage = { getItem: () => '' };
+        globalThis.document = {
+          documentElement: { dataset: { theme: 'light' } },
+          body: { append() {}, appendChild: (el) => el },
+          createElement: () => ({ style: {} }),
+          addEventListener() {},
+          removeEventListener() {},
+        };
+        globalThis.getComputedStyle = () => ({
+          color: 'rgb(1, 2, 3)', backgroundColor: 'transparent',
+          getPropertyValue: () => '',
+        });
+        globalThis.Chart = class FakeChart {
+          constructor() {}
+          destroy() {}
+        };
+        const urls = [];
+        globalThis.fetch = async (url) => {
+          urls.push(url);
+          if (url.startsWith('/api/sleep?')) {
+            return new Response(JSON.stringify({ data: [
+              {
+                sleep_id: 'n1', start_at: '2026-04-01T23:00:00+08:00', end_at: '2026-04-02T07:00:00+08:00',
+                duration_minutes: 480, time_asleep_minutes: 450, sleep_score: 82,
+                stages: [{ stage: 'deep', start_at: '2026-04-01T23:00:00+08:00', minutes: 120 }],
+              },
+              {
+                sleep_id: 'n2', start_at: '2026-04-02T23:30:00+08:00', end_at: '2026-04-03T07:30:00+08:00',
+                duration_minutes: 480, time_asleep_minutes: 460, sleep_score: 88,
+                stages: [{ stage: 'rem', start_at: '2026-04-02T23:30:00+08:00', minutes: 90 }],
+              },
+            ] }));
+          }
+          if (url.startsWith('/api/sleep-summary')) {
+            return new Response(JSON.stringify({ data: { avg_asleep_minutes: 455, avg_score: 85, nights: 2, stage_share_pct: { deep: 30, rem: 20, light: 45, awake: 5 } } }));
+          }
+          if (url.startsWith('/api/records')) {
+            const goal = Number(new URL('http://x' + url).searchParams.get('step_goal') || 8000);
+            return new Response(JSON.stringify({ data: { step_goal: goal, longest_goal_streak_days: 5, current_goal_streak_days: 2 } }));
+          }
+          if (url.startsWith('/api/personal-insights')) {
+            return new Response(JSON.stringify({ data: {
+              date: '2026-04-03', window: 30, min_days: 7, note: 'ok', associations: [],
+              baseline: { steps: { value: 8000, mean: 7500, delta: 500 } },
+              evidence: { steps: { start_date: '2026-03-04', end_date: '2026-04-02', coverage: { observed_days: 30 } } },
+            } }));
+          }
+          if (url.startsWith('/api/report')) {
+            return new Response(JSON.stringify({ data: {
+              period: { start_date: '2026-04-01', end_date: '2026-04-03', days: 3 },
+              previous_period: { start_date: '2026-03-29', end_date: '2026-03-31' },
+              metrics: {}, previous_metrics: {}, change_pct: {},
+            } }));
+          }
+          return new Response(JSON.stringify({ data: [] }));
+        };
+
+        // 1) Sleep in-place night switch does 0 fetches.
+        const makeCanvasBox = () => ({ isConnected: true, innerHTML: '', querySelector: () => ({ getContext: () => ({}) }) });
+        const nightPanel = {
+          innerHTML: '',
+          querySelector: (sel) => (sel === '#c-hyp' ? makeCanvasBox() : null),
+        };
+        const rows = [
+          { dataset: { night: 'n1' }, attrs: {}, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } },
+          { dataset: { night: 'n2' }, attrs: { 'aria-selected': 'true' }, setAttribute(k, v) { this.attrs[k] = v; }, removeAttribute(k) { delete this.attrs[k]; } },
+        ];
+        const sleepListeners = new Map();
+        const sleepRoot = {
+          isConnected: true, innerHTML: '',
+          contains: () => true,
+          addEventListener(ev, fn) { sleepListeners.set(ev, fn); },
+          querySelector: (sel) => (sel === '#night-detail' ? nightPanel : makeCanvasBox()),
+          querySelectorAll: (sel) => (sel === '[data-night]' ? rows : []),
+        };
+        const { default: sleep } = await import('./js/views/sleep.js');
+        sleep.init(sleepRoot);
+        await sleep.load(sleepRoot);
+        const beforeSwitch = urls.length;
+        sleepListeners.get('keydown')({ key: 'Enter', preventDefault() {}, target: { closest: () => rows[0] } });
+        assert.equal(urls.length, beforeSwitch);
+        assert.equal(rows[0].attrs['aria-selected'], 'true');
+        assert.equal(rows[1].attrs['aria-selected'], undefined);
+        assert.match(nightPanel.innerHTML, /评分 82/);
+
+        // 2) Insights #goal change fetches ONLY /api/records and patches #records-body in place.
+        const recordsBox = { innerHTML: '' };
+        const insightsListeners = new Map();
+        const insightsRoot = {
+          isConnected: true, innerHTML: '',
+          contains: () => true,
+          addEventListener(ev, fn) { insightsListeners.set(ev, fn); },
+          querySelector: (sel) => (sel === '#records-body' ? recordsBox : null),
+        };
+        const { default: insights } = await import('./js/views/insights.js');
+        insights.init(insightsRoot);
+        await insights.load(insightsRoot);
+        const afterLoad = urls.length;
+        await insightsListeners.get('change')({ target: { id: 'goal', value: '10000' } });
+        assert.equal(urls.length, afterLoad + 1);
+        assert.equal(urls.at(-1), '/api/records?step_goal=10000');
+        assert.match(recordsBox.innerHTML, /10,000/);
+
+        // 3) modal() sets aria-labelledby and traps Tab / Shift+Tab.
+        const docListeners = new Map();
+        const heading = { id: '' };
+        let focused = null;
+        const btn1 = { focus() { focused = btn1; globalThis.document.activeElement = btn1; } };
+        const btn2 = { focus() { focused = btn2; globalThis.document.activeElement = btn2; } };
+        const dlgAttrs = {};
+        const dlg = {
+          innerHTML: '',
+          setAttribute(k, v) { dlgAttrs[k] = v; },
+          querySelector: (sel) => (sel === 'h2, h3' ? heading : btn1),
+          querySelectorAll: () => [btn1, btn2],
+          addEventListener() {},
+        };
+        const scrim = { firstChild: dlg, className: '', innerHTML: '', addEventListener() {}, remove() {} };
+        globalThis.document = {
+          activeElement: null,
+          createElement: () => scrim,
+          body: { append() {} },
+          addEventListener(ev, fn) { docListeners.set(ev, fn); },
+          removeEventListener() {},
+        };
+        const { modal } = await import('./js/lib/ui.js');
+        const m = modal('<h2>标题</h2><button>A</button><button>B</button>');
+        assert.ok(heading.id.startsWith('modal-title-'));
+        assert.equal(dlgAttrs['aria-labelledby'], heading.id);
+        assert.equal(focused, btn1);
+        let prevented = 0;
+        docListeners.get('keydown')({ key: 'Tab', shiftKey: true, preventDefault() { prevented++; } });
+        assert.equal(focused, btn2);
+        docListeners.get('keydown')({ key: 'Tab', shiftKey: false, preventDefault() { prevented++; } });
+        assert.equal(focused, btn1);
+        assert.equal(prevented, 2);
+        m.close();
+    """)
+
+
+def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+        globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+        let mode = 'ver';
+        const posted = [];
+        globalThis.fetch = async (url, init) => {
+          if (url === '/api/auth/keys') return new Response(JSON.stringify({ data: [] }));
+          if (url === '/api/auth/login') {
+            posted.push(JSON.parse(init.body));
+            if (mode === 'ver') {
+              return new Response(JSON.stringify({
+                status: 'verification_required',
+                message: '需要二次验证',
+                verification_url: 'https://account.xiaomi.com/pass/verify',
+              }));
+            }
+            if (mode === 'xss') {
+              return new Response(JSON.stringify({
+                status: 'verification_required',
+                message: '需要二次验证',
+                verification_url: 'javascript:alert(1)',
+              }));
+            }
+            return new Response(JSON.stringify({
+              status: 'ok', api_key: 'mif_sk_password_fixture', user_id: 'u1',
+            }));
+          }
+          return new Response(JSON.stringify({ data: [] }));
+        };
+
+        let modalHtml = '';
+        const dlg = {
+          isConnected: true,
+          innerHTML: '',
+          setAttribute() {},
+          querySelector: () => ({ addEventListener() {}, focus() {}, select() {} }),
+          querySelectorAll: () => [],
+          addEventListener() {},
+        };
+        const scrim = { firstChild: dlg, className: '', innerHTML: '', addEventListener() {}, remove() {} };
+        globalThis.document = {
+          activeElement: null,
+          createElement: () => scrim,
+          body: { append() { modalHtml = dlg.innerHTML; }, appendChild: (el) => el },
+          addEventListener() {},
+          removeEventListener() {},
+          dispatchEvent() {},
+        };
+        globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
+        globalThis.FormData = class {
+          constructor(form) { this._m = form._fields; }
+          get(k) { return this._m[k]; }
+        };
+
+        const { default: access } = await import('./js/views/access.js');
+        const { log } = await import('./js/lib/api.js');
+        const { state } = await import('./js/state.js');
+        state.status = { mode: 'mi_fitness_cloud' };
+
+        const listeners = new Map();
+        const noticeSlot = { innerHTML: '' };
+        const root = {
+          isConnected: true,
+          innerHTML: '',
+          contains: () => true,
+          addEventListener(ev, fn) { listeners.set(ev, fn); },
+          querySelector: (sel) => (sel === '#password-login-notice-slot' ? noticeSlot : null),
+        };
+        access.init(root);
+        await access.load(root);
+        assert.match(root.innerHTML, /id="password-login-form"/);
+
+        const makeForm = (pw) => {
+          const pwInput = { value: pw };
+          let resetCount = 0;
+          return {
+            id: 'password-login-form',
+            _fields: { username: 'alice@example.com', password: pw, region: 'sg', label: 'home' },
+            pwInput,
+            get resetCount() { return resetCount; },
+            reset() { resetCount++; },
+            querySelector: (sel) => (sel === 'input[name="password"]' ? pwInput : { classList: { add() {}, remove() {} }, disabled: false }),
+          };
+        };
+
+        // 1) 2FA renders official https link, clears password input, and redacts log.last.body.
+        const f1 = makeForm('my-secret-pw');
+        listeners.get('submit')({ target: f1, preventDefault() {} });
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assert.equal(f1.pwInput.value, '');
+        assert.equal(log.last.body, undefined);
+        assert.match(noticeSlot.innerHTML, /https:\/\/account\.xiaomi\.com\/pass\/verify/);
+        assert.match(noticeSlot.innerHTML, /data-qr/);
+
+        // 2) Non-Xiaomi https URL is never rendered as an official link.
+        mode = 'xss';
+        const f2 = makeForm('my-secret-pw');
+        listeners.get('submit')({ target: f2, preventDefault() {} });
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assert.doesNotMatch(noticeSlot.innerHTML, /javascript:|href=/);
+
+        // 3) Successful password login resets form, clears notice slot, and opens reveal modal.
+        mode = 'ok';
+        const f3 = makeForm('my-secret-pw');
+        listeners.get('submit')({ target: f3, preventDefault() {} });
+        for (let i = 0; i < 20; i++) await Promise.resolve();
+        assert.equal(f3.pwInput.value, '');
+        assert.equal(f3.resetCount, 1);
+        assert.equal(noticeSlot.innerHTML, '');
+        assert.match(modalHtml, /mif_sk_password_fixture/);
+
+        // 4) Demo mode hides password login form.
+        state.status = { mode: 'demo' };
+        await access.load(root);
+        assert.doesNotMatch(root.innerHTML, /id="password-login-form"/);
+    """)
+
+
+def test_region_picker_synchronizes_groups_endpoints_and_keyboard_navigation(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { bindRegionPickers, regionBadge, regionCompactPicker, regionPicker } = await import('./js/lib/regions.js');
+
+        const pickerMarkup = String(regionPicker({ id: 'pw-rg', value: 'cn', syncGroup: 'access' }));
+        const stripMarkup = String(regionCompactPicker({ id: 'qr-region', value: 'cn', syncGroup: 'access' }));
+        assert.match(pickerMarkup, /hlth\.io\.mi\.com/);
+        assert.match(pickerMarkup, /中国大陆/);
+        assert.match(pickerMarkup, /新加坡/);
+        assert.match(stripMarkup, /id="qr-region"/);
+        assert.match(String(regionBadge('sg')), /SG/);
+        assert.match(String(regionBadge('sg')), /新加坡/);
+
+        const makePicker = (group, initial = 'cn') => {
+          const input = { value: initial };
+          const endpoint = { textContent: 'hlth.io.mi.com' };
+          const opts = ['cn', 'sg', 'de'].map((code) => {
+            const btn = {
+              dataset: { regionOpt: code },
+              attrs: { 'aria-checked': String(code === initial), tabindex: code === initial ? '0' : '-1' },
+              focused: false,
+              setAttribute(k, v) { this.attrs[k] = v; },
+              focus() { this.focused = true; },
+              closest: (sel) => (sel === '[data-region-opt]' ? btn : sel === '[data-region-picker]' ? picker : null),
+            };
+            return btn;
+          });
+          const picker = {
+            dataset: { syncGroup: group },
+            input,
+            endpoint,
+            opts,
+            querySelector: (sel) => (sel === '[data-region-input]' ? input : sel === '[data-region-endpoint]' ? endpoint : null),
+            querySelectorAll: (sel) => (sel === '[data-region-opt]' ? opts : []),
+          };
+          return picker;
+        };
+
+        const p1 = makePicker('access');
+        const p2 = makePicker('access');
+        const listeners = new Map();
+        const root = {
+          contains: () => true,
+          addEventListener(ev, fn) { listeners.set(ev, fn); },
+          querySelectorAll: () => [p1, p2],
+        };
+        const seen = [];
+        bindRegionPickers(root, (next) => seen.push(next));
+
+        // Click SG in p1 synchronizes both pickers and endpoint text.
+        listeners.get('click')({ target: p1.opts[1] });
+        assert.deepEqual(seen, ['sg']);
+        assert.equal(p1.input.value, 'sg');
+        assert.equal(p2.input.value, 'sg');
+        assert.equal(p1.endpoint.textContent, 'sg.hlth.io.mi.com');
+        assert.equal(p2.opts[1].attrs['aria-checked'], 'true');
+        assert.equal(p2.opts[0].attrs['aria-checked'], 'false');
+
+        // ArrowRight on SG moves selection & focus to DE across synced group.
+        let prevented = false;
+        listeners.get('keydown')({ key: 'ArrowRight', target: p1.opts[1], preventDefault() { prevented = true; } });
+        assert.equal(prevented, true);
+        assert.equal(p1.input.value, 'de');
+        assert.equal(p2.input.value, 'de');
+        assert.equal(p1.endpoint.textContent, 'de.hlth.io.mi.com');
+        assert.equal(p1.opts[2].focused, true);
+    """)
+
+
+def test_trends_custom_metric_popover_opens_selects_and_cleans_up(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const docListeners = new Map();
+        globalThis.document = {
+          documentElement: { dataset: { theme: 'dark' } },
+          body: { appendChild: (el) => el },
+          createElement: () => ({ style: {} }),
+          addEventListener(ev, fn) { docListeners.set(ev, fn); },
+          removeEventListener(ev, fn) { if (docListeners.get(ev) === fn) docListeners.delete(ev); },
+        };
+        globalThis.getComputedStyle = () => ({ color: 'rgb(1,2,3)', backgroundColor: 'transparent', getPropertyValue: () => '' });
+        globalThis.Chart = class { constructor() {} destroy() {} };
+        const requested = [];
+        globalThis.fetch = async (url) => {
+          requested.push(new URL(url, 'http://localhost').searchParams.get('metric'));
+          return new Response(JSON.stringify({ data: [{ date: '2026-04-01', value: 65 }] }));
+        };
+        const { default: trends } = await import('./js/views/trends.js');
+        const { state } = await import('./js/state.js');
+        state.range = { start: '2026-04-01', end: '2026-04-07' };
+
+        const box = { dataset: { open: 'false' }, contains: () => false };
+        const trigger = {
+          attrs: { 'aria-expanded': 'false' }, focused: false,
+          setAttribute(k, v) { this.attrs[k] = v; },
+          focus() { this.focused = true; },
+          closest: (s) => (s === '[data-metric-toggle]' ? trigger : null),
+        };
+        const optSpo2 = {
+          dataset: { metricOpt: 'spo2' }, focused: false,
+          focus() { this.focused = true; },
+          closest: (s) => (s === '[data-metric-opt]' ? optSpo2 : null),
+        };
+        const menu = { hidden: true, querySelector: () => optSpo2 };
+        const listeners = new Map();
+        const emit = (ev, event) => { for (const fn of listeners.get(ev) || []) fn(event); };
+        const root = {
+          isConnected: true, innerHTML: '',
+          contains: () => true,
+          addEventListener(ev, fn) { (listeners.get(ev) || listeners.set(ev, []).get(ev)).push(fn); },
+          querySelector: (sel) => (sel === '.metric-select' ? box : sel === '#metric' ? trigger : sel === '#metric-menu' ? menu : null),
+          querySelectorAll: (sel) => (sel === '[data-metric-opt]' ? [optSpo2] : []),
+        };
+        trends.init(root);
+        await trends.load(root);
+        assert.match(root.innerHTML, /class="metric-popover"/);
+        assert.match(root.innerHTML, /class="trend-kpi"/);
+
+        // Open popover via trigger click.
+        emit('click', { target: trigger });
+        assert.equal(box.dataset.open, 'true');
+        assert.equal(trigger.attrs['aria-expanded'], 'true');
+        assert.equal(menu.hidden, false);
+
+        // Escape closes popover and restores focus to trigger.
+        docListeners.get('keydown')({ key: 'Escape' });
+        assert.equal(box.dataset.open, 'false');
+        assert.equal(menu.hidden, true);
+        assert.equal(trigger.focused, true);
+
+        // Selecting spo2 closes menu and reloads metric series.
+        emit('click', { target: trigger });
+        emit('click', { target: optSpo2 });
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assert.equal(requested.at(-1), 'spo2');
+        assert.equal(menu.hidden, true);
+
+        // Outside click closes popover.
+        emit('click', { target: trigger });
+        assert.equal(box.dataset.open, 'true');
+        docListeners.get('click')({ target: {} });
+        assert.equal(box.dataset.open, 'false');
+        assert.equal(menu.hidden, true);
+
+        trends.cleanup();
+        assert.equal(docListeners.has('click'), false);
+        assert.equal(docListeners.has('keydown'), false);
     """)

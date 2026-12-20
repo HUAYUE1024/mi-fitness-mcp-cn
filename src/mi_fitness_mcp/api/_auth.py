@@ -11,12 +11,17 @@ from typing import Any
 
 import anyio
 import httpx
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT
 from mi_fitness_mcp.auth import save_default_account
+from mi_fitness_mcp.auth.password_login import (
+    PasswordLoginError,
+    _normalize_xiaomi_user_id,
+    login_with_password,
+)
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.security import (
     build_async_http_client,
@@ -37,7 +42,22 @@ LOGIN_PREFIX = "&&&START&&&"
 QR_MAX_SESSIONS = 20
 QR_FAILURE_PAUSE = 2.0
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(contexts._require_admin)])
+
+
+def _normalize_region(region: str | None) -> str:
+    adapter_cls = contexts.MiFitnessCloudAdapter
+    if hasattr(adapter_cls, "normalize_region"):
+        return adapter_cls.normalize_region(region or "cn")
+    normalized = (region or "cn").strip().lower() or "cn"
+    adapter_cls._base_url(normalized)
+    return normalized
+
+
+def _clear_client_cookies(client: Any) -> None:
+    cookies = getattr(client, "cookies", None)
+    if cookies is not None and hasattr(cookies, "clear"):
+        cookies.clear()
 
 
 def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
@@ -55,14 +75,21 @@ def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
 
 class CreateKeyRequest(BaseModel):
     user_id: str
-    pass_token: str
+    pass_token: str = Field(repr=False)
+    region: str = "cn"
+    label: str | None = None
+
+
+class PasswordLoginRequest(BaseModel):
+    username: str
+    password: str = Field(repr=False)
     region: str = "cn"
     label: str | None = None
 
 
 def _require_real_login(state: Any) -> None:
     if getattr(state, "demo", False):
-        raise HTTPException(status_code=400, detail="演示模式不连接小米云，不支持发放或扫码创建真实 Key")
+        raise HTTPException(status_code=400, detail="演示模式不连接小米云，不支持发放、密码或扫码登录创建真实 Key")
 
 
 def _create_key_record(
@@ -90,16 +117,17 @@ def _mask(key: str) -> str:
     return key[:12] + "…" + key[-4:]
 
 
-@router.post("/api/auth/keys")
-async def create_key(body: CreateKeyRequest, request: Request) -> dict:
-    """用小米凭据换取 API Key。会真实登录一次验证凭据有效性。"""
-    contexts._require_admin(request)
-    state = request.app.state
-    _require_real_login(state)
-    region = body.region or "cn"
-    contexts.MiFitnessCloudAdapter._base_url(region)
+async def _issue_verified_key(
+    state: Any, user_id: str, pass_token: str, region: str, label: str | None
+) -> tuple[str, str, str]:
+    """Validate `(user_id, pass_token)` against Xiaomi Cloud, issue an API key, and warm a context."""
+    cleaned_uid = user_id.strip()
+    cleaned_token = pass_token.strip()
+    if not cleaned_uid or not cleaned_token:
+        raise HTTPException(status_code=400, detail="user_id 与 pass_token 不能为空")
+    region = _normalize_region(region)
     adapter = contexts.MiFitnessCloudAdapter(
-        user_id=body.user_id, pass_token=body.pass_token, region=region
+        user_id=cleaned_uid, pass_token=cleaned_token, region=region
     )
     adapter.http_timeout = state.config.http_timeout_seconds
     adapter.request_retries = state.config.request_retries
@@ -110,34 +138,128 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
         error = adapter.last_error
         if not connected:
             raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
+        raw_uid = getattr(adapter, "user_id", None)
+        raw_token = getattr(adapter, "pass_token", None)
+        canonical_uid = raw_uid.strip() if isinstance(raw_uid, str) and raw_uid.strip() else cleaned_uid
+        canonical_token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else cleaned_token
         key = await anyio.to_thread.run_sync(
-            _create_key_record, state.db, body.user_id, body.pass_token, region, body.label
+            _create_key_record, state.db, canonical_uid, canonical_token, region, label
         )
-        # 复用已通过登录验证的热连接上下文，避免新 Key 首次调用时二次登录
-        cache_key = (body.user_id, body.pass_token, region)
-        with state.context_lock:
-            kept = cache_key not in state.contexts
-            if kept:
-                state.contexts[cache_key] = contexts.UserContext(
-                    user_id=body.user_id,
-                    region=region,
-                    adapter=adapter,
-                    sync_service=SyncService(
-                        adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
-                    ),
-                    query_service=AnalyticsService(state.db, body.user_id),
-                )
-                contexts._evict_excess_contexts_locked(state)
+
+        # Serialize warm-context publication with revocation so a concurrent DELETE never misses it.
+        def _publish_warm_context() -> bool:
+            cache_key = (canonical_uid, canonical_token, region)
+            with state.db._write_lock:
+                row = state.db.api_key_row(key)
+                if row is None or row["revoked"]:
+                    return False
+                with state.context_lock:
+                    if cache_key in state.contexts:
+                        return False
+                    state.contexts[cache_key] = contexts.UserContext(
+                        user_id=canonical_uid,
+                        region=region,
+                        adapter=adapter,
+                        sync_service=SyncService(
+                            adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
+                        ),
+                        query_service=AnalyticsService(state.db, canonical_uid),
+                    )
+                    contexts._evict_excess_contexts_locked(state)
+                    return True
+
+        kept = await anyio.to_thread.run_sync(_publish_warm_context)
     finally:
         if not kept:
             with anyio.CancelScope(shield=True), suppress(Exception):
                 await adapter.close()
     await contexts._drain_retired_contexts(state)
+    return key, canonical_uid, canonical_token
+
+
+async def _maybe_save_first_default_account(
+    state: Any, user_id: str, pass_token: str, region: str, *, source: str
+) -> None:
+    """Configure the local default account on first interactive login without replacing an existing one."""
+    if getattr(state, "config", None) is None or state.config.mode != "not_configured":
+        return
+    async with state.default_setup_lock:
+        if state.config.mode != "not_configured" or state.default_context is not None:
+            return
+
+        def configure_default():
+            return save_default_account(user_id, pass_token, region, first_setup=True)
+
+        try:
+            config, uid, token = await anyio.to_thread.run_sync(configure_default)
+        except Exception as exc:
+            logger.warning("%s已签发 Key，但未保存默认配置 (%s)", source, type(exc).__name__)
+        else:
+            state.config = config
+            if config.mode == "mi_fitness_cloud" and uid and token:
+                default_key = (uid, token, config.region)
+                with state.context_lock:
+                    warm = state.contexts.get(default_key)
+                    state.default_context = (
+                        warm if warm is not None else contexts._build_context(state.db, config, uid, token, config.region)
+                    )
+                    state.default_credentials = default_key
+
+
+@router.post("/api/auth/keys")
+async def create_key(body: CreateKeyRequest, request: Request) -> dict:
+    """用小米凭据换取 API Key。会真实登录一次验证凭据有效性。"""
+    contexts._require_admin(request)
+    state = request.app.state
+    _require_real_login(state)
+    region = _normalize_region(body.region)
+    key, canonical_uid, _ = await _issue_verified_key(state, body.user_id, body.pass_token, region, body.label)
     return {
         "api_key": key,
-        "user_id": body.user_id,
+        "user_id": canonical_uid,
         "region": region,
         "label": body.label,
+        "note": "完整 Key 只显示这一次，请妥善保存",
+    }
+
+
+@router.post("/api/auth/login")
+async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
+    """用小米账号密码登录换取 passToken 并签发 API Key（密码不落盘、不记录日志）。"""
+    contexts._require_admin(request)
+    state = request.app.state
+    _require_real_login(state)
+    region = _normalize_region(body.region)
+    try:
+        result = await login_with_password(
+            body.username,
+            body.password,
+            timeout=state.config.http_timeout_seconds,
+        )
+    except PasswordLoginError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+
+    if result.status != "ok":
+        return {
+            "status": result.status,
+            "message": result.message,
+            "verification_url": result.verification_url,
+        }
+
+    assert result.user_id and result.pass_token
+    label = (body.label or "").strip() or "password-login"
+    key, canonical_uid, canonical_token = await _issue_verified_key(
+        state, result.user_id, result.pass_token, region, label
+    )
+    await _maybe_save_first_default_account(
+        state, canonical_uid, canonical_token, region, source="账号密码登录"
+    )
+    return {
+        "status": "ok",
+        "api_key": key,
+        "user_id": canonical_uid,
+        "region": region,
+        "label": label,
         "note": "完整 Key 只显示这一次，请妥善保存",
     }
 
@@ -230,7 +352,7 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
                     touched.pop(target_key, None)
                 if cached_contexts is not None and revoked_token and revoked_token not in other_tokens:
                     ctx = cached_contexts.pop((target["user_id"], revoked_token, target["region"]), None)
-                    if ctx is not None:
+                    if ctx is not None and ctx is not getattr(state, "default_context", None):
                         ctx.retired = True
                         evicted.append(ctx)
         return target_key, evicted
@@ -267,8 +389,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
     contexts._require_admin(request)
     state = request.app.state
     _require_real_login(state)
-    region = region or "cn"
-    contexts.MiFitnessCloudAdapter._base_url(region)
+    region = _normalize_region(region)
     _prune_qr_sessions(state.qr_sessions)
     params = {
         "_qrsize": "480",
@@ -281,6 +402,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         "_dc": str(int(time.time() * 1000)),
     }
     client = _get_qr_http_client(state)
+    _clear_client_cookies(client)
     try:
         resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
         data = _parse_login_payload(resp.text)
@@ -290,7 +412,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         poll_url = xiaomi_https_url(data["lp"])
         login_url = data.get("loginUrl", "") or ""
         if login_url:
-            xiaomi_https_url(login_url)
+            login_url = xiaomi_https_url(login_url)
         qr_resp = await client.get(xiaomi_https_url(data["qr"]))
         qr_resp.raise_for_status()
         png = qr_resp.content
@@ -298,6 +420,8 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         raise HTTPException(status_code=502, detail="请求小米登录服务失败") from exc
     except (ValueError, TypeError, OverflowError) as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
+    finally:
+        _clear_client_cookies(client)
 
     token = uuid.uuid4().hex
     state.qr_sessions[token] = {
@@ -345,15 +469,20 @@ async def qr_poll(token: str, request: Request) -> dict:
         sess.pop("png", None)
         return {"status": "expired"}
 
+    client = _get_qr_http_client(state)
+    _clear_client_cookies(client)
     try:
-        client = _get_qr_http_client(state)
         resp = await client.get(sess["lp"], timeout=15)
         body = _parse_login_payload(resp.text) if resp.status_code == 200 else {}
     except httpx.HTTPError:
         return {"status": "waiting"}
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
-    if not (body.get("code") == 0 and body.get("userId")):
+    finally:
+        _clear_client_cookies(client)
+    code = body.get("code")
+    user_id = _normalize_xiaomi_user_id(body.get("userId"))
+    if not (type(code) is int and code == 0 and user_id):
         return {"status": "waiting"}
     # Another poll may have issued (or started issuing) a key during the network await.
     if sess["status"] == "confirmed":
@@ -361,7 +490,8 @@ async def qr_poll(token: str, request: Request) -> dict:
     if sess["status"] == "issuing":
         return {"status": "waiting"}
 
-    user_id, pass_token = str(body["userId"]), body.get("passToken", "")
+    raw_pass_token = body.get("passToken")
+    pass_token = raw_pass_token.strip() if isinstance(raw_pass_token, str) else ""
     if not pass_token:
         sess.update(status="confirmed", user_id=user_id)
         return {
@@ -372,26 +502,14 @@ async def qr_poll(token: str, request: Request) -> dict:
         }
     sess["status"] = "issuing"
     try:
-        key = await anyio.to_thread.run_sync(
-            _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
-        )
-    except BaseException:
+        with anyio.CancelScope(shield=True):
+            key = await anyio.to_thread.run_sync(
+                _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
+            )
+            sess.update(status="confirmed", user_id=user_id)
+            sess.pop("png", None)
+    except Exception:
         sess["status"] = "waiting"
         raise
-    sess.update(status="confirmed", user_id=user_id)
-    sess.pop("png", None)
-    if getattr(state, "config", None) is not None and state.config.mode == "not_configured":
-        async with state.default_setup_lock:
-            if state.config.mode == "not_configured" and state.default_context is None:
-                def configure_default():
-                    return save_default_account(user_id, pass_token, sess["region"], first_setup=True)
-
-                try:
-                    config, uid, token = await anyio.to_thread.run_sync(configure_default)
-                except Exception as exc:
-                    logger.warning("扫码已签发 Key，但未保存默认配置 (%s)", type(exc).__name__)
-                else:
-                    state.config = config
-                    if config.mode == "mi_fitness_cloud" and uid and token:
-                        state.default_context = contexts._build_context(state.db, config, uid, token, config.region)
+    await _maybe_save_first_default_account(state, user_id, pass_token, sess["region"], source="扫码")
     return {"status": "confirmed", "api_key": key, "user_id": user_id}

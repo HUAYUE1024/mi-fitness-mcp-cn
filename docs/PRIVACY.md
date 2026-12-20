@@ -31,7 +31,8 @@
 
 | 端点 | 用途 | 方向 |
 |---|---|---|
-| `https://account.xiaomi.com/pass/serviceLogin` | passToken 换服务会话 | 请求小米 |
+| `https://account.xiaomi.com/pass/serviceLogin` | passToken 换服务会话 / 账号密码登录握手 | 请求小米 |
+| `https://account.xiaomi.com/pass/serviceLoginAuth2` | 账号密码登录：以密码 MD5 换取 `passToken`（密码永不落盘或写入日志） | 请求小米 |
 | `https://account.xiaomi.com/longPolling/loginUrl` | 扫码登录：生成二维码会话 | 请求小米 |
 | `https://hlth.io.mi.com` / `https://{region}.hlth.io.mi.com` | 健康数据分页拉取 | 请求小米 |
 | `https://sts.api.io.mi.com/sts` | 仅作为扫码接口的 callback **参数**（小米校验用），本项目不请求它 | — |
@@ -79,7 +80,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 
 1. **断网测试**：拔网线后所有查询端点、`/api/export`、Web 仪表盘图表照常工作（同步/扫码会失败，属预期）——证明查询链路纯本地。
 2. **抓包**：`netstat`/Wireshark 观察进程外联，目标应只有 `*.xiaomi.com` / `*.io.mi.com`。
-3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py` 与 `api.py`（扫码）。
+3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py`、`auth/password_login.py` 与 `api/_auth.py`（扫码）。
 4. **仓库审计**：`git ls-files | grep -iE "\.db|\.sqlite|config\.json|\.env$"` 应无结果。
 
 ## 6. 明确不做的事

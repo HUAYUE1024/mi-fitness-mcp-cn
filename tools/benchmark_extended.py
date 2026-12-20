@@ -165,15 +165,30 @@ def _storage(db, iterations):
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
     q = AnalyticsService(db, DEMO_USER_ID)
+
+    def sliding(read, cold):
+        # One cold start per sequence, not eight independent cache clears.
+        if cold:
+            q.clear_cache()
+        return [
+            read((END - timedelta(days=364 + i)).isoformat(), (END - timedelta(days=i)).isoformat())
+            for i in range(8)
+        ]
+
     workloads = {
         "get_data_coverage": lambda force: q.get_data_coverage(force_refresh=force),
         "coverage_sleep_only": lambda force: q.get_data_coverage(["sleep"], force_refresh=force),
         "get_heart_rate_summary": lambda force: q.get_heart_rate_summary(START, STOP, force_refresh=force),
         "heart_rate_summary_recent_day": lambda force: q.get_heart_rate_summary(STOP, STOP, force_refresh=force),
         "get_period_report": lambda force: q.get_period_report(START, STOP, force_refresh=force),
+        "sliding_8_reports": lambda force: sliding(q.get_period_report, force),
+        "sliding_8_heart_summaries": lambda force: sliding(q.get_heart_rate_summary, force),
         "get_personal_records": lambda force: q.get_personal_records(force_refresh=force),
         "find_heart_rate_gaps": lambda force: q.find_data_gaps(START, STOP, ["heart_rate"], force_refresh=force),
         "daily_avg_heart_rate": lambda force: q.get_metric_series("avg_heart_rate", START, STOP, force_refresh=force),
+        "daily_latest_heart_rate": lambda force: q.get_metric_series(
+            "avg_heart_rate", START, STOP, aggregation="latest", force_refresh=force,
+        ),
         "query_resting_desc": lambda _: db.query(
             "heart_rate", DEMO_USER_ID, START, STOP, where={"sample_type": "resting"}, limit=501,
             descending=True, columns=("timestamp", "bpm", "sample_type"),
@@ -392,6 +407,8 @@ def _mcp(path: Path, runs: int, iterations: int):
     from benchmark import estimate_tokens
     from mcp.types import LATEST_PROTOCOL_VERSION
 
+    from mi_fitness_mcp.server import TOOLS
+
     starts, inits = [], []
     for run in range(runs):
         t0 = time.perf_counter()
@@ -408,7 +425,7 @@ def _mcp(path: Path, runs: int, iterations: int):
             if run != runs - 1:
                 continue
             schema = json.dumps(listed["tools"], ensure_ascii=False, separators=(",", ":"))
-            assert len(listed["tools"]) == 20
+            assert sorted(tool["name"] for tool in listed["tools"]) == sorted(TOOLS)
             out = {
                 "initialize_ms": _dist(inits), "ready_ms": _dist(starts),
                 "schema_bytes": len(schema.encode()), "schema_wire_bytes": wire_bytes,
@@ -550,10 +567,14 @@ def _download(client, url, fmt, kind="heart_rate"):
         }
 
 
-async def _dashboard(api, url, n):
+async def _dashboard(api, url, n, *, bundled=False, compact=False):
     start = (END - timedelta(days=29)).isoformat()
     period = {"start_date": start, "end_date": STOP}
-    calls = [
+    if compact:
+        period["compact"] = "true"
+    # Preserve the historical eight-request workload for comparisons. The
+    # dashboard bundle replaces the seven overview reads, not the HR summary.
+    calls = [("/api/dashboard", period)] if bundled or compact else [
         ("/api/overview", {"date": STOP}), ("/api/report", period),
         *(("/api/metric-series", {**period, "metric": metric})
           for metric in ("steps", "resting_heart_rate", "sleep_minutes", "spo2", "stress")),
@@ -583,6 +604,8 @@ def _http(path, runs):
         client = ctx.enter_context(httpx.Client(trust_env=False, timeout=90))
         result = {
             "dashboard_direct_ms": asyncio.run(_dashboard(api, a["url"], max(5, runs))),
+            "dashboard_bundle_ms": asyncio.run(_dashboard(api, a["url"], max(5, runs), bundled=True)),
+            "dashboard_compact_ms": asyncio.run(_dashboard(api, a["url"], max(5, runs), compact=True)),
             "exports": {}, "all_export_hashes": {},
         }
         for fmt in ("csv", "json"):
@@ -710,7 +733,7 @@ def print_extended_comparison(before, after):
                      a["concurrent8"][k][field][q])
     pair("MCP schema bytes", b["schema_bytes"], a["schema_bytes"])
     pair("MCP schema estimated tokens", b["schema_est_tokens"], a["schema_est_tokens"])
-    for k in ("dashboard_direct_ms", "dashboard_proxy_ms"):
+    for k in ("dashboard_direct_ms", "dashboard_proxy_ms", "dashboard_bundle_ms", "dashboard_compact_ms"):
         if k in before["http"] and k in after["http"]:
             for stage in ("cold", "warm"):
                 for q in ("p50", "p95"):

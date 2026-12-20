@@ -43,6 +43,29 @@ def demo_env(home: Path) -> dict[str, str]:
     return env
 
 
+def smoke_cli_entrypoints(home: Path, env: dict[str, str], installed: str) -> None:
+    mod_res = subprocess.run(
+        [sys.executable, "-I", "-m", "mi_fitness_mcp", "--version"],
+        env=env, cwd=home, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert installed in mod_res.stdout, mod_res.stdout
+
+    bin_dir = Path(sys.executable).parent
+    script = bin_dir / ("mi-fitness-mcp.exe" if os.name == "nt" else "mi-fitness-mcp")
+    assert script.is_file(), f"Installed console script missing: {script}"
+    cli_res = subprocess.run(
+        [str(script), "--version"],
+        env=env, cwd=home, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert installed in cli_res.stdout, cli_res.stdout
+    brief = subprocess.run(
+        [sys.executable, "-I", "-c", _DEMO_MAIN, "brief", "--demo", "--metrics", "steps"],
+        env=env, cwd=home, capture_output=True, text=True, check=True, timeout=15,
+    )
+    assert set(json.loads(brief.stdout)["metrics"]) == {"avg_daily_steps"}
+    print("PASS CLI entrypoints: python -m mi_fitness_mcp & console script --version", flush=True)
+
+
 def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str, str]) -> None:
     # ponytail: reserve a loopback port, then let the actual CLI bind it; use an inherited
     # socket if competing local processes ever make this startup check flaky.
@@ -69,13 +92,35 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
                 raise TimeoutError("Demo dashboard did not start")
             html = client.get("/", headers={"Accept": "text/html"}).raise_for_status()
             assert html.headers["Content-Type"].startswith("text/html") and "/static/js/app.js" in html.text
-            client.get("/static/js/app.js").raise_for_status()
+            assert html.headers.get("Cache-Control") == "no-store"
+            app_js = client.get("/static/js/app.js", headers={"Accept-Encoding": "gzip"}).raise_for_status()
+            assert app_js.headers.get("Content-Encoding") == "gzip"
+            assert app_js.headers.get("Cache-Control") == "public, max-age=0, must-revalidate"
+            vendor_js = client.get("/static/vendor/chart.umd.min.js", headers={"Accept-Encoding": "gzip"}).raise_for_status()
+            assert vendor_js.headers.get("Content-Encoding") == "gzip"
+            assert vendor_js.headers.get("Cache-Control") == "public, max-age=86400, immutable"
             assert client.get("/api/info").raise_for_status().json()["version"] == installed
             assert client.get("/api/status").raise_for_status().json()["mode"] == "demo"
             overview = client.get("/api/overview", params={"date": window["end_date"]}).raise_for_status().json()
             assert overview["data"]["last_7_days"]["days_with_data"] > 0
             report = client.get("/api/report", params=window).raise_for_status().json()["data"]
             assert report["evidence"]["avg_daily_steps"]["coverage"]["observed_days"] > 0
+            client.get("/static/js/views/report.js").raise_for_status()
+            charts = client.get("/api/report", params={**window, "chart_metric": "all"}).raise_for_status().json()["data"]
+            assert set(charts.pop("daily")) == {"steps", "workout_minutes", "avg_heart_rate", "sleep_minutes"}
+            assert charts == report
+            fields = client.get("/api/coverage?include_fields=true&data_types=daily_activity").raise_for_status()
+            assert fields.json()["data"][0]["field_counts"]["steps"] > 0
+            dashboard = client.get("/api/dashboard", params=window).raise_for_status().json()["data"]
+            assert dashboard["overview"] == overview["data"] and dashboard["report"] == report
+            assert dashboard["series"]["steps"] and dashboard["evidence"]["steps"]["data_through"]
+            params = {**window, "compact": "true"}
+            compact = client.get("/api/dashboard", params=params).raise_for_status().json()["data"]
+            assert compact["series"] == dashboard["series"] and compact["evidence"] == dashboard["evidence"]
+            assert compact["report"]["metrics"] == {
+                k: report["metrics"][k] for k in ("avg_daily_steps", "min_spo2", "avg_stress")
+            }
+            assert compact["personal"]["baseline"]["steps"] == dashboard["personal"]["baseline"]["steps"]
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -84,37 +129,82 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
                 except subprocess.TimeoutExpired:
                     proc.kill()
                     proc.wait()
-    print("PASS demo Web/REST: dashboard HTML and asset, health, status, overview and report", flush=True)
+    print("PASS demo Web/REST: HTML, gzip/cache headers, health, status, overview, report, full and compact bundles", flush=True)
 
 
 async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dict[str, str]) -> None:
     params = StdioServerParameters(command=sys.executable, args=["-I", "-c", _DEMO_MAIN, "serve", "--demo"], env=env, cwd=home)
-    tools = {
+    evidence_tools = {
         "get_health_overview": ({"date": window["end_date"]}, "avg_steps"),
-        "get_period_report": (window, "avg_daily_steps"),
+        "get_period_report": ({**window, "chart_metric": "steps"}, "avg_daily_steps"),
         "query_metric_series": ({**window, "metric": "steps"}, "steps"),
+    }
+    extra_structured = {
+        "get_personal_insights": {"end_date": window["end_date"]},
+        "get_health_context": {"days": 7, "end_date": window["end_date"], "detail": "compact"},
+        "get_sleep_summary": window,
+        "get_heart_rate_summary": window,
+        "get_personal_records": {"step_goal": 8000},
+        "find_data_gaps": window,
     }
     async with asyncio.timeout(30), stdio_client(params) as streams, ClientSession(*streams) as client:
         assert (await client.initialize()).server_info.version == installed
         schemas = {t.name: t.output_schema for t in (await client.list_tools()).tools}
-        for name, (args, metric) in tools.items():
-            assert schemas.get(name)
+        for name, (args, metric) in evidence_tools.items():
+            assert schemas.get(name), f"Missing output_schema for {name}"
             result = await client.call_tool(name, args)
             data = result.structured_content
             assert not result.is_error and data == json.loads(result.content[0].text)
             evidence = data["data"]["evidence"][metric]
             assert evidence["start_date"] == window["start_date"] and evidence["end_date"] == window["end_date"]
             assert evidence["coverage"]["observed_days"] > 0 and evidence["data_through"] and evidence["unit"]
+            if name == "get_period_report":
+                steps = data["data"]["daily"]["steps"]
+                assert len(steps["current"]) == len(steps["previous"]) == 7
+                assert sum(v is not None for v in steps["current"]) == evidence["coverage"]["observed_days"]
+        for name, args in extra_structured.items():
+            assert schemas.get(name), f"Missing output_schema for {name}"
+            result = await client.call_tool(name, args)
+            assert not result.is_error, f"{name} returned error: {result.content}"
+            assert result.structured_content == json.loads(result.content[0].text)
         empty = await client.call_tool("query_metric_series", {
             "metric": "steps", "start_date": "2000-01-01", "end_date": "2000-01-02",
         })
         assert not empty.is_error and empty.structured_content == json.loads(empty.content[0].text)
         assert empty.structured_content["data"]["series"] == []
-    print("PASS real stdio MCP: 3 structured tools match compatible text; valid empty result", flush=True)
+
+        # Strict parameter validation + unified isError=True.
+        bad = await client.call_tool("query_heart_rate", {**window, "limit": 1.9})
+        bad_payload = json.loads(bad.content[0].text)
+        assert bad.is_error and bad_payload["status"] == "error" and bad_payload["error_code"] == "invalid_argument"
+
+        # Cursor pagination + universal truncation signals.
+        p1 = await client.call_tool("query_heart_rate", {**window, "limit": 2})
+        d1 = json.loads(p1.content[0].text)["data"]
+        assert not p1.is_error and d1["count"] == 2 and d1["truncated"] and d1["has_more"] and d1["next_cursor"]
+        p2 = await client.call_tool("query_heart_rate", {**window, "limit": 2, "cursor": d1["next_cursor"]})
+        d2 = json.loads(p2.content[0].text)["data"]
+        assert not p2.is_error and d2["count"] == 2 and d2["samples"][0]["timestamp"] != d1["samples"][0]["timestamp"]
+    print("PASS real stdio MCP: validation isError, cursor pagination, valid empty result", flush=True)
+
+    agent = StdioServerParameters(command=sys.executable, args=[*params.args, "--agent"], env=env, cwd=home)
+    async with asyncio.timeout(30), stdio_client(agent) as streams, ClientSession(*streams) as client:
+        await client.initialize()
+        tools = (await client.list_tools()).tools
+        assert len(tools) == 5 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
+        for name, args in (
+            ("get_data_coverage", {"include_fields": True}),
+            ("get_health_context", {"metrics": ["steps"], "days": 7}),
+        ):
+            response = await client.call_tool(name, args)
+            assert not response.is_error and response.structured_content == json.loads(response.content[0].text)
+            assert response.structured_content["data_mode"] == "demo"
+        assert (await client.call_tool("sync_data", {})).is_error
+    print("PASS agent stdio: 5 read-only tools, JSON/text parity, direct sync blocked; CLI brief", flush=True)
 
 
 def main() -> None:
-    assert sys.prefix != sys.base_prefix and Path(mi_fitness_mcp.__file__).resolve().is_relative_to(sys.prefix), (
+    assert sys.prefix != sys.base_prefix and Path(mi_fitness_mcp.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), (
         "Install the release wheel (not an editable source checkout) in a clean venv"
     )
     installed = version("mi-fitness-mcp")
@@ -124,6 +214,7 @@ def main() -> None:
     with TemporaryDirectory(prefix="mi-fitness-wheel-", ignore_cleanup_errors=True) as tmp:
         home = Path(tmp).resolve()
         env = demo_env(home)
+        smoke_cli_entrypoints(home, env, installed)
         smoke_web(home, env, installed, window)
         asyncio.run(smoke_mcp(home, env, installed, window))
     print(f"PASS installed wheel {installed}")

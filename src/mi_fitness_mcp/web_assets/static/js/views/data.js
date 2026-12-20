@@ -46,19 +46,29 @@ export default {
     if (!root.isConnected || seq !== ui.seq) return;
     const rows = res.ok && Array.isArray(res.data) ? res.data : [];
     const shown = rows.slice(type === 'heart_rate' || type === 'spo2' || type === 'stress' ? -set.limit : 0);
+    const previewCap = 500;
+    const clippedByPreview = !set.limit && shown.length > previewCap;
 
     root.innerHTML = String(html`
       <section class="card">
         <div class="card-head">
-          <div class="seg-scroll">${seg(Object.entries(SETS).map(([k, v]) => [k, v.label]), ui.type)}</div>
+          <div class="seg-scroll">${seg(Object.entries(SETS).map(([k, v]) => [k, v.label]), type, 'data-seg', '数据类型')}</div>
           <div style="display:flex;gap:8px"><button class="btn btn-sm" data-export="csv">${raw(icon('download'))}导出 CSV</button><button class="btn btn-sm" data-export="json">${raw(icon('code'))}JSON</button></div>
         </div>
         <p class="muted" style="font-size:12.5px">支持文件选择器的浏览器可边下载边写入；大范围导出也可使用命令行。</p>
         ${rows.length ? html`
-          <p class="muted" style="font-size:12.5px;margin-bottom:6px">共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : ''}</p>
+          <p class="muted" style="font-size:12.5px;margin-bottom:6px">共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : clippedByPreview ? html`，页面仅预览前 ${previewCap} 条，导出文件包含全部` : ''}</p>
           <div class="table-wrap"><table class="table"><thead><tr>${set.cols.map((c) => html`<th class="${c[3] || ''}">${c[1]}</th>`)}</tr></thead>
-            <tbody>${shown.slice(0, 500).map((row) => html`<tr>${set.cols.map((c) => html`<td class="${c[3] || ''} ${c[3] === 'r' ? 'num' : ''}">${c[2] ? c[2](row[c[0]]) : row[c[0]] ?? '—'}</td>`)}</tr>`)}</tbody></table></div>`
+            <tbody>${shown.slice(0, previewCap).map((row) => html`<tr>${set.cols.map((c) => html`<td class="${c[3] || ''} ${c[3] === 'r' ? 'num' : ''}">${c[2] ? c[2](row[c[0]]) : row[c[0]] ?? '—'}</td>`)}</tr>`)}</tbody></table></div>`
           : empty(res.ok ? '这段时间没有记录' : '读取失败', res.ok ? '换一个日期范围，或先同步数据。' : res.error, res.ok ? 'empty' : 'alert')}
-      </section>`);
+      </section>
+      <details class="card maintenance">
+        <summary>本地库检查、备份与恢复</summary>
+        <p class="muted">在数据库所在电脑运行，替换示例路径。检查完整性与睡眠、运动的疑似重复时段，不删除记录。</p>
+        <pre>mi-fitness-mcp database check --source "health.db"
+mi-fitness-mcp database backup --source "health.db" --output "backup.db"
+mi-fitness-mcp database restore --source "backup.db" --output "restored.db"</pre>
+        <p class="muted">包含所有账号的健康表及同步游标，不含 API 密钥。文件未加密，请妥善保管。恢复只创建新库，不覆盖或自动切换。</p>
+      </details>`);
   },
 };

@@ -2,10 +2,37 @@ name: ci
 
 on:
   push:
+    branches: [main]
   pull_request:
   workflow_call:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - name: Install ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "ruff>=0.4.0"
+      - name: Ruff check
+        run: |
+          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
+
   test:
     runs-on: ubuntu-latest
     strategy:
@@ -18,16 +45,54 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: ${{ matrix.python-version }}
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
           pip install -e ".[all,dev]"
-      - name: Ruff
-        run: |
-          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
       - name: Pytest
         run: |
           pytest -q
-      - name: Build
+
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - name: Build sdist and wheel
         run: |
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          python -m pip install --upgrade pip "build>=1.2.2" "twine>=6.1.0"
           python -m build
+          twine check --strict dist/*
+      - name: Verify sdist rebuilds and bare wheel runs CLI without optional extras
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sdists=(dist/*.tar.gz)
+          wheels=(dist/*.whl)
+          test "${#sdists[@]}" -eq 1
+          test "${#wheels[@]}" -eq 1
+
+          mkdir -p "$RUNNER_TEMP/sdist-check"
+          tar -xzf "${sdists[0]}" -C "$RUNNER_TEMP/sdist-check"
+          sdist_dirs=("$RUNNER_TEMP/sdist-check"/mi_fitness_mcp-*)
+          test "${#sdist_dirs[@]}" -eq 1
+          python -m build --wheel "${sdist_dirs[0]}" --outdir "$RUNNER_TEMP/sdist-wheel"
+
+          bare_venv="$RUNNER_TEMP/bare-wheel-smoke"
+          python -m venv "$bare_venv"
+          "$bare_venv/bin/pip" install "${wheels[0]}"
+          "$bare_venv/bin/mi-fitness-mcp" --version
+          "$bare_venv/bin/python" -I -m mi_fitness_mcp --version
+          HOME="$RUNNER_TEMP/bare-home" XDG_CONFIG_HOME="$RUNNER_TEMP/bare-home/config" \
+            XDG_DATA_HOME="$RUNNER_TEMP/bare-home/data" XDG_STATE_HOME="$RUNNER_TEMP/bare-home/state" \
+            "$bare_venv/bin/mi-fitness-mcp" overview --demo --json > /dev/null

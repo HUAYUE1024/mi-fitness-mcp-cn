@@ -6,6 +6,7 @@ import contextlib
 import hashlib
 import sqlite3
 import threading
+import time
 import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -133,7 +134,22 @@ class Database(StorageMigrations, StorageQueries):
             self._active_leases += 1
             self._local.leases = getattr(self._local, "leases", 0) + 1
         try:
-            yield conn
+            deadline = getattr(self._local, "query_deadline", None)
+            if deadline is not None:
+                def _check_deadline() -> int:
+                    return 1 if time.monotonic() >= deadline else 0
+
+                conn.set_progress_handler(_check_deadline, 4096)
+            try:
+                yield conn
+            except sqlite3.OperationalError as exc:
+                if deadline is not None and "interrupted" in str(exc).lower():
+                    raise TimeoutError("SQLite query timed out") from exc
+                raise
+            finally:
+                if deadline is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.set_progress_handler(None, 0)
         except BaseException:
             if conn.in_transaction:
                 with contextlib.suppress(sqlite3.Error):
@@ -142,6 +158,19 @@ class Database(StorageMigrations, StorageQueries):
         finally:
             self._local.leases -= 1
             self._release_lease()
+
+    @contextmanager
+    def query_deadline(self, timeout_seconds: float | None) -> Iterator[None]:
+        """Interrupt SQLite statements on the current thread if they exceed timeout_seconds."""
+        if timeout_seconds is None or timeout_seconds <= 0:
+            yield
+            return
+        prev = getattr(self._local, "query_deadline", None)
+        self._local.query_deadline = time.monotonic() + timeout_seconds
+        try:
+            yield
+        finally:
+            self._local.query_deadline = prev
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[sqlite3.Connection]:

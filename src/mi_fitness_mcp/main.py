@@ -1,7 +1,6 @@
 """CLI for Mi Fitness MCP."""
 
 import argparse
-import asyncio
 import contextlib
 import json
 import os
@@ -10,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from mi_fitness_mcp import __version__
-from mi_fitness_mcp.constants import DATA_TYPES
+from mi_fitness_mcp.constants import DATA_TYPES, HEALTH_CONTEXT_METRICS
 
 PROGRAM_NAME = "mi-fitness-mcp"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
@@ -49,7 +48,7 @@ def _open_service(args):
     from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.storage import Database
 
-    config, user_id, _ = load_default_account()
+    config, user_id, _ = load_default_account(local_only=True)
     if not user_id:
         _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 看看演示数据")
     return AnalyticsService(Database(config.database_path), user_id), f"账号 {user_id}"
@@ -67,20 +66,92 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
         await adapter.close()
 
 
+def _setup_with_password(args) -> None:
+    import asyncio
+    import getpass
+
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.auth import ensure_secret_storage_ready, save_default_account
+    from mi_fitness_mcp.auth.password_login import PasswordLoginError, login_with_password
+
+    explicit_region = getattr(args, "region", None)
+    if explicit_region is not None:
+        explicit_region = MiFitnessCloudAdapter.normalize_region(explicit_region)
+
+    try:
+        ensure_secret_storage_ready()
+    except RuntimeError as exc:
+        _fail(str(exc))
+
+    print(f"{PROGRAM_NAME} - 小米账号密码登录\n{'=' * 50}\n")
+    print("说明：密码仅直连小米官方接口换取 passToken，不会落盘或记录日志。\n")
+    try:
+        username = (getattr(args, "username", None) or "").strip() or input("小米账号（手机号 / 邮箱 / 小米 ID）： ").strip()
+        if not username:
+            _fail("必须提供小米账号")
+        password = getpass.getpass("小米账号密码（输入不可见）： ")
+        if not password:
+            _fail("必须提供小米账号密码")
+        region = explicit_region or MiFitnessCloudAdapter.normalize_region(input("区域 [cn]： ").strip() or "cn")
+    except EOFError:
+        _fail("输入已中止（未检测到交互式输入）")
+
+    try:
+        result = asyncio.run(login_with_password(username, password))
+    except PasswordLoginError as exc:
+        _fail(exc.message)
+
+    if result.status == "captcha_required":
+        _fail(
+            result.message or "小米触发了图形验证码校验",
+            f"请运行 `{PROGRAM_NAME} dashboard` 在「接入」页使用扫码登录",
+        )
+    if result.status == "verification_required":
+        hint = (
+            f"请在浏览器打开官方验证链接完成确认后重试：\n   {result.verification_url}\n   或运行 `{PROGRAM_NAME} dashboard` 改用扫码登录"
+            if result.verification_url
+            else f"请运行 `{PROGRAM_NAME} dashboard` 改用扫码登录"
+        )
+        _fail(result.message or "小米账号要求二次安全验证", hint)
+
+    assert result.user_id and result.pass_token
+    try:
+        save_default_account(result.user_id, result.pass_token, region)
+    except (RuntimeError, OSError) as exc:
+        _fail(f"保存凭据失败：{exc}")
+    print(f"✅ 登录成功，配置已保存（User ID: {result.user_id}，区域: {region}）")
+    print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
+
+
+def cmd_login(args):
+    _setup_with_password(args)
+
+
 def cmd_setup(args):
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import save_default_account
 
+    if getattr(args, "username", None) or getattr(args, "password_login", False):
+        _setup_with_password(args)
+        return
+
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
-        user_id, pass_token, region = args.user_id, args.pass_token, args.region or "cn"
+        user_id, pass_token = args.user_id.strip(), args.pass_token.strip()
+        region = MiFitnessCloudAdapter.normalize_region(args.region or "cn")
     else:
         print(f"{PROGRAM_NAME} - 配置向导\n{'=' * 50}\n")
-        user_id = input("Mi Fitness user_id： ").strip()
-        # getpass 不回显，passToken 不会留在终端滚动缓冲区里
-        import getpass
+        print(f"提示：如需直接用账号密码登录，请运行 `{PROGRAM_NAME} login`\n")
+        try:
+            user_id = input("Mi Fitness user_id： ").strip()
+            # getpass 不回显，passToken 不会留在终端滚动缓冲区里
+            import getpass
 
-        pass_token = getpass.getpass("Mi Fitness passToken（输入不可见）： ").strip()
-        default_region = args.region or "cn"
-        region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
+            pass_token = getpass.getpass("Mi Fitness passToken（输入不可见）： ").strip()
+            default_region = args.region or "cn"
+            raw_region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
+        except EOFError:
+            _fail("输入已中止（未检测到交互式输入）")
+        region = MiFitnessCloudAdapter.normalize_region(raw_region)
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
     save_default_account(user_id, pass_token, region)
@@ -105,6 +176,8 @@ def cmd_doctor(args):
         if user_id and pass_token:
             print(f"✅ 已找到 Mi Fitness 凭据（User ID: {user_id}）")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
+            import asyncio
+
             connected, data_types, _ = asyncio.run(_check_adapter_health(adapter))
             print(f"   连接状态： {'✅ 已连接' if connected else '❌ 连接失败 — ' + str(adapter.last_error)}")
             if connected:
@@ -124,6 +197,8 @@ def cmd_doctor(args):
 
 
 async def cmd_sync_async(args):
+    import asyncio
+
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
@@ -179,6 +254,8 @@ async def cmd_sync_async(args):
 
 
 def cmd_sync(args):
+    import asyncio
+
     asyncio.run(cmd_sync_async(args))
 
 
@@ -232,6 +309,27 @@ def _arrow(change):
     if change is None:
         return ""
     return f"  ({'▲' if change > 0 else '▼' if change < 0 else '＝'}{abs(change)}%)"
+
+
+def cmd_brief(args):
+    """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
+    service, _ = _open_service(args)
+    context = service.get_health_context(
+        end_date=args.end_date, days=args.days, metrics=args.metrics, compare="none", detail="summary",
+    )
+    metrics = {}
+    for name, entry in context["metrics"].items():
+        statistic = HEALTH_CONTEXT_METRICS[name][0]
+        if entry.get("source") == "all_samples_fallback":
+            statistic = "avg_heart_rate"
+        metrics[statistic] = {
+            "value": entry["value"] if entry["observed_days"] else None,
+            **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality")},
+        }
+    _print_json({
+        "schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
+        "period": context["period"], "metrics": metrics,
+    })
 
 
 def cmd_report(args):
@@ -365,10 +463,26 @@ def cmd_export(args):
 # ------------------------------------------------------------------ servers
 
 
+def cmd_database(args):
+    import sqlite3
+
+    from mi_fitness_mcp.storage.maintenance import maintain
+
+    if (args.action == "check") != (args.output is None):
+        raise ValueError("check 不需要 --output；backup 和 restore 必须指定新的 --output 路径")
+    try:
+        result = maintain(args.source, args.output)
+    except (OSError, sqlite3.Error) as exc:
+        _fail(f"本地数据库操作失败（{type(exc).__name__}），请检查文件、权限和可用空间")
+    _print_json({"action": args.action, **result})
+
+
 def cmd_serve(args):
+    import asyncio
+
     from mi_fitness_mcp.server import main as server_main
 
-    asyncio.run(server_main(demo=args.demo))
+    asyncio.run(server_main(demo=args.demo, agent=args.agent))
 
 
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
@@ -441,12 +555,20 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = sub.add_parser("serve", help="运行 MCP Server（stdio）")
     serve.add_argument("--demo", action="store_true", help="使用合成演示数据，无需小米账号")
+    serve.add_argument("--agent", action="store_true", help="仅开放本地聚合查询，不提供同步、账号或原始记录工具")
     serve.set_defaults(func=cmd_serve)
 
-    setup = sub.add_parser("setup", help="配置小米账号凭据")
+    login = sub.add_parser("login", help="使用小米账号密码登录并保存凭据（密码不落盘）")
+    login.add_argument("-u", "--username", help="小米账号（手机号 / 邮箱 / 小米 ID）")
+    login.add_argument("--region", help="云端区域（cn/de/i2/ru/sg/us）")
+    login.set_defaults(func=cmd_login)
+
+    setup = sub.add_parser("setup", help="配置小米账号凭据（支持 passToken 或账号密码登录）")
     setup.add_argument("--mode", choices=["mi_fitness_cloud"], help="配置模式")
     setup.add_argument("--user-id", help="Mi Fitness user ID")
     setup.add_argument("--pass-token", help="Mi Fitness passToken")
+    setup.add_argument("-u", "--username", help="小米账号（使用账号密码登录换取 passToken）")
+    setup.add_argument("--password-login", action="store_true", help="使用交互式小米账号密码登录")
     setup.add_argument("--region", help="云端区域（cn/de/i2/ru/sg/us）")
     setup.set_defaults(func=cmd_setup)
 
@@ -469,6 +591,13 @@ def build_parser() -> argparse.ArgumentParser:
     _common(overview, dates=False)
     overview.set_defaults(func=cmd_overview)
 
+    brief = sub.add_parser("brief", help="为个人 Agent 输出所选指标的区间摘要 JSON，无账号标识和原始记录")
+    brief.add_argument("--days", type=int, default=7, help="最近 1–365 天，默认 7 天")
+    brief.add_argument("--end-date", help="截止日期（YYYY-MM-DD），默认今天")
+    brief.add_argument("--metrics", nargs="+", choices=list(HEALTH_CONTEXT_METRICS), default=["steps", "sleep"])
+    brief.add_argument("--demo", action="store_true", help="使用合成演示数据")
+    brief.set_defaults(func=cmd_brief)
+
     report = sub.add_parser("report", help="周报/月报，并与上一期对比")
     report.add_argument("--period", choices=["week", "month"], default="week", help="未给日期时的默认跨度")
     _common(report)
@@ -483,6 +612,12 @@ def build_parser() -> argparse.ArgumentParser:
     gaps.add_argument("--type", action="append", choices=list(DATA_TYPES), help="可重复；默认检查常用 5 类")
     _common(gaps)
     gaps.set_defaults(func=cmd_gaps)
+
+    database = sub.add_parser("database", help="离线检查、备份或恢复所有账号的健康表和同步游标，不复制凭据")
+    database.add_argument("action", choices=("check", "backup", "restore"))
+    database.add_argument("--source", required=True, type=Path, help="只读 SQLite 来源")
+    database.add_argument("--output", type=Path, help="新建 SQLite 文件，不覆盖、不自动切换")
+    database.set_defaults(func=cmd_database)
 
     export = sub.add_parser("export", help="导出本地数据为 CSV / JSON")
     export.add_argument("--type", required=True, choices=list(DATA_TYPES), help="数据类型")

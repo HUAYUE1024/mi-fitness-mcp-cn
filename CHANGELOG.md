@@ -1,5 +1,28 @@
 # Changelog
 
+## 未发布（Smart MCP、账号密码登录、液态玻璃前端性能与现代化构建）
+
+- **个人 Agent 接入**：`serve --agent` 限制为 5 个本地查询工具，直接调用也校验白名单，附带只读标注和数据模式；覆盖查询也支持结构化结果。新增 `brief` 命令与洞察页「给 Agent」摘要预览，按需分享汇总，不自动上传。中英文 README 补充账号密码登录、默认账号切换、云端摘要与本地 stdio 接入。
+- **可交互区间报告**：洞察页新增四指标大屏、等长上期虚线对照、逐日读数、下钻、手机排版与打印样式。REST/MCP 报告按需加入 `chart_metric`（最多 366 天），缺测保留空位，主睡眠不混入小睡。默认报告与数据库格式不变。
+- **Personal Agent**：覆盖查询可选 `include_fields` 查看本地数值字段非空行数；仅步数的精简上下文不再扫描其他健康表；运动列表的 `compact` 改为真正的精简投影，显式 `fields` 优先。
+- **账号密码登录**：新增小米账号密码登录模块（`auth/password_login.py`）、REST `POST /api/auth/login`、CLI `mi-fitness-mcp login`（及 `setup --username`）与 Web 仪表盘「接入」页登录表单。密码仅直连 `account.xiaomi.com` 换取 `passToken`，永不落盘、不写入日志、不在前端 `api.js` 响应日志驻留；签发前通过云端适配器实测校验凭据，首次登录在跨进程锁内自动配置默认账号且不覆盖已有默认配置；遇到图形验证码或二次安全验证时返回清晰状态与官方域名白名单验证链接，并引导一键切换扫码登录。
+- **MCP 可信度与校验**：23 个 MCP 工具统一错误语义（错误、不完整、部分完成或取消时返回 `isError=true` 与结构化 `error_code`/`retryable`，合法空数据保持 `isError=false`）。严格校验整数、布尔、枚举与字段列表（拒绝 `limit=1.9`、未知枚举等隐式截断/空查）。四类原始样本工具支持零 `OFFSET` 键集游标分页（`cursor` / `next_cursor`）与统一截断信号（`total_available`/`has_more`/`truncated`，显式传入 `limit` 时亦提示）。
+- **MCP Token 精简与多指标分析**：新增核心工具 `get_health_context`（一次调用汇总睡眠、活动、心率、压力、血氧多指标统计、上期变化、个人基线、数据覆盖率与缺测说明）及 `cancel_sync`。查询与摘要工具支持可选 `detail`（`summary`/`compact`/`full`）与 `fields` 字段筛选；`get_period_report`、`get_sleep_summary`、`get_heart_rate_summary`、`get_personal_records`、`find_data_gaps` 等全部 9 个分析工具均返回结构化 `structuredContent` 与指标级 `evidence`。
+- **MCP 并发缓存、智能同步与启动提速**：MCP 响应缓存支持 8 MiB 字节预算、256 KiB 单条跳过上限，以及同一数据库快照版本下的并发 `force_refresh` 请求合并；消除重复 JSON 编解码，增加工具级 P50/P95 延迟与响应体积统计（`get_cache_stats`）和查询超时保护；`sync_data` 暴露 `gaps_only`、`preview_only` 与实时分块进度回调。通过延迟加载云端适配器与 `services` 子模块、批量读取凭据并精简 CLI/MCP 导入链降低冷启动耗时。
+- **前端性能与液态玻璃体验**：统一服务挂载 `GZipMiddleware` 并为 `/static/*`（`must-revalidate`）与 `/static/vendor/*`（`immutable`）分层设置 `Cache-Control`；`chart.umd.min.js` 使用 `defer` 非阻塞加载，7 个视图按需动态懒加载并拆分睡眠元数据；客户端新增带鉴权隔离的 20 秒 GET 缓存、并发去重与首页至趋势页缓存预热；睡眠页切换夜晚 0 请求原地刷新并支持键盘操作，洞察页修改步数目标仅局部刷新个人纪录；Chart.js 缓存样式变量/渐变、限制 DPR ≤ 2 并在大数据或切主题时跳过动画；修正 4 处液态玻璃 WCAG AA 对比度问题、将 `backdrop-filter` 收缩至浮动导航栏并补齐弹窗 `aria-labelledby` 与焦点陷阱。
+- **构建、Docker 与 CI/CD**：`pyproject.toml` 切换为 Hatchling 动态单源版本、PEP 639 许可证声明（含 Chart.js 许可证）、`Metadata-Version: 2.4`、去重 extras 与 sdist 瘦身（剔除截图及仓库元数据，约缩减 550 KiB），新增 `python -m mi_fitness_mcp` 入口与 `adapters/__init__.py`；`Dockerfile` 升级为依赖分层缓存、无 `pip` 的 `/opt/venv` 运行时、预编译 `.pyc`、`0700 /data` 及轻量化 `http.client` 健康探针，`docker-compose.yml` 增加只读根文件系统与最小权限加固；GitHub Actions 全量升级至 Node 24 动作，新增发布标签一致性校验、`SOURCE_DATE_EPOCH`、`twine check --strict`、无扩展裸 wheel 验证、Docker SBOM/provenance 及 Dependabot 配置。
+- **界面**：浮动玻璃导航、日夜活动环、移动端底栏、日期范围弹窗和指标详情跳转。首页步数、心率和压力图原地切换；系统减少动态效果时关闭图表和界面过渡。所有字体、图标和图表均在本地使用。
+- **个人洞察**：新增 REST `/api/personal-insights` 与 MCP `get_personal_insights`（结构化结果和兼容文本）。30/90 天个人基线排除目标日，显示有效天数和历史配对相关性；样本不足或无变异时不推断相关性。
+- **智能补缺**：`POST /api/sync` 可选 `gaps_only`，在同步锁内按类型重查整日缺口，保留普通增量游标。仅支持 1–90 天和五类日常数据，不修复部分缺测。
+- **本地维护**：新增 `database check/backup/restore`，只读检查当前版本来源，健康数据和游标复制到新文件，不复制密钥，不覆盖在用库。重复候选只统计、不删除。
+- **长区间**：开启缓存后，至少 90 天的心率、血氧和压力趋势（不含 latest）按首尾整月读取并裁切。对实际查询跨度为 180–3,660 天且有时间索引的趋势、心率汇总和报告采样指标，复用重叠月份。合并时先累加样本总和与样本数，再计算均值。分段读取期间检测到写入时，整段重读该指标。仅进程内缓存，不改库表。
+- **性能验证**：离线扩展基准新增连续切换 8 个年度区间和精简首页请求。真实 stdio 检查改为逐个核对已注册工具名，修复新增个人洞察后仍假定只有 20 个工具的问题。
+- **总览**：新增只读 `GET /api/dashboard`，将结束日快照、区间报告和五条趋势的 7 次请求合成 1 次。首页用 `compact=true` 复用趋势统计，跳过上期报告和相关性计算，默认请求仍返回完整数据。沿用账号鉴权和数据版本缓存，原有独立接口保留。合并请求不代表并发同步期间的跨表事务快照。
+- **趋势**：步数、距离、活动消耗、睡眠时长、运动时长及运动消耗支持在周/月视图切换合计和有效日均。显示有效天数、缺测天数与最后记录日。总览和趋势的按日主图保留缺口，不再跨缺测日连线。修正 7,999 步因取整被判为完成 8,000 步目标。
+- **来源**：REST `/api/metric-series` 保留原有 `status/count/data` 并新增与 MCP 相同的 `evidence`。整个区间没有静息样本时保留旧的全样本回退，明确标识来源，避免误作静息测量。周/月累计类指标的有效日均单位标为 `/day`。
+- **最新读数**：总览与最新体测不再只选本地时间倒序的前 8 条；支持时区变化、夏令时回拨和同一时间多条记录。按本地日期归组，在组内按实际时刻比较。
+- **性能**：同一区间的趋势切换复用按日统计，按日取最新值无需把全部分钟样本转成 Python 字典。沿用 SQLite schema v7，无需迁移；缺失索引、非标准时间或多偏移混合可能需要逐行比较。仅用合成数据验证。
+
 ## 0.8.1（跨午夜睡眠去重与缺测查询提速）
 
 - **睡眠**：同一账号内按精确记录 ID 或有效的入睡时刻去重，覆盖跨午夜、时区修正和重复的本地钟点。优先保留有效区间及分期覆盖证据更完整的版本；不同入睡时刻的独立记录保留。替换旧版本（包括 ID 变化）、删除重复行和推进游标在同一个事务中完成，替换计为更新。感谢 [@Yannz02](https://github.com/Yannz02) 提交 [PR #6](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pull/6)。

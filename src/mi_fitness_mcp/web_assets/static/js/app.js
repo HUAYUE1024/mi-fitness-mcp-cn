@@ -1,24 +1,30 @@
-import { html, raw, mount } from './lib/dom.js';
+import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
-import { icon, LOGO } from './lib/icons.js';
+import { icon } from './lib/icons.js';
 import { get } from './lib/api.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
 
-import overview from './views/overview.js';
-import trends from './views/trends.js';
-import sleep from './views/sleep.js';
-import insights from './views/insights.js';
-import data from './views/data.js';
-import sync from './views/sync.js';
-import access from './views/access.js';
-
-const VIEWS = [overview, trends, sleep, insights, data, sync, access];
 const NAV = [
-  ['数据', [['overview', 'overview'], ['trends', 'trend'], ['sleep', 'moon'], ['insights', 'insight']]],
-  ['管理', [['data', 'data'], ['sync', 'sync'], ['access', 'key']]],
+  ['overview', 'overview', '总览', true],
+  ['trends', 'trend', '趋势', true],
+  ['sleep', 'moon', '睡眠', true],
+  ['insights', 'insight', '洞察', true],
+  ['data', 'data', '数据', true],
+  ['sync', 'sync', '同步', false],
+  ['access', 'key', '接入', false],
 ];
-const BY_ID = Object.fromEntries(VIEWS.map((v) => [v.id, v]));
+const LOADERS = {
+  overview: () => import('./views/overview.js'),
+  trends: () => import('./views/trends.js'),
+  sleep: () => import('./views/sleep.js'),
+  insights: () => import('./views/insights.js'),
+  data: () => import('./views/data.js'),
+  sync: () => import('./views/sync.js'),
+  access: () => import('./views/access.js'),
+};
+const VIEW_CACHE = new Map();
+const STATUS_DEPENDENT = new Set(['insights', 'sync', 'access']);
 let current = null;
 let token = 0;
 let statusSeq = 0;
@@ -26,35 +32,67 @@ let lastAuthToast = -Infinity;
 
 const $ = (s) => document.querySelector(s);
 
+function routeId() {
+  const raw = location.hash.slice(1) || 'overview';
+  return LOADERS[raw] ? raw : 'overview';
+}
+
+async function loadViewModule(id) {
+  const key = LOADERS[id] ? id : 'overview';
+  if (VIEW_CACHE.has(key)) return VIEW_CACHE.get(key);
+  const mod = await LOADERS[key]();
+  const view = mod.default;
+  VIEW_CACHE.set(key, view);
+  return view;
+}
+
+function syncThemeChrome(theme) {
+  const isDark = theme === 'dark';
+  const btn = $('[data-theme-toggle]');
+  btn?.setAttribute?.('aria-pressed', String(isDark));
+  btn?.setAttribute?.('aria-label', isDark ? '切换为浅色主题' : '切换为深色主题');
+  const color = isDark ? '#0b0e18' : '#eff2f8';
+  document.querySelectorAll?.('meta[name="theme-color"]').forEach((m) => m.setAttribute?.('content', color));
+}
+
 function renderShell() {
+  const initialIdx = Math.max(0, NAV.findIndex(([id]) => id === routeId()));
   mount($('#app'), html`
-    <aside class="rail" aria-label="主导航">
-      <a class="brand" href="#overview" aria-label="Mi Fitness 首页">${raw(LOGO)}<span class="brand-text"><span class="brand-name">Mi Fitness</span><br><span class="brand-sub">本地健康数据</span></span></a>
-      ${NAV.map(([label, items]) => html`<nav class="nav-group" aria-label="${label}"><div class="nav-label">${label}</div>
-        ${items.map(([id, ic]) => html`<a class="nav-link" href="#${id}" data-nav="${id}">${raw(icon(ic))}<span>${BY_ID[id].title}</span></a>`)}</nav>`)}
-      <div class="rail-foot">
-        <div class="source" id="source"><i class="dot"></i><div class="source-text"><b>检测中</b><span>—</span></div></div>
-        <button class="btn btn-ghost" id="theme" data-theme-toggle aria-label="切换明暗主题">${raw(icon('sun'))}<span class="brand-text">切换主题</span></button>
+    <header class="mast">
+      <a class="brand" href="#overview" aria-label="Mi Fitness 首页"><img src="/static/logo.svg" width="38" height="38" alt="">Mi Fitness</a>
+      <nav class="dock glass" aria-label="主导航" style="--active:${initialIdx}">
+        ${NAV.map(([id, ic, title]) => html`<a href="#${id}" data-nav="${id}">${icon(ic)}<span>${title}</span></a>`)}
+      </nav>
+      <div class="utilities">
+        <a class="source" id="source" href="#sync"><i class="dot"></i><b>检测中</b><span class="sr-only"></span></a>
+        <button class="topbar-theme glass" type="button" data-theme-toggle aria-label="切换明暗主题">${icon('moon')}${icon('sun')}</button>
       </div>
-    </aside>
-    <div class="main">
-      <header class="topbar">
-        <div class="page-title"><h1 id="title"></h1><p id="subtitle"></p></div>
-        <button class="btn btn-ghost topbar-theme" type="button" data-theme-toggle aria-label="切换明暗主题">${raw(icon('sun'))}</button>
-        <div class="topbar-tools" id="tools"></div>
-      </header>
-      <main class="page"><div class="view" id="view" tabindex="-1"></div></main>
-    </div>
-    <nav class="dock" aria-label="主导航（移动端）">${NAV.flatMap(([, items]) => items).map(([id, ic]) => html`<a href="#${id}" data-nav="${id}">${raw(icon(ic))}<span>${BY_ID[id].title}</span></a>`)}</nav>`);
+    </header>
+    <header class="topbar">
+      <div class="page-title"><h1 id="title"></h1><p id="subtitle"></p></div>
+      <div class="topbar-tools" id="tools"></div>
+    </header>
+    <main><div class="view" id="view" tabindex="-1"></div></main>
+    <dialog class="dates glass" id="dates" aria-labelledby="dates-title">
+      <form method="dialog">
+        <h2 id="dates-title">自定义日期范围</h2>
+        <label class="field">开始日期<input class="input" type="date" id="r-start" required max="9999-12-31"></label>
+        <label class="field">结束日期<input class="input" type="date" id="r-end" required max="9999-12-31"></label>
+        <div class="actions"><button type="button" class="btn" id="cancel-dates">取消</button><button class="btn btn-primary" value="apply">应用范围</button></div>
+      </form>
+    </dialog>`);
+  mount($('#tools'), seg([...PRESETS, ['custom', '自定义']], '', 'data-preset', '日期范围'));
+  syncThemeChrome(document.documentElement?.dataset?.theme || 'dark');
 }
 
 function renderTools(view) {
-  const el = $('#tools');
-  if (!view.range) { el.innerHTML = ''; return; }
-  const r = state.range;
-  mount(el, html`
-    ${seg([...PRESETS, ['custom', '自定义']], r.preset, 'data-preset')}
-    <div class="range-inputs"><input class="input" type="date" id="r-start" value="${r.start}" aria-label="开始日期"><span class="faint">至</span><input class="input" type="date" id="r-end" value="${r.end}" aria-label="结束日期"></div>`);
+  $('#tools').hidden = !view.range;
+  const buttons = document.querySelectorAll('[data-preset]');
+  buttons.forEach((b, i) => {
+    const active = state.range.preset === b.dataset.preset;
+    b.setAttribute('aria-pressed', String(active));
+    if (active) b.parentElement?.style?.setProperty('--active', i);
+  });
 }
 
 async function paintStatus() {
@@ -72,20 +110,39 @@ async function paintStatus() {
   box.querySelector('.dot').dataset.state = !res.ok ? 'off' : demo ? 'demo' : ok ? 'ok' : 'off';
   box.querySelector('b').textContent = !res.ok ? '后端离线' : demo ? '演示数据' : ok ? '已连接小米云' : s.mode === 'not_configured' ? '未配置账号' : '未连接';
   box.querySelector('span').textContent = !res.ok ? res.error : demo ? '合成数据，非真实记录' : s.user_id ? `账号 ${s.user_id}` : '运行 setup 或扫码登录';
-  if (demo && previousMode !== 'demo' && ['insights', 'access', 'sync'].includes(current?.id)) void route();
+  if (demo && previousMode !== 'demo' && STATUS_DEPENDENT.has(current?.id)) void route();
 }
 
 async function show(id) {
   const prevView = current;
-  const view = BY_ID[id] || overview;
   const mine = ++token;
+  let view;
+  try {
+    view = await loadViewModule(id);
+  } catch (err) {
+    if (mine !== token) return;
+    console.error(err);
+    const box = $('#view');
+    if (box) {
+      destroyChartsIn(box);
+      mount(box, html`<div class="card"><div class="empty"><b>页面模块加载失败</b><p>${String(err.message || err)}</p><button type="button" class="btn btn-sm" data-retry-view>重试</button></div></div>`);
+      box.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { void show(id); });
+    }
+    return;
+  }
+  if (mine !== token) return;
   prevView?.cleanup?.();
   current = view;
   state.view = view.id;
   document.title = `${view.title} · Mi Fitness`;
-  $('#title').textContent = view.title;
+  $('#title').textContent = view.id === 'overview' ? '健康总览' : view.title;
   $('#subtitle').textContent = view.subtitle(state.range);
-  document.querySelectorAll('[data-nav]').forEach((a) => (a.dataset.nav === view.id ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current')));
+  document.querySelectorAll('[data-nav]').forEach((a, i) => {
+    if (a.dataset.nav === view.id) {
+      a.setAttribute('aria-current', 'page');
+      a.parentElement?.style?.setProperty('--active', i);
+    } else a.removeAttribute('aria-current');
+  });
   renderTools(view);
 
   // 每次切换换一个全新的容器：先销毁旧图表实例并释放监听，避免内存泄漏
@@ -100,12 +157,13 @@ async function show(id) {
   } catch (err) {
     if (mine !== token) return;
     console.error(err);
-    mount(fresh, html`<div class="card"><div class="empty"><b>页面出错了</b><p>${String(err.message || err)}</p></div></div>`);
+    mount(fresh, html`<div class="card"><div class="empty"><b>页面出错了</b><p>${String(err.message || err)}</p><button type="button" class="btn btn-sm" data-retry-view>重试</button></div></div>`);
+    fresh.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { void show(view.id); });
   }
   if (mine === token) window.scrollTo({ top: 0 });
 }
 
-const route = () => show(location.hash.slice(1) || 'overview');
+const route = () => show(routeId());
 
 function bind() {
   window.addEventListener('hashchange', route);
@@ -113,21 +171,30 @@ function bind() {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;
     try { localStorage.setItem('mi_fitness_theme', next); } catch { /* this page still has a theme */ }
+    syncThemeChrome(next);
     document.dispatchEvent(new CustomEvent('theme-changed'));
   });
+  const dates = $('#dates');
+  const start = $('#r-start'), end = $('#r-end');
   on($('#tools'), 'click', '[data-preset]', (e, b) => {
-    const p = b.dataset.preset;
-    setRange(p === 'custom' ? { ...state.range, preset: 'custom' } : { preset: p });
+    const preset = b.dataset.preset;
+    if (preset !== 'custom') return setRange({ preset });
+    start.value = state.range.start;
+    end.value = state.range.end;
+    end.min = start.value;
+    dates.showModal();
+    start.focus();
   });
-  $('#tools').addEventListener('change', (e) => {
-    if (e.target.id !== 'r-start' && e.target.id !== 'r-end') return;
-    const s = $('#r-start').value, en = $('#r-end').value;
-    if (!s || !en) return;
-    if (s > en) return toast('开始日期不能晚于结束日期', 'error');
-    setRange({ start: s, end: en, preset: 'custom' });
+  $('#cancel-dates').addEventListener('click', () => dates.close());
+  dates.addEventListener('click', (e) => { if (e.target === dates) dates.close(); });
+  start.addEventListener('input', () => { end.min = start.value; });
+  dates.addEventListener('close', () => {
+    if (dates.returnValue === 'apply') setRange({ start: start.value, end: end.value, preset: 'custom' });
+    dates.returnValue = '';
   });
   subscribe(route);
   document.addEventListener('auth-changed', () => { void paintStatus(); });
+  document.addEventListener('sync-completed', () => { void paintStatus(); });
   document.addEventListener('auth-required', () => {
     const now = performance.now();
     if (now - lastAuthToast < 3000) return;
@@ -138,4 +205,9 @@ function bind() {
 
 renderShell();
 bind();
-void paintStatus().then(route);
+if (STATUS_DEPENDENT.has(routeId())) {
+  void paintStatus().then(route);
+} else {
+  void paintStatus();
+  void route();
+}

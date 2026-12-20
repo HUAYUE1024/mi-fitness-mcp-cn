@@ -70,11 +70,12 @@ def _evict_excess_contexts_locked(state: Any) -> list[UserContext]:
     evicted: list[UserContext] = []
     if len(contexts) <= MAX_USER_CONTEXTS:
         return evicted
+    default_ctx = getattr(state, "default_context", None)
     for key in list(contexts):
         if len(contexts) <= MAX_USER_CONTEXTS:
             break
         candidate = contexts[key]
-        if candidate.sync_running:
+        if candidate.sync_running or candidate is default_ctx:
             continue
         candidate.retired = True
         evicted.append(contexts.pop(key))
@@ -151,15 +152,18 @@ async def lifespan(app: FastAPI):
     _migrate_key_secrets(db)
 
     default_context = None
+    default_credentials = None
     if demo:
         default_context = UserContext(DEMO_USER_ID, "cn", query_service=AnalyticsService(db, DEMO_USER_ID))
     elif user_id and pass_token:
         default_context = _build_context(db, config, user_id, pass_token, config.region)
+        default_credentials = (user_id, pass_token, config.region)
 
     app.state.config = config
     app.state.db = db
     app.state.demo = demo
     app.state.default_context = default_context
+    app.state.default_credentials = default_credentials
     app.state.contexts = OrderedDict()
     app.state.retired_contexts = []
     app.state.context_lock = threading.Lock()
@@ -183,14 +187,18 @@ async def lifespan(app: FastAPI):
             if tasks:
                 await asyncio.gather(*tasks, return_exceptions=True)
             with app.state.context_lock:
-                contexts = [
+                raw_contexts = [
                     *app.state.contexts.values(),
                     *app.state.retired_contexts,
                     app.state.default_context,
                 ]
                 app.state.contexts.clear()
                 app.state.retired_contexts.clear()
-            for ctx in filter(None, contexts):
+            seen_ids: set[int] = set()
+            for ctx in filter(None, raw_contexts):
+                if id(ctx) in seen_ids:
+                    continue
+                seen_ids.add(id(ctx))
                 if ctx.adapter:
                     with suppress(Exception):
                         await ctx.adapter.close()
@@ -268,7 +276,11 @@ def _resolve_context(request: Request) -> UserContext:
                 with state.context_lock:
                     ctx = state.contexts.get(cache_key)
                     if ctx is None:
-                        ctx = _build_context(state.db, state.config, *cache_key)
+                        default_ctx = getattr(state, "default_context", None)
+                        if default_ctx is not None and getattr(state, "default_credentials", None) == cache_key:
+                            ctx = default_ctx
+                        else:
+                            ctx = _build_context(state.db, state.config, *cache_key)
                         state.contexts[cache_key] = ctx
                         _evict_excess_contexts_locked(state)
         with state.context_lock:

@@ -49,32 +49,35 @@ src/mi_fitness_mcp/
         └── css/         # Design tokens, responsive layout, component & chart styles
 ```
 
-## MCP Tools Reference (20 Tools)
+## MCP Tools Reference (23 Tools)
 
-All 20 tools expose English descriptions and JSON schemas for universal MCP directory compatibility; LLMs respond naturally in the user's language.
+All 23 tools expose English descriptions and JSON schemas for universal MCP directory compatibility; LLMs respond naturally in the user's language. All 9 analytics tools return both MCP `structuredContent` and compatible JSON text with per-metric `evidence`; every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
 
 | Category | Tool Name | Purpose |
 |---|---|---|
 | Connection & Sync | `get_connection_status` | Check cloud connectivity, region, last sync time, active sync flag |
-| | `sync_data` | Incremental or ranged cloud sync into local SQLite (foreground or `background=true`) |
-| | `get_sync_status` | Poll background sync job progress |
+| | `sync_data` | Incremental, ranged, `gaps_only`, or `preview_only` cloud sync into local SQLite (foreground or `background=true`) |
+| | `get_sync_status` | Poll background sync job progress and chunk status |
+| | `cancel_sync` | Request cancellation of an active background sync job |
 | | `get_profile` | Account ID and configured timezone |
-| Raw Data | `get_daily_summary` | Daily steps, distance, active calories |
-| | `query_metric_series` | Time series across 14 metrics (`day`/`week`/`month`) |
-| | `query_heart_rate` | Raw heart rate samples (default cap 500; prefer `get_heart_rate_summary`) |
-| | `query_body_measurements` | Weight & body composition records (`latest_only` supported) |
-| | `query_sleep` | Sleep sessions with compact or raw stages |
-| | `query_workouts` | Workouts filtered by type, duration, distance |
-| | `query_spo2` | Raw SpO2 samples (default cap 500) |
-| | `query_stress` | Raw stress samples (default cap 500) |
-| | `query_abnormal_heart_beat` | Abnormal heart beat events |
+| Raw Data | `get_daily_summary` | Daily steps, distance, active calories (supports `detail` / `fields`) |
+| | `query_metric_series` | Time series across 14 metrics (`day`/`week`/`month`, `detail`=`summary`/`compact`/`full`) |
+| | `query_heart_rate` | Keyset cursor-paginated raw heart rate samples (`cursor`, `truncated`/`has_more`/`total_available`) |
+| | `query_body_measurements` | Weight & body composition records (`latest_only` & `fields` supported) |
+| | `query_sleep` | Sleep sessions with compact or raw stages (`detail` / `fields`) |
+| | `query_workouts` | Workouts filtered by type, duration, distance (`detail` / `fields`) |
+| | `query_spo2` | Keyset cursor-paginated raw SpO2 samples |
+| | `query_stress` | Keyset cursor-paginated raw stress samples |
+| | `query_abnormal_heart_beat` | Keyset cursor-paginated abnormal heart beat events |
 | | `get_data_coverage` | First/last dates, populated day counts, record totals |
-| Analytics | `get_health_overview` | Single-day snapshot + last night's sleep + 7-day baseline |
-| | `get_period_report` | Weekly/monthly report with previous-period `%` deltas & coverage flags |
-| | `get_sleep_summary` | Average sleep, bedtime/wake time, regularity, stage shares, `<6h` nights |
-| | `get_heart_rate_summary` | Daily resting/min/avg/max BPM + intensity zone distribution |
-| | `get_personal_records` | All-time highs/lows & step-goal streaks |
-| | `find_data_gaps` | Contiguous missing-data date intervals |
+| Analytics | `get_health_context` | One-call multi-metric health bundle (period stats, previous-period deltas, personal baseline, coverage & gaps) |
+| | `get_health_overview` | Single-day snapshot + last night's sleep + 7-day baseline |
+| | `get_period_report` | Weekly/monthly report with previous-period `%` deltas & per-metric structured `evidence` |
+| | `get_personal_insights` | Prior 30/90-day baseline, current deviations and descriptive paired-day correlations |
+| | `get_sleep_summary` | Average sleep, bedtime/wake time, regularity, stage shares, `<6h` nights + `evidence` |
+| | `get_heart_rate_summary` | Daily resting/min/avg/max BPM + intensity zone distribution + `evidence` |
+| | `get_personal_records` | All-time highs/lows & step-goal streaks + `evidence` |
+| | `find_data_gaps` | Contiguous missing-data date intervals + `evidence` |
 
 ## Environment Tuning
 
@@ -84,6 +87,7 @@ See [.env.example](../.env.example) for the full list:
 - `MI_FITNESS_CACHE_ENABLED` (default `1`): Set `0` to disable in-memory TTL caches.
 - `MI_FITNESS_HISTORY_CACHE_TTL` / `MI_FITNESS_TODAY_CACHE_TTL` / `MI_FITNESS_HEALTH_CHECK_TTL`: Cache TTL tiers (defaults `3600` / `120` / `60` seconds).
 - `MI_FITNESS_DEFAULT_SAMPLE_LIMIT` (default `500`, `0` = unlimited): Default safety cap on high-frequency sample MCP tools.
+- `MI_FITNESS_QUERY_TIMEOUT_SECONDS` (default `30`, `0` = disabled): Per-call MCP query timeout guard.
 - `MI_FITNESS_SECRET_KEY` / `MI_FITNESS_SECRET_KEY_FILE`: Master passphrase for the AES-256-GCM encrypted vault on headless Linux/Docker.
 
 `api_keys.key` is a revocable local API credential, stored in SQLite (mode `0600` for new databases on Unix-like systems). It does not contain the Xiaomi `passToken`.
@@ -110,6 +114,6 @@ python tools/benchmark.py --mode mock --extended
 ## Release Process (SemVer)
 
 1. Follow strict semantic versioning (`MAJOR.MINOR.PATCH` — no skipped version numbers).
-2. Update `pyproject.toml`, `src/mi_fitness_mcp/__init__.py`, `CHANGELOG.md`, and `README*.md`.
-3. Verify `ruff check`, `pytest -q`, `python -m build`, and `docs/PRIVACY.md` outbound URL checks pass.
+2. Update `src/mi_fitness_mcp/__init__.py` (single source of truth via Hatchling dynamic version), `CHANGELOG.md`, and `README*.md`.
+3. Verify `ruff check`, `pytest -q`, `python -m build`, `twine check --strict dist/*`, and `docs/PRIVACY.md` outbound URL checks pass.
 4. Push annotated tag `vX.Y.Z` and publish a GitHub Release — `.github/workflows/publish.yml` automatically publishes to PyPI (via OIDC Trusted Publishing) and pushes multi-arch images to GHCR.

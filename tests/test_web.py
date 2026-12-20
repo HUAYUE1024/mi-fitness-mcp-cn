@@ -70,3 +70,21 @@ def test_direct_export_streams_without_proxy_hop(client):
         assert "attachment" in res.headers["Content-Disposition"]
         first_chunk = next(res.iter_bytes())
         assert first_chunk.startswith(b"\xef\xbb\xbf")
+
+
+def test_static_assets_use_gzip_and_layered_cache_control(client):
+    vendor = client.get("/static/vendor/chart.umd.min.js", headers={"Accept-Encoding": "gzip"})
+    assert vendor.status_code == 200
+    assert vendor.headers.get("content-encoding") == "gzip"
+    assert vendor.headers.get("cache-control") == "public, max-age=86400, immutable"
+    assert 0 < vendor.num_bytes_downloaded < len(vendor.content)
+
+    app_js = client.get("/static/js/app.js", headers={"Accept-Encoding": "gzip"})
+    assert app_js.status_code == 200
+    assert app_js.headers.get("content-encoding") == "gzip"
+    assert app_js.headers.get("cache-control") == "public, max-age=0, must-revalidate"
+
+    html = client.get("/", headers={"Accept": "text/html"})
+    assert html.status_code == 200
+    assert html.headers.get("cache-control") == "no-store"
+    assert '<script defer src="/static/vendor/chart.umd.min.js"></script>' in html.text

@@ -73,6 +73,92 @@ def test_demo_status_and_root(client):
     assert "steps" in client.get("/").json()["metrics"]
 
 
+def test_report_chart_and_field_coverage_are_opt_in_and_cache_isolated(client):
+    w = window(client)
+    report = client.get("/api/report", params=w).json()["data"]
+    assert "daily" not in report
+    for metric in ("steps", "workout_minutes", "avg_heart_rate", "sleep_minutes"):
+        chart = client.get("/api/report", params={**w, "chart_metric": metric}).json()["data"]
+        daily = chart.pop("daily")
+        assert chart == report and set(daily) == {metric}
+        assert len(daily[metric]["previous"]) == len(daily[metric]["current"]) == report["period"]["days"]
+    assert client.get("/api/report", params={**w, "chart_metric": "bpm"}).status_code == 400
+    assert client.get("/api/report", params=w).json()["data"] == report
+    row, = client.get("/api/coverage?data_types=heart_rate&include_fields=true").json()["data"]
+    assert row["field_counts"] == {"bpm": row["record_count"]}
+    assert "field_counts" not in client.get("/api/coverage?data_types=heart_rate").json()["data"][0]
+
+
+def test_dashboard_matches_separate_reads_with_scoped_cache(client, monkeypatch):
+    from mi_fitness_mcp.models import DailyActivity
+
+    w = window(client)
+    response = client.get("/api/dashboard", params=w)
+    assert response.status_code == 200 and "no-store" in response.headers["cache-control"]
+    bundle = response.json()["data"]
+    assert bundle["overview"] == client.get("/api/overview", params={"date": w["end_date"]}).json()["data"]
+    assert bundle["report"] == client.get("/api/report", params=w).json()["data"]
+    assert set(bundle["series"]) == {"steps", "resting_heart_rate", "sleep_minutes", "spo2", "stress"}
+    for metric, points in bundle["series"].items():
+        original = client.get("/api/metric-series", params={**w, "metric": metric}).json()
+        assert points == original["data"]
+        assert bundle["evidence"][metric] == original["evidence"][metric]
+
+    db = client.app.state.db
+    key = auth_routes._create_key_record(db, "other", "fixture", "cn", None)
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda _: "fixture")
+    headers = {"X-API-Key": key}
+    other = client.get("/api/dashboard", params=w, headers=headers).json()["data"]
+    assert other["overview"]["today"] is None and not any(other["series"].values())
+    screen = {**w, "compact": True}
+    assert client.get("/api/dashboard", params=screen, headers=headers).json()["data"]["report"]["metrics"] == {
+        "avg_daily_steps": None, "avg_stress": None, "min_spo2": None,
+    }
+    db.upsert("daily_activity", [
+        DailyActivity(id="d", date=w["end_date"], steps=42, user_id="other",
+                      provider="mi_fitness", source_type="cloud_session", distance_m=30, active_kcal=1),
+    ])
+    updated = client.get("/api/dashboard", params=w, headers=headers).json()["data"]
+    assert updated["series"]["steps"] == [{"date": w["end_date"], "value": 42}]
+    refreshed = client.get("/api/dashboard", params=screen, headers=headers).json()["data"]
+    assert refreshed["report"]["metrics"]["avg_daily_steps"] == 42
+    assert client.get("/api/dashboard", params=w).json()["data"] == bundle
+    assert client.get("/api/dashboard", params={**w, "end_date": "1900-01-01"}).status_code == 400
+
+
+def test_compact_dashboard_skips_report_and_shares_chart_reads(client, monkeypatch):
+    w = window(client)
+    state = client.app.state
+    calls, aggregate = [], state.db.aggregate
+
+    def counted(kind, uid, first, last, *args, **kwargs):
+        if kind in ("stress", "spo2") and (first, last) == (w["start_date"], w["end_date"]):
+            calls.append((kind, kwargs.get("group")))
+        return aggregate(kind, uid, first, last, *args, **kwargs)
+
+    monkeypatch.setattr(state.db, "aggregate", counted)
+    with monkeypatch.context() as patch:
+        patch.setattr(state.default_context.query_service, "get_period_report",
+                      lambda *a, **kw: pytest.fail("compact must not compute the previous period"))
+        response = client.get("/api/dashboard", params={**w, "compact": "true"})
+    # The complete dashboard still needs past-period metrics, but the
+    # current period should reuse the daily rows already in the query cache.
+    full = client.get("/api/dashboard", params=w)
+    assert sorted(calls) == [("spo2", "day"), ("stress", "day")]
+    assert len(response.content) < len(full.content)
+    compact, original = response.json()["data"], full.json()["data"]
+    for name in ("overview", "series", "evidence"):
+        assert compact[name] == original[name]
+    assert compact["report"] == {"metrics": {
+        k: original["report"]["metrics"][k] for k in ("avg_daily_steps", "min_spo2", "avg_stress")
+    }}
+    assert "associations" in original["personal"]
+    assert compact["personal"] == {
+        k: {"steps": original["personal"][k]["steps"]} for k in ("baseline", "evidence")
+    }
+    assert client.get("/api/dashboard", params={**w, "compact": True, "end_date": "1900-01-01"}).status_code == 400
+
+
 def test_analytics_endpoints_return_data(client):
     w = window(client)
     assert client.get("/api/overview").json()["data"]["date"]
@@ -132,11 +218,17 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
         assert overview["today"]["active_kcal"] == 50 and overview["today"]["steps"] is None
         week, coverage = overview["last_7_days"], report["coverage"]["current"]
         assert (week["avg_steps"], week["days_with_data"], week["missing_days"]) == (3000, 2, 5)
+        screen = http.get("/api/dashboard", params={**interval, "compact": True}).json()["data"]
+        assert screen["report"]["metrics"]["avg_daily_steps"] == 3000
+        assert screen["evidence"]["steps"]["coverage"]["missing_days"] == 5
         assert (report["metrics"]["avg_daily_steps"], coverage["steps_days"], coverage["steps_missing_days"]) == (3000, 2, 5)
-        series = http.get("/api/metric-series", params={
+        trend = http.get("/api/metric-series", params={
             **interval, "metric": "steps", "granularity": "week", "aggregation": "avg",
-        }).json()["data"]
+        }).json()
+        series = trend["data"]
         assert series == [{"date": start, "value": 3000}]
+        assert trend["count"] == 1
+        assert trend["evidence"]["steps"] == report["evidence"]["avg_daily_steps"]
         export = {**interval, "data_type": "daily_activity"}
         assert [row["steps"] for row in http.get("/api/export", params={**export, "format": "json"}).json()["data"]] == [0, 6000, None]
         text = http.get("/api/export", params={**export, "format": "csv"}).text
@@ -168,12 +260,42 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
                 assert data["count"] == 0 and data["series"] == []
                 assert data["evidence"]["steps"]["data_through"] is None
                 assert data["evidence"]["steps"]["coverage"]["missing_days"] == 5
+                rest = http.get("/api/metric-series", params=args).json()
+                assert rest["data"] == [] and rest["count"] == 0
+                assert rest["evidence"] == data["evidence"]
+
+
+async def test_resting_series_labels_all_sample_fallback_for_rest_and_mcp(client, monkeypatch):
+    from mi_fitness_mcp import server
+    from mi_fitness_mcp.models import HeartRateSample
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    day = "2000-05-01"
+    db = client.app.state.db
+    db.upsert("heart_rate", [
+        HeartRateSample(id="passive", timestamp=day + "T10:00:00+08:00", bpm=75,
+                        provider="mi_fitness", source_type="cloud_session", user_id=DEMO_USER_ID),
+    ])
+    monkeypatch.setattr(server, "query_service", AnalyticsService(db, DEMO_USER_ID))
+    args = {"metric": "resting_heart_rate", "start_date": day, "end_date": day}
+    rest = client.get("/api/metric-series", params=args).json()
+    assert rest["data"] == [{"date": day, "value": 75}]
+    assert rest["evidence"]["resting_heart_rate"]["source"] == "all_heart_rate_fallback"
+    result = await server._on_call_tool(None, SimpleNamespace(name="query_metric_series", arguments=args))
+    assert not result.is_error and result.structured_content == json.loads(result.content[0].text)
+    assert result.structured_content["data"]["evidence"] == rest["evidence"]
+    assert client.get("/api/overview", params={"date": day}).json()["data"]["resting_heart_rate"] is None
 
 
 def test_metric_series_validation_and_new_metrics(client):
     w = window(client)
     ok = client.get("/api/metric-series", params={**w, "metric": "resting_heart_rate"})
     assert ok.status_code == 200 and ok.json()["count"] > 0
+    assert ok.json()["evidence"]["resting_heart_rate"]["source"] == "resting"
+    avg = client.get("/api/metric-series", params={
+        **w, "metric": "sleep_minutes", "granularity": "week", "aggregation": "avg",
+    }).json()
+    assert avg["evidence"]["sleep_minutes"]["unit"] == "min/day"
     assert client.get("/api/metric-series", params={**w, "metric": "bogus"}).status_code == 400
     assert client.get("/api/metric-series", params={**w, "metric": "steps", "granularity": "year"}).status_code == 400
 
@@ -193,6 +315,7 @@ def test_export_csv_and_json(client):
 
 def test_static_api_key_is_enforced(client, monkeypatch):
     monkeypatch.setenv("MI_FITNESS_API_KEY", "s3cret")
+    assert client.get("/api/dashboard", params={"start_date": "2026-01-01", "end_date": "2026-01-01"}).status_code == 401
     assert client.get("/api/overview").status_code == 401
     assert client.get("/api/overview", headers={"X-API-Key": "wrong"}).status_code == 401
     assert client.get("/api/overview", headers={"X-API-Key": "s3cret"}).status_code == 200
@@ -250,13 +373,15 @@ async def test_revoke_uses_a_worker_for_writer_reservation(tmp_path, monkeypatch
         db.close()
 
 
-async def test_background_sync_reports_progress_for_its_account_only(monkeypatch):
+@pytest.mark.parametrize("gaps_only", [True, False])
+async def test_background_sync_reports_progress_for_its_account_only(monkeypatch, gaps_only):
     started, finish = asyncio.Event(), asyncio.Event()
     date_range = {"start_date": "2026-04-01", "end_date": "2026-04-07"}
 
-    async def sync_many(data_types, start_date, end_date, force_full, *, sync_id, on_progress, **_):
+    async def sync_many(data_types, start_date, end_date, force_full, *, sync_id, on_progress, **options):
+        assert options["gaps_only"] == gaps_only
         assert (data_types, start_date, end_date, force_full) == (
-            ["heart_rate"], date_range["start_date"], date_range["end_date"], True,
+            ["heart_rate"], date_range["start_date"], date_range["end_date"], not gaps_only,
         )
         on_progress({"data_type": "heart_rate", "status": "ok", **date_range})
         started.set()
@@ -279,7 +404,8 @@ async def test_background_sync_reports_progress_for_its_account_only(monkeypatch
         transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
     ) as http:
         accepted = await http.post("/api/sync", json={
-            "data_types": ["heart_rate"], "background": True, "force_full_sync": True, **date_range,
+            "data_types": ["heart_rate"], "background": True, "force_full_sync": not gaps_only,
+            "gaps_only": gaps_only, **date_range,
         })
         sync_id = accepted.json()["sync_id"]
         task = state.sync_tasks[sync_id]["task"]
@@ -1043,3 +1169,126 @@ async def test_mcp_tool_handles_explicit_null_and_rejects_negative_limit_or_stri
         assert json.loads(str_out.text)["status"] == "error"
     finally:
         db.close()
+
+
+def test_personal_insights_history_and_window_validation(client):
+    end = window(client)["end_date"]
+    for days in (30, 90):
+        res = client.get("/api/personal-insights", params={"end_date": end, "window": days})
+        data = res.json()["data"]
+        assert data["date"] == end and data["window"] == days
+        assert data["evidence"]["steps"]["end_date"] < end
+    assert client.get("/api/personal-insights", params={"end_date": end, "window": 1}).status_code == 400
+
+
+def test_gap_validation_precedes_context_lookup(client, monkeypatch):
+    monkeypatch.setattr(api_context, "_resolve_context", lambda *_: pytest.fail("unexpected context"))
+    gap = {"gaps_only": True, "start_date": "2026-04-01", "end_date": "2026-04-30", "data_types": ["sleep"]}
+    for override in ({"start_date": None}, {"data_types": ["workouts"]}, {"force_full_sync": True}, {"end_date": "2026-08-01"}):
+        assert client.post("/api/sync", json={**gap, **override, "background": True}).status_code == 400
+    assert not client.app.state.sync_tasks
+
+
+def test_password_login_endpoint_guards_success_and_challenges(client, monkeypatch):
+    from mi_fitness_mcp.auth.password_login import PasswordLoginError, PasswordLoginResult
+
+    state = client.app.state
+
+    # Demo mode blocks password login before touching network.
+    monkeypatch.setattr(auth_routes, "login_with_password", lambda *_, **__: pytest.fail("should not call cloud in demo"))
+    assert client.post("/api/auth/login", json={"username": "u", "password": "p"}).status_code == 400
+
+    # Non-demo: invalid region rejected before touching network.
+    monkeypatch.setattr(state, "demo", False)
+    assert client.post("/api/auth/login", json={"username": "u", "password": "p", "region": "bad/region"}).status_code == 400
+
+    # Admin key required when MI_FITNESS_ADMIN_KEY is configured.
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "adm-secret")
+    assert client.post("/api/auth/login", json={"username": "u", "password": "p"}).status_code == 401
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+
+    # 2FA and CAPTCHA return structured 200 status without issuing keys.
+    async def return_2fa(*_, **__):
+        return PasswordLoginResult(
+            status="verification_required",
+            verification_url="https://account.xiaomi.com/pass/verify",
+            message="need 2fa",
+        )
+
+    monkeypatch.setattr(auth_routes, "login_with_password", return_2fa)
+    r_2fa = client.post("/api/auth/login", json={"username": "u", "password": "p", "region": "cn"})
+    assert r_2fa.status_code == 200 and "no-store" in r_2fa.headers["cache-control"]
+    assert r_2fa.json() == {
+        "status": "verification_required",
+        "message": "need 2fa",
+        "verification_url": "https://account.xiaomi.com/pass/verify",
+    }
+
+    async def return_bad_pw(*_, **__):
+        raise PasswordLoginError("wrong password", code="invalid_credentials", status_code=400)
+
+    monkeypatch.setattr(auth_routes, "login_with_password", return_bad_pw)
+    assert client.post("/api/auth/login", json={"username": "u", "password": "bad"}).status_code == 400
+
+    # Happy path verifies credentials via adapter, issues API key, warms context, and configures default account once.
+    monkeypatch.setattr(state, "default_context", None)
+
+    class FakeAdapter:
+        _base_url = staticmethod(MiFitnessCloudAdapter._base_url)
+
+        def __init__(self, user_id, pass_token, region):
+            self.user_id, self.pass_token, self.region = user_id, pass_token, region
+            self.last_error = None
+            self.closed = False
+
+        async def connect(self):
+            return True
+
+        async def close(self):
+            self.closed = True
+
+    async def return_ok(*_, **__):
+        return PasswordLoginResult(status="ok", user_id="u-pw-1", pass_token="pt-pw-1")
+
+    monkeypatch.setattr(api_context, "MiFitnessCloudAdapter", FakeAdapter)
+    monkeypatch.setattr(auth_routes, "login_with_password", return_ok)
+
+    ok = client.post("/api/auth/login", json={"username": "alice@example.com", "password": "secret", "region": "SG", "label": "laptop"})
+    assert ok.status_code == 200 and "no-store" in ok.headers["cache-control"]
+    assert ok.headers.get("content-encoding") != "gzip"
+    payload = ok.json()
+    assert payload["status"] == "ok" and payload["user_id"] == "u-pw-1" and payload["region"] == "sg"
+    assert payload["label"] == "laptop" and payload["api_key"].startswith("mif_sk_")
+    assert state.default_context is not None and state.default_context.user_id == "u-pw-1"
+    # First password login reuses the verified warm context instead of creating a disconnected duplicate.
+    assert state.contexts[("u-pw-1", "pt-pw-1", "sg")] is state.default_context
+    assert auth.load_mi_fitness_token() == ("u-pw-1", "pt-pw-1")
+
+    # Revoking the issued key must never retire or close the shared default_context.
+    revoke = client.delete(f"/api/auth/keys/{payload['api_key'][:16]}")
+    assert revoke.status_code == 200
+    assert state.default_context.retired is False
+    assert state.default_context.adapter.closed is False
+
+    # HTTP 422 validation errors never reflect plaintext passwords or pass_tokens.
+    r422_login = client.post("/api/auth/login", json={"password": "SUPER_SECRET_PASSWORD_422"})
+    assert r422_login.status_code == 422
+    assert "SUPER_SECRET_PASSWORD_422" not in r422_login.text
+
+    r422_keys = client.post("/api/auth/keys", json={"pass_token": "SUPER_SECRET_PASSTOKEN_422"})
+    assert r422_keys.status_code == 422
+    assert "SUPER_SECRET_PASSTOKEN_422" not in r422_keys.text
+
+    # Admin auth runs before Pydantic 422 body validation.
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "adm-only")
+    assert client.post("/api/auth/login", json={"password": "x"}).status_code == 401
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+
+    # Large /api/auth/* responses bypass GZip (BREACH defense).
+    big_label = "a" * 800
+    r_big = client.post(
+        "/api/auth/login",
+        json={"username": "alice@example.com", "password": "secret", "region": "sg", "label": big_label},
+        headers={"Accept-Encoding": "gzip"},
+    )
+    assert r_big.status_code == 200 and r_big.headers.get("content-encoding") != "gzip"

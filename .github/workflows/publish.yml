@@ -22,22 +22,55 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: pyproject.toml
+      - name: Verify release tag matches package version
+        if: github.event_name == 'release'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          pkg_version=$(python -c "import re, pathlib; m = re.search(r'__version__\s*=\s*\"([^\"]+)\"', pathlib.Path('src/mi_fitness_mcp/__init__.py').read_text('utf-8')); assert m; print(m.group(1))")
+          expected="v${pkg_version}"
+          if [[ "${RELEASE_TAG}" != "${expected}" ]]; then
+            echo "Release tag '${RELEASE_TAG}' does not match package version '${expected}'" >&2
+            exit 1
+          fi
       - name: Build sdist and wheel
         run: |
-          python -m pip install --upgrade pip build
+          export SOURCE_DATE_EPOCH=$(git log -1 --pretty=%ct)
+          python -m pip install --upgrade pip "build>=1.2.2" "twine>=6.1.0"
           python -m build
-      - name: Smoke-test the release wheel in a clean venv
+          twine check --strict dist/*
+      - name: Smoke-test sdist rebuild, bare wheel, and full wheel in clean venvs
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
+          sdists=("$GITHUB_WORKSPACE"/dist/*.tar.gz)
           wheels=("$GITHUB_WORKSPACE"/dist/*.whl)
+          test "${#sdists[@]}" -eq 1
           test "${#wheels[@]}" -eq 1
+
+          mkdir -p "$RUNNER_TEMP/sdist-check"
+          tar -xzf "${sdists[0]}" -C "$RUNNER_TEMP/sdist-check"
+          sdist_dirs=("$RUNNER_TEMP/sdist-check"/mi_fitness_mcp-*)
+          test "${#sdist_dirs[@]}" -eq 1
+          python -m build --wheel "${sdist_dirs[0]}" --outdir "$RUNNER_TEMP/sdist-wheel"
+
+          bare_venv="$RUNNER_TEMP/mi-fitness-bare-smoke"
+          python -m venv "$bare_venv"
+          "$bare_venv/bin/pip" install "${wheels[0]}"
+          "$bare_venv/bin/mi-fitness-mcp" --version
+          "$bare_venv/bin/python" -I -m mi_fitness_mcp --version
+
           smoke_python="$RUNNER_TEMP/mi-fitness-wheel-smoke/bin/python"
           python -m venv "$RUNNER_TEMP/mi-fitness-wheel-smoke"
           "$smoke_python" -m pip install "${wheels[0]}[all]"
           cd "$RUNNER_TEMP"
           "$smoke_python" -I "$GITHUB_WORKSPACE/tools/smoke_release.py"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist
           path: dist/
@@ -50,7 +83,7 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: dist
           path: dist/
@@ -68,14 +101,14 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
-      - uses: docker/setup-qemu-action@v3
-      - uses: docker/setup-buildx-action@v3
-      - uses: docker/login-action@v3
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/metadata-action@v5
+      - uses: docker/metadata-action@v6
         id: meta
         with:
           images: ghcr.io/${{ github.repository }}
@@ -83,11 +116,13 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
-      - uses: docker/build-push-action@v6
+      - uses: docker/build-push-action@v7
         with:
           context: .
           platforms: linux/amd64,linux/arm64
           push: true
+          sbom: true
+          provenance: mode=max
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha

@@ -5,6 +5,14 @@ services:
     # image: ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
     container_name: mi-fitness-mcp
     restart: unless-stopped
+    init: true
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "127.0.0.1:8321:8321"
     volumes:

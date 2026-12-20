@@ -1,22 +1,39 @@
 import { esc } from './dom.js';
 import { shortDate } from './format.js';
 
+const motion = () => globalThis.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+  ? false : { duration: 380, easing: 'easeOutQuart' };
+
 let uid = 0;
 const id = (p) => `${p}${++uid}`;
 
 const compact = (v) => {
   const a = Math.abs(v);
   if (a >= 1e4) return `${+(v / 1e4).toFixed(1)}万`;
-  if (a >= 1e3) return `${+(v / 1e3).toFixed(1)}k`;
+  if (a >= 1e3) return `${+(v / 1e3).toFixed(1)}千`;
   return `${+v.toFixed(a < 10 ? 1 : 0)}`;
 };
 
 let colorProbe = null;
+let colorCacheTheme = null;
+const colorCache = new Map();
+
+function resetColorCache() {
+  colorCache.clear();
+  colorCacheTheme = null;
+}
 
 function cssVar(value, fallback = '#ff6b3d') {
   if (!value) return fallback;
   const s = String(value).trim();
   if (typeof document !== 'undefined' && (s.includes('var(') || s.includes('color-mix('))) {
+    const theme = document.documentElement?.dataset?.theme ?? '';
+    if (theme !== colorCacheTheme) {
+      colorCache.clear();
+      colorCacheTheme = theme;
+    }
+    const cacheKey = `${s}\0${fallback}`;
+    if (colorCache.has(cacheKey)) return colorCache.get(cacheKey);
     if (!colorProbe) {
       colorProbe = document.createElement('span');
       colorProbe.style.display = 'none';
@@ -25,7 +42,9 @@ function cssVar(value, fallback = '#ff6b3d') {
     colorProbe.style.backgroundColor = '';
     colorProbe.style.backgroundColor = s;
     const computed = getComputedStyle(colorProbe).backgroundColor;
-    return computed && !['rgba(0, 0, 0, 0)', 'transparent'].includes(computed) ? computed : fallback;
+    const resolved = computed && !['rgba(0, 0, 0, 0)', 'transparent'].includes(computed) ? computed : fallback;
+    colorCache.set(cacheKey, resolved);
+    return resolved;
   }
   return s;
 }
@@ -115,7 +134,7 @@ function pruneDisconnectedCharts() {
 
 export function destroyChartsIn(root) {
   for (const handle of [...activeCharts]) {
-    if (!handle.el.isConnected || (root && root.contains(handle.el))) {
+    if (!handle.el.isConnected || (root?.contains?.(handle.el))) {
       cleanupEl(handle.el);
     }
   }
@@ -123,11 +142,12 @@ export function destroyChartsIn(root) {
 
 if (typeof document !== 'undefined') {
   document.addEventListener('theme-changed', () => {
+    resetColorCache();
     for (const redraw of [...activeCharts]) {
       if (!redraw.el.isConnected) {
         cleanupEl(redraw.el);
       } else {
-        redraw.fn();
+        redraw.fn(false);
       }
     }
   });
@@ -145,6 +165,34 @@ function themePalette() {
   };
 }
 
+// Use UTC only for calendar arithmetic; local midnight can skip or repeat an hour.
+function dailySlots(points, { start, end }) {
+  const day = 86400000;
+  let next = Date.parse(start);
+  const stop = Date.parse(end) + day;
+  // ponytail: compress each gap beyond a ten-year view to one labelled break.
+  // Use a continuous time scale if long-range proportional spacing is needed.
+  const compress = stop - next > 3660 * day;
+  const slots = [];
+  const gapUntil = (until) => {
+    if (compress && next < until) {
+      slots.push({ label: `缺 ${(until - next) / day} 天`, value: null });
+    } else {
+      for (; next < until; next += day) {
+        slots.push({ date: new Date(next).toISOString().slice(0, 10), value: null });
+      }
+    }
+  };
+  for (const point of points) {
+    const t = Date.parse(point.date);
+    gapUntil(t);
+    slots.push(point);
+    next = t + day;
+  }
+  gapUntil(stop);
+  return slots;
+}
+
 /**
  * Interactive line / area / bar chart powered by vendored Chart.js (zero CDN).
  * series: [{ date|label, value }]  options: color, height, type: 'area'|'line'|'bar', unit, fmt, ref
@@ -160,15 +208,16 @@ export function chart(el, series, opt = {}) {
     label = '图表',
     fmt = (v) => `${compact(v)}${unit}`,
   } = opt;
-  const data = series.filter((d) => d.value != null);
+  const observed = series.filter((d) => d.value != null);
   pruneDisconnectedCharts();
   cleanupEl(el);
-  if (!data.length) {
+  if (!observed.length) {
     el.innerHTML = '';
     return;
   }
+  const data = opt.dailyRange ? dailySlots(observed, opt.dailyRange) : observed;
 
-  const render = () => {
+  const render = (animate = true) => {
     if (el._chart) {
       el._chart.destroy();
       el._chart = null;
@@ -189,24 +238,40 @@ export function chart(el, series, opt = {}) {
 
     const labels = data.map((d) => d.label ?? shortDate(d.date));
     const values = data.map((d) => d.value);
-    const dataMax = Math.max(...values);
-    const dataMin = Math.min(...values);
+    const dataMax = observed.reduce((m, d) => Math.max(m, d.value), -Infinity);
+    const dataMin = observed.reduce((m, d) => Math.min(m, d.value), Infinity);
     const flatLine = !isBar && dataMin === dataMax;
 
+    let cachedGrad = null;
+    let gradKey = '';
     const fillStyle = (context) => {
       const area = context.chart.chartArea;
       if (!area) return withAlpha(stroke, 0.22);
+      const nextKey = `${area.top}:${area.bottom}:${stroke}`;
+      if (cachedGrad && gradKey === nextKey) return cachedGrad;
       const grad = context.chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
       grad.addColorStop(0, withAlpha(stroke, 0.34));
       grad.addColorStop(1, withAlpha(stroke, 0.0));
+      cachedGrad = grad;
+      gradKey = nextKey;
       return grad;
     };
 
+    const pointRadii = observed.length <= 35
+      ? 2.5
+      : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
+
+    let bars = withAlpha(stroke, .9);
+    if (isBar && opt.sunrise) {
+      bars = ctx.createLinearGradient(0, 0, 0, height);
+      bars.addColorStop(0, '#ffa73f');
+      bars.addColorStop(1, stroke);
+    }
     const dataset = isBar
       ? {
           label,
           data: values,
-          backgroundColor: withAlpha(stroke, 0.88),
+          backgroundColor: bars,
           hoverBackgroundColor: stroke,
           borderRadius: 5,
           borderSkipped: false,
@@ -223,7 +288,8 @@ export function chart(el, series, opt = {}) {
           borderWidth: 2.2,
           cubicInterpolationMode: 'monotone',
           tension: 0.35,
-          pointRadius: data.length <= 35 ? 2.5 : 0,
+          spanGaps: false,
+          pointRadius: pointRadii,
           pointHoverRadius: 5,
           pointBackgroundColor: pal.surface,
           pointBorderColor: stroke,
@@ -239,7 +305,8 @@ export function chart(el, series, opt = {}) {
       options: {
         responsive: true,
         maintainAspectRatio: false,
-        animation: { duration: 240 },
+        devicePixelRatio: Math.min(globalThis.devicePixelRatio || 1, 2),
+        animation: animate && data.length <= 180 ? motion() : false,
         interaction: { mode: 'index', intersect: false },
         layout: { padding: { top: 8, right: 6, bottom: 0, left: 0 } },
         plugins: {
@@ -337,22 +404,55 @@ function monotone(pts) {
   return d;
 }
 
-/** Tiny inline trend line for stat cards. */
-export function spark(values, color = 'var(--accent)', w = 112, h = 34) {
-  const v = values.filter((x) => x != null);
-  if (v.length < 2) return '';
-  const lo = Math.min(...v), hi = Math.max(...v);
-  const pts = v.map((x, i) => [(i / (v.length - 1)) * (w - 4) + 2, h - 3 - ((x - lo) / (hi - lo || 1)) * (h - 8)]);
+/** Last 42 calendar days at most, with a separate path per observed run. */
+export function spark(points, color) {
+  if (points.length < 2) return '';
+  const day = 86400000, end = Date.parse(points.at(-1).date);
+  const recent = points.slice(-42).filter((p) => end - Date.parse(p.date) < 42 * day);
+  if (recent.length < 2) return '';
+  const values = recent.map((p) => p.value);
+  const lo = Math.min(...values), hi = Math.max(...values);
+  const start = Date.parse(recent[0].date);
+  const runs = [];
+  let previous;
+  for (const point of recent) {
+    const t = Date.parse(point.date);
+    if (t - previous !== day) runs.push([]);
+    const x = 3 + (t - start) / (end - start) * 92;
+    const y = hi === lo ? 22 : 40 - (point.value - lo) / (hi - lo) * 35;
+    runs.at(-1).push([x, y]);
+    previous = t;
+  }
   const gid = id('s');
-  const line = monotone(pts);
-  return `<svg width="${w}" height="${h}" viewBox="0 0 ${w} ${h}" aria-hidden="true"><defs><linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs><path d="${line}L${w - 2},${h}L2,${h}Z" fill="url(#${gid})"/><path d="${line}" fill="none" stroke="${color}" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/><circle cx="${pts.at(-1)[0]}" cy="${pts.at(-1)[1]}" r="2.6" fill="${color}"/></svg>`;
+  const paths = runs.map((pts) => {
+    const line = monotone(pts);
+    const [x, y] = pts.at(-1);
+    if (pts.length === 1) return `<circle cx="${x}" cy="${y}" r="1.8" fill="${color}"/>`;
+    return `<path d="${line}L${x},44L${pts[0][0]},44Z" fill="url(#${gid})"/>
+      <path d="${line}" fill="none" stroke="${color}" stroke-width="2" stroke-linecap="round"/>`;
+  });
+  return `<svg viewBox="0 0 98 44" aria-hidden="true">
+    <defs><linearGradient id="${gid}" x2="0" y2="1"><stop stop-color="${color}" stop-opacity=".29"/>
+      <stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    ${paths.join('')}</svg>`;
 }
 
-/** Circular progress ring. */
-export function ring({ value, max, color = 'var(--accent)', size = 148, stroke = 12, big, small }) {
-  const r = (size - stroke) / 2, c = 2 * Math.PI * r;
-  const p = Math.max(0, Math.min(1, max ? value / max : 0));
-  return `<div class="ring" style="width:${size}px;height:${size}px"><svg width="${size}" height="${size}" viewBox="0 0 ${size} ${size}" role="img" aria-label="${esc(big)}，${esc(small)}"><circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="var(--surface-3)" stroke-width="${stroke}"/><circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none" stroke="${color}" stroke-width="${stroke}" stroke-linecap="round" stroke-dasharray="${c * p} ${c}" transform="rotate(-90 ${size / 2} ${size / 2})"/></svg><div class="ring-in"><b class="num">${esc(big)}</b><span>${esc(small)}</span></div></div>`;
+/** The number is real progress; the visual arc stops at one lap. */
+export function ring(value, goal) {
+  const ratio = value == null ? null : (value * 100) / goal;
+  const p = Math.min(100, Math.max(0, ratio ?? 0));
+  const label = ratio == null ? '—' : `${Math.floor(ratio)}%`;
+  const gid = id('pace');
+  return `<div class="ring">
+    <svg viewBox="0 0 220 220" aria-hidden="true"><defs>
+ <linearGradient id="${gid}" gradientTransform="rotate(60 .5 .5)"><stop stop-color="#ffb22c"/><stop offset=".56" stop-color="#ff7025"/><stop offset="1" stop-color="#ff3e58"/></linearGradient></defs>
+ <circle cx="110" cy="110" r="107" class="rim"/>
+ <circle cx="110" cy="110" r="88" fill="none" stroke-width="26" class="track"/>
+ ${p ? `<circle cx="110" cy="110" r="88" fill="none" stroke-width="26" stroke="url(#${gid})" stroke-linecap="round" transform="rotate(-90 110 110)" pathLength="100" class="progress" stroke-dasharray="${p} 100" />` : ''}
+ <circle cx="110" cy="110" r="67" fill="none" stroke="currentColor" opacity=".28" stroke-width="5" stroke-dasharray="1 5.55"/>
+</svg>
+    <div class="ring-in"><b>${label}</b><span>${ratio == null ? '暂无记录' : '目标进度'}</span></div>
+  </div>`;
 }
 
 /** Horizontal stacked proportion bar. */
@@ -369,7 +469,7 @@ export function hypnogram(el, stages, colors) {
   pruneDisconnectedCharts();
   cleanupEl(el);
 
-  const render = () => {
+  const render = (animate = true) => {
     if (el._chart) {
       el._chart.destroy();
       el._chart = null;
@@ -380,6 +480,9 @@ export function hypnogram(el, stages, colors) {
       return;
     }
     const pal = themePalette();
+    const resolvedColors = Object.fromEntries(
+      lanes.map((lane) => [lane, cssVar(colors[lane], '#5a8dee')])
+    );
     let cursor = 0;
     const points = stages.map((s) => {
       const start = cursor;
@@ -389,7 +492,7 @@ export function hypnogram(el, stages, colors) {
         y: labels[s.stage] || s.stage,
         stage: s.stage,
         minutes: s.minutes,
-        color: cssVar(colors[s.stage], '#5a8dee'),
+        color: resolvedColors[s.stage] || cssVar(colors[s.stage], '#5a8dee'),
       };
     });
 
@@ -416,7 +519,8 @@ export function hypnogram(el, stages, colors) {
         indexAxis: 'y',
         responsive: true,
         maintainAspectRatio: false,
-        animation: { duration: 220 },
+        devicePixelRatio: Math.min(globalThis.devicePixelRatio || 1, 2),
+        animation: animate ? motion() : false,
         plugins: {
           legend: { display: false },
           tooltip: {
@@ -462,17 +566,8 @@ export function hypnogram(el, stages, colors) {
     });
   };
 
-  render();
+  render(true);
   const handle = { el, fn: render };
   el._themeHandler = handle;
   activeCharts.add(handle);
-}
-
-/** Calendar heat strip: one cell per day, intensity by value / max. */
-export function heatStrip(el, days, color) {
-  const max = Math.max(...days.map((d) => d.value || 0), 1);
-  el.innerHTML = `<div class="heat">${days.map((d) => {
-    const a = d.value == null ? 0 : 0.14 + 0.86 * Math.min(1, d.value / max);
-    return `<i class="${d.value == null ? 'gap' : ''}" style="--a:${a};--c:${color}" title="${esc(d.title)}"></i>`;
-  }).join('')}</div>`;
 }

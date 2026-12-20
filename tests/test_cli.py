@@ -44,6 +44,33 @@ def test_overview_text_and_json(capsys):
     assert data["last_7_days"]["days_with_data"] > 0
 
 
+def test_agent_brief_limits_fields_and_has_no_identifiers(capsys):
+    brief = json.loads(run(capsys, "brief", "--demo", "--days", "14", "--metrics", "steps"))
+    assert set(brief) == {"schema", "source", "period", "metrics"}
+    assert brief["source"] == "demo" and brief["period"]["days"] == 14
+    assert set(brief["metrics"]) == {"avg_daily_steps"}
+    metric = brief["metrics"]["avg_daily_steps"]
+    assert set(metric) == {"value", "unit", "observed_days", "missing_days", "quality", "data_through"}
+    assert metric["observed_days"] + metric["missing_days"] == 14
+    empty = json.loads(run(capsys, "brief", "--demo", "--end-date", "2000-01-01", "--metrics", "workouts"))
+    assert empty["metrics"]["workout_count"]["value"] is None
+    assert empty["metrics"]["workout_count"]["quality"] == "empty"
+    with pytest.raises(SystemExit) as exc:
+        run(capsys, "brief", "--demo", "--days", "0")
+    assert exc.value.code == 1
+
+
+def test_local_account_lookup_only_requests_user_id(tmp_path, monkeypatch):
+    from mi_fitness_mcp import auth, config
+
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    monkeypatch.setattr(config, "load_config", lambda **kw: config.Config(mode="mi_fitness_cloud"))
+    keys = []
+    monkeypatch.setattr(auth, "load_secret", lambda key: keys.append(key) or "fixture")
+    _, uid, token = auth.load_default_account(local_only=True)
+    assert keys == [auth._USER_KEY] and uid == "fixture" and token is None
+
+
 def test_report_week_and_month(capsys):
     assert "总步数" in run(capsys, "report", "--demo")
     month = json.loads(run(capsys, "report", "--demo", "--period", "month", "--json"))
@@ -177,5 +204,77 @@ def test_doctor_expands_database_home_path(tmp_path, monkeypatch):
 def test_parser_covers_every_command_and_version():
     parser = build_parser()
     names = set(parser._subparsers._group_actions[0].choices)
-    assert {"serve", "setup", "doctor", "sync", "status", "overview", "report", "records",
+    assert {"serve", "login", "setup", "doctor", "sync", "status", "overview", "report", "records",
             "gaps", "export", "api", "web", "dashboard"} <= names
+
+
+def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, capsys):
+    from mi_fitness_mcp import config as config_mod
+    from mi_fitness_mcp.auth import password_login as pw_mod
+
+    monkeypatch.setattr(config_mod, "get_config_path", lambda: tmp_path / "config.json")
+    saved = {}
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_mi_fitness_token", lambda **_: (None, None))
+    monkeypatch.setattr("mi_fitness_mcp.auth.save_mi_fitness_token", lambda u, t: saved.update(user_id=u, pass_token=t))
+    monkeypatch.setattr("getpass.getpass", lambda _: "cli-secret-pw")
+
+    async def fake_ok(username, password, **_):
+        assert username == "alice@example.com" and password == "cli-secret-pw"
+        return pw_mod.PasswordLoginResult(status="ok", user_id="u-cli-9", pass_token="pt-cli-9")
+
+    monkeypatch.setattr(pw_mod, "login_with_password", fake_ok)
+    main(["login", "--username", "alice@example.com", "--region", "sg"])
+    out = capsys.readouterr().out
+    assert "u-cli-9" in out and "cli-secret-pw" not in out
+    assert saved == {"user_id": "u-cli-9", "pass_token": "pt-cli-9"}
+    assert config_mod.load_config().region == "sg"
+
+    # Secondary verification exits cleanly with official URL.
+    async def fake_2fa(*_, **__):
+        return pw_mod.PasswordLoginResult(
+            status="verification_required",
+            verification_url="https://account.xiaomi.com/pass/verify",
+            message="需要二次验证",
+        )
+
+    monkeypatch.setattr(pw_mod, "login_with_password", fake_2fa)
+    with pytest.raises(SystemExit) as exc:
+        main(["setup", "--username", "alice@example.com", "--region", "cn"])
+    assert exc.value.code == 1
+    out2 = capsys.readouterr().out
+    assert "https://account.xiaomi.com/pass/verify" in out2 and "cli-secret-pw" not in out2
+
+
+def test_database_offline_copy_round_trip_without_credentials(tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    source, backup, restored = [tmp_path / name for name in ("src.db", "backup.db", "new.db")]
+    db = _fresh(source)
+    db.close()
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute("INSERT INTO api_keys(key,user_id,pass_token,created_at) VALUES ('test', 'u', 'secret', 'now')")
+        conn.execute("UPDATE daily_activity SET steps = 0, steps_recorded = NULL")
+        cursors = conn.execute("SELECT * FROM sync_cursor ORDER BY user_id, data_type").fetchall()
+        assert cursors
+        conn.execute("INSERT INTO workouts (id,user_id,provider,source_type,workout_id,activity_type,start_at,end_at,duration_minutes) "
+                     "SELECT 'extra',user_id,provider,source_type,workout_id,activity_type,start_at,end_at,duration_minutes FROM workouts LIMIT 1")
+    before = json.loads(run(capsys, "database", "check", "--source", str(source)))
+    assert before["possible_duplicate_groups"]["workouts"] == 1
+    for action, src, dest in (("backup", source, backup), ("restore", backup, restored)):
+        args = ("database", action, "--source", str(src), "--output", str(dest))
+        result = json.loads(run(capsys, *args))
+        assert result == {**before, "action": action}
+        with pytest.raises(SystemExit):
+            main(list(args))
+        capsys.readouterr()
+        with closing(sqlite3.connect(dest)) as conn:
+            assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+            assert not conn.execute("SELECT * FROM api_keys").fetchall()
+            assert conn.execute("SELECT DISTINCT steps_recorded FROM daily_activity").fetchall() == [(None,)]
+            assert conn.execute("SELECT * FROM sync_cursor ORDER BY user_id, data_type").fetchall() == cursors
+    bad = tmp_path / "bad.db"
+    bad.write_bytes(b"not sqlite")
+    with pytest.raises(SystemExit):
+        main(["database", "restore", "--source", str(bad), "--output", str(tmp_path / "partial.db")])
+    assert not (tmp_path / "partial.db").exists()

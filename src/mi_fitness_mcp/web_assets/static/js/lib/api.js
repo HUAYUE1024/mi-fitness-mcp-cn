@@ -4,6 +4,36 @@ function emitAuth(type) {
   }
 }
 
+const CACHE_TTL_MS = 20000;
+const CACHE_MAX = 64;
+const responseCache = new Map();
+const inflight = new Map();
+let cacheEpoch = 0;
+
+export function clearCache() {
+  cacheEpoch += 1;
+  responseCache.clear();
+  inflight.clear();
+}
+
+function isCacheablePath(path) {
+  return path !== '/api/status' && !path.startsWith('/api/sync') && !path.startsWith('/api/auth/');
+}
+
+function cacheKey(url) {
+  return `${getKey()}\0${getAdminKey()}\0${url}`;
+}
+
+export function seedCache(path, params, out) {
+  if (!out?.ok || !isCacheablePath(path)) return;
+  const key = cacheKey(path + qs(params));
+  if (responseCache.size >= CACHE_MAX) {
+    const oldest = responseCache.keys().next().value;
+    if (oldest !== undefined) responseCache.delete(oldest);
+  }
+  responseCache.set(key, { out, expiresAt: performance.now() + CACHE_TTL_MS });
+}
+
 function browserKey(name, openStorage) {
   let memory = '', memoryOnly = false;
   const get = () => {
@@ -27,7 +57,10 @@ function browserKey(name, openStorage) {
         memoryOnly = false;
       }
     } catch { /* use this page's memory */ }
-    if (key !== previous) emitAuth('auth-changed');
+    if (key !== previous) {
+      clearCache();
+      emitAuth('auth-changed');
+    }
   };
   return { get, set };
 }
@@ -53,7 +86,8 @@ export const onResponse = (fn) => {
 
 export function qs(params = {}) {
   const u = new URLSearchParams();
-  for (const [k, v] of Object.entries(params)) {
+  for (const k of Object.keys(params).sort()) {
+    const v = params[k];
     if (v == null || v === '') continue;
     (Array.isArray(v) ? v : [v]).forEach((x) => u.append(k, x));
   }
@@ -68,46 +102,87 @@ function describe(json, status) {
   return d || `HTTP ${status}`;
 }
 
-export async function request(method, path, { body, params } = {}) {
+export async function request(method, path, { body, params, signal, cache } = {}) {
   const url = path + qs(params);
-  const headers = keyHeaders(path);
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
-  const t0 = performance.now();
-  let status = 0;
-  let text = '';
-  let error = null;
-  try {
-    const res = await fetch(url, {
-      method,
-      headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
-    });
-    status = res.status;
-    text = await res.text();
-  } catch {
-    error = '无法连接到仪表盘服务，请确认它仍在运行';
+  const cacheable = method === 'GET' && !signal && isCacheablePath(path);
+  const useCache = cacheable && cache !== false;
+  const key = cacheable ? cacheKey(url) : null;
+  if (method !== 'GET') clearCache();
+  if (useCache) {
+    const hit = responseCache.get(key);
+    if (hit && hit.expiresAt > performance.now()) {
+      log.last = hit.out;
+      return hit.out;
+    }
+    if (hit) responseCache.delete(key);
+    const pending = inflight.get(key);
+    if (pending) return pending;
   }
-  let json = null;
-  try {
-    json = text ? JSON.parse(text) : null;
-  } catch {
-    /* 非 JSON 响应 */
-  }
-  const ok = status >= 200 && status < 300;
-  if (!ok && !error) error = describe(json, status);
-  const out = {
-    ok, status, error, method, path: url, body,
-    ms: Math.round(performance.now() - t0),
-    raw: json ?? text,
-    data: ok ? (json && json.data !== undefined ? json.data : json) : null,
+
+  const startEpoch = cacheEpoch;
+  const run = async () => {
+    const headers = keyHeaders(path);
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    const t0 = performance.now();
+    let status = 0;
+    let text = '';
+    let error = null;
+    try {
+      const init = {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+      };
+      if (signal) init.signal = signal;
+      const res = await fetch(url, init);
+      status = res.status;
+      text = await res.text();
+    } catch (err) {
+      error = err?.name === 'AbortError' ? '请求已取消' : '无法连接到仪表盘服务，请确认它仍在运行';
+    }
+    let json = null;
+    try {
+      json = text ? JSON.parse(text) : null;
+    } catch {
+      /* 非 JSON 响应 */
+    }
+    const ok = status >= 200 && status < 300;
+    if (!ok && !error) error = describe(json, status);
+    const out = {
+      ok, status, error, method, path: url,
+      body: path.startsWith('/api/auth/') ? undefined : body,
+      ms: Math.round(performance.now() - t0),
+      raw: json ?? text,
+      data: ok ? (json && json.data !== undefined ? json.data : json) : null,
+    };
+    if (method !== 'GET') {
+      clearCache();
+    } else if (cacheable && ok && startEpoch === cacheEpoch) {
+      if (useCache) {
+        if (responseCache.size >= CACHE_MAX) {
+          const oldest = responseCache.keys().next().value;
+          if (oldest !== undefined) responseCache.delete(oldest);
+        }
+        responseCache.set(key, { out, expiresAt: performance.now() + CACHE_TTL_MS });
+      } else {
+        responseCache.delete(key);
+      }
+    }
+    if (method !== 'GET' || startEpoch === cacheEpoch) log.last = out;
+    listeners.forEach((fn) => fn(out));
+    if (status === 401) emitAuth('auth-required');
+    return out;
   };
-  log.last = out;
-  listeners.forEach((fn) => fn(out));
-  if (status === 401) emitAuth('auth-required');
-  return out;
+
+  if (!useCache) return run();
+  const promise = run().finally(() => {
+    if (inflight.get(key) === promise) inflight.delete(key);
+  });
+  inflight.set(key, promise);
+  return promise;
 }
 
-export const get = (path, params) => request('GET', path, { params });
+export const get = (path, params, opts) => request('GET', path, { params, ...opts });
 export const post = (path, body, params) => request('POST', path, { body: body ?? {}, params });
 export const del = (path) => request('DELETE', path);
 

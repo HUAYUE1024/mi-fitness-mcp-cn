@@ -26,12 +26,19 @@ export async function copy(text, label = '已复制') {
   catch { toast('浏览器不允许写入剪贴板，请手动复制', 'error'); }
 }
 
+let modalSeq = 0;
+
 export function modal(content, { onClose } = {}) {
   const scrim = document.createElement('div');
   scrim.className = 'scrim';
   scrim.innerHTML = '<div class="modal" role="dialog" aria-modal="true"></div>';
   const dlg = scrim.firstChild;
   mount(dlg, content);
+  const heading = dlg.querySelector?.('h2, h3');
+  if (heading) {
+    if (!heading.id) heading.id = `modal-title-${++modalSeq}`;
+    dlg.setAttribute?.('aria-labelledby', heading.id);
+  }
   const prev = document.activeElement;
   let closed = false;
   const close = () => {
@@ -42,7 +49,27 @@ export function modal(content, { onClose } = {}) {
     prev?.focus?.();
     onClose?.();
   };
-  const onKey = (e) => { if (e.key === 'Escape') close(); };
+  const onKey = (e) => {
+    if (e.key === 'Escape') {
+      close();
+      return;
+    }
+    if (e.key === 'Tab' && dlg.querySelectorAll) {
+      const focusable = [...dlg.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      if (!focusable.length) return;
+      const first = focusable[0], last = focusable.at(-1);
+      if (dlg.contains && !dlg.contains(document.activeElement)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first).focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  };
   scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
   dlg.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) close(); });
   document.addEventListener('keydown', onKey);
@@ -70,8 +97,8 @@ export const empty = (title, text, ic = 'empty') =>
 
 export const skeleton = (h = 180) => html`<div class="skel" style="height:${h}px"></div>`;
 
-export function seg(options, value, attr = 'data-seg') {
-  return html`<div class="seg" role="group">${options.map(([v, label]) =>
+export function seg(options, value, attr = 'data-seg', ariaLabel = '') {
+  return html`<div class="seg" role="group"${ariaLabel ? html` aria-label="${ariaLabel}"` : ''}>${options.map(([v, label]) =>
     html`<button type="button" ${attr}="${v}" aria-pressed="${String(v === value)}">${label}</button>`)}</div>`;
 }
 

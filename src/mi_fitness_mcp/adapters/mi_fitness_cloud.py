@@ -26,9 +26,7 @@ from mi_fitness_mcp.cache import (
     make_cache_key,
     ttl_for_date_range,
 )
-from mi_fitness_mcp.models import (
-    DATA_TYPES,
-)
+from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
 
 from .cloud_activity import ActivityRecords
@@ -260,7 +258,7 @@ class MiFitnessCloudAdapter(
     ):
         self.user_id = user_id
         self.pass_token = pass_token
-        self.region = region
+        self.region = region.strip().lower() if isinstance(region, str) else region
         self._cookies = ""
         self._ssecurity = b""
         self._client: httpx.AsyncClient | None = None
@@ -615,16 +613,36 @@ class MiFitnessCloudAdapter(
         raise RuntimeError(f"Mi Fitness request failed: {last_error}") from last_error
 
     @staticmethod
-    def _base_url(region_name: str) -> str:
-        if region_name in ("", "cn"):
-            return "https://hlth.io.mi.com"
-        label = region_name.replace("-", "")
-        if not label.isascii() or not label.isalnum():
+    def normalize_region(region_name: str | None) -> str:
+        if not isinstance(region_name, str):
             raise ValueError("无效的小米区域")
-        return f"https://{region_name}.hlth.io.mi.com"
+        normalized = region_name.strip().lower()
+        if not normalized:
+            return "cn"
+        if normalized == "cn":
+            return "cn"
+        if (
+            len(normalized) > 63
+            or normalized[0] == "-"
+            or normalized[-1] == "-"
+            or not normalized.replace("-", "").isascii()
+            or not normalized.replace("-", "").isalnum()
+        ):
+            raise ValueError("无效的小米区域")
+        return normalized
+
+    @staticmethod
+    def _base_url(region_name: str) -> str:
+        if region_name == "":
+            return "https://hlth.io.mi.com"
+        normalized = MiFitnessCloudAdapter.normalize_region(region_name)
+        if normalized == "cn":
+            return "https://hlth.io.mi.com"
+        return f"https://{normalized}.hlth.io.mi.com"
 
     def _request_timezone(self, region: str | None = None) -> timezone:
-        region_name = self.region if region is None else region
+        raw = self.region if region is None else region
+        region_name = raw.strip().lower() if isinstance(raw, str) else ""
         if region_name in ("", "cn"):
             return timezone(timedelta(hours=8))
         return UTC

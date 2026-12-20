@@ -129,6 +129,37 @@ def test_mixed_density_presence_does_not_scan_minute_samples(db):
     assert ticks < 20  # A full DISTINCT scan of 34,561 samples exceeds this by an order of magnitude.
 
 
+@pytest.mark.parametrize("missing_index", [False, True])
+def test_latest_matches_instant_order_even_with_ties_and_offset_changes(db, missing_index):
+    rng = Random(812)
+    rows = [
+        sample("a", f"{d}-{i}", f"2026-04-0{d}T{rng.randrange(24):02d}:{i:02d}:00+08:00", 65 + i)
+        for d in (1, 2) for i in range(50)
+    ]
+    rows.extend([
+        sample("a", "west", "2026-04-02T23:58:00.000001-23:59", 120),
+        sample("a", "tie", "2026-04-02T23:58:00.000001-23:59", 121),
+        sample("a", "east", "2026-04-04T00:01:00+23:59", 122),
+        sample("b", "other", "2026-04-04T23:59:59-12:00", 130),
+        sample("a", "outside", "2026-04-05T00:00:00+14:00", 140),
+    ])
+    db.upsert("heart_rate", rows)
+    if missing_index:
+        with db._get_connection() as conn:
+            conn.execute("DROP INDEX idx_heart_rate_samples_user_timestamp")
+    q = AnalyticsService(db, "a")
+    first, last = "2026-04-01", "2026-04-04"
+    scoped = [r for r in rows if r.user_id == "a" and r.timestamp.day <= 4]
+    expected = {}
+    for r in sorted(scoped, key=lambda r: (r.timestamp, r.timestamp.isoformat())):
+        expected[r.timestamp.date().isoformat()] = r.bpm
+    assert q.get_metric_series("avg_heart_rate", first, last, aggregation="latest") == [
+        {"date": day, "value": value} for day, value in sorted(expected.items())
+    ]
+    assert q.get_overview(last)["latest_heart_rate"] == 121
+    assert q.get_metric_series("avg_heart_rate", first, first, aggregation="latest")[0]["value"] == expected[first]
+
+
 @pytest.mark.parametrize("seed", [0, 23, 808])
 def test_upsert_matches_last_write_wins_map_and_replay(db, seed):
     rng = Random(seed)
@@ -186,7 +217,8 @@ async def test_chunks_are_a_disjoint_partition_at_calendar_maximum(n, monkeypatc
     partitions = [(part[0], part[-1]) for i in range(0, len(days), n) if (part := days[i:i + n])]
     actual = []
 
-    async def fetch(_kind, first, last, _timeout):
+    async def fetch(_kind, first, last, _timeout, *, gaps_only):
+        assert not gaps_only
         actual.append((first, last))
         assert actual == partitions[:len(actual)]
         return {"added": 0, "updated": 0, "skipped": 0}
@@ -277,7 +309,16 @@ def test_step_evidence_matches_model_across_reports_and_calorie_only_updates(db)
         svc = AnalyticsService(db, uid)
         start, end = "2024-02-25", "2024-03-02"
         overview = svc.get_overview(end)["last_7_days"]
-        report = svc.get_period_report(start, end)
+        report = svc.get_period_report(start, end, chart_metric="steps")
+        series = report["daily"]["steps"]
+        assert series["current"] == [None, dict(known).get(days[0]), None, None, dict(known).get(days[1]), None, None]
+        assert series["previous"] == [None] * 7
+        assert "daily" not in svc.get_period_report(start, end)
+        coverage = svc.get_data_coverage(include_fields=True)
+        if coverage:
+            assert coverage[0]["field_counts"]["steps"] == len(known)
+            assert "steps_recorded" not in coverage[0]["field_counts"]
+            assert "field_counts" not in svc.get_data_coverage()[0]
         avg = round(sum(v for _, v in known) / len(known)) if known else None
         assert overview["avg_steps"] == report["metrics"]["avg_daily_steps"] == avg
         assert overview["days_with_data"] == report["coverage"]["current"]["steps_days"] == len(known)

@@ -1,8 +1,9 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { get, getKey, post } from '../lib/api.js';
+import { clearCache, get, getKey, post } from '../lib/api.js';
 import { addDays, num, todayStr } from '../lib/format.js';
 import { empty, on, toast, busy } from '../lib/ui.js';
+import { regionBadge } from '../lib/regions.js';
 import { setRange, state } from '../state.js';
 
 const TYPES = [['daily_activity', '每日活动'], ['heart_rate', '心率'], ['sleep', '睡眠'], ['workouts', '运动'], ['body_measurements', '体成分'], ['spo2', '血氧'], ['stress', '压力'], ['abnormal_heart_beat', '异常心跳']];
@@ -75,7 +76,7 @@ export default {
     }));
     on(root, 'click', '[data-retry]', (e, b) => busy(b, async () => {
       const { retry, start, end } = b.dataset;
-      if (await startSync({ data_types: [retry], start_date: start, end_date: end, force_full_sync: true })) this.poll(root);
+      if (await startSync({ data_types: [retry], start_date: start, end_date: end, ...(ui.job?.gaps_only ? { gaps_only: true } : { force_full_sync: true }) })) this.poll(root);
     }));
   },
 
@@ -100,9 +101,16 @@ export default {
         ui.timer = setTimeout(tick, 1500);
       } else {
         saveJobId('');
+        const completed = ui.job;
+        const succeeded = completed.status === 'ok' || completed.status === 'partial';
+        if (succeeded) {
+          clearCache();
+          if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
+            document.dispatchEvent?.(new CustomEvent('sync-completed'));
+          }
+        }
         const flow = state.firstSync;
         if (flow?.jobId === job && flow.step === 'syncing') {
-          const completed = ui.job;
           if (completed.status === 'ok' && await this.openFirstChart(flow, current)) return;
           if (!root.isConnected || state.firstSync !== flow || ui.key !== getKey() || ui.job !== completed) return;
           flow.step = 'range';
@@ -110,8 +118,8 @@ export default {
             completed.nextMessage = '此范围没有读到可绘制的指标。可调整范围再试，或到「数据」查看本地记录。';
           }
         }
-        if (ui.job.status === 'ok' || ui.job.status === 'partial') {
-          toast(`新增 ${num(ui.job.records_added)}，更新 ${num(ui.job.records_updated)}`, ui.job.status === 'ok' ? 'ok' : 'info', ui.job.status === 'ok' ? '同步完成' : '部分完成');
+        if (succeeded) {
+          toast(`新增 ${num(completed.records_added)}，更新 ${num(completed.records_updated)}`, completed.status === 'ok' ? 'ok' : 'info', completed.status === 'ok' ? '同步完成' : '部分完成');
           void this.load(root);
         }
       }
@@ -127,7 +135,7 @@ export default {
     for (const [type, metrics] of Object.entries(CHARTS)) {
       if (!populated.has(type)) continue;
       for (const metric of metrics) {
-        const res = await get('/api/metric-series', { metric, start_date: start, end_date: end });
+        const res = await get('/api/metric-series', { metric, granularity: 'day', start_date: start, end_date: end });
         if (!current() || state.firstSync !== flow) return false;
         if (!res.ok || !Array.isArray(res.data) || !res.data.length) continue;
         setRange({ start, end, preset: 'custom' }, { notify: false });
@@ -202,7 +210,7 @@ export default {
         <section class="card">
           <div class="card-head"><div><h2>${first ? '首次同步：选择日期范围' : '开始同步'}</h2><p>${first ? '已完成连接检查。确认日期后手动开始；同步成功且有可绘制的数据时，会打开首张图表。' : '不填日期时，会从上次同步的位置继续；第一次同步默认拉取最近 30 天。'}</p></div></div>
           ${demo ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('sync'))}<b>演示模式不连接小米云</b><p>当前看到的是合成数据，所以无需同步。用自己的账号启动后，这里就可以拉取真实数据。</p></div>`
-          : needsCheck ? html`<a class="btn btn-primary" href="#access">先检查扫码连接</a>` : html`
+          : needsCheck ? html`<a class="btn btn-primary" href="#access">先检查账号连接</a>` : html`
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span class="label muted" style="font-size:12px;font-weight:550">数据类型</span><button class="btn btn-ghost btn-sm" data-all>全选 / 清空</button></div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${TYPES.map(([k, n]) => html`<button type="button" class="toggle-chip" data-pick="${k}" aria-pressed="${String(ui.picked.has(k))}">${n}</button>`)}</div>
             <div class="form-row" style="margin-bottom:18px">
@@ -217,15 +225,16 @@ export default {
           <div class="card-head"><div><h2>连接状态</h2><p>${demo ? '演示模式' : '小米云'}</p></div><span class="chip ${s.connected ? 'chip-up' : demo ? 'chip-warn' : 'chip-down'}">${demo ? '演示' : s.connected ? '已连接' : '未连接'}</span></div>
           <dl class="rows">
             <div><dt>账号</dt><dd class="mono">${s.user_id || '—'}</dd></div>
-            <div><dt>区域</dt><dd>${s.region || '—'}</dd></div>
+            <div><dt>区域</dt><dd>${regionBadge(s.region)}</dd></div>
             <div><dt>正在同步</dt><dd>${s.sync_in_progress ? '是' : '否'}</dd></div>
-            ${s.error ? html`<div><dt>最近错误</dt><dd class="down" style="max-width:60%">${s.error}</dd></div>` : ''}
+            ${(s.error || (!st.ok && st.error)) ? html`<div><dt>最近错误</dt><dd class="down" style="max-width:60%">${s.error || st.error}</dd></div>` : ''}
           </dl>
         </section>
       </div>
       <section class="card">
-        <div class="card-head"><div><h2>本地数据覆盖</h2><p>每类数据在本地库中的范围</p></div></div>
-        ${c.length ? html`<div class="table-wrap"><table class="table"><thead><tr><th>类型</th><th>起</th><th>止</th><th class="r">有数据天数</th><th class="r">记录数</th></tr></thead>
+        <div class="card-head"><div><h2>本地数据覆盖</h2><p>查看缺失日期，按类型补齐整日无记录的区间。</p></div><a class="btn btn-sm" href="#insights">检查缺口</a></div>
+        ${!cov.ok ? empty('无法读取覆盖范围', cov.error, 'alert')
+          : c.length ? html`<div class="table-wrap"><table class="table"><thead><tr><th>类型</th><th>起</th><th>止</th><th class="r">有数据天数</th><th class="r">记录数</th></tr></thead>
           <tbody>${TYPES.map(([k, n]) => cmap[k] ? html`<tr><td>${n}</td><td class="num">${cmap[k].first_date}</td><td class="num">${cmap[k].last_date}</td><td class="r num">${num(cmap[k].days_with_data)}</td><td class="r num">${num(cmap[k].record_count)}</td></tr>` : html`<tr><td>${n}</td><td colspan="4" class="faint">没有数据</td></tr>`)}</tbody></table></div>`
           : empty('本地库还是空的', '完成一次同步后，这里会显示每类数据的覆盖范围。', 'data')}
       </section>`);

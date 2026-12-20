@@ -10,11 +10,12 @@ import anyio
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
+from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.demo import DEMO_USER_ID
-from mi_fitness_mcp.models import DATA_TYPES
 from mi_fitness_mcp.services.sync_service import (
     ProgressCallback,
     SyncInProgressError,
+    validate_gap_request,
 )
 from mi_fitness_mcp.storage import validate_date
 
@@ -83,6 +84,7 @@ class SyncRequest(BaseModel):
     end_date: str | None = None
     force_full_sync: bool = False
     background: bool = False
+    gaps_only: bool = False
 
 
 async def _run_sync(
@@ -103,6 +105,7 @@ async def _run_sync(
             timeout_seconds=config.sync_type_timeout_seconds,
             sync_id=arguments["sync_id"],
             on_progress=on_progress,
+            gaps_only=arguments.get("gaps_only", False),
         )
     except SyncInProgressError as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -158,6 +161,8 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
             validate_date(value, name)
     if req.start_date is not None and req.end_date is not None and req.start_date > req.end_date:
         raise ValueError("start_date must not be after end_date")
+    if req.gaps_only:
+        validate_gap_request(req.data_types, req.start_date, req.end_date, req.force_full_sync)
     if req.data_types is not None and not req.data_types:
         raise ValueError("data_types must not be empty")
     unknown = sorted(set(req.data_types or ()) - set(DATA_TYPES))

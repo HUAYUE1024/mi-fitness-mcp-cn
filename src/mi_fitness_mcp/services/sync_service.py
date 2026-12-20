@@ -5,22 +5,22 @@ import contextlib
 import logging
 import os
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from operator import attrgetter
-from typing import Any, TypeVar
+from typing import Any
 
 from pydantic import ValidationError
 
 from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.security import FileLockBusyError
-from mi_fitness_mcp.storage import Database
+from mi_fitness_mcp.services._async import _finish_worker_on_cancel
+from mi_fitness_mcp.services.analytics import DEFAULT_GAP_TYPES, AnalyticsService
+from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
 
 logger = logging.getLogger(__name__)
-
-_T = TypeVar("_T")
 
 ProgressCallback = Callable[[dict[str, Any]], None]
 DEFAULT_SYNC_CONCURRENCY = 3
@@ -37,6 +37,26 @@ ADAPTER_ITERATORS = {
 }
 
 
+def validate_gap_request(data_types: list[str] | None, start: str | None, end: str | None, full: bool) -> None:
+    if full or not start or not end or not data_types or not set(data_types) <= set(DEFAULT_GAP_TYPES):
+        raise ValueError("gaps_only requires explicit dates, core data types and no force_full_sync")
+    days = (datetime.fromisoformat(validate_date(end)) - datetime.fromisoformat(validate_date(start))).days
+    if not 0 <= days < 90:
+        raise ValueError("gaps_only requires a range of 1 to 90 days")
+
+
+def _chunks(ranges: list[dict], size: int) -> Iterator[tuple[datetime, datetime]]:
+    for span in ranges:
+        cursor = datetime.fromisoformat(span["start_date"])
+        end = datetime.fromisoformat(span["end_date"])
+        while True:
+            last = cursor + timedelta(days=min(size - 1, (end - cursor).days))
+            yield cursor, last
+            if last == end:
+                break
+            cursor = last + timedelta(days=1)
+
+
 class SyncInProgressError(RuntimeError):
     def __init__(self):
         super().__init__("Another synchronization is already in progress")
@@ -50,23 +70,6 @@ def _default_concurrency() -> int:
         return max(1, min(8, int(raw.strip())))
     except ValueError:
         return DEFAULT_SYNC_CONCURRENCY
-
-
-async def _finish_worker_on_cancel(work: asyncio.Future[_T]) -> _T:
-    """Drain a non-preemptible worker before the caller relinquishes its resources."""
-    try:
-        return await asyncio.shield(work)
-    except asyncio.CancelledError:
-        while not work.done():
-            try:
-                await asyncio.shield(work)
-            except asyncio.CancelledError:
-                continue  # A second cancellation must not release ownership early.
-            except Exception:
-                break
-        if not work.cancelled():
-            work.exception()
-        raise
 
 
 class SyncService:
@@ -169,6 +172,7 @@ class SyncService:
         force_full: bool,
         on_progress: ProgressCallback | None,
         timeout_seconds: float | None = None,
+        gaps_only: bool = False,
     ) -> dict:
         if data_type not in TABLES:
             raise ValueError(f"Unknown data type: {data_type}")
@@ -179,9 +183,15 @@ class SyncService:
 
         totals = {"added": 0, "updated": 0, "skipped": 0}
         chunks: list[dict[str, Any]] = []
-        cursor = start_dt
-        while cursor <= end_dt:
-            chunk_end = cursor + timedelta(days=min(self.chunk_days - 1, (end_dt - cursor).days))
+        ranges = [{"start_date": start_date, "end_date": end_date}]
+        if gaps_only:
+            # Re-plan under the sync reservation. A browser preview can be stale.
+            query = AnalyticsService(self.db, self.user_id)
+            report = await _finish_worker_on_cancel(loop.run_in_executor(
+                None, query.find_data_gaps, start_date, end_date, [data_type],
+            ))
+            ranges = report[0]["gaps"]
+        for cursor, chunk_end in _chunks(ranges, self.chunk_days):
             chunk = {
                 "start_date": cursor.date().isoformat(),
                 "end_date": chunk_end.date().isoformat(),
@@ -192,7 +202,9 @@ class SyncService:
                 async with asyncio.timeout_at(deadline) as timeout:
                     if not chunks:
                         await self._require_connection()
-                    result = await self._sync_range(data_type, chunk["start_date"], chunk["end_date"], timeout)
+                    result = await self._sync_range(
+                        data_type, chunk["start_date"], chunk["end_date"], timeout, gaps_only=gaps_only,
+                    )
             except Exception as exc:
                 failure_status = "error"
                 if isinstance(exc, TimeoutError):
@@ -236,9 +248,6 @@ class SyncService:
             chunks.append({**chunk, "status": "ok", **{k: result[k] for k in totals}})
             if on_progress:
                 on_progress({"data_type": data_type, **chunks[-1]})
-            if chunk_end >= end_dt:
-                break
-            cursor = chunk_end + timedelta(days=1)
 
         return {
             "status": "ok",
@@ -249,7 +258,10 @@ class SyncService:
             "chunks": chunks,
         }
 
-    def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str) -> dict[str, int]:
+    def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str | None) -> dict[str, int]:
+        if cursor_attr is None:
+            # A historical repair is not proof of continuous incremental coverage.
+            return self.db.upsert_with_cursor(data_type, records, self.user_id, None)
         latest = None
         if records:
             get_time = attrgetter(cursor_attr)
@@ -266,9 +278,9 @@ class SyncService:
         return stats
 
     async def _sync_range(
-        self, data_type: str, start_date: str, end_date: str, timeout: asyncio.Timeout,
+        self, data_type: str, start_date: str, end_date: str, timeout: asyncio.Timeout, *, gaps_only: bool,
     ) -> dict:
-        table = TABLES[data_type]
+        cursor_attr = None if gaps_only else TABLES[data_type].cursor_attr
         iterator = getattr(self.adapter, ADAPTER_ITERATORS[data_type], None)
         if iterator is None:
             raise ValueError(f"Adapter does not support {data_type}")
@@ -299,11 +311,11 @@ class SyncService:
                 timeout.reschedule(None)
             if len(records) >= 50:
                 write = asyncio.get_running_loop().run_in_executor(
-                    None, self._persist_chunk, data_type, records, table.cursor_attr
+                    None, self._persist_chunk, data_type, records, cursor_attr
                 )
                 stats = await _finish_worker_on_cancel(write)
             else:
-                stats = self._persist_chunk(data_type, records, table.cursor_attr)
+                stats = self._persist_chunk(data_type, records, cursor_attr)
 
         logger.info("Synced %s %s..%s: %s", data_type, start_date, end_date, stats)
         return {"data_type": data_type, **stats, "start_date": start_date, "end_date": end_date}
@@ -317,10 +329,19 @@ class SyncService:
         timeout_seconds: float | None = None,
         sync_id: str | None = None,
         on_progress: ProgressCallback | None = None,
+        *, gaps_only: bool = False,
     ) -> dict:
         """受控并发同步多种数据（Semaphore 限流防风控），单类型失败/超时不影响其它类型。"""
         if data_types is not None and not data_types:
             raise ValueError("data_types must not be empty")
+        if start_date is not None:
+            validate_date(start_date, "start_date")
+        if end_date is not None:
+            validate_date(end_date, "end_date")
+        if start_date is not None and end_date is not None and start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
+        if gaps_only:
+            validate_gap_request(data_types, start_date, end_date, force_full)
         started_at = datetime.now(UTC)
         sem = asyncio.Semaphore(self.max_concurrency)
 
@@ -329,7 +350,7 @@ class SyncService:
                 began = datetime.now(UTC)
                 try:
                     result = await self._sync_data_type_unlocked(
-                        data_type, start_date, end_date, force_full, on_progress, timeout_seconds,
+                        data_type, start_date, end_date, force_full, on_progress, timeout_seconds, gaps_only,
                     )
                 except Exception as exc:
                     logger.exception("Failed to sync %s", data_type)
@@ -385,4 +406,5 @@ class SyncService:
             "records_skipped": totals["skipped"],
             "data_types_synced": succeeded,
             "results": details,
+            **({"gaps_only": True} if gaps_only else {}),
         }

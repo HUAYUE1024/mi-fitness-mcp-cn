@@ -112,11 +112,18 @@ async def test_sync_connect_failure_uses_message_when_last_error_is_none(monkeyp
 
     monkeypatch.setattr(server, "adapter", Adapter())
     monkeypatch.setattr(server, "sync_service", object())
-    assert await server._run_sync_data({}) == {"status": "error", "error": "Not connected"}
+    assert await server._run_sync_data({}) == {
+        "status": "error",
+        "error": "Not connected",
+        "error_code": "connection_failed",
+        "retryable": True,
+    }
 
 
-@pytest.mark.parametrize("credentials_fail", [False, True])
-async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(monkeypatch, credentials_fail):
+@pytest.mark.parametrize(("credentials_fail", "materialize_cloud"), [(False, False), (False, True), (True, False)])
+async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(
+    monkeypatch, credentials_fail, materialize_cloud
+):
     from contextlib import asynccontextmanager
 
     import mcp.server.stdio
@@ -151,6 +158,8 @@ async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(m
 
     @asynccontextmanager
     async def stdio_server():
+        if materialize_cloud:
+            server._ensure_cloud_services()
         raise RuntimeError("stdio setup failed")
         yield
 
@@ -165,4 +174,25 @@ async def test_non_demo_startup_resets_stale_state_and_closes_db_after_failure(m
     monkeypatch.setattr(mcp.server.stdio, "stdio_server", stdio_server)
     with pytest.raises(RuntimeError, match="credential lookup failed" if credentials_fail else "stdio setup failed"):
         await server.main()
-    assert closed == ([] if credentials_fail else ["adapter", "db"])
+    expected = [] if credentials_fail else (["adapter", "db"] if materialize_cloud else ["db"])
+    assert closed == expected
+
+
+@pytest.mark.asyncio
+async def test_cancel_sync_stops_active_background_job(monkeypatch):
+    server.sync_tasks.clear()
+    server.sync_active = False
+    started, gate = asyncio.Event(), asyncio.Event()
+
+    async def fake_run(arguments, sync_id=None):
+        started.set()
+        await gate.wait()
+        return {"status": "ok", "sync_id": sync_id}
+
+    monkeypatch.setattr(server, "_run_sync_data", fake_run)
+    accepted = await server._handle_sync_data({"background": True})
+    await asyncio.wait_for(started.wait(), 3)
+    cancelled = await server._handle_cancel_sync({"sync_id": accepted["sync_id"]})
+    assert cancelled["status"] == "ok" and cancelled["cancelled"] is True
+    assert server.sync_tasks[accepted["sync_id"]]["status"] == "cancelled"
+    assert server.sync_active is False

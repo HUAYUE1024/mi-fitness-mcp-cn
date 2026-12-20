@@ -13,6 +13,24 @@ DATA_TYPES: tuple[str, ...] = (
     "abnormal_heart_beat",
 )
 
+# Agent name -> period statistic, baseline series, gap source.
+HEALTH_CONTEXT_METRICS = {
+    "sleep": ("avg_sleep_minutes", None, "sleep"),
+    "steps": ("avg_daily_steps", "steps", "daily_activity"),
+    "heart_rate": ("avg_resting_heart_rate", None, "heart_rate"),
+    "stress": ("avg_stress", "stress", "stress"),
+    "spo2": ("avg_spo2", None, "spo2"),
+    "workouts": ("workout_count", None, "workouts"),
+    "weight": ("weight_kg_end", None, "body_measurements"),
+}
+
+REPORT_CHARTS = {
+    "steps": "recorded_daily_steps",
+    "workout_minutes": "sum_by_start_date",
+    "avg_heart_rate": "mean_of_samples",
+    "sleep_minutes": "mean_main_sleep_by_wake_date",
+}
+
 SERIES_METRICS: dict[str, tuple[str, str, str]] = {
     # metric -> (data_type, column, how the same-day rows combine)
     "steps": ("daily_activity", "steps", "sum"),

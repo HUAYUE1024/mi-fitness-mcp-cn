@@ -560,3 +560,32 @@ async def test_sync_many_reports_no_types_instead_of_success(db, monkeypatch):
     monkeypatch.setattr(stub, "get_available_data_types", list)
     with pytest.raises(ValueError, match="No data types available"):
         await SyncService(stub, db).sync_many()
+
+
+async def test_gap_repair_skips_present_days_and_never_moves_cursor(db):
+    class Flaky(CloudStub):
+        fail = True
+
+        async def iter_heart_rate(self, start_date, end_date):
+            if start_date == "2025-04-04" and self.fail:
+                self.fail = False
+                raise IncompletePageError("incomplete")
+            async for row in super().iter_heart_rate(start_date, end_date):
+                yield row
+
+    rows = [sample(datetime(2025, 4, i, 9, tzinfo=TZ)) for i in range(1, 6)]
+    db.upsert_with_cursor("heart_rate", [rows[0], rows[2]], "u1", rows[0].timestamp)
+    cursor = db.get_sync_state("u1", "heart_rate")
+    stub = Flaky(rows)
+    service = SyncService(stub, db)
+    args = (["heart_rate"], "2025-04-01", "2025-04-05")
+    failed = await service.sync_many(*args, gaps_only=True)
+    assert failed["status"] == "partial" and failed["results"][0]["chunks"][-1]["status"] == "incomplete"
+    assert db.count("heart_rate", "u1", *args[1:]) == 3
+    retry = await service.sync_many(*args, gaps_only=True)
+    assert retry["status"] == "ok" and retry["records_added"] == 2
+    assert db.count("heart_rate", "u1", *args[1:]) == 5
+    done = await service.sync_many(*args, gaps_only=True)
+    assert done["status"] == "ok" and done["results"][0]["chunks"] == []
+    assert stub.calls == [("2025-04-02", "2025-04-02"), ("2025-04-04", "2025-04-05")]
+    assert db.get_sync_state("u1", "heart_rate") == cursor

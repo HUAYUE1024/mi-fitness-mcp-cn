@@ -500,3 +500,57 @@ def test_default_account_snapshot_blocks_setup_between_reads(default_account_sto
         writer.result(timeout=5)
     result, uid, token = auth.load_default_account()
     assert (result.region, uid, token) == ("sg", "new", "sample-new")
+
+
+def test_xiaomi_https_url_blocks_parser_differentials_and_non_standard_ports():
+    from mi_fitness_mcp.security import xiaomi_https_url
+
+    for bad in (
+        r"https://evil.com\.xiaomi.com/phish",
+        "https://account.xiaomi.com:8443/pass",
+        "https://@account.xiaomi.com/pass",
+        "https://user:pass@account.xiaomi.com/pass",
+        "https://account.xiaomi.com/pass\r\nX-Injected: 1",
+    ):
+        with pytest.raises(ValueError):
+            xiaomi_https_url(bad)
+    assert xiaomi_https_url("https://account.xiaomi.com:443/pass") == "https://account.xiaomi.com:443/pass"
+
+
+def test_store_secrets_rollback_preserves_existing_when_pre_read_fails(monkeypatch):
+    from mi_fitness_mcp import security
+
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY_FILE", raising=False)
+    store = {"k1": "existing-1", "k2": "existing-2"}
+    deleted = []
+
+    def flaky_get(_svc, key):
+        if key == "k1":
+            raise RuntimeError("transient read error")
+        return store.get(key)
+
+    def fail_on_k2(_svc, key, val):
+        if key == "k2":
+            raise RuntimeError("write error")
+        store[key] = val
+
+    monkeypatch.setattr(keyring, "get_password", flaky_get)
+    monkeypatch.setattr(keyring, "set_password", fail_on_k2)
+    monkeypatch.setattr(keyring, "delete_password", lambda _svc, key: deleted.append(key) or store.pop(key, None))
+
+    assert security.store_secrets({"k1": "new-1", "k2": "new-2"}) is False
+    assert deleted == []
+    assert "k1" in store and store["k2"] == "existing-2"
+
+
+def test_load_secrets_strict_raises_on_empty_secret_key_file(tmp_path, monkeypatch):
+    from mi_fitness_mcp import security
+
+    empty_file = tmp_path / "empty.key"
+    empty_file.write_text("   \n", encoding="utf-8")
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_SECRET_KEY_FILE", str(empty_file))
+    assert security.load_secrets(("k1",), strict=False) == {"k1": None}
+    with pytest.raises(ValueError, match="empty"):
+        security.load_secrets(("k1",), strict=True)

@@ -26,7 +26,11 @@
 
 ---
 
-## 10 秒零配置体验（不需要小米账号）
+**当前源码入口：** [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+
+> 账号密码登录、`brief`、`serve --agent` 和区间大屏是当前源码功能。若 PyPI / 镜像版本尚未包含它们，在本仓库用 Python 3.11+ 运行 `python -m pip install -e ".[all]"`。下面的 `uvx` 和镜像命令体验的是已发布版本。
+
+## 零配置体验（不需要小米账号）
 
 用合成演示数据立刻打开本地 Web 仪表盘，不联网、不写真实库：
 
@@ -54,7 +58,7 @@ docker run --rm -p 8321:8321 -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-
 - **「帮我写这周的健康周报，和上周对比有哪些变化？」** → 自动按等长周期对比步数、睡眠、静息心率、运动量与体重变化
 - **「我最近一个月入睡规律吗？哪几天睡得不到 6 小时？」** → 统计平均入睡/起床时间、作息波动（分钟）与短睡眠夜数
 - **「这半年的静息心率和睡眠时长趋势怎么走？」** → 按日 / 周 / 月输出 14 项健康指标的时间序列
-- **「这个月哪几天没数据？是没戴手环还是没同步？」** → 区分真实 0 值与缺失日期区间，避免 AI 误读
+- **「这个月哪几天没数据？」** → 找出缺失日期，区分真实 0 和未记录，不凭缺口猜原因
 - **「我历史步数最高是哪天？连续达标 8000 步最长几天？」** → 汇总个人纪录与连续达标天数
 
 ---
@@ -92,62 +96,93 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 > 仅使用 MCP + 命令行可省去 `[all]`：`uv tool install mi-fitness-mcp`。要求 Python ≥ 3.11。
 
-### 第二步：登录并同步
+### 第二步：选择一种登录方式
 
-**方式 A：扫码登录（推荐，不用开浏览器 F12）**
+| 场景 | 从这里开始 |
+| --- | --- |
+| 在自己电脑上使用 | 运行 `mi-fitness-mcp dashboard`，在[接入页](http://127.0.0.1:8321/#access)选「扫码登录」或「账号密码登录」 |
+| 终端使用、需要指定默认账号 | 运行 `mi-fitness-mcp login --region cn`，按提示输入小米账号和密码 |
+| 已有自己的 `userId` 和 `passToken` | 运行 `mi-fitness-mcp setup`，按提示输入，无需再用密码登录 |
+
+**账号密码登录**支持手机号、邮箱或小米 ID。Web 端请在自己的本机服务输入，CLI 在交互终端隐藏密码输入。项目用密码向小米换取登录凭据，不把密码写入配置或应用日志。凭据保存在系统密钥环或配置好的加密凭据库。选择运动健康账号实际使用的区域（`cn/de/i2/ru/sg/us`），不确定时先查 App 的区域设置。
+
+- 遇到图形验证码，改用扫码；遇到二次验证，由你在小米官方页面完成后重试，或切换扫码。不要把密码、验证码、登录链接、`passToken`、API Key 交给 Agent。
+- **Web 的账号和 MCP 的默认账号不是一回事。** Web 登录成功后签发当前账号的 Key。首次交互登录会尝试配置尚未设置的本机默认账号，已有默认账号不会被替换。CLI 和 stdio 读默认账号；要切换它，用 `login` 重新登录，确认账号后重启 MCP 进程。浏览器换 Key 不会切换正在运行的 MCP。
+- 演示模式不登录、不拉取真实数据。配置了 Admin Key 的服务需先在接入页填写管理密钥。不要将密码提交到不可信的远端仪表盘。
+
+### 第三步：同步并确认有数据
+
+**Web**：选择「在此浏览器中使用」→「检查连接」→「去选同步范围」。首次预填最近 7 天，点击「开始同步」才会拉取数据。同步成功且有数据时跳到首张趋势图。要做完整的 7 天环比，先同步至少 14 天。
+
+**CLI**：在与登录相同的系统用户下运行：
 
 ```bash
-mi-fitness-mcp dashboard
+mi-fitness-mcp doctor        # 检查连接；输出可能包含账号信息，仅在本机查看
+mi-fitness-mcp sync          # 首次按配置回溯，之后从断点增量同步
+mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 ```
 
-打开 **http://127.0.0.1:8321** →「接入」→ **扫码登录**，用小米运动健康 / 米家 / 小米账号 App 确认。选择「在此浏览器中使用」后，依次点击「检查连接」和「去选同步范围」。首同步预填最近 7 天，可自行调整；只有点击「开始同步」才拉取数据。成功且数据可绘制时会打开所选范围的首张趋势图；没有数据或同步不完整时留在同步页。演示模式使用合成数据，不开放扫码及云端同步。
-
-**方式 B：命令行配置 `passToken`**
-
-在浏览器登录 [account.xiaomi.com](https://account.xiaomi.com)，从 Cookie 读取 `userId` 和 `passToken` 后运行：
-
-```bash
-mi-fitness-mcp setup           # 交互式输入（passToken 不回显，存入系统密钥环）
-mi-fitness-mcp doctor          # 检查连接状态
-mi-fitness-mcp sync --start-date 2026-01-01 -v   # 首次拉取历史
-mi-fitness-mcp sync            # 日常从上次断点增量同步
-```
+有明确日期时可用 `mi-fitness-mcp sync --start-date 2026-11-01 --end-date 2026-11-30`。如果 App 有记录而本地没有，先确认手环已同步至 App、账号与区域一致、查询日期落在本地覆盖区间，再检查该类型是否提示 `incomplete`。缺测本身无法区分未佩戴、未开启监测和未同步。
 
 ---
 
-## 接入 Claude Desktop / Cursor（零 PATH 坑）
+## Personal Agent：Dot、Muse、Grok Bot / Gorkbot
 
-Claude Desktop 等桌面应用通常不会继承终端的虚拟环境 `PATH`。**请优先使用 `uvx`，或填写可执行文件的绝对路径**（切勿裸写 `"command": "mi-fitness-mcp"` 除非已装进系统全局 PATH）：
+先选**执行位置**。能在保存数据的这台电脑上启动进程，才使用本地 stdio。只在云端运行的 Agent 不会因为填了 `127.0.0.1:8321` 就连到你的电脑。该端口提供 Web / REST，**不是**远程 MCP 地址。
 
-**推荐配置（`uvx`，跨 macOS / Windows / Linux 直接可用）：**
+| 使用方式 | 推荐路径 |
+| --- | --- |
+| [ChatGPT 的 dot](https://help.openai.com/en/articles/20001530-getting-started-with-your-dot) | 默认在对话中粘贴审核过的摘要。已主动连接本机且允许本地任务时，也可以让本地任务仅运行下方 `brief` 命令。 |
+| [Meta Muse](https://platform.muse.ai/docs) | 使用「给 Agent」或 `brief` 生成简报，检查后再粘贴到对话。无需给 Muse 提供小米登录信息。 |
+| [xAI Grok Bot](https://grok.com/product/bot) | 给云端 Bot 本次批准的摘要；做跨周对比时提供两份等长摘要，不让它自行访问本机数据库。 |
+| [VelariumAI Gorkbot](https://github.com/VelariumAI/gorkbot) 或其他本地 Agent | 如果宿主能在本机运行命令，可用 `brief`；若支持自定义 stdio MCP，使用下方只读配置。 |
+| Claude Desktop、Cursor 等本地 MCP 客户端 | 优先用 `serve --agent`。需要原始样本或主动同步时，再单独评估是否启用完整 `serve`。 |
+
+以上是按能力选择的工作流，不代表已经上架相应平台、实测所有客户端或提供托管连接器。
+
+### 路径 A：只分享你选中的摘要
+
+- **网页**：「洞察」→ 选区间和一张指标卡 →「给 Agent」→ 检查预览 →「复制摘要」。每次只包含本期的一个指标，不含上期、逐日记录或账号标识。
+- **命令行**：`brief` 输出 `mi-fitness.brief.v1` JSON 到标准输出，不自动创建文件或发送给第三方。默认 7 天、步数和睡眠，可用 `--metrics` 只选需要的指标。
+
+```bash
+mi-fitness-mcp brief --demo --days 7 --metrics steps
+mi-fitness-mcp brief --days 7 --metrics steps sleep
+mi-fitness-mcp brief --days 14 --end-date 2026-11-30 --metrics workouts heart_rate
+```
+
+`--days` 支持 1–365。可选指标：`steps` 日均步数、`sleep` 平均主睡眠、`workouts` 记录的运动次数、`heart_rate` 平均静息心率（没有静息样本时明确改为 `avg_heart_rate`）、`stress` 平均压力、`spo2` 平均血氧、`weight` 期末体重。`source=demo` 是合成数据。`quality=empty` 时值为 `null`，不是 0。日期和汇总值仍属于个人信息，复制前请确认分享范围。
+
+**可直接粘贴给 Agent 的提示词**（把摘要放在提示词后面）：
+
+> 只用我提供的 mi-fitness.brief.v1 数据。先说明来源、区间和各项有效天数，再用不超过三句话总结。标明单位和最后记录日。缺测不要填零，不推断原因。只有两份同指标、同单位、等长且覆盖完整的数据才计算变化率；上期为零时只说绝对差。没有上期就不要编造趋势。不要要求登录、主动同步或作医疗诊断。
+
+### 路径 B：本机只读 MCP
+
+先用 `mi-fitness-mcp serve --help` 确认安装版本有 `--agent`。下面是常见的 `mcpServers` 配置格式；按宿主要求填写。将示例路径替换为**安装了当前源码的 Python 绝对路径**，可用 `python -c "import sys; print(sys.executable)"` 查看。不要把账号或密钥写进配置。
 
 ```json
 {
   "mcpServers": {
     "mi-fitness": {
-      "command": "uvx",
-      "args": ["mi-fitness-mcp", "serve"]
+      "command": "C:/path/to/.venv/Scripts/python.exe",
+      "args": ["-m", "mi_fitness_mcp", "serve", "--agent", "--demo"]
     }
   }
 }
 ```
 
-> 想先用演示数据试试 MCP 效果？把 `args` 改成 `["mi-fitness-mcp", "serve", "--demo"]` 即可。
+macOS / Linux 可参考 [配置文件](mcp-server-config.example.json)。先用演示配置重启客户端，确认只出现下方 **5 个工具**，问「只看近 7 天步数，报告有效天数和最后记录日」。确认 `data_mode=demo` 后，移除 `--demo`、重启，才会读取本机默认账号。若没有配置账号，先自行登录、同步，再重启。直接在终端运行 `serve` 会等待客户端的 stdio 消息，并非卡死。
 
-**虚拟环境绝对路径配置（未使用 `uv` 时）：**
+| 任务 | 调用建议 |
+| --- | --- |
+| 日常问答 | `get_health_context`：`{"days":7,"metrics":["steps","sleep"],"detail":"summary"}`，先用一次请求回答 |
+| 查哪些数值字段有记录 | `get_data_coverage`：`{"include_fields":true,"data_types":["workouts"]}` |
+| 自定义区间和等长上期 | `get_period_report`：`{"start_date":"2026-11-01","end_date":"2026-11-30","chart_metric":"steps"}` |
+| 单指标趋势 | `query_metric_series`：指定起止日期、`metric`，长区间优先 `granularity="week"` |
+| 个人基线 | `get_personal_insights`：提供 `end_date` 和 `window`（30 或 90），相关性不代表因果 |
 
-```json
-{
-  "mcpServers": {
-    "mi-fitness": {
-      "command": "/绝对路径/.venv/bin/mi-fitness-mcp",
-      "args": ["serve"]
-    }
-  }
-}
-```
-
-Windows 下将 `command` 替换为 `C:\\path\\to\\.venv\\Scripts\\mi-fitness-mcp.exe`。完整示例见 [mcp-server-config.example.json](mcp-server-config.example.json)。
+`--agent` 在工具发现和调用两处限制工具，不开放同步、个人资料或原始样本列表。它是**工具权限边界**，不是操作系统沙箱，也不是把 SQLite 文件改为只读。按日查询仍可透露单日信息。有本机文件或终端权限的 Agent 不受 MCP 工具清单约束；只想分享一个数值时请选择路径 A。完整 `serve` 保留原有 23 个工具，不要同时配置两个模式。
 
 ---
 
@@ -175,6 +210,43 @@ curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07
   <img src="docs/images/dashboard-sleep.jpg" alt="睡眠分期" width="265">
   <img src="docs/images/dashboard-insights.jpg" alt="健康洞察" width="265">
 </p>
+
+### 健康总览与个人基线（当前源码）
+
+总览以所选范围的**结束日**为准。活动环目标是 8,000 步；灰色空环配「暂无记录」表示未知，0% 表示已记录但不足 1%。近 7 天最新值未必来自当天。点「每日趋势」可切换步数、心率和压力，无需重新请求；点指标卡可查看详情。选择「自定义」后一次应用两个日期。导航在手机底部，深浅主题和减少动态效果跟随系统，主题可手动切换。
+
+「洞察」或 `GET /api/personal-insights?end_date=2026-04-12&window=30`、MCP `get_personal_insights`：将结束日与**此前** 30 或 90 天的实测均值对比。每项显示有效天数、单位和最后实测日；至少 7 天才计算均值。睡眠按醒来日合计（含小睡），运动没记录不算零。睡眠与同日压力、步数与同日压力、运动与次日睡眠按日期配对，不用目标日。少于 7 对或任一列为常数时不计算 Pearson r。相关不代表因果，样本稀疏、记录习惯和设备差异都可能影响结果。
+
+「洞察 → 数据缺口」可预览、确认补缺。REST `POST /api/sync` 传 `{"data_types":["heart_rate","sleep"],"start_date":"2026-04-01","end_date":"2026-04-07","gaps_only":true,"background":true}`。限 1–90 天、每日活动/心率/血氧/睡眠/压力，不能同时强制全量。执行时按账号重新检查，仅拉取该类型整天无记录的连续区间，重试不推进常规增量游标。一天已有热量但无步数、只有部分小时的样本都不是整日缺口，请用普通指定范围同步。上游空页或上传延迟仍可能留下缺口。
+
+离线维护（将路径替换为自己的 SQLite 库，不需要小米登录）：
+
+```sh
+mi-fitness-mcp database check --source health.db
+mi-fitness-mcp database backup --source health.db --output backup.db
+mi-fitness-mcp database restore --source backup.db --output restored.db
+```
+
+仅支持当前 schema v7。检查 SQLite 完整性、记录数及同账号同起止时间的疑似重复睡眠/运动组，不自动删除。备份和恢复均只新建经过校验的库，复制**所有账号**的健康表、来源标记和同步游标，不包含 API 密钥或账号凭据，不自动切换数据库。文件未加密，请保存在受保护的目录。恢复后先检查新库，停服再修改数据库路径；如需撤回，切回原路径。非 Windows 目标目录需支持硬链接。
+
+### 区间报告与 Personal Agent
+
+打开「洞察」，选日期后点步数、运动时长、心率或睡眠卡片切图。实线是本期，虚线是紧邻的等长上期；点「上期」切换虚线。悬停、触屏拖动或用 Tab 聚焦图表后按方向键查看对应日期，点「查看趋势」或「逐夜详情」下钻。「打印报告」只打印当前图和完整对照表，可用浏览器另存为 PDF。
+
+- Web 一次请求取四条指标，切图不再请求。REST 示例：`GET /api/report?start_date=2026-11-01&end_date=2026-11-30&chart_metric=all`。MCP `get_period_report` 可传相同参数，建议只取所需的 `steps`、`workout_minutes`、`avg_heart_rate` 或 `sleep_minutes`。省略 `chart_metric` 保持原报告。每日图限本期 1–366 天，更长区间仍可看汇总表。
+- `daily.<指标>.current` 和 `previous` 分别从本期、上期首日开始，按自然日对齐。无记录为 `null`，不插值；明确的 0 保留。运动按开始日合计分钟，未记录训练不等于确认休息。心率按样本平均，睡眠按醒来日统计主睡眠的平均分钟数（不含小睡，区别于趋势页总睡眠）。区间均值按原始样本或主睡眠记录计算，不对日均值再平均。同步期间可能读到不同批次，需一致对照时请在同步完成后刷新。
+- Agent 可先调 `get_data_coverage({"include_fields":true,"data_types":["workouts","body_measurements"]})`，或访问 `GET /api/coverage?include_fields=true`。新增的 `field_counts` 是当前账号本地各数值字段的非空**行数**，不是有效天数；步数需满足记录标记，其他字段可能含历史默认值。只统计已有表数据，不联网，不代表设备或云端一定支持某字段。
+- 只问步数时用 `get_health_context({"metrics":["steps"],"days":30,"detail":"compact"})`，无需读取睡眠、心率等无关表；`full` 仍保留跨指标关联。`query_workouts` 的 `compact` 只返回类型、开始时间、时长及有记录的距离、热量；可用 `fields` 指定其他字段。
+
+### 查看趋势（当前源码）
+
+总览页用一次 `GET /api/dashboard?start_date=2026-04-06&end_date=2026-04-12&compact=true` 取回结束日快照、五条日趋势和覆盖证据。精简模式只计算首页使用的日均步数、最低血氧、平均压力和个人步数基线。省略 `compact` 仍返回完整区间报告和个人洞察。鉴权与独立接口相同；同步期间如需比较同一批次的数据，请等同步结束后刷新。
+
+连续调整长区间时，心率、血氧和压力查询可复用按月统计。平均值按样本数加权，不是各月平均值的平均。缓存仅在当前进程中生效，写入、清缓存或过期后需重算；关闭缓存或缺少时间索引时不拆月。无需升级数据库。
+
+在「趋势」选择按周或按月，步数、距离、活动消耗、睡眠时长、运动时长和运动消耗可切换「合计 / 有效日均」。日均只除以该周期有值的日期数；上方「各周期平均」对图中各点等权，不是全区间日均。按日主图留出缺测位置，超过 3,660 天的视图将连续缺口压缩为一个标记。
+
+`GET /api/metric-series?metric=steps&granularity=week&aggregation=avg&start_date=2026-04-06&end_date=2026-04-12` 仍返回 `data` 数组；新增 `evidence.steps`，其中覆盖率按天计，不是按图中的周数计。静息心率趋势的 `evidence.resting_heart_rate.source` 为 `resting` 时仅用静息记录；整个区间都没有静息样本时保留全样本回退（`all_heart_rate_fallback`，默认取每日最低值），覆盖率也对应这些替代样本；无心率则为 `null`。总览静息读数和报告不使用替代值。
 
 ### 可信同步：步数口径、升级与重试
 
@@ -210,7 +282,7 @@ docker compose up -d
 
 ## 隐私与安全
 
-- **数据只进不出**：除向小米官方服务器拉取你自己的数据外，零第三方外联、零遥测、零 CDN（图表库已完整本地打包，详见 [docs/PRIVACY.md](docs/PRIVACY.md)）。
+- **本地存储与对外分享是两件事**：项目不主动向第三方发送健康数据，图表资源随包提供。MCP 客户端可能将工具结果发送给其模型服务；粘贴摘要也会将所选内容交给对话平台。详见 [docs/PRIVACY.md](docs/PRIVACY.md)。
 - **凭据加密存储**：桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无头 Linux / Docker 走 AES-256-GCM + Scrypt 加密库，不提供明文兜底。
 - **默认仅本机回环**：绑定 `127.0.0.1`，开启 Host 头白名单（防 DNS 重绑定）、本机 CORS、严格 CSP（`script-src 'self'`）。
 - 发现安全漏洞请通过 [SECURITY.md](SECURITY.md) 中的私密通道报告，切勿在公开 Issue 贴出 `passToken`。
@@ -219,7 +291,7 @@ docker compose up -d
 
 ## 开发者文档
 
-- 架构设计、20 个 MCP 工具清单、缓存与性能基准复现：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 架构设计、MCP 工具清单、缓存与性能基准复现：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - 隐私与出站请求审计：[docs/PRIVACY.md](docs/PRIVACY.md)
 - 版本更新日志：[CHANGELOG.md](CHANGELOG.md)
 - 贡献指南：[CONTRIBUTING.md](CONTRIBUTING.md)

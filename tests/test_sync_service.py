@@ -1,3 +1,4 @@
+import asyncio
 from datetime import UTC, datetime
 from types import SimpleNamespace
 
@@ -81,7 +82,8 @@ async def test_sync_splits_date_range_into_chunks(monkeypatch):
     service = SyncService(FakeAdapter(), FakeDatabase(), chunk_days=3)
     calls = []
 
-    async def fake_range(data_type, start_date, end_date, _timeout):
+    async def fake_range(data_type, start_date, end_date, _timeout, *, gaps_only):
+        assert not gaps_only
         calls.append((start_date, end_date))
         return {
             "data_type": data_type,
@@ -110,7 +112,8 @@ async def test_chunk_failure_returns_partial_statistics(monkeypatch):
     service = SyncService(FakeAdapter(), FakeDatabase(), chunk_days=2)
     calls = 0
 
-    async def fake_range(data_type, start_date, end_date, _timeout):
+    async def fake_range(data_type, start_date, end_date, _timeout, *, gaps_only):
+        assert not gaps_only
         nonlocal calls
         calls += 1
         if calls == 2:
@@ -137,19 +140,20 @@ async def test_chunk_failure_returns_partial_statistics(monkeypatch):
 @pytest.mark.asyncio
 async def test_concurrent_sync_is_rejected_instead_of_queued(monkeypatch):
     service = SyncService(FakeAdapter(), FakeDatabase())
-    entered = __import__("asyncio").Event()
-    release = __import__("asyncio").Event()
+    entered = asyncio.Event()
+    release = asyncio.Event()
 
-    async def blocked_range(data_type, start_date, end_date, _timeout):
+    async def blocked_range(data_type, start_date, end_date, _timeout, *, gaps_only):
+        assert not gaps_only
         entered.set()
         await release.wait()
         return {"data_type": data_type, "added": 0, "updated": 0, "skipped": 0}
 
     monkeypatch.setattr(service, "_sync_range", blocked_range)
-    first = __import__("asyncio").create_task(
+    first = asyncio.create_task(
         service.sync_data_type("daily_activity", "2026-07-12", "2026-07-12")
     )
-    await entered.wait()
+    await asyncio.wait_for(entered.wait(), timeout=2)
     with pytest.raises(RuntimeError, match="already in progress"):
         await service.sync_data_type(
             "daily_activity", "2026-07-12", "2026-07-12"

@@ -1,13 +1,17 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27.0"]
 build-backend = "hatchling.build"
 
 [project]
 name = "mi-fitness-mcp"
-version = "0.8.1"
+dynamic = ["version"]
 description = "Local-first Mi Fitness (Xiaomi Band / Watch) MCP server, REST API, CLI & web dashboard"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = [
+    "LICENSE",
+    "src/mi_fitness_mcp/web_assets/static/vendor/CHARTJS-LICENSE.md",
+]
 requires-python = ">=3.11"
 authors = [
     {name = "HUAYUE1024", email = "HUAYUE1024@users.noreply.github.com"},
@@ -21,7 +25,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: Developers",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
@@ -51,12 +54,10 @@ api = [
     "uvicorn>=0.29.0",
 ]
 web = [
-    "fastapi>=0.110.0",
-    "uvicorn>=0.29.0",
+    "mi-fitness-mcp[api]",
 ]
 all = [
-    "fastapi>=0.110.0",
-    "uvicorn>=0.29.0",
+    "mi-fitness-mcp[api]",
 ]
 dev = [
     "build>=1.2.2",
@@ -64,18 +65,30 @@ dev = [
     "pytest-asyncio>=0.24.0",
     "respx>=0.21.0",
     "ruff>=0.4.0",
+    "twine>=6.1.0",
 ]
 
 [project.scripts]
-mi-fitness-mcp = "mi_fitness_mcp.cli_mi_fitness:main"
+mi-fitness-mcp = "mi_fitness_mcp.main:main"
+
+[tool.hatch.version]
+path = "src/mi_fitness_mcp/__init__.py"
 
 [tool.hatch.build.targets.wheel]
+core-metadata-version = "2.4"
 packages = ["src/mi_fitness_mcp"]
-artifacts = [
-  "src/mi_fitness_mcp/web_assets/**/*.css",
-  "src/mi_fitness_mcp/web_assets/**/*.js",
-  "src/mi_fitness_mcp/web_assets/**/*.html",
-  "src/mi_fitness_mcp/web_assets/**/*.svg",
+
+[tool.hatch.build.targets.sdist]
+core-metadata-version = "2.4"
+exclude = [
+    "/.github",
+    "/docs/images",
+    "/CLAUDE.md",
+    "/glama.json",
+    "/smithery.yaml",
+    "/Dockerfile",
+    "/.dockerignore",
+    "/docker-compose.yml",
 ]
 
 [tool.ruff]

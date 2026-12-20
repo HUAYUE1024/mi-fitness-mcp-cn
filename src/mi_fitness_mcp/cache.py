@@ -157,10 +157,14 @@ class TTLCache:
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._budget = budget
         self._weight = 0
-        self._epoch = 0
+        self._clear_epoch = 0
+        self._key_epochs: dict[str, int] = {}
         self._lock = threading.Lock()
         # Per-loop inflight flights tracked via WeakKeyDictionary so closed loops never leak.
         self._inflight: weakref.WeakKeyDictionary[
+            asyncio.AbstractEventLoop, dict[str, _Flight]
+        ] = weakref.WeakKeyDictionary()
+        self._refresh_inflight: weakref.WeakKeyDictionary[
             asyncio.AbstractEventLoop, dict[str, _Flight]
         ] = weakref.WeakKeyDictionary()
 
@@ -186,14 +190,15 @@ class TTLCache:
             self._weight -= entry.weight
 
     def _detach_inflight_locked(self, key: str | None = None, prefix: str | None = None) -> None:
-        for flights in self._inflight.values():
-            if key is not None:
-                flights.pop(key, None)
-            elif prefix is not None:
-                for k in [k for k in flights if k.startswith(prefix)]:
-                    flights.pop(k, None)
-            else:
-                flights.clear()
+        for registry in (self._inflight, self._refresh_inflight):
+            for flights in registry.values():
+                if key is not None:
+                    flights.pop(key, None)
+                elif prefix is not None:
+                    for k in [k for k in flights if k.startswith(prefix)]:
+                        flights.pop(k, None)
+                else:
+                    flights.clear()
 
     def get(
         self, key: str, *, force_refresh: bool = False, copy: bool | None = None
@@ -218,6 +223,16 @@ class TTLCache:
             val = entry.value
         return True, self._read_value(val, copy=copy)
 
+    def _epoch_for_locked(self, key: str) -> tuple[int, int]:
+        return (self._clear_epoch, self._key_epochs.get(key, 0))
+
+    def _bump_key_epoch_locked(self, key: str) -> None:
+        if len(self._key_epochs) >= 4096 and key not in self._key_epochs:
+            self._clear_epoch += 1
+            self._key_epochs.clear()
+        else:
+            self._key_epochs[key] = self._key_epochs.get(key, 0) + 1
+
     def _store(
         self,
         key: str,
@@ -225,7 +240,7 @@ class TTLCache:
         ttl_seconds: float,
         *,
         copy: bool | None = None,
-        expected_epoch: int | None = None,
+        expected_epoch: tuple[int, int] | None = None,
         bump_epoch: bool = False,
     ) -> Any:
         if ttl_seconds <= 0 or not cache_enabled():
@@ -234,10 +249,10 @@ class TTLCache:
         weight = weigh(value) if weigh is not None else 0
         if weigh is not None and weight > cap:
             with self._lock:
-                if expected_epoch is None or self._epoch == expected_epoch:
+                if expected_epoch is None or self._epoch_for_locked(key) == expected_epoch:
                     self._drop(key)
                     if bump_epoch:
-                        self._epoch += 1
+                        self._bump_key_epoch_locked(key)
                         self._detach_inflight_locked(key=key)
             return value
         should_copy = self.copy_on_read if copy is None else copy
@@ -245,10 +260,10 @@ class TTLCache:
         expires_at = time.monotonic() + ttl_seconds
         limit = self.max_entries
         with self._lock:
-            if expected_epoch is not None and self._epoch != expected_epoch:
+            if expected_epoch is not None and self._epoch_for_locked(key) != expected_epoch:
                 return value
             if bump_epoch:
-                self._epoch += 1
+                self._bump_key_epoch_locked(key)
                 self._detach_inflight_locked(key=key)
             self._drop(key)
             self._entries[key] = _Entry(stored, expires_at, weight)
@@ -278,7 +293,7 @@ class TTLCache:
         if hit:
             return cached
         with self._lock:
-            start_epoch = self._epoch
+            start_epoch = self._epoch_for_locked(key)
         result = factory()
         if ttl_seconds > 0 and cache_enabled():
             self._store(
@@ -297,6 +312,7 @@ class TTLCache:
         ttl_seconds: float,
         *,
         force_refresh: bool = False,
+        coalesce_refresh: bool = False,
         copy: bool | None = None,
     ) -> T:
         """Async lookup with cancellation-safe Singleflight coalescing for concurrent misses."""
@@ -306,10 +322,10 @@ class TTLCache:
             with self._lock:
                 self.bypasses += 1
             return await factory()
-        if force_refresh:
+        if force_refresh and not coalesce_refresh:
             with self._lock:
                 self.bypasses += 1
-                start_epoch = self._epoch
+                start_epoch = self._epoch_for_locked(key)
             result = await factory()
             if ttl_seconds > 0:
                 self._store(
@@ -318,27 +334,34 @@ class TTLCache:
                 )
             return result
 
-        hit, cached = self.get(key, copy=should_copy)
-        if hit:
-            return cached
+        if force_refresh:
+            with self._lock:
+                self.bypasses += 1
+            registry = self._refresh_inflight
+        else:
+            hit, cached = self.get(key, copy=should_copy)
+            if hit:
+                return cached
+            registry = self._inflight
 
         loop = asyncio.get_running_loop()
         with self._lock:
-            flight = self._inflight.get(loop, {}).get(key)
+            flight = registry.get(loop, {}).get(key)
             if flight is not None and not flight.task.done():
                 flight.waiters += 1
                 flight.max_waiters = max(flight.waiters, flight.max_waiters)
                 self.coalesced += 1
             else:
                 flight = None
-                start_epoch = self._epoch
+                start_epoch = self._epoch_for_locked(key)
 
         is_leader = flight is None
         if flight is None:
             async def _run_flight() -> tuple[Any, Any]:
                 val = await factory()
                 stored = self._store(
-                    key, val, ttl_seconds, copy=should_copy, expected_epoch=start_epoch,
+                    key, val, ttl_seconds, copy=should_copy,
+                    expected_epoch=start_epoch, bump_epoch=force_refresh,
                 )
                 return val, stored
 
@@ -346,15 +369,15 @@ class TTLCache:
             task = loop.create_task(_run_flight())
             flight = _Flight(task=task)
             with self._lock:
-                if not task.done() and self._epoch == start_epoch:
-                    flights = self._inflight.setdefault(loop, {})
+                if not task.done() and self._epoch_for_locked(key) == start_epoch:
+                    flights = registry.setdefault(loop, {})
                     current = flights.get(key)
                     if current is None or current.task.done():
                         flights[key] = flight
 
             def _on_done(done_task: asyncio.Task[tuple[Any, Any]]) -> None:
                 with self._lock:
-                    cur_flights = self._inflight.get(loop)
+                    cur_flights = registry.get(loop)
                     if cur_flights is not None and cur_flights.get(key) is flight:
                         cur_flights.pop(key, None)
                 if not done_task.cancelled():
@@ -370,7 +393,7 @@ class TTLCache:
                 flight.waiters -= 1
                 if flight.waiters == 0 and not flight.task.done():
                     cancel_task = True
-                    cur_flights = self._inflight.get(loop)
+                    cur_flights = registry.get(loop)
                     if cur_flights is not None and cur_flights.get(key) is flight:
                         cur_flights.pop(key, None)
             if cancel_task:
@@ -386,13 +409,14 @@ class TTLCache:
 
     def delete(self, key: str) -> None:
         with self._lock:
-            self._epoch += 1
+            self._bump_key_epoch_locked(key)
             self._drop(key)
             self._detach_inflight_locked(key=key)
 
     def invalidate_prefix(self, prefix: str) -> int:
         with self._lock:
-            self._epoch += 1
+            self._clear_epoch += 1
+            self._key_epochs.clear()
             victim_keys = [k for k in self._entries if k.startswith(prefix)]
             for key in victim_keys:
                 self._drop(key)
@@ -401,7 +425,8 @@ class TTLCache:
 
     def clear(self) -> None:
         with self._lock:
-            self._epoch += 1
+            self._clear_epoch += 1
+            self._key_epochs.clear()
             self._entries.clear()
             self._weight = 0
             self._detach_inflight_locked()
@@ -410,7 +435,16 @@ class TTLCache:
         with self._lock:
             total = self.hits + self.misses
             return {
-                **({"weight": self._weight, "max_weight": self._budget[0]} if self._budget else {}),
+                **(
+                    {
+                        "weight": self._weight,
+                        "max_weight": self._budget[0],
+                        "bytes_used": self._weight,
+                        "max_bytes": self._budget[0],
+                    }
+                    if self._budget
+                    else {}
+                ),
                 "namespace": self.namespace,
                 "enabled": cache_enabled(),
                 "size": len(self._entries),

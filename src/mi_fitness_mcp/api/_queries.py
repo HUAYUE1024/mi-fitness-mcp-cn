@@ -13,6 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
 from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
+from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv
 from mi_fitness_mcp.services.query_service import (
@@ -20,9 +21,6 @@ from mi_fitness_mcp.services.query_service import (
     GRANULARITIES,
     RAW_SAMPLE_COLUMNS,
     SERIES_METRICS,
-)
-from mi_fitness_mcp.services.sync_service import (
-    _finish_worker_on_cancel,
 )
 from mi_fitness_mcp.storage import validate_date
 
@@ -132,6 +130,11 @@ async def get_metric_series(
         raise HTTPException(status_code=400, detail=f"granularity 必须是 {list(GRANULARITIES)} 之一")
     if aggregation is not None and aggregation not in AGGREGATIONS:
         raise HTTPException(status_code=400, detail=f"aggregation 必须是 {list(AGGREGATIONS)} 之一")
+
+    def compute(qs: AnalyticsService) -> dict:
+        series, evidence = qs.get_metric_series_with_evidence(metric, start_date, end_date, granularity, aggregation)
+        return {**_listing(series), "evidence": {metric: evidence}}
+
     return await _cached_json(
         request,
         "metric_series",
@@ -143,7 +146,7 @@ async def get_metric_series(
             "aggregation": aggregation,
         },
         end_date,
-        lambda qs: _listing(qs.get_metric_series(metric, start_date, end_date, granularity, aggregation)),
+        compute,
     )
 
 
@@ -258,13 +261,15 @@ async def get_abnormal_heart_beat(
 
 
 @router.get("/api/coverage")
-async def get_coverage(request: Request, data_types: Annotated[list[str] | None, Query()] = None) -> Response:
+async def get_coverage(
+    request: Request, data_types: Annotated[list[str] | None, Query()] = None, include_fields: bool = False,
+) -> Response:
     return await _cached_json(
         request,
         "coverage",
-        {"data_types": data_types},
+        {"data_types": data_types, "include_fields": include_fields},
         None,
-        lambda qs: _listing(qs.get_data_coverage(data_types)),
+        lambda qs: _listing(qs.get_data_coverage(data_types, include_fields=include_fields)),
     )
 
 
@@ -286,15 +291,53 @@ async def get_overview(request: Request, date: str | None = None) -> Response:
     )
 
 
+@router.get("/api/dashboard")
+async def get_dashboard(request: Request, start_date: Date, end_date: Date, compact: bool = False) -> Response:
+    """总览页一次读取。compact 仅保留首页展示的报告指标和步数基线。"""
+    def compute(qs: AnalyticsService) -> dict:
+        report = (
+            {"metrics": qs.get_dashboard_metrics(start_date, end_date)}
+            if compact else qs.get_period_report(start_date, end_date, for_dashboard=True)
+        )
+        series, evidence = {}, {}
+        for metric in ("steps", "resting_heart_rate", "sleep_minutes", "spo2", "stress"):
+            series[metric], evidence[metric] = qs.get_metric_series_with_evidence(
+                metric, start_date, end_date,
+            )
+        return {"status": "ok", "data": {
+            "overview": qs.get_overview(end_date), "report": report,
+            "series": series, "evidence": evidence,
+            "personal": (
+                qs.get_personal_insights(end_date, steps_only=compact) if end_date >= "0001-01-31" else None
+            ),
+        }}
+
+    return await _cached_json(
+        request, "dashboard", {"start_date": start_date, "end_date": end_date, "compact": compact},
+        end_date, compute,
+    )
+
+
+@router.get("/api/personal-insights")
+async def personal_insights(request: Request, end_date: Date, window: int = 30) -> Response:
+    """与此前 30 或 90 天个人均值比较，并返回配对天数和本地相关性。"""
+    return await _cached_json(
+        request, "personal_insights", {"end_date": end_date, "window": window}, end_date,
+        lambda qs: {"status": "ok", "data": qs.get_personal_insights(end_date, window)},
+    )
+
+
 @router.get("/api/report")
-async def get_report(request: Request, start_date: Date, end_date: Date) -> Response:
+async def get_report(
+    request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None,
+) -> Response:
     """周报/月报：区间指标 + 与上一等长区间的对比。"""
     return await _cached_json(
         request,
         "report",
-        {"start_date": start_date, "end_date": end_date},
+        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric},
         end_date,
-        lambda qs: {"status": "ok", "data": qs.get_period_report(start_date, end_date)},
+        lambda qs: {"status": "ok", "data": qs.get_period_report(start_date, end_date, chart_metric=chart_metric)},
     )
 
 

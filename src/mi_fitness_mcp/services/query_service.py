@@ -1,12 +1,14 @@
 """Query service: reads the local database and builds the analyses exposed by MCP, REST and CLI."""
 
+import base64
+import calendar
 import json
 from collections.abc import Callable
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 
-from mi_fitness_mcp.cache import TTLCache, make_cache_key, ttl_for_date_range
+from mi_fitness_mcp.cache import TTLCache, cache_enabled, make_cache_key, ttl_for_date_range
 from mi_fitness_mcp.constants import (
     AGGREGATIONS,
     GRANULARITIES,
@@ -37,6 +39,9 @@ RAW_SAMPLE_COLUMNS = {
     "stress": ("timestamp", "stress_score", "level"),
     "abnormal_heart_beat": ("event_id", "start_at", "end_at", "duration_seconds"),
 }
+HEART_RATE_SAMPLE_TYPES = ("resting", "active", "passive", "workout")
+STRESS_LEVELS = ("low", "medium", "high")
+BODY_MEASUREMENT_FIELDS = ("weight_kg", *OPTIONAL_BODY_FIELDS)
 _WORKOUT_COLS = (
     "workout_id",
     "activity_type",
@@ -94,31 +99,79 @@ def metric_evidence(
     start: str, end: str, unit: str, observed_days: int, data_through: str | None,
 ) -> dict[str, Any]:
     days = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+    observed = max(0, min(observed_days, days))
     return {
         "start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
         "coverage": {
-            "days_in_range": days, "observed_days": observed_days, "missing_days": days - observed_days,
-            "ratio": observed_days / days,
+            "days_in_range": days, "observed_days": observed, "missing_days": days - observed,
+            "ratio": observed / days,
         },
     }
 
 
 def _validate_limit(limit: int | None) -> None:
-    if limit is not None and limit < 0:
+    if limit is None:
+        return
+    if type(limit) is not int:
+        raise ValueError("limit must be a non-negative integer")
+    if limit < 0:
         raise ValueError("limit must not be negative")
-    if limit is not None and limit > MAX_SQLITE_LIMIT:
+    if limit > MAX_SQLITE_LIMIT:
         raise ValueError("limit exceeds the SQLite integer range")
 
 
-def _ts_sort_key(iso: str) -> tuple[int, float, str]:
-    """Chronological sort key robust to mixed UTC offsets (westward travel / DST fall-back)."""
+def _cursor_scope(start_date: str, end_date: str, where: dict[str, Any] | None) -> str:
+    import hashlib
+
+    raw = json.dumps(
+        {"s": start_date, "e": end_date, "w": where or {}},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:16]
+
+
+def encode_cursor(
+    data_type: str, time_value: str, rowid: int, *, scope: str | None = None
+) -> str:
+    body: dict[str, Any] = {"v": 1, "dt": data_type, "t": time_value, "r": rowid}
+    if scope is not None:
+        body["s"] = scope
+    payload = json.dumps(
+        body,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_cursor(
+    token: Any, expected_data_type: str, *, expected_scope: str | None = None
+) -> tuple[str, int]:
+    if not isinstance(token, str) or not token or len(token) > 512:
+        raise ValueError("Invalid pagination cursor")
+    padded = token + "=" * (-len(token) % 4)
     try:
-        dt = datetime.fromisoformat(iso)
-        if dt.tzinfo is not None:
-            return (1, dt.timestamp(), iso)
-    except (TypeError, ValueError):
-        pass
-    return (0, 0.0, str(iso or ""))
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if (
+        not isinstance(obj, dict)
+        or type(obj.get("v")) is not int
+        or obj["v"] != 1
+        or obj.get("dt") != expected_data_type
+        or not isinstance(obj.get("t"), str)
+        or not obj["t"]
+        or type(obj.get("r")) is not int
+        or obj["r"] < 0
+        or obj["r"] > MAX_SQLITE_LIMIT
+    ):
+        raise ValueError("Invalid pagination cursor")
+    if expected_scope is not None and "s" in obj and obj["s"] != expected_scope:
+        raise ValueError("Pagination cursor does not match the current query range or filters")
+    return obj["t"], obj["r"]
 
 
 def _combine(values: list[float], how: str) -> float:
@@ -180,6 +233,40 @@ class QueryService:
         key = make_cache_key("query", self.user_id, self._cache_version(), operation, params)
         ttl = ttl_for_date_range(end_date)
         return self._cache.get_or_set(key, factory, ttl, force_refresh=force_refresh)
+
+    def _range_parts(
+        self, operation: str, start: str, end: str, read: Callable[[str, str], T],
+        *, data_type: str, force_refresh: bool,
+    ) -> list[T]:
+        """Reuse interior months of sliding windows; keep short and very wide reads single-pass."""
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+        # Bound the number of queries/cache entries even for a 0001..9999 request.
+        if not (
+            180 <= (last - first).days + 1 <= 3660 and cache_enabled()
+            and data_type in ("heart_rate", "spo2", "stress") and self.db.has_time_index(data_type)
+        ):
+            return [self._cached(
+                operation, {"s": start, "e": end}, end, lambda: read(start, end),
+                force_refresh=force_refresh,
+            )]
+
+        version, epoch = self._cache_version(), self._clear_epoch
+        parts = []
+        while True:
+            stop = min(last, first.replace(day=calendar.monthrange(first.year, first.month)[1]))
+            a, b = first.isoformat(), stop.isoformat()
+            key = make_cache_key("query", self.user_id, version, operation, (a, b, epoch))
+            parts.append(self._cache.get_or_set(
+                key, lambda a=a, b=b: read(a, b), ttl_for_date_range(b), force_refresh=force_refresh,
+            ))
+            if stop == last:
+                break
+            first = stop + timedelta(days=1)
+        # A writer may have committed between reads. Never return a mix of
+        # versions or publish old blocks under the new version's key.
+        if self._cache_version() != version:
+            return [read(start, end)]
+        return parts
 
     # ----------------------------------------------------------- plain readers
 
@@ -263,6 +350,14 @@ class QueryService:
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         _validate_range(start_date, end_date)
+        if min_duration is not None and (type(min_duration) is not int or min_duration < 0):
+            raise ValueError("min_duration must be a non-negative integer")
+        if min_distance_km is not None and (
+            isinstance(min_distance_km, bool)
+            or not isinstance(min_distance_km, (int, float))
+            or min_distance_km < 0
+        ):
+            raise ValueError("min_distance_km must be a non-negative number")
         def _compute() -> list[dict[str, Any]]:
             wanted = {t.lower() for t in activity_types or []}
             workouts = []
@@ -302,6 +397,10 @@ class QueryService:
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
         _validate_range(start_date, end_date)
+        if metrics is not None:
+            invalid = sorted(set(metrics) - set(BODY_MEASUREMENT_FIELDS))
+            if invalid:
+                raise ValueError(f"Unsupported body measurement metrics: {', '.join(invalid)}")
 
         def _compute() -> list[dict[str, Any]]:
             if metrics:
@@ -310,17 +409,14 @@ class QueryService:
             else:
                 selected = ("timestamp", "weight_kg", *OPTIONAL_BODY_FIELDS)
 
-            rows = self.db.query(
+            read = self.db.query_latest if latest_only else self.db.query
+            rows = read(
                 "body_measurements",
                 self.user_id,
                 start_date,
                 end_date,
-                limit=8 if latest_only else None,
-                descending=latest_only,
                 columns=selected,
             )
-            if latest_only and len(rows) > 1:
-                rows = [max(rows, key=lambda r: _ts_sort_key(r["timestamp"]))]
             measurements = []
             for record in rows:
                 item: dict[str, Any] = {"timestamp": record["timestamp"]}
@@ -358,6 +454,8 @@ class QueryService:
     ) -> list[dict[str, Any]]:
         _validate_range(start_date, end_date)
         _validate_limit(limit)
+        if sample_type is not None and sample_type not in HEART_RATE_SAMPLE_TYPES:
+            raise ValueError(f"sample_type must be one of {HEART_RATE_SAMPLE_TYPES}")
         def _compute() -> list[dict[str, Any]]:
             where = {"sample_type": sample_type} if sample_type else None
             return self.db.query(
@@ -417,6 +515,8 @@ class QueryService:
     ) -> list[dict[str, Any]]:
         _validate_range(start_date, end_date)
         _validate_limit(limit)
+        if level is not None and level not in STRESS_LEVELS:
+            raise ValueError(f"level must be one of {STRESS_LEVELS}")
         def _compute() -> list[dict[str, Any]]:
             where = {"level": level} if level else None
             return self.db.query(
@@ -465,14 +565,87 @@ class QueryService:
             force_refresh=force_refresh,
         )
 
+    def get_sample_page(
+        self,
+        data_type: str,
+        start_date: str,
+        end_date: str,
+        *,
+        where: dict[str, Any] | None = None,
+        limit: int | None = None,
+        cursor: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Keyset-paginated read for dense raw sample tables (zero OFFSET scans)."""
+        if data_type not in RAW_SAMPLE_COLUMNS:
+            raise ValueError(f"Unsupported sample data type: {data_type}")
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
+        if data_type == "heart_rate" and where and "sample_type" in where:
+            st = where["sample_type"]
+            if st is not None and st not in HEART_RATE_SAMPLE_TYPES:
+                raise ValueError(f"sample_type must be one of {HEART_RATE_SAMPLE_TYPES}")
+        if data_type == "stress" and where and "level" in where:
+            lv = where["level"]
+            if lv is not None and lv not in STRESS_LEVELS:
+                raise ValueError(f"level must be one of {STRESS_LEVELS}")
+        scope = _cursor_scope(start_date, end_date, where)
+        after = decode_cursor(cursor, data_type, expected_scope=scope) if cursor is not None else None
+        table = TABLES[data_type]
+        columns = RAW_SAMPLE_COLUMNS[data_type]
+
+        def _compute() -> dict[str, Any]:
+            if limit is None or limit == MAX_SQLITE_LIMIT:
+                fetch_limit = None
+            elif limit == 0:
+                fetch_limit = 1
+            else:
+                fetch_limit = limit + 1
+            rows = self.db.query(
+                data_type,
+                self.user_id,
+                start_date,
+                end_date,
+                where=where,
+                limit=fetch_limit,
+                columns=columns,
+                after=after,
+                include_rowid=True,
+            )
+            has_more = limit is not None and len(rows) > limit
+            page = rows[:limit] if has_more else rows
+            next_cursor: str | None = None
+            if has_more and page:
+                last = page[-1]
+                next_cursor = encode_cursor(data_type, last[table.time_col], last["_cursor_rowid"], scope=scope)
+            items = [{k: v for k, v in row.items() if k != "_cursor_rowid"} for row in page]
+            return {
+                "items": items,
+                "count": len(items),
+                "has_more": has_more,
+                "next_cursor": next_cursor,
+            }
+
+        # Avoid pinning huge raw sample pages in QueryService's unbudgeted LRU cache.
+        if limit is None or limit > 2000:
+            return _compute()
+
+        return self._cached(
+            f"sample_page:{data_type}",
+            {"s": start_date, "e": end_date, "w": where, "l": limit, "c": cursor},
+            end_date,
+            _compute,
+            force_refresh=force_refresh,
+        )
+
     def get_data_coverage(
-        self, data_types: list[str] | None = None, *, force_refresh: bool = False
+        self, data_types: list[str] | None = None, *, force_refresh: bool = False, include_fields: bool = False,
     ) -> list[dict[str, Any]]:
         return self._cached(
             "data_coverage",
-            {"t": sorted(data_types) if data_types else None},
+            {"t": sorted(data_types) if data_types else None, "fields": include_fields},
             None,
-            lambda: self.db.get_data_coverage(self.user_id, data_types),
+            lambda: self.db.get_data_coverage(self.user_id, data_types, include_fields=include_fields),
             force_refresh=force_refresh,
         )
 
@@ -535,21 +708,32 @@ class QueryService:
                 is_resting=is_resting,
                 force_refresh=force_refresh,
             )
-            unit = "steps/day" if metric == "steps" and granularity != "day" and aggregation == "avg" else METRIC_UNITS[metric]
+            fallback = is_resting and not daily
+            if fallback:
+                # Preserve the range-wide compatibility rule, but don't present
+                # all-sample statistics as device-recorded resting heart rate.
+                daily = self._daily_values(
+                    data_type, column, daily_how, start_date, end_date, force_refresh=force_refresh,
+                )
+            unit = METRIC_UNITS[metric]
+            if natural == "sum" and granularity != "day" and aggregation == "avg":
+                unit += "/day"
             evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
+            if is_resting:
+                source = "all_heart_rate_fallback" if fallback else "resting"
+                evidence["source"] = source if daily else None
             if granularity == "day":
                 return [{"date": d, "value": _round(v, 2)} for d, v in daily], evidence
 
             buckets: dict[str, list[float]] = {}
             for day, value in daily:
-                dt = _date(day)
-                key = (
-                    _day(dt - timedelta(days=dt.weekday()))
-                    if granularity == "week"
-                    else day[:7] + "-01"
-                )
+                if granularity == "week":
+                    dt = date.fromisoformat(day)
+                    key = (dt - timedelta(days=dt.weekday())).isoformat()
+                else:
+                    key = day[:7] + "-01"
                 buckets.setdefault(key, []).append(value)
-            how = aggregation or ("sum" if natural == "sum" else natural)
+            how = aggregation or natural
             return [
                 {"date": k, "value": _round(_combine(v, how), 2)}
                 for k, v in sorted(buckets.items())
@@ -582,44 +766,52 @@ class QueryService:
                 )
                 if s[column] is not None
             ]
-        where = {"sample_type": "resting"} if is_resting else None
         if how == "latest":
+            where = {"sample_type": "resting"} if is_resting else None
+            params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}
             time_col = TABLES[data_type].time_col
-            rows = self.db.query(
-                data_type,
-                self.user_id,
-                start_date,
-                end_date,
-                where=where,
-                columns=(time_col, column),
+            rows = self._cached(
+                "daily_latest", params, end_date,
+                lambda: self.db.query_latest(
+                    data_type, self.user_id, start_date, end_date,
+                    where=where, columns=(time_col, column), daily_metric=column,
+                ),
+                force_refresh=force_refresh,
             )
-            if is_resting and not rows:
-                rows = self.db.query(
-                    data_type,
-                    self.user_id,
-                    start_date,
-                    end_date,
-                    columns=(time_col, column),
-                )
-            last: dict[str, tuple[tuple[int, float, str], float]] = {}
-            for row in rows:
-                if row.get(column) is not None:
-                    ts = row[time_col]
-                    day_key = ts[:10]
-                    sort_key = _ts_sort_key(ts)
-                    prev = last.get(day_key)
-                    if prev is None or sort_key >= prev[0]:
-                        last[day_key] = (sort_key, row[column])
-            return [(day, pair[1]) for day, pair in sorted(last.items())]
-        rows = self.db.aggregate(
-            data_type, self.user_id, start_date, end_date, column, where=where, group="day"
+            return [(r[time_col][:10], r[column]) for r in rows]
+
+        return [
+            (r["bucket"], r[how]) for r in self._daily_stats(
+                data_type, column, start_date, end_date, is_resting=is_resting, force_refresh=force_refresh,
+            )
+        ]
+
+    def _daily_stats(
+        self, data_type: str, column: str, start_date: str, end_date: str,
+        *, is_resting: bool = False, force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Share unrounded counts and sums with reports, not just chart averages."""
+        first, last = start_date, end_date
+        if data_type in ("heart_rate", "spo2", "stress") and cache_enabled():
+            end = date.fromisoformat(end_date)
+            if (end - date.fromisoformat(start_date)).days >= 89:
+                first = start_date[:8] + "01"
+                last = end.replace(day=calendar.monthrange(end.year, end.month)[1]).isoformat()
+
+        def read(a: str, b: str) -> list[dict[str, Any]]:
+            return self.db.aggregate(
+                data_type, self.user_id, a, b, column,
+                where={"sample_type": "resting"} if is_resting else None, group="day",
+            )
+
+        parts = self._range_parts(
+            f"daily_stats:{data_type}:{column}:{is_resting}", first, last, read,
+            data_type=data_type, force_refresh=force_refresh,
         )
-        if is_resting and not rows:  # 没有静息心率样本时退化为当日最低值
-            rows = self.db.aggregate(
-                data_type, self.user_id, start_date, end_date, column, group="day"
-            )
-        key = {"sum": "sum", "avg": "avg", "min": "min", "max": "max"}[how]
-        return [(r["bucket"], r[key]) for r in rows if r["count"]]
+        return [
+            r for rows in parts for r in rows
+            if r["count"] and start_date <= r["bucket"] <= end_date
+        ]
 
     # ------------------------------------------------------------- analytics
 
@@ -628,12 +820,18 @@ class QueryService:
     ) -> dict[str, Any]:
         """逐日静息/平均/最高心率，以及整段时间在各心率区间的分钟占比。"""
         _validate_range(start_date, end_date)
-        return self._cached(
-            "heart_rate_summary",
-            {"s": start_date, "e": end_date},
-            end_date,
-            lambda: self.db.heart_rate_summary_data(
-                self.user_id, start_date, end_date, HEART_RATE_ZONES
-            ),
-            force_refresh=force_refresh,
+        parts = self._range_parts(
+            "heart_rate_summary", start_date, end_date,
+            lambda a, b: self.db.heart_rate_summary_data(self.user_id, a, b, HEART_RATE_ZONES),
+            data_type="heart_rate", force_refresh=force_refresh,
         )
+        if len(parts) == 1:
+            return parts[0]
+        return {
+            "days": [day for part in parts for day in part["days"]],
+            "overall": self.db.heart_rate_overall([part["overall"] for part in parts]),
+            "zone_samples": {
+                name: sum(part["zone_samples"][name] for part in parts)
+                for name, _, _ in HEART_RATE_ZONES
+            },
+        }

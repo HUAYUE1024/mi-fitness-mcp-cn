@@ -107,6 +107,101 @@ def test_period_report_compares_with_previous_equal_window(svc):
         svc.get_period_report(LAST, week_start)
 
 
+def test_daily_comparison_aligns_windows_excludes_naps_and_preserves_gaps(tmp_path):
+    from mi_fitness_mcp.models import SleepSession
+
+    db = Database(tmp_path / "compare.db")
+    try:
+        svc = AnalyticsService(db, "u")
+
+        def sleep(key, start, end, minutes, nap=False):
+            return SleepSession(
+                id=key, sleep_id=key, user_id="u", provider="mi_fitness", source_type="cloud_session",
+                start_at=start, end_at=end, duration_minutes=minutes, time_asleep_minutes=minutes,
+                time_awake_minutes=0, is_nap=nap,
+            )
+
+        db.upsert("sleep", [
+            sleep("prior", "2024-02-28T23:00", "2024-02-29T06:00", 420),
+            sleep("night", "2024-02-29T23:00", "2024-03-01T07:00", 480),
+            sleep("second", "2024-03-01T07:30", "2024-03-01T09:30", 120),
+            sleep("nap", "2024-03-02T12:00", "2024-03-02T12:30", 30, True),
+        ])
+        r = svc.get_period_report("2024-03-01", "2024-03-02", chart_metric="all")
+        assert r["daily"]["sleep_minutes"]["current"] == [300, None]
+        assert r["daily"]["sleep_minutes"]["previous"] == [None, 420]
+        assert r["metrics"]["avg_sleep_minutes"] == 300
+        assert r["daily"]["workout_minutes"]["current"] == [None, None]
+        year = svc.get_period_report("2024-01-01", "2024-12-31", chart_metric="steps")
+        assert len(year["daily"]["steps"]["current"]) == 366
+        with pytest.raises(ValueError, match="366"):
+            svc.get_period_report("2024-01-01", "2025-01-01", chart_metric="all")
+        assert svc.get_period_report("2024-01-01", "2025-01-01")["period"]["days"] == 367
+    finally:
+        db.close()
+
+
+@pytest.mark.parametrize("compare", ["previous_period", "none"])
+def test_steps_only_context_matches_full_without_unrelated_reads(svc, compare, monkeypatch):
+    args = {"end_date": LAST, "days": 30, "metrics": ["steps"], "compare": compare, "force_refresh": True}
+    full = svc.get_health_context(**args, detail="full")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("steps-only request read unrelated data")
+
+    monkeypatch.setattr(svc, "_period_metrics", unexpected)
+    monkeypatch.setattr(svc, "get_sleep_sessions", unexpected)
+    monkeypatch.setattr(svc, "_daily_stats", unexpected)
+    for detail in ("compact", "summary"):
+        result = svc.get_health_context(**args, detail=detail)
+        for key in ("period", "metrics", "evidence", "highlights"):
+            assert result[key] == full[key]
+        assert result.get("previous_period") == full.get("previous_period")
+
+
+def test_monthly_report_weights_samples_before_rounding_and_clips_chart_edges(tmp_path, monkeypatch):
+    from mi_fitness_mcp.models import HeartRateSample, SpO2Sample, StressSample
+
+    db = Database(tmp_path / "months.db")
+    try:
+        svc = AnalyticsService(db, "u")
+        days = ("01-01", "02-29", "05-15", "05-16", "05-16", "07-31")
+        samples = [
+            {"id": str(i), "user_id": "u", "provider": "mi_fitness", "source_type": "cloud_session",
+             "timestamp": f"2024-{day}T12:0{i}:00"} for i, day in enumerate(days)
+        ]
+        db.upsert("heart_rate", [
+            HeartRateSample(**s, bpm=v, sample_type="resting")
+            for s, v in zip(samples, (95, 61, 60, 60, 60, 95), strict=True)
+        ])
+        db.upsert("stress", [
+            StressSample(**s, stress_score=v, level="low")
+            for s, v in zip(samples, (90, 1, 0, 0, 0, 90), strict=True)
+        ])
+        db.upsert("spo2", [
+            SpO2Sample(**s, spo2_pct=v) for s, v in zip(samples, (60, 97, 96, 96, 96, 60), strict=True)
+        ])
+        span = ("2024-01-02", "2024-07-30")
+        report = svc.get_period_report(*span)
+        metrics = report["metrics"]
+        assert metrics["avg_heart_rate"] == metrics["avg_resting_heart_rate"] == 60.3
+        assert metrics["avg_spo2"] == 96.3 and metrics["min_spo2"] == 96
+        assert metrics["avg_stress"] == 0.3
+        assert report["coverage"]["current"]["stress_samples"] == 4
+        svc.clear_cache()
+        assert svc.get_period_report(*span, for_dashboard=True) == report
+        assert svc.get_dashboard_metrics(*span) == {
+            "avg_daily_steps": None, "min_spo2": 96, "avg_stress": 0.3,
+        }
+        summary = svc.get_heart_rate_summary(*span)
+        assert summary["overall"]["avg"] == 60.2  # Summary historically uses Python round, unlike SQL.
+        monkeypatch.setenv("MI_FITNESS_CACHE_ENABLED", "0")
+        assert svc.get_period_report(*span) == report
+        assert svc.get_heart_rate_summary(*span) == summary
+    finally:
+        db.close()
+
+
 def test_report_does_not_compare_partial_activity_periods(tmp_path):
     db = Database(tmp_path / "report.db")
     try:
@@ -289,6 +384,39 @@ def test_metric_series_respects_day_and_week_aggregation(tmp_path):
     db.close()
 
 
+def test_latest_survives_a_repeated_hour_with_more_than_eight_samples(tmp_path):
+    from mi_fitness_mcp.models import BodyMeasurement, HeartRateSample
+
+    day = "2026-11-01"
+    times = [day + "T01:05:00-05:00", *(day + f"T01:{i}:00-04:00" for i in range(50, 60))]
+    meta = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "a"}
+    db = Database(tmp_path / "repeated-hour.db")
+    try:
+        db.upsert("heart_rate", [
+            HeartRateSample(id=str(i), timestamp=t, bpm=60 + i, sample_type="resting", **meta)
+            for i, t in enumerate(times)
+        ])
+        db.upsert("body_measurements", [
+            BodyMeasurement(id=str(i), timestamp=t, weight_kg=60 + i,
+                            bmi=24 if i else None, **meta)
+            for i, t in enumerate(times)
+        ])
+        q = AnalyticsService(db, "a")
+        overview = q.get_overview(day)
+        assert overview["latest_heart_rate"] == overview["resting_heart_rate"] == 60
+        assert overview["latest_weight"]["timestamp"] == times[0]
+        assert q.get_body_measurements(day, day, latest_only=True) == [
+            {"timestamp": times[0], "weight_kg": 60}
+        ]
+        assert q.get_period_report(day, day)["metrics"]["weight_kg_end"] == 60
+        for metric, value in (("avg_heart_rate", 60), ("weight_kg", 60), ("bmi", 24)):
+            assert q.get_metric_series(metric, day, day, aggregation="latest") == [
+                {"date": day, "value": value}
+            ]
+    finally:
+        db.close()
+
+
 def test_circular_sleep_times_null_stages_and_extreme_date_bounds(tmp_path):
     from datetime import datetime, timedelta, timezone
 
@@ -349,3 +477,40 @@ def test_demo_generates_today_resting_hr_and_survives_large_day_span(tmp_path):
     assert db_big.count("body_measurements", DEMO_USER_ID, "2020-01-01", "2026-04-01") > 0
     db.close()
     db_big.close()
+
+
+def test_personal_baseline_excludes_target_and_pairs_only_shared_days(tmp_path):
+    from mi_fitness_mcp.models import StressSample
+
+    db = Database(tmp_path / "baseline.db")
+    svc = AnalyticsService(db, "test")
+    base = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "test"}
+    db.upsert("daily_activity", [
+        DailyActivity(id=str(i), date=f"2025-06-{i:02}", steps=(i - 1) * 100, distance_m=0, active_kcal=0, **base)
+        for i in (*range(1, 9), 30)
+    ])
+    db.upsert("stress", [
+        StressSample(id=str(i), timestamp=f"2025-06-{i:02}T12:00:00", stress_score=85 - i, level="high", **base)
+        for i in range(2, 10)
+    ])
+    result = svc.get_personal_insights(LAST)
+    assert result["baseline"]["steps"] == {"value": 2900, "mean": 350, "delta": 2550}
+    assert result["evidence"]["steps"] == {
+        "start_date": "2025-05-31", "end_date": "2025-06-29", "data_through": "2025-06-08",
+        "unit": "steps", "coverage": {"days_in_range": 30, "observed_days": 8, "missing_days": 22, "ratio": 8 / 30},
+    }
+    assert result["baseline"]["stress"]["delta"] is None
+    sleep, steps, workout = result["associations"]
+    assert steps["pairs"] == 7 and steps["pearson_r"] == -1
+    assert sleep["pearson_r"] is None and workout["reason"] == "too_few_pairs"
+    assert svc.get_personal_insights("2025-06-07")["baseline"]["steps"]["mean"] is None
+    db.close()
+
+
+def test_personal_insights_pair_exercise_with_next_wake_day(svc):
+    result = svc.get_personal_insights(LAST, 90)
+    workouts = svc.get_metric_series("workout_minutes", START, "2025-06-29")
+    sleep = svc.get_metric_series("sleep_minutes", START, "2025-06-29")
+    wakes = {row["date"] for row in sleep}
+    expected = sum((date.fromisoformat(r["date"]) + timedelta(days=1)).isoformat() in wakes for r in workouts)
+    assert result["associations"][2]["pairs"] == expected > 0

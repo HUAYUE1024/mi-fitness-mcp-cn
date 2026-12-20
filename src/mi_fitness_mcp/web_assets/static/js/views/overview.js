@@ -1,126 +1,181 @@
-import { html } from '../lib/dom.js';
+import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { chart, spark as sparkRaw, ring as ringRaw } from '../lib/charts.js';
-import { raw } from '../lib/dom.js';
-
-const spark = (v, c) => raw(sparkRaw(v, c));
-const ring = (o) => raw(ringRaw(o));
-import { get } from '../lib/api.js';
-import { num, duration, mdLabel } from '../lib/format.js';
-import { empty, delta } from '../lib/ui.js';
+import { chart, ring, spark, stack } from '../lib/charts.js';
+import { get, seedCache } from '../lib/api.js';
+import { num, duration, mdLabel, mean, hm } from '../lib/format.js';
+import { empty, on, seg } from '../lib/ui.js';
+import { COLORS, NAMES } from '../lib/sleep-meta.js';
 import { state } from '../state.js';
 
-const METRICS = {
-  steps: { name: '步数', icon: 'steps', color: 'var(--c-steps)', unit: '步' },
-  active_kcal: { name: '活动消耗', icon: 'flame', color: 'var(--c-workout)', unit: 'kcal' },
-  resting_heart_rate: { name: '静息心率', icon: 'heart', color: 'var(--c-heart)', unit: 'bpm' },
-  sleep_minutes: { name: '睡眠', icon: 'moon', color: 'var(--c-sleep)', unit: '小时' },
-  spo2: { name: '血氧', icon: 'drop', color: 'var(--c-oxygen)', unit: '%' },
-  stress: { name: '压力', icon: 'mind', color: 'var(--c-stress)', unit: '' },
-};
-
 const GOAL = 8000;
-
-const card = (key, value, text, series, foot) => {
-  const m = METRICS[key];
-  return html`<article class="card stat" style="--c:${m.color}">
-    <div class="stat-top"><span class="stat-name">${icon(m.icon)}${m.name}</span>${foot}</div>
-    <div class="stat-value"><b class="num">${text}</b><span>${m.unit}</span></div>
-    <div class="stat-foot"><small>${value}</small><span style="color:${m.color}">${series}</span></div>
-  </article>`;
+let svgSeq = 0;
+const METRICS = {
+  steps: ['步数', 'steps', 'var(--c-steps)', '步'],
+  resting_heart_rate: ['静息心率', 'heart', 'var(--c-heart)', 'bpm'],
+  sleep_minutes: ['夜间睡眠', 'moon', 'var(--c-sleep)', '小时'],
+  spo2: ['血氧', 'drop', 'var(--c-oxygen)', '%'],
+  stress: ['压力', 'mind', 'var(--c-stress)', ''],
 };
+
+function heroLine(steps) {
+  if (steps == null) return '这一天还没有步数记录';
+  if (steps === 0) return '这一天记录为 0 步';
+  if (steps >= GOAL) return `已完成 ${num(GOAL)} 步目标`;
+  return `距离 ${num(GOAL)} 步目标还差 ${num(GOAL - steps)} 步`;
+}
+
+function metricTile(key, value, detail, points) {
+  const [name, symbol, color, unit] = METRICS[key];
+  const sleep = key === 'sleep_minutes';
+  return html`<a href="${sleep ? '#sleep' : '#trends'}" class="card metric" style="--c:${color}" data-trend="${sleep ? '' : key}">
+    <div class="metric-head"><span>${icon(symbol)}${name}</span>${icon('next')}</div>
+    <div class="metric-number" title="${sleep ? '趋势为每日睡眠总时长，含小睡' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
+      ${raw(spark(points, color))}
+    </div>
+    <small>${detail}</small>
+  </a>`;
+}
+
+function sleepBreakdown(night) {
+  const parts = ['deep', 'light', 'rem', 'awake'].map((stage) => ({
+    label: NAMES[stage], color: COLORS[stage],
+    value: night?.stages?.find((s) => s.stage === stage)?.minutes ?? 0,
+  }));
+  return html`<section class="card sleep-breakdown">
+    <div class="card-head"><h2>睡眠结构</h2><a href="#sleep">睡眠详情 ${icon('next')}</a></div>
+    ${parts.some((s) => s.value) ? html`
+      ${raw(stack(parts))}
+      <ul class="legend">${parts.map((s) => html`<li><i style="background:${s.color}"></i>${s.label} <b>${duration(s.value)}</b></li>`)}</ul>
+    ` : empty(night ? '这一晚没有分期数据' : '这一天没有夜间睡眠记录', '', 'moon')}
+    ${night?.sleep_score != null ? html`<p class="muted">睡眠评分 ${num(night.sleep_score)}</p>` : ''}
+  </section>`;
+}
+
+function baseline(personal, o) {
+  const b = personal?.baseline?.steps;
+  const days = personal?.evidence?.steps?.coverage?.observed_days;
+  return html`<section class="card baseline">
+    <div class="card-head"><h2>个人基线</h2><a href="#insights">更多洞察 ${icon('next')}</a></div>
+    ${b?.delta != null ? html`<p class="base-delta"><strong>${b.delta > 0 ? '+' : ''}${num(b.delta)}</strong> 步</p>
+      <p>对比此前 30 天的日均 ${num(b.mean)} 步，有效 ${days} 天</p>`
+      : html`<p>${b?.value == null ? '当天没有步数记录' : `此前 30 天有 ${days} 天记录，至少需要 7 天才能比较`}</p>`}
+    <small>近 7 天日均 ${num(o.last_7_days.avg_steps)} 步 · 有效 ${num(o.last_7_days.days_with_data)} 天，缺 ${num(o.last_7_days.missing_days)} 天</small>
+    ${o.latest_weight?.weight_kg != null ? html`<small>最近体重 ${num(o.latest_weight.weight_kg, 1)} kg · ${o.latest_weight.timestamp.slice(0, 10)}</small>` : ''}
+  </section>`;
+}
+
+function primeTrendCache(start, end, series, evidence) {
+  if (!series || !evidence) return;
+  for (const key of Object.keys(METRICS)) {
+    const pts = series[key];
+    const ev = evidence[key];
+    if (!Array.isArray(pts) || !ev) continue;
+    const raw = { status: 'ok', count: pts.length, data: pts, evidence: { [key]: ev } };
+    seedCache('/api/metric-series', { metric: key, granularity: 'day', aggregation: null, start_date: start, end_date: end }, {
+      ok: true, status: 200, error: null, method: 'GET', path: '/api/metric-series', ms: 0, raw, data: pts,
+    });
+  }
+}
 
 export default {
   id: 'overview',
   title: '总览',
   range: true,
-  subtitle: (r) => `${r.start} 至 ${r.end}`,
+  subtitle: ({ start, end }) => `${start.slice(0, 4)} 年 ${mdLabel(start)} 至 ${start.slice(0, 4) === end.slice(0, 4) ? '' : end.slice(0, 4) + ' 年 '}${mdLabel(end)}`,
+
+  init(root) {
+    if (root._overviewBound) return;
+    root._overviewBound = true;
+    on(root, 'click', '[data-daily]', (event, button) => {
+      if (button.getAttribute('aria-pressed') === 'true') return;
+      root.querySelectorAll('[data-daily]').forEach((b) => b.setAttribute('aria-pressed', String(b === button)));
+      root._overviewDraw?.(button.dataset.daily);
+    });
+    on(root, 'click', '[data-trend]', (event, a) => {
+      if (a.dataset.trend && !event.ctrlKey && !event.metaKey && !event.shiftKey) state.nextTrendMetric = a.dataset.trend;
+    });
+  },
+
   async load(root) {
+    this.init(root);
     const { start, end } = state.range;
-    const [ov, rep, steps, rhr, sleepS, spo2, stress] = await Promise.all([
-      get('/api/overview', { date: end }),
-      get('/api/report', { start_date: start, end_date: end }),
-      get('/api/metric-series', { metric: 'steps', start_date: start, end_date: end }),
-      get('/api/metric-series', { metric: 'resting_heart_rate', start_date: start, end_date: end }),
-      get('/api/metric-series', { metric: 'sleep_minutes', start_date: start, end_date: end }),
-      get('/api/metric-series', { metric: 'spo2', start_date: start, end_date: end }),
-      get('/api/metric-series', { metric: 'stress', start_date: start, end_date: end }),
-    ]);
+    const res = await get('/api/dashboard', { start_date: start, end_date: end, compact: true });
     if (!root.isConnected) return;
-    if (!ov.ok) { root.innerHTML = String(empty('无法读取数据', ov.error, 'alert')); return; }
-    const o = ov.data, r = rep.data, m = r?.metrics || {}, c = r?.change_pct || {};
-    const vals = (res) => (Array.isArray(res.data) ? res.data : []).map((d) => d.value);
-    const t = o.today;
-    const night = o.sleep_last_night;
-    const asleep = night?.time_asleep_minutes;
-    const stages = night?.stages || [];
-    const total = stages.reduce((a, s) => a + s.minutes, 0) || 1;
-    const share = (k) => Math.round(((stages.find((s) => s.stage === k)?.minutes || 0) / total) * 100);
+    if (!res.ok) {
+      root.innerHTML = String(html`<section class="card">${empty('无法读取数据', res.error, 'alert')}</section>`);
+      return;
+    }
+    const { overview: o, report, series, evidence, personal } = res.data;
+    primeTrendCache(start, end, series, evidence);
+    const fallback = evidence?.resting_heart_rate?.source === 'all_heart_rate_fallback';
+    const t = o.today, night = o.sleep_last_night;
+    const options = [['steps', '步数'], ['resting_heart_rate', '心率'], ['stress', '压力']];
+    const sid = ++svgSeq;
+    const hazeId = `haze-${sid}`, ridgeId = `ridge-${sid}`;
 
     root.innerHTML = String(html`
-      <section class="card hero">
-        ${ring({ value: t?.steps || 0, max: GOAL, color: 'var(--c-steps)', big: num(t?.steps), small: `目标 ${num(GOAL)}`, size: 156 })}
-        <div class="hero-meta">
-          <span class="eyebrow">${mdLabel(o.date)}</span>
-          <h2>${heroLine(t, GOAL, night)}</h2>
-          <p>${heroSub(o, m, c)}</p>
-          <div class="mini-stats">
-            <div><b class="num">${t ? num(t.distance_m / 1000, 2) : '—'}</b><span>公里</span></div>
-            <div><b class="num">${t ? num(t.active_kcal) : '—'}</b><span>活动千卡</span></div>
-            <div><b class="num">${num(o.last_7_days.avg_steps)}</b><span>近 7 天日均步数 · 有效 ${num(o.last_7_days.days_with_data)} 天，缺 ${num(o.last_7_days.missing_days)} 天</span></div>
+      <div class="grid g-2 spotlight">
+        <section class="card hero">
+          <svg class="silk" viewBox="0 0 600 300" preserveAspectRatio="none" aria-hidden="true">
+           <defs>
+            <linearGradient id="${hazeId}" x1=".15" x2=".7" y1="0" y2="1"><stop stop-color="#fff" stop-opacity=".85"/><stop offset="1" stop-color="#ff875d" stop-opacity=".3"/></linearGradient>
+            <linearGradient id="${ridgeId}"><stop stop-color="#fff" stop-opacity=".68"/><stop offset=".65" stop-color="#ffa35b" stop-opacity=".11"/><stop offset="1" stop-color="#fa795c" stop-opacity=".5"/></linearGradient>
+           </defs>
+           <g stroke="#fff" stroke-opacity=".6">
+            <path d="M-10 120 C200 420 362 46 622 136 V320 H-10Z" fill="url(#${ridgeId})"/>
+            <path d="M-10 177 C188 288 343 307 620 57 V320 H-10Z" fill="url(#${hazeId})"/>
+            <path d="M-10 235 C149 310 288 138 620 267 V330 H-10Z" fill="url(#${hazeId})"/>
+            <path d="M-10 176 C162 159 344 386 618 170 V320 H-10Z" fill="url(#${ridgeId})"/>
+            <path d="M-10 270 C212 357 400 154 630 204 V320 H-10Z" fill="url(#${hazeId})"/>
+           </g></svg>
+          <div class="hero-meta">
+            <h2>${icon('run')}${mdLabel(o.date)} · 活动</h2>
+            <p class="total"><b>${num(t?.steps)}</b> 步</p>
+            <p class="goal">${heroLine(t?.steps)}</p>
+            <div class="mini-stats">
+              <span><b>${t?.distance_m == null ? '—' : num(t.distance_m / 1000, 2)}</b> 公里</span>
+              <span><b>${num(t?.active_kcal)}</b> 活动千卡</span>
+            </div>
           </div>
-        </div>
-      </section>
-
-      <div class="grid g-4">
-        ${card('steps', `有效 ${num(r?.coverage?.current.steps_days)} 天，缺 ${num(r?.coverage?.current.steps_missing_days)} 天`, num(m.avg_daily_steps), spark(vals(steps), METRICS.steps.color), delta(m.avg_daily_steps, prevOf(r, 'avg_daily_steps')))}
-        ${card('resting_heart_rate', `最近 ${num(o.latest_heart_rate)} bpm`, num(o.resting_heart_rate), spark(vals(rhr), METRICS.resting_heart_rate.color), delta(m.avg_resting_heart_rate, prevOf(r, 'avg_resting_heart_rate'), { invert: true }))}
-        ${card('sleep_minutes', asleep ? `昨晚 ${duration(asleep)}` : '昨晚无记录', asleep ? (asleep / 60).toFixed(1) : '—', spark(vals(sleepS), METRICS.sleep_minutes.color), delta(m.avg_sleep_minutes, prevOf(r, 'avg_sleep_minutes')))}
-        ${card('spo2', `区间最低 ${num(m.min_spo2)}%`, num(o.latest_spo2), spark(vals(spo2), METRICS.spo2.color), delta(m.avg_spo2, prevOf(r, 'avg_spo2')))}
-      </div>
-
-      <div class="grid g-main">
-        <section class="card">
-          <div class="card-head"><div><h2>每日步数</h2><p>虚线为 ${num(GOAL)} 步目标</p></div>${delta(m.total_steps, prevOf(r, 'total_steps'))}</div>
-          <div id="c-steps">${steps.data?.length ? '' : empty('这段时间没有步数记录', '检查日期范围，或先同步数据', 'steps')}</div>
+          ${raw(ring(t?.steps, GOAL))}
         </section>
-        <section class="card">
-          <div class="card-head"><div><h2>昨晚睡眠</h2><p>${night ? `${night.start_at.slice(11, 16)} 入睡，${night.end_at.slice(11, 16)} 醒来` : '没有记录'}</p></div>${night?.sleep_score ? html`<span class="chip chip-accent">评分 ${night.sleep_score}</span>` : ''}</div>
-          ${night ? html`<div class="stages">
-            ${[['deep', '深睡', 'var(--c-sleep)'], ['rem', 'REM', 'var(--c-oxygen)'], ['light', '浅睡', 'var(--c-heart)'], ['awake', '清醒', 'var(--text-3)']].map(([k, label, col]) => html`
-              <div class="stage-row"><span class="muted">${label}</span><div class="bar"><i style="width:${share(k)}%;background:${col}"></i></div><b>${share(k)}%</b></div>`)}
-          </div>` : empty('昨晚没有睡眠数据', '', 'moon')}
+        <section class="card daily">
+          <div class="card-head"><h2>每日趋势</h2>${seg(options, 'steps', 'data-daily', '每日趋势指标')}</div>
+          <div id="c-summary" aria-live="polite"></div>
+          <div id="c-steps"></div>
         </section>
       </div>
-
-      <div class="grid g-2">
-        <section class="card"><div class="card-head"><div><h2>静息心率</h2><p>越低通常代表恢复越好</p></div></div><div id="c-rhr"></div></section>
-        <section class="card"><div class="card-head"><div><h2>压力</h2><p>0 至 100，数值越高越紧张</p></div></div><div id="c-stress"></div></section>
+      <div class="grid g-4 vitals">
+        ${metricTile('resting_heart_rate', num(o.resting_heart_rate), `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm`, fallback ? [] : series.resting_heart_rate)}
+        ${metricTile('sleep_minutes', night?.time_asleep_minutes != null ? num(night.time_asleep_minutes / 60, 1) : '—',
+          night ? `${hm(night.start_at)} 入睡 · ${hm(night.end_at)} 醒来` : '当晚无记录', series.sleep_minutes)}
+        ${metricTile('spo2', num(o.latest_spo2), `近 7 天最新 · 区间最低 ${num(report.metrics.min_spo2)}%`, series.spo2)}
+        ${metricTile('stress', num(o.latest_stress), `近 7 天最新 · 区间均值 ${num(report.metrics.avg_stress)}`, series.stress)}
       </div>
+      <div class="grid g-2">${sleepBreakdown(night)}${baseline(personal, o)}</div>
+      ${fallback ? html`<p class="muted">没有静息记录，心率趋势显示全部样本的每日最低心率，不作为静息读数。</p>` : ''}
     `);
 
-    const draw = (id, res, opt) => { const el = root.querySelector(id); if (el && res.data?.length) chart(el, res.data, opt); else if (el) el.innerHTML = String(empty('暂无数据', '', 'empty')); };
-    const stepsEl = root.querySelector('#c-steps');
-    if (steps.data?.length) chart(stepsEl, steps.data, { type: 'bar', color: 'var(--c-steps)', ref: GOAL, height: 250, label: '每日步数', fmt: (v) => `${num(v)} 步` });
-    draw('#c-rhr', rhr, { color: 'var(--c-heart)', height: 210, label: '静息心率', fmt: (v) => `${num(v)} bpm` });
-    draw('#c-stress', stress, { color: 'var(--c-stress)', height: 210, label: '压力', fmt: (v) => `${num(v)}` });
+    const draw = (key) => {
+      const data = series[key], isSteps = key === 'steps';
+      const [name, , color, unit] = METRICS[key];
+      const label = key === 'resting_heart_rate' && fallback ? '每日最低心率' : name;
+      const coverage = evidence?.[key]?.coverage;
+      const avg = isSteps ? report.metrics.avg_daily_steps : mean(data.map((p) => p.value));
+      root.querySelector('#c-summary').innerHTML = String(html`
+        <a href="#trends" data-trend="${key}" aria-label="查看${label}详细趋势">
+          <b>${num(avg, isSteps ? 0 : 1)}</b> ${isSteps ? '步 / 日' : `${label}均值 ${unit}`} ${icon('next')}
+        </a>
+        <small>有效 ${num(coverage?.observed_days)} 天 · 缺 ${num(coverage?.missing_days)} 天</small>`);
+      const el = root.querySelector('#c-steps');
+      chart(el, data, {
+        type: isSteps ? 'bar' : 'area', color, height: 170, label, dailyRange: { start, end },
+        ref: isSteps ? GOAL : undefined, refLabel: isSteps ? `目标 ${num(GOAL)}` : '', sunrise: isSteps,
+        fmt: (v) => `${num(v)} ${unit}`,
+      });
+      if (!data.length) el.innerHTML = String(empty(`这段时间没有${label}记录`, '换一个日期范围，或先同步数据', METRICS[key][1]));
+    };
+    root._overviewDraw = draw;
+    draw('steps');
   },
 };
-
-function prevOf(r, key) { return key in (r?.change_pct || {}) ? r.previous_metrics[key] : null; }
-
-function heroLine(t, goal, night) {
-  if (t?.steps == null) return '这一天还没有步数记录';
-  if (t.steps === 0) return '这一天记录为 0 步';
-  const pct = Math.round((t.steps / goal) * 100);
-  if (pct >= 100) return `步数目标已完成，达成 ${pct}%`;
-  return `距离 ${num(goal)} 步目标还差 ${num(goal - t.steps)} 步`;
-}
-
-function heroSub(o, m, c) {
-  const bits = [];
-  if (o.resting_heart_rate) bits.push(`静息心率 ${o.resting_heart_rate} bpm`);
-  if (o.latest_stress != null) bits.push(`最近压力 ${o.latest_stress}`);
-  if (o.latest_weight) bits.push(`体重 ${o.latest_weight.weight_kg} kg`);
-  return bits.length ? bits.join('，') + '。' : '同步数据后，这里会显示当天的关键指标。';
-}

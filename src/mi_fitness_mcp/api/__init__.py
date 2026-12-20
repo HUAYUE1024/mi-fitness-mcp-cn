@@ -19,12 +19,14 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.middleware.gzip import GZipMiddleware
 
 from mi_fitness_mcp import __version__
-from mi_fitness_mcp.models import DATA_TYPES
+from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
     cors_origins_from_env,
@@ -108,6 +110,7 @@ class LocalSecurityMiddleware:
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
         no_store = path in ("/", "/dashboard") or path.startswith("/api/")
         immutable_vendor = not no_store and path.startswith("/static/vendor/")
+        revalidate_static = not no_store and not immutable_vendor and path.startswith("/static/")
 
         async def send_with_headers(message):
             if message["type"] != "http.response.start":
@@ -126,7 +129,9 @@ class LocalSecurityMiddleware:
                     headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
                 headers.append((b"cache-control", b"no-store"))
             elif immutable_vendor and b"cache-control" not in present:
-                headers.append((b"cache-control", b"public, max-age=86400"))
+                headers.append((b"cache-control", b"public, max-age=86400, immutable"))
+            elif revalidate_static and b"cache-control" not in present:
+                headers.append((b"cache-control", b"public, max-age=0, must-revalidate"))
             await send({**message, "headers": headers})
 
         await self.app(scope, receive, send_with_headers)
@@ -134,6 +139,22 @@ class LocalSecurityMiddleware:
 
 HostAllowlistMiddleware = LocalSecurityMiddleware
 
+
+class _SelectiveGZipMiddleware:
+    """Compress responses with balanced level=5 while bypassing secret-bearing /api/auth/* routes."""
+
+    def __init__(self, app, minimum_size: int = 500, compresslevel: int = 5):
+        self.app = app
+        self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/api/auth/"):
+            await self.app(scope, receive, send)
+            return
+        await self._gzip(scope, receive, send)
+
+
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=500, compresslevel=5)
 app.add_middleware(LocalSecurityMiddleware)
 
 _STATIC_DIR = WEB_ASSETS_DIR / "static"
@@ -144,6 +165,16 @@ if _STATIC_DIR.is_dir():
 @app.exception_handler(ValueError)
 async def _value_error(_: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=400)
+
+
+@app.exception_handler(RequestValidationError)
+async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
+    # Strip raw `input` and `ctx` so failed auth requests never reflect plaintext passwords/passTokens.
+    sanitized = [
+        {"type": err.get("type", "value_error"), "loc": err.get("loc", ()), "msg": err.get("msg", "Invalid input")}
+        for err in exc.errors()
+    ]
+    return JSONResponse({"detail": sanitized}, status_code=422)
 
 
 app.include_router(_auth.router)

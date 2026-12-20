@@ -94,9 +94,50 @@ def test_missing_days_local_prefix_and_static_resting_rule(tmp_path):
     assert qc.get_metric_series("resting_heart_rate", first, last) == [
         {"date": first, "value": 65}, {"date": last, "value": 74},
     ]
+    for aggregation in ("min", "latest"):
+        _, evidence = qc.get_metric_series_with_evidence(
+            "resting_heart_rate", first, last, aggregation=aggregation,
+        )
+        assert evidence["source"] == "all_heart_rate_fallback"
     db.upsert("heart_rate", [hr("r", "2024-02-29T09:00:00+08:00", 55, "resting")])
-    assert qc.get_metric_series("resting_heart_rate", first, last) == [{"date": first, "value": 55}]
+    values, evidence = qc.get_metric_series_with_evidence("resting_heart_rate", first, last)
+    assert values == [{"date": first, "value": 55}]
+    assert evidence["source"] == "resting"
+    assert evidence["coverage"]["observed_days"] == 1
     db.close()
+
+
+def test_series_reuses_only_matching_day_stats_and_respects_refresh(tmp_path, monkeypatch):
+    db = Database(tmp_path / "trend.db")
+    day = "2026-04-06"
+    db.upsert("heart_rate", [hr("a", day + "T08:00:00", 65), hr("b", day + "T10:00:00", 91)])
+    q = QueryService(db, "u1")
+    calls = []
+    aggregate = db.aggregate
+
+    def counted(*args, **kwargs):
+        calls.append(kwargs["where"])
+        return aggregate(*args, **kwargs)
+
+    monkeypatch.setattr(db, "aggregate", counted)
+    try:
+        assert q.get_metric_series("avg_heart_rate", day, day)[0]["value"] == 78
+        assert q.get_metric_series("max_heart_rate", day, day, "week")[0]["value"] == 91
+        assert q.get_metric_series("avg_heart_rate", day, day, "month", "min")[0]["value"] == 65
+        assert calls == [None]
+        assert q.get_metric_series("resting_heart_rate", day, day)[0]["value"] == 65
+        assert calls == [None, {"sample_type": "resting"}]
+        q.get_metric_series("avg_heart_rate", day, day, force_refresh=True)
+        assert len(calls) == 3
+        db.upsert("heart_rate", [hr("c", day + "T15:00:00", 99)])
+        assert q.get_metric_series("max_heart_rate", day, day, "week")[0]["value"] == 99
+        assert len(calls) == 4
+        monkeypatch.setenv("MI_FITNESS_CACHE_ENABLED", "0")
+        q.get_metric_series("avg_heart_rate", day, day)
+        q.get_metric_series("avg_heart_rate", day, day)
+        assert len(calls) == 6
+    finally:
+        db.close()
 
 
 def test_day_seeks_and_export_count_use_one_read_snapshot(tmp_path, monkeypatch):
@@ -200,4 +241,85 @@ def test_dense_range_seeks_use_the_moving_lower_bound(tmp_path):
         # Allow a bounded density probe, but not retraversing the whole prefix on every day.
         assert ticks < 12
     finally:
+        db.close()
+
+
+def test_long_ranges_reuse_rollup_without_leaking_boundary_days(tmp_path, monkeypatch):
+    db = Database(tmp_path / "long.db")
+    db.upsert("heart_rate", [
+        hr("leap", "2024-02-29T08:00:00", 62), hr("other", "2024-05-31T09:00:00", 52, "resting"),
+    ])
+    q, aggregate, calls = QueryService(db, "u1"), db.aggregate, []
+
+    def counted(*args, **kwargs):
+        calls.append(args[2:4])
+        return aggregate(*args, **kwargs)
+
+    monkeypatch.setattr(db, "aggregate", counted)
+    assert len(q.get_metric_series("avg_heart_rate", "2024-02-01", "2024-05-31")) == 2
+    span = ("2024-02-02", "2024-05-30")
+    assert q.get_metric_series("max_heart_rate", *span) == [{"date": "2024-02-29", "value": 62}]
+    assert calls == [("2024-02-01", "2024-05-31")]
+    assert q.get_metric_series_with_evidence("resting_heart_rate", *span)[1]["source"] == "all_heart_rate_fallback"
+    db.upsert("heart_rate", [hr("new", "2024-03-31T09:00:00", 55, "resting")])
+    assert q.get_metric_series("resting_heart_rate", *span) == [{"date": "2024-03-31", "value": 55}]
+    db.close()
+
+
+def test_sliding_summaries_only_rescan_edges_and_skip_partition_without_index(tmp_path, monkeypatch):
+    from mi_fitness_mcp.constants import HEART_RATE_ZONES
+
+    db = Database(tmp_path / "windows.db")
+    try:
+        db.upsert("heart_rate", [
+            hr("edge", "2024-01-02T00:00:00", 200), hr("leap", "2024-02-29T08:00:00", 60),
+            hr("rest", "2024-02-29T09:00:00", 50, "resting"), hr("end", "2024-07-31T23:59:59", 99),
+        ])
+        q, read, calls = QueryService(db, "u1"), db.heart_rate_summary_data, []
+
+        def counted(uid, first, last, zones):
+            calls.append((first, last))
+            return read(uid, first, last, zones)
+
+        monkeypatch.setattr(db, "heart_rate_summary_data", counted)
+        q.get_heart_rate_summary("2024-01-02", "2024-07-30")["days"].clear()
+        calls.clear()
+        span = ("2024-01-03", "2024-07-31")
+        expected = read("u1", *span, HEART_RATE_ZONES)
+        assert q.get_heart_rate_summary(*span) == expected
+        assert calls == [("2024-01-03", "2024-01-31"), ("2024-07-01", "2024-07-31")]
+        calls.clear()
+        assert q.get_heart_rate_summary(*span, force_refresh=True) == expected
+        assert ("2024-02-01", "2024-02-29") in calls
+        assert q.get_heart_rate_summary("9999-01-01", "9999-12-31")["overall"]["sum"] is None
+        calls.clear()
+        with db._get_connection() as conn:
+            conn.execute("DROP INDEX idx_heart_rate_samples_user_timestamp")
+        assert q.get_heart_rate_summary(*span) == expected
+        assert calls == [span]
+    finally:
+        db.close()
+
+
+def test_monthly_rollup_retries_one_read_when_another_connection_writes(tmp_path, monkeypatch):
+    path = tmp_path / "changed.db"
+    db, writer = Database(path), Database(path)
+    try:
+        db.upsert("heart_rate", [hr("a", "2024-01-12T12:00:00", 60)])
+        q, read = QueryService(db, "u1"), db.aggregate
+
+        def interrupted(*args, **kwargs):
+            rows = read(*args, **kwargs)
+            if args[3] == "2024-01-31":
+                writer.upsert("heart_rate", [
+                    hr("a", "2024-01-12T12:00:00", 80), hr("b", "2024-02-29T12:00:00", 90),
+                ])
+            return rows
+
+        monkeypatch.setattr(db, "aggregate", interrupted)
+        result = q.get_metric_series("avg_heart_rate", "2024-01-01", "2024-12-31")
+        assert result == [{"date": "2024-01-12", "value": 80}, {"date": "2024-02-29", "value": 90}]
+        assert q.get_metric_series("max_heart_rate", "2024-01-02", "2024-12-30") == result
+    finally:
+        writer.close()
         db.close()
