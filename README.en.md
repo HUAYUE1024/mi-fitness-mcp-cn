@@ -75,7 +75,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 
 ## Quick Setup (Your Own Account)
 
-For the current source features below, run `python -m pip install -e ".[all]"` from this repository with Python 3.11+. Published builds may not include these changes yet.
+Upgrading from 0.8.x to 1.0.0? Run `uv tool upgrade mi-fitness-mcp` or `python -m pip install -U "mi-fitness-mcp[all]"` in the original environment. Check `mi-fitness-mcp --version` and restart the dashboard and MCP client. The existing SQLite database is reused.
 
 ```bash
 uv tool install "mi-fitness-mcp[all]"   # or: pip install "mi-fitness-mcp[all]"
