@@ -489,11 +489,10 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
     """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
     if host in LOOPBACK:
         return
+    if not os.environ.get("MI_FITNESS_API_KEY", "").strip():
+        raise ValueError("非本机监听必须先配置 MI_FITNESS_API_KEY")
     if host not in ("0.0.0.0", "::"):
         os.environ.setdefault("MI_FITNESS_ALLOWED_HOSTS", f"127.0.0.1,localhost,::1,[::1],{host}")
-    if not os.environ.get("MI_FITNESS_API_KEY"):
-        print("⚠️  绑定到非本机地址但未设置 MI_FITNESS_API_KEY，健康数据将暴露给局域网。")
-        print("    建议先设置环境变量 MI_FITNESS_API_KEY 再启动。")
 
 
 def cmd_api(args):
@@ -503,7 +502,7 @@ def cmd_api(args):
         os.environ["MI_FITNESS_DEMO"] = "1"
     _ensure_allowed_hosts_for_bind(args.host)
     # 关闭访问日志：查询串中的日期等参数不再落入终端/日志
-    uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False)
+    uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False, proxy_headers=False)
 
 
 def cmd_web(args):
@@ -533,7 +532,7 @@ def cmd_dashboard(args):
     print(f"📊 仪表盘 & API：{url}  （{'演示数据' if getattr(args, 'demo', False) else '本机数据'}，Ctrl+C 退出）")
     if not getattr(args, "no_browser", False):
         threading.Timer(1.0, webbrowser.open, args=(url,)).start()
-    uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False)
+    uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False, proxy_headers=False)
 
 
 # ------------------------------------------------------------------ parser

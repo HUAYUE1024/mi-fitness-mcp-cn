@@ -307,7 +307,7 @@ def test_export_download_stream_and_fallback(tmp_path):
 def client(monkeypatch):
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
-    with TestClient(api_module.app, base_url="http://127.0.0.1") as c:
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
         yield c
 
 

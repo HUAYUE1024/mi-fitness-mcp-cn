@@ -21,7 +21,9 @@ from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.config import load_config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.security import (
+    LOOPBACK_HOSTS,
     delete_api_key_secret,
+    host_allowed,
     load_api_key_secret,
     store_api_key_secret,
 )
@@ -172,6 +174,7 @@ async def lifespan(app: FastAPI):
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
+    app.state.login_attempts = []
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
     app.state.response_cache = TTLCache("api_json", copy_on_read=False)
     app.state.key_last_touched = {}
@@ -215,6 +218,17 @@ def _secret_equals(provided: str | None, expected: str | None) -> bool:
     return bool(provided and expected) and hmac.compare_digest(provided.encode(), expected.encode())
 
 
+def _direct_local(request: Request) -> bool:
+    return (
+        request.client is not None
+        and request.client.host in ("127.0.0.1", "::1")
+        and host_allowed(request.headers.get("host", ""), LOOPBACK_HOSTS)
+        and not any(h in request.headers for h in (
+            "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"
+        ))
+    )
+
+
 async def _gate(request: Request, x_api_key: str | None = Header(default=None)) -> None:
     """入口闸门：环境静态 Key 设置时强制带头；发了 Key 则校验有效性并缓存到 request.state。"""
     # 浏览器打开仪表盘壳页面与容器 liveness 探针本身不含健康数据，放行以便在 UI 内输入 API Key 或供 Docker HEALTHCHECK 使用
@@ -224,6 +238,8 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     ):
         return
     env_key = os.environ.get("MI_FITNESS_API_KEY")
+    if not (env_key or "").strip() and not _direct_local(request):
+        raise HTTPException(status_code=403, detail="非本机请求需要配置 MI_FITNESS_API_KEY")
     if x_api_key is None:
         if env_key:
             raise HTTPException(status_code=401, detail="Missing X-API-Key header")
@@ -305,15 +321,12 @@ def _resolve_context(request: Request) -> UserContext:
 
 def _require_admin(request: Request) -> None:
     env_key = os.environ.get("MI_FITNESS_ADMIN_KEY")
-    if env_key:
-        if not _secret_equals(request.headers.get("x-admin-key"), env_key):
-            raise HTTPException(status_code=401, detail="Invalid X-Admin-Key")
-        return
-    client_host = request.client.host if request.client else ""
-    if client_host not in ("127.0.0.1", "::1", "testclient"):
-        raise HTTPException(
-            status_code=403, detail="非本机调用管理端点需要先设置环境变量 MI_FITNESS_ADMIN_KEY"
-        )
+    if not (env_key or "").strip():
+        raise HTTPException(status_code=403, detail="管理端点已关闭，请配置 MI_FITNESS_ADMIN_KEY 后重启")
+    if request.scope["scheme"] != "https" and not _direct_local(request):
+        raise HTTPException(status_code=403, detail="管理操作需要本机直连或 HTTPS")
+    if not _secret_equals(request.headers.get("x-admin-key"), env_key):
+        raise HTTPException(status_code=401, detail="Invalid X-Admin-Key")
 
 
 def _qs(request: Request) -> AnalyticsService:

@@ -43,7 +43,8 @@ uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
 **方式 2：一行 Docker（Self-hosted 首选）**
 
 ```bash
-docker run --rm -p 8321:8321 -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
+# 先设置环境变量 MI_FITNESS_API_KEY，在接入页填入同一访问密钥
+docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
 ```
 
 浏览器访问 **http://127.0.0.1:8321** 即可浏览总览、趋势、睡眠分期与健康洞察。
@@ -98,6 +99,15 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 ### 第二步：选择一种登录方式
 
+**从 1.0.0 升级注意**：Web 扫码、密码登录和密钥管理不再自动信任本机。启动前设置独立随机的 `MI_FITNESS_ADMIN_KEY`，在「接入 → 此浏览器」填入同一管理密钥。只用 CLI 登录或本机看图不需要它。PowerShell 7 示例：
+
+```powershell
+$env:MI_FITNESS_ADMIN_KEY = Read-Host '输入独立管理密钥' -MaskInput
+mi-fitness-mcp dashboard
+```
+
+非回环监听（含 Docker）必须设 `MI_FITNESS_API_KEY`，文档页也受保护。管理请求仅限直连回环或 ASGI 收到的 HTTPS；不信任代理转发头，普通反代 HTTP 回源和容器网桥不视作本机。远端部署请使用端到端 TLS，或在本机通过 CLI 登录。浏览器默认同源，显式跨域白名单也要提供有效访问 Key。密码登录每个 Web 进程每 60 秒最多 5 次，同一配置复用一个随机设备标识。
+
 | 场景 | 从这里开始 |
 | --- | --- |
 | 在自己电脑上使用 | 运行 `mi-fitness-mcp dashboard`，在[接入页](http://127.0.0.1:8321/#access)选「扫码登录」或「账号密码登录」 |
@@ -108,7 +118,7 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 - 遇到图形验证码，改用扫码；遇到二次验证，由你在小米官方页面完成后重试，或切换扫码。不要把密码、验证码、登录链接、`passToken`、API Key 交给 Agent。
 - **Web 的账号和 MCP 的默认账号不是一回事。** Web 登录成功后签发当前账号的 Key。首次交互登录会尝试配置尚未设置的本机默认账号，已有默认账号不会被替换。CLI 和 stdio 读默认账号；要切换它，用 `login` 重新登录，确认账号后重启 MCP 进程。浏览器换 Key 不会切换正在运行的 MCP。
-- 演示模式不登录、不拉取真实数据。配置了 Admin Key 的服务需先在接入页填写管理密钥。不要将密码提交到不可信的远端仪表盘。
+- 演示模式不登录、不拉取真实数据。Web 登录需先在接入页填写管理密钥。不要将密码提交到不可信的远端仪表盘。
 
 ### 第三步：同步并确认有数据
 
@@ -284,7 +294,7 @@ docker compose up -d
 
 - **本地存储与对外分享是两件事**：项目不主动向第三方发送健康数据，图表资源随包提供。MCP 客户端可能将工具结果发送给其模型服务；粘贴摘要也会将所选内容交给对话平台。详见 [docs/PRIVACY.md](docs/PRIVACY.md)。
 - **凭据加密存储**：桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无头 Linux / Docker 走 AES-256-GCM + Scrypt 加密库，不提供明文兜底。
-- **默认仅本机回环**：绑定 `127.0.0.1`，开启 Host 头白名单（防 DNS 重绑定）、本机 CORS、严格 CSP（`script-src 'self'`）。
+- **默认仅本机回环**：绑定 `127.0.0.1`，开启 Host 头白名单（防 DNS 重绑定）、默认同源、严格 CSP（`script-src 'self'`）。
 - 发现安全漏洞请通过 [SECURITY.md](SECURITY.md) 中的私密通道报告，切勿在公开 Issue 贴出 `passToken`。
 
 ---

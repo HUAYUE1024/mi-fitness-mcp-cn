@@ -13,6 +13,19 @@ import pytest
 from mi_fitness_mcp.auth import password_login
 
 
+@pytest.fixture(autouse=True)
+def device_config(tmp_path, monkeypatch):
+    monkeypatch.setattr("mi_fitness_mcp.config.get_config_path", lambda: tmp_path / "config.json")
+
+
+def test_reuse_login_device_id_from_local_config():
+    from mi_fitness_mcp.config import load_config
+
+    first = password_login._login_device_id()
+    assert len(first) == 16
+    assert load_config().login_device_id == first == password_login._login_device_id()
+
+
 def _make_mock_client(handler):
     def factory(**kwargs):
         return httpx.AsyncClient(

@@ -87,7 +87,7 @@ def default_allowed_hosts() -> set[str]:
 
 
 def _valid_port(port: str) -> bool:
-    return bool(port) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+    return 0 < len(port) <= 5 and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
 
 
 def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
@@ -120,14 +120,10 @@ def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
     return h in allowed_hosts
 
 
-def cors_origins_from_env(default_regex: str) -> dict:
-    """CORS config: exact origins from MI_FITNESS_CORS_ORIGINS, or loopback regex default."""
-    env = os.environ.get("MI_FITNESS_CORS_ORIGINS")
-    if env:
-        origins = [o.strip() for o in env.split(",") if o.strip()]
-        if origins:
-            return {"allow_origins": origins}
-    return {"allow_origin_regex": default_regex}
+def cors_origins_from_env() -> list[str]:
+    """Only explicit origins, never a wildcard or an opaque origin."""
+    origins = os.environ.get("MI_FITNESS_CORS_ORIGINS", "").split(",")
+    return [o.strip() for o in origins if o.strip().startswith(("http://", "https://"))]
 
 
 def build_async_http_client(**kwargs: Any):

@@ -39,7 +39,8 @@ uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
 **Option 2: One-line Docker**
 
 ```bash
-docker run --rm -p 8321:8321 -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
+# Set MI_FITNESS_API_KEY first and enter it on the Access page.
+docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
 ```
 
 Open **http://127.0.0.1:8321** to explore overview cards, Chart.js trends, sleep stage hypnograms, and period comparisons.
@@ -81,6 +82,8 @@ Upgrading from 0.8.x to 1.0.0? Run `uv tool upgrade mi-fitness-mcp` or `python -
 uv tool install "mi-fitness-mcp[all]"   # or: pip install "mi-fitness-mcp[all]"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
+
+**Upgrade:** Set a separate random `MI_FITNESS_ADMIN_KEY` before starting the server and enter it in Access for QR, password login or key management, even on localhost. CLI login does not require it. Non-loopback binds (including Docker) require `MI_FITNESS_API_KEY`. Admin requests require direct loopback or HTTPS at the ASGI app, not HTTP behind a forwarding proxy.
 
 After confirming the QR login, use the issued key in this browser, check the connection, and choose a date range (the previous seven days including today are prefilled). Sync only starts when you confirm. A successful sync opens the first chart with data; empty or incomplete results stay on the sync page. Demo mode never signs in or syncs with Xiaomi.
 

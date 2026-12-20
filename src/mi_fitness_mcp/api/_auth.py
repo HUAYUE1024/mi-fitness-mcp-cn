@@ -209,7 +209,6 @@ async def _maybe_save_first_default_account(
 @router.post("/api/auth/keys")
 async def create_key(body: CreateKeyRequest, request: Request) -> dict:
     """用小米凭据换取 API Key。会真实登录一次验证凭据有效性。"""
-    contexts._require_admin(request)
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(body.region)
@@ -226,10 +225,16 @@ async def create_key(body: CreateKeyRequest, request: Request) -> dict:
 @router.post("/api/auth/login")
 async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
     """用小米账号密码登录换取 passToken 并签发 API Key（密码不落盘、不记录日志）。"""
-    contexts._require_admin(request)
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(body.region)
+    # Shared by all users on this event loop; never retain identifiers or credentials.
+    now = time.monotonic()
+    attempts = state.login_attempts
+    attempts[:] = [t for t in attempts if now - t < 60]
+    if len(attempts) >= 5:
+        raise HTTPException(429, "登录过于频繁，请稍后再试", headers={"Retry-After": "60"})
+    attempts.append(now)
     try:
         result = await login_with_password(
             body.username,
@@ -237,6 +242,8 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             timeout=state.config.http_timeout_seconds,
         )
     except PasswordLoginError as exc:
+        if exc.code in ("invalid_credentials", "login_rejected"):
+            raise HTTPException(400, "登录未通过，请检查账号和密码或改用扫码") from None
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
     if result.status != "ok":
@@ -266,7 +273,6 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
 
 @router.get("/api/auth/keys")
 def list_keys(request: Request) -> dict:
-    contexts._require_admin(request)
     with request.app.state.db._get_connection() as conn:
         rows = conn.execute(
             "SELECT key, label, user_id, region, created_at, last_used_at, revoked "
@@ -292,7 +298,6 @@ def list_keys(request: Request) -> dict:
 @router.delete("/api/auth/keys/{key_prefix}")
 async def revoke_key(key_prefix: str, request: Request) -> dict:
     """按前缀吊销。前缀至少 12 位，且必须唯一匹配，避免 `mif_` 一次吊销全部 Key。"""
-    contexts._require_admin(request)
     if len(key_prefix) < 12:
         raise HTTPException(status_code=400, detail="前缀至少 12 位（mif_sk_ 之后再取几位）")
     state = request.app.state
@@ -386,7 +391,6 @@ def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
 @router.post("/api/auth/qr/start")
 async def qr_start(request: Request, region: str = "cn") -> dict:
     """生成小米扫码登录二维码（sid=xiaomiio，与米家/小米账号 App 扫码兼容）。"""
-    contexts._require_admin(request)
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(region)
@@ -443,7 +447,6 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
 
 @router.get("/api/auth/qr/{token}.png")
 async def qr_png(token: str, request: Request) -> Response:
-    contexts._require_admin(request)
     sess = request.app.state.qr_sessions.get(token)
     png = sess.get("png") if sess is not None else None
     if png is None:
@@ -453,7 +456,6 @@ async def qr_png(token: str, request: Request) -> Response:
 
 @router.get("/api/auth/qr/poll")
 async def qr_poll(token: str, request: Request) -> dict:
-    contexts._require_admin(request)
     state = request.app.state
     _require_real_login(state)
     sess = state.qr_sessions.get(token)

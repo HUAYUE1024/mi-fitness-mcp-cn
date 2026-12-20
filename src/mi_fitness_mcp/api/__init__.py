@@ -8,7 +8,7 @@
 - 发放 Key：管理员调 POST /api/auth/keys，用 userId+passToken 换取 mif_sk_* Key；
   调用方之后只带 Key，不接触小米凭据。Key 记录在主库 api_keys 表，passToken 存系统 keyring。
 - 管理端点（发放/列表/吊销/扫码登录）需要 X-Admin-Key 匹配 MI_FITNESS_ADMIN_KEY；
-  未设置该变量时仅允许 127.0.0.1 本机调用。
+  未设置该变量时管理端点关闭。
 
 扫码登录（逆向自 account.xiaomi.com 通用 QR 流程，参考 python-miio cloud_qr.py）：
 POST /api/auth/qr/start 生成二维码 → 扫码确认 → GET /api/auth/qr/poll 轮询到 confirmed 并自动发放 Key。
@@ -18,11 +18,12 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
-from fastapi import Depends, FastAPI, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
 from mi_fitness_mcp import __version__
@@ -72,12 +73,29 @@ app = FastAPI(
     lifespan=lifespan,
     dependencies=[Depends(_gate)],
 )
+_CORS_ORIGINS = cors_origins_from_env()
 app.add_middleware(
     CORSMiddleware,
     allow_methods=["*"],
     allow_headers=["*"],
-    **cors_origins_from_env(default_regex=r"^https?://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"),
+    allow_origins=_CORS_ORIGINS,
 )
+
+
+def _allowed_origin(scope, host: str) -> bool:
+    headers = Headers(scope=scope)
+    origins = headers.getlist("origin")
+    if not origins:
+        return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
+    if len(origins) != 1:
+        return False
+    scheme = scope["scheme"]
+    authority = host.lower().removesuffix(":443" if scheme == "https" else ":80")
+    if origins[0] == f"{scheme}://{authority}":
+        return True
+    return origins[0] in _CORS_ORIGINS and (
+        scope["method"] == "OPTIONS" or bool(headers.get("x-api-key"))
+    )
 
 
 class LocalSecurityMiddleware:
@@ -108,7 +126,19 @@ class LocalSecurityMiddleware:
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
-        no_store = path in ("/", "/dashboard") or path.startswith("/api/")
+        if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host):
+            await JSONResponse({"detail": "Origin not allowed"}, status_code=403)(scope, receive, send)
+            return
+
+        # FastAPI's built-in schema and documentation routes skip global dependencies.
+        if is_docs:
+            request = Request(scope)
+            try:
+                await _gate(request, request.headers.get("x-api-key"))
+            except HTTPException as exc:
+                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(scope, receive, send)
+                return
+        no_store = is_docs or path in ("/", "/dashboard") or path.startswith("/api/")
         immutable_vendor = not no_store and path.startswith("/static/vendor/")
         revalidate_static = not no_store and not immutable_vendor and path.startswith("/static/")
 

@@ -554,3 +554,23 @@ def test_load_secrets_strict_raises_on_empty_secret_key_file(tmp_path, monkeypat
     assert security.load_secrets(("k1",), strict=False) == {"k1": None}
     with pytest.raises(ValueError, match="empty"):
         security.load_secrets(("k1",), strict=True)
+
+
+def test_all_server_entries_require_key_and_disable_proxy_headers(monkeypatch):
+    from types import SimpleNamespace
+
+    import uvicorn
+
+    from mi_fitness_mcp import main, web
+
+    calls = []
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **k: calls.append(k))
+    args = SimpleNamespace(host="0.0.0.0", port=0, demo=False, no_browser=True)
+    for start in (lambda: main.cmd_api(args), lambda: main.cmd_dashboard(args),
+                  lambda: web.run_server(host="::", port=0)):
+        monkeypatch.setenv("MI_FITNESS_API_KEY", " ")
+        with pytest.raises(ValueError, match="MI_FITNESS_API_KEY"):
+            start()
+        monkeypatch.setenv("MI_FITNESS_API_KEY", "fixture-key")
+        start()
+    assert len(calls) == 3 and all(call["proxy_headers"] is False for call in calls)

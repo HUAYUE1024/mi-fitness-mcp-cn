@@ -89,6 +89,11 @@ export default {
       }
       if (e.target.id === 'password-login-form') {
         e.preventDefault();
+        if (globalThis.isSecureContext === false) {
+          e.target.reset();
+          toast('密码登录需要本机直连或 HTTPS', 'error');
+          return;
+        }
         const form = e.target;
         const f = new FormData(form);
         const payload = {
@@ -291,8 +296,9 @@ export default {
             <button class="btn btn-sm" type="submit">保存 Key</button>
             ${getKey() ? html`<button class="btn btn-sm" type="button" data-clear-key>清除 Key</button>` : ''}
           </form>
+          <p class="muted">启动前设置 MI_FITNESS_ADMIN_KEY，在这里填入同一值。仅查看本地数据无需管理密钥。</p>
           <form id="browser-admin-key" autocomplete="off" style="margin-top:16px">
-            <div class="field"><label for="browser-admin-key-value">X-Admin-Key（可选）</label><input id="browser-admin-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
+            <div class="field"><label for="browser-admin-key-value">X-Admin-Key（扫码、密码登录及密钥管理必填）</label><input id="browser-admin-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
             <p class="muted">用于管理与扫码，仅当前标签页有效。${getAdminKey() ? '已设置。' : '未设置。'}</p>
             <button class="btn btn-sm" type="submit">保存 Admin Key</button>
             ${getAdminKey() ? html`<button class="btn btn-sm" type="button" data-clear-admin-key>清除 Admin Key</button>` : ''}

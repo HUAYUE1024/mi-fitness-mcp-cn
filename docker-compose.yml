@@ -27,8 +27,8 @@ services:
       # Set MI_FITNESS_SECRET_KEY (or MI_FITNESS_SECRET_KEY_FILE) to encrypt passToken with AES-256-GCM:
       MI_FITNESS_SECRET_KEY: "${MI_FITNESS_SECRET_KEY:-}"
       MI_FITNESS_SECRET_KEY_FILE: "${MI_FITNESS_SECRET_KEY_FILE:-}"
-      # Recommended when accessing beyond localhost:
-      MI_FITNESS_API_KEY: "${MI_FITNESS_API_KEY:-}"
+      # The server binds to 0.0.0.0 inside Docker, even with a loopback port mapping.
+      MI_FITNESS_API_KEY: "${MI_FITNESS_API_KEY:?set a strong MI_FITNESS_API_KEY}"
       MI_FITNESS_ADMIN_KEY: "${MI_FITNESS_ADMIN_KEY:-}"
       MI_FITNESS_ALLOWED_HOSTS: "${MI_FITNESS_ALLOWED_HOSTS:-127.0.0.1,localhost}"
 

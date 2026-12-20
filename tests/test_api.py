@@ -55,11 +55,12 @@ def client(tmp_path, monkeypatch):
 
     monkeypatch.setattr(auth, "delete_secrets", delete_default)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
-    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
     monkeypatch.setattr(api_context, "store_api_key_secret", lambda k, t: True)
     monkeypatch.setattr(api_context, "delete_api_key_secret", lambda k: None)
     monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: None)
-    with TestClient(api_module.app, base_url="http://127.0.0.1") as c:
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
+        c.headers["X-Admin-Key"] = "test-admin"
         yield c
 
 
@@ -210,7 +211,7 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.setattr(api_context, "load_config", Config)
     monkeypatch.setattr(api_context, "demo_database", lambda: Database(path))
-    with TestClient(api_module.app, base_url="http://127.0.0.1") as http:
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as http:
         overview = http.get("/api/overview", params={"date": end}).json()["data"]
         report = http.get("/api/report", params=interval).json()["data"]
         days = http.get("/api/summary", params=interval).json()["data"]
@@ -361,12 +362,12 @@ async def test_revoke_uses_a_worker_for_writer_reservation(tmp_path, monkeypatch
     monkeypatch.setattr(db, "_write_lock", ObservedLock())
     monkeypatch.setattr(api_module.app.state, "db", db, raising=False)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
-    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
         ) as http:
-            response = await http.delete("/api/auth/keys/missing-fixture")
+            response = await http.delete("/api/auth/keys/missing-fixture", headers={"X-Admin-Key": "test-admin"})
         assert response.status_code == 404
         assert len(callers) == 1 and callers[0] != threading.get_ident()
     finally:
@@ -440,7 +441,7 @@ async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
 
     state = api_module.app.state
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
-    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
     monkeypatch.setattr(state, "db", object(), raising=False)
     monkeypatch.setattr(state, "demo", False, raising=False)
     monkeypatch.setattr(state, "config", Config(mode="mi_fitness_cloud"), raising=False)
@@ -452,6 +453,7 @@ async def test_overlapping_qr_polls_issue_one_key(monkeypatch):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=api_module.app), base_url="http://127.0.0.1"
     ) as http:
+        http.headers["X-Admin-Key"] = "test-admin"
         path = "/api/auth/qr/poll?token=fixture"
         first = asyncio.create_task(http.get(path))
         try:
@@ -1205,7 +1207,7 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
     # Admin key required when MI_FITNESS_ADMIN_KEY is configured.
     monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "adm-secret")
     assert client.post("/api/auth/login", json={"username": "u", "password": "p"}).status_code == 401
-    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
 
     # 2FA and CAPTCHA return structured 200 status without issuing keys.
     async def return_2fa(*_, **__):
@@ -1282,7 +1284,7 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
     # Admin auth runs before Pydantic 422 body validation.
     monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "adm-only")
     assert client.post("/api/auth/login", json={"password": "x"}).status_code == 401
-    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
 
     # Large /api/auth/* responses bypass GZip (BREACH defense).
     big_label = "a" * 800
@@ -1292,3 +1294,70 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
         headers={"Accept-Encoding": "gzip"},
     )
     assert r_big.status_code == 200 and r_big.headers.get("content-encoding") != "gzip"
+
+
+def test_local_is_not_admin_and_browser_origin_enforced(client, monkeypatch):
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY")
+    assert client.get("/api/auth/keys").status_code == 403
+    assert client.post("/api/auth/qr/start").status_code == 403
+    for headers in (
+        {"Origin": "null"},
+        {"Origin": "http://127.0.0.1:3000"},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"X-Forwarded-For": "127.0.0.1"},
+    ):
+        assert client.get("/api/info", headers=headers).status_code == 403
+        assert client.post("/api/sync", headers=headers).status_code == 403
+    assert client.get("/api/info", headers={"Origin": "http://127.0.0.1"}).status_code == 200
+    monkeypatch.setattr(api_module, "_CORS_ORIGINS", ["https://example.test"])
+    headers = {"Origin": "https://example.test"}
+    assert client.get("/api/info", headers=headers).status_code == 403
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
+    headers["X-API-Key"] = "test-api"
+    assert client.get("/api/info", headers=headers).status_code == 200
+
+
+def test_remote_requires_api_key_and_admin_requires_tls(client, monkeypatch):
+    peer = ("192.0.2.1", 12345)
+    remote = TestClient(client.app, base_url="http://127.0.0.1", client=peer)
+    assert remote.get("/healthz").status_code == 200
+    assert remote.get("/api/info").status_code == 403
+    assert remote.post("/api/sync", headers={"X-Forwarded-For": "127.0.0.1"}).status_code == 403
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
+    assert remote.get("/api/info").status_code == 401
+    headers = {"X-API-Key": "test-api", "X-Admin-Key": "test-admin", "X-Forwarded-Proto": "https"}
+    assert remote.get("/api/info", headers=headers).status_code == 200
+    assert remote.get("/api/auth/keys", headers=headers).status_code == 403
+    assert remote.get("https://127.0.0.1/api/auth/keys", headers=headers).status_code == 200
+
+
+def test_password_login_budget_per_worker(client, monkeypatch):
+    from types import SimpleNamespace
+
+    calls = []
+
+    async def reject(*args, **kwargs):
+        calls.append(1)
+        raise auth_routes.PasswordLoginError("denied", code="invalid_input", status_code=400)
+
+    monkeypatch.setattr(client.app.state, "demo", False)
+    clock = SimpleNamespace(monotonic=lambda: 1)
+    monkeypatch.setattr(auth_routes, "time", clock)
+    monkeypatch.setattr(auth_routes, "login_with_password", reject)
+    payload = {"username": "fake", "password": "fake"}
+    for _ in range(5):
+        assert client.post("/api/auth/login", json=payload).status_code == 400
+    response = client.post("/api/auth/login", json=payload)
+    assert response.status_code == 429 and response.headers["retry-after"] == "60"
+    assert len(calls) == 5
+    clock.monotonic = lambda: 61
+    assert client.post("/api/auth/login", json=payload).status_code == 400
+    assert len(calls) == 6
+
+
+
+@pytest.mark.parametrize("url", ["/docs", "/docs/oauth2-redirect", "/redoc", "/openapi.json"])
+def test_docs_respect_key_gate(client, monkeypatch, url):
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
+    assert client.get(url).status_code == 401
+    assert client.get(url, headers={"X-API-Key": "test-api"}).status_code == 200

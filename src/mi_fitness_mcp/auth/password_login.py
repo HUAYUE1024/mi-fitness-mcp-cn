@@ -11,6 +11,7 @@ Security & privacy guarantees:
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -21,6 +22,7 @@ from typing import Any, Literal
 import httpx
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT
+from mi_fitness_mcp.config import config_lock, load_config, save_config
 from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
 
 logger = logging.getLogger(__name__)
@@ -83,8 +85,14 @@ def _normalize_xiaomi_user_id(raw: Any) -> str | None:
     return None
 
 
-def _generate_device_id() -> str:
-    return secrets.token_hex(8).upper()
+def _login_device_id() -> str:
+    """One random device ID per local configuration, shared by CLI and Web."""
+    with config_lock():
+        config = load_config(initialize=False)
+        if not config.login_device_id:
+            config.login_device_id = secrets.token_hex(8).upper()
+            save_config(config)
+        return config.login_device_id
 
 
 def _validate_inputs(username: str, password: str) -> tuple[str, str]:
@@ -115,7 +123,7 @@ async def login_with_password(
     """
     cleaned_user, raw_password = _validate_inputs(username, password)
     pw_hash = hashlib.md5(raw_password.encode("utf-8")).hexdigest().upper()
-    device_id = _generate_device_id()
+    device_id = await asyncio.to_thread(_login_device_id)
 
     client_timeout = httpx.Timeout(
         connect=min(5.0, timeout),
