@@ -23,7 +23,11 @@ import httpx
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT
 from mi_fitness_mcp.config import config_lock, load_config, save_config
-from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
+from mi_fitness_mcp.security import (
+    ProxyConfigurationError,
+    build_async_http_client,
+    xiaomi_https_url,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +186,8 @@ async def login_with_password(
             step2 = _parse_xiaomi_json(step2_resp.text)
     except PasswordLoginError:
         raise
+    except ProxyConfigurationError as exc:
+        raise PasswordLoginError(str(exc), code="proxy_configuration", status_code=503) from None
     except httpx.HTTPError as exc:
         logger.warning("Xiaomi password login HTTP error (%s)", type(exc).__name__)
         raise PasswordLoginError(

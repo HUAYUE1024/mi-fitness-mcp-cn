@@ -163,9 +163,16 @@ def cmd_doctor(args):
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.config import get_config_path
+    from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
     from mi_fitness_mcp.storage import Database
 
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
+    try:
+        import asyncio
+        asyncio.run(build_async_http_client().aclose())
+        print("✅ HTTP 客户端与代理配置可加载（未测试网络连通性）")
+    except ProxyConfigurationError as exc:
+        _fail(str(exc))
     config_path = get_config_path()
     print(f"配置文件： {config_path}")
     if not config_path.exists():
@@ -174,10 +181,8 @@ def cmd_doctor(args):
         config, user_id, pass_token = load_default_account()
         print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}）")
         if user_id and pass_token:
-            print(f"✅ 已找到 Mi Fitness 凭据（User ID: {user_id}）")
+            print("✅ 已找到 Mi Fitness 凭据")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
-            import asyncio
-
             connected, data_types, _ = asyncio.run(_check_adapter_health(adapter))
             print(f"   连接状态： {'✅ 已连接' if connected else '❌ 连接失败 — ' + str(adapter.last_error)}")
             if connected:

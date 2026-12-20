@@ -601,11 +601,8 @@ async def test_iter_sleep_sessions_edge_cases_zero_empty_duration_and_legacy_sho
 async def test_connect_handles_malformed_no_proxy_and_client_build_error(monkeypatch):
     monkeypatch.setenv("NO_PROXY", "localhost,127.0.0.1,[::1]")
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
-    client = adapter._build_client()
-    try:
-        assert client._trust_env is False
-    finally:
-        await client.aclose()
+    with pytest.raises(ValueError, match="NO_PROXY"):
+        adapter._build_client()
 
     def boom():
         raise RuntimeError("proxy init exploded")

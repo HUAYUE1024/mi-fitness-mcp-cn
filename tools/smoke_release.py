@@ -211,6 +211,43 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
     print("PASS agent stdio: 5 read-only tools, structured results + short text, direct sync blocked; CLI brief", flush=True)
 
 
+def smoke_qr(home: Path, env: dict[str, str]) -> None:
+    # Exercise the installed HTTPX SOCKS transport constructor, intercepting every
+    # request before any network I/O. No configured account or OS keyring needed.
+    check = """
+import httpx
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import patch
+from mi_fitness_mcp.api import _auth
+
+async def fake(self, request, **kwargs):
+    assert request.url.host == "account.xiaomi.com" and "deviceId=" in request.headers["cookie"]
+    if request.url.path == "/qr":
+        return httpx.Response(200, request=request, content=b"demo")
+    if request.url.path == "/poll":
+        return httpx.Response(200, request=request, json={"code": 1})
+    return httpx.Response(200, request=request, json={
+        "qr": "https://account.xiaomi.com/qr", "lp": "https://account.xiaomi.com/poll",
+    })
+
+async def run():
+    state = SimpleNamespace(demo=False, qr_sessions={})
+    req = SimpleNamespace(app=SimpleNamespace(state=state))
+    with patch.object(httpx.AsyncClient, "send", fake), patch.object(_auth, "_login_device_id", return_value="demo"):
+        ticket = await _auth.qr_start(req)
+        token = ticket["qr_token"]
+        assert (await _auth.qr_poll(token, req))["status"] == "waiting"
+        await _auth._close_qr(state.qr_sessions[token])
+
+asyncio.run(run())
+"""
+    isolated = {k: v for k, v in env.items() if not k.lower().endswith("_proxy")}
+    isolated["ALL_PROXY"] = "socks5://127.0.0.1:1"
+    subprocess.run([sys.executable, "-I", "-c", check], env=isolated, cwd=home, check=True, timeout=15)
+    print("PASS installed SOCKS QR start/poll (mock, offline)", flush=True)
+
+
 def main() -> None:
     assert sys.prefix != sys.base_prefix and Path(mi_fitness_mcp.__file__).resolve().is_relative_to(Path(sys.prefix).resolve()), (
         "Install the release wheel (not an editable source checkout) in a clean venv"
@@ -224,6 +261,7 @@ def main() -> None:
         env = demo_env(home)
         smoke_cli_entrypoints(home, env, installed)
         smoke_web(home, env, installed, window)
+        smoke_qr(home, env)
         asyncio.run(smoke_mcp(home, env, installed, window))
     print(f"PASS installed wheel {installed}")
 

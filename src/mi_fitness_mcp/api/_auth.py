@@ -8,6 +8,7 @@ import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import anyio
 import httpx
@@ -15,15 +16,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
-from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT
+from mi_fitness_mcp.adapters.mi_fitness_cloud import KNOWN_REGIONS, XIAOMI_USER_AGENT
 from mi_fitness_mcp.auth import save_default_account
 from mi_fitness_mcp.auth.password_login import (
     PasswordLoginError,
+    _login_device_id,
     _normalize_xiaomi_user_id,
     login_with_password,
 )
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.security import (
+    ProxyConfigurationError,
     build_async_http_client,
     xiaomi_https_url,
 )
@@ -54,23 +57,24 @@ def _normalize_region(region: str | None) -> str:
     return normalized
 
 
-def _clear_client_cookies(client: Any) -> None:
-    cookies = getattr(client, "cookies", None)
-    if cookies is not None and hasattr(cookies, "clear"):
-        cookies.clear()
-
-
-def _get_qr_http_client(state: Any) -> httpx.AsyncClient:
-    client = getattr(state, "qr_http_client", None)
-    if client is None:
-        client = build_async_http_client(
-            follow_redirects=False,
+def _get_qr_http_client(session: dict) -> httpx.AsyncClient:
+    if "client" not in session:
+        cookies = httpx.Cookies()
+        cookies.set("deviceId", session["device_id"], domain="account.xiaomi.com")
+        session["client"] = build_async_http_client(
+            follow_redirects=False, cookies=cookies,
             timeout=httpx.Timeout(connect=5.0, read=20.0, write=10.0, pool=5.0),
-            limits=httpx.Limits(max_keepalive_connections=5, max_connections=10, keepalive_expiry=60.0),
             headers={"User-Agent": XIAOMI_USER_AGENT},
         )
-        state.qr_http_client = client
-    return client
+    return session["client"]
+
+
+async def _close_qr(session: dict) -> None:
+    session.pop("png", None)
+    session.pop("lp", None)
+    client = session.pop("client", None)
+    if client is not None:
+        await client.aclose()
 
 
 class CreateKeyRequest(BaseModel):
@@ -380,12 +384,16 @@ def _parse_login_payload(text: str) -> dict:
     return parsed
 
 
-def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
+async def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
     now = time.time()
-    for token in [t for t, s in sessions.items() if now - s["created_at"] > s["expires_in"] + 60]:
-        sessions.pop(token, None)
-    for token in sorted(sessions, key=lambda t: sessions[t]["created_at"])[:-QR_MAX_SESSIONS]:
-        sessions.pop(token, None)
+    for token, sess in list(sessions.items()):
+        if sess.get("polling") or sess["status"] == "issuing":
+            continue
+        if now - sess["created_at"] > sess["expires_in"] + 10:
+            sessions.pop(token, None)
+            await _close_qr(sess)
+    if len(sessions) >= QR_MAX_SESSIONS:
+        raise HTTPException(429, "扫码会话过多，请稍后再试")
 
 
 @router.post("/api/auth/qr/start")
@@ -394,7 +402,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(region)
-    _prune_qr_sessions(state.qr_sessions)
+    await _prune_qr_sessions(state.qr_sessions)
     params = {
         "_qrsize": "480",
         "qs": "%3Fsid%3Dxiaomiio%26_json%3Dtrue",
@@ -405,43 +413,50 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         "_locale": "zh_CN",
         "_dc": str(int(time.time() * 1000)),
     }
-    client = _get_qr_http_client(state)
-    _clear_client_cookies(client)
+    session = {"device_id": await anyio.to_thread.run_sync(_login_device_id)}
     try:
+        client = _get_qr_http_client(session)
         resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
         data = _parse_login_payload(resp.text)
         if "qr" not in data or "lp" not in data:
-            raise HTTPException(status_code=502, detail=f"小米未返回二维码: {list(data)[:8]}")
+            raise HTTPException(status_code=502, detail="小米未返回完整二维码")
         expires_in = int(data.get("timeout") or 300)
         poll_url = xiaomi_https_url(data["lp"])
         login_url = data.get("loginUrl", "") or ""
         if login_url:
             login_url = xiaomi_https_url(login_url)
-        qr_resp = await client.get(xiaomi_https_url(data["qr"]))
+        qr_url = xiaomi_https_url(data["qr"])
+        regions = [str(data.get("dc", ""))]
+        for url in (login_url, poll_url, qr_url):
+            regions.extend(parse_qs(urlsplit(url).query).get("dc", []))
+        if any(dc.lower() in KNOWN_REGIONS and dc.lower() != region for dc in regions):
+            raise HTTPException(409, "扫码票据与所选区域不符，请检查账号区域和网络出口，或改用密码登录")
+        qr_resp = await client.get(qr_url)
         qr_resp.raise_for_status()
-        png = qr_resp.content
+        if not 0 < expires_in <= 3600:
+            raise ValueError("invalid expiry")
+        if len(state.qr_sessions) >= QR_MAX_SESSIONS:
+            raise HTTPException(429, "扫码会话过多，请稍后再试")
+        session.update(lp=poll_url, region=region, created_at=time.time(),
+                       expires_in=expires_in, status="waiting", png=qr_resp.content)
+    except ProxyConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from None
     except httpx.HTTPError as exc:
         raise HTTPException(status_code=502, detail="请求小米登录服务失败") from exc
     except (ValueError, TypeError, OverflowError) as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
     finally:
-        _clear_client_cookies(client)
+        if "status" not in session:
+            await _close_qr(session)
 
     token = uuid.uuid4().hex
-    state.qr_sessions[token] = {
-        "lp": poll_url,
-        "region": region,
-        "created_at": time.time(),
-        "expires_in": expires_in,
-        "status": "waiting",
-        "png": png,
-    }
+    state.qr_sessions[token] = session
     return {
         "qr_token": token,
         "qr_image": f"/api/auth/qr/{token}.png",
         "login_url": login_url,
         "expires_in": expires_in,
-        "instruction": "用小米运动健康/小米账号 App 扫码，或在浏览器打开 login_url 确认；然后轮询 /api/auth/qr/poll?token=...",
+        "instruction": "手机打开「设置 → 小米账号」扫一扫，在手机上确认。",
     }
 
 
@@ -464,16 +479,16 @@ async def qr_poll(token: str, request: Request) -> dict:
     if sess["status"] == "confirmed":
         # Key 只在确认那一次返回，之后再轮询不会重复泄露
         return {"status": "confirmed", "user_id": sess.get("user_id"), "api_key": None}
-    if sess["status"] == "issuing":
+    if sess.get("polling") or sess["status"] == "issuing":
         return {"status": "waiting"}
     if time.time() - sess["created_at"] > sess["expires_in"] + 10:
         sess["status"] = "expired"
-        sess.pop("png", None)
+        await _close_qr(sess)
         return {"status": "expired"}
 
-    client = _get_qr_http_client(state)
-    _clear_client_cookies(client)
+    sess["polling"] = True
     try:
+        client = _get_qr_http_client(sess)
         resp = await client.get(sess["lp"], timeout=15)
         body = _parse_login_payload(resp.text) if resp.status_code == 200 else {}
     except httpx.HTTPError:
@@ -481,21 +496,16 @@ async def qr_poll(token: str, request: Request) -> dict:
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
     finally:
-        _clear_client_cookies(client)
+        sess.pop("polling", None)
     code = body.get("code")
     user_id = _normalize_xiaomi_user_id(body.get("userId"))
     if not (type(code) is int and code == 0 and user_id):
         return {"status": "waiting"}
-    # Another poll may have issued (or started issuing) a key during the network await.
-    if sess["status"] == "confirmed":
-        return {"status": "confirmed", "user_id": sess.get("user_id"), "api_key": None}
-    if sess["status"] == "issuing":
-        return {"status": "waiting"}
-
     raw_pass_token = body.get("passToken")
     pass_token = raw_pass_token.strip() if isinstance(raw_pass_token, str) else ""
     if not pass_token:
         sess.update(status="confirmed", user_id=user_id)
+        await _close_qr(sess)
         return {
             "status": "confirmed",
             "user_id": user_id,
@@ -509,7 +519,7 @@ async def qr_poll(token: str, request: Request) -> dict:
                 _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
             )
             sess.update(status="confirmed", user_id=user_id)
-            sess.pop("png", None)
+            await _close_qr(sess)
     except Exception:
         sess["status"] = "waiting"
         raise

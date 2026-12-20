@@ -126,20 +126,20 @@ def cors_origins_from_env() -> list[str]:
     return [o.strip() for o in origins if o.strip().startswith(("http://", "https://"))]
 
 
+class ProxyConfigurationError(ValueError):
+    """Safe to display: never include proxy addresses or HTTPX exception messages."""
+
+
 def build_async_http_client(**kwargs: Any):
-    """Build an httpx.AsyncClient, falling back to trust_env=False on malformed proxy/NO_PROXY env."""
+    """Never silently route cloud traffic outside a configured proxy."""
     import httpx
 
     try:
         return httpx.AsyncClient(**kwargs)
-    except (httpx.InvalidURL, ValueError) as exc:
-        if kwargs.get("trust_env") is False:
-            raise
-        logger.warning(
-            "Ignoring malformed proxy/NO_PROXY environment setting (%s); falling back to direct connection",
-            exc,
-        )
-        return httpx.AsyncClient(**{**kwargs, "trust_env": False})
+    except ImportError:
+        raise ProxyConfigurationError('SOCKS 代理依赖缺失，请安装 httpx[socks] 后重试') from None
+    except (httpx.InvalidURL, ValueError):
+        raise ProxyConfigurationError("代理配置无效，请检查 HTTP(S)_PROXY、ALL_PROXY 和 NO_PROXY 的 IPv6 格式") from None
 
 
 # ------------------------------------------------------- Encrypted local vault

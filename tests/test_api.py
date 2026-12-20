@@ -39,6 +39,7 @@ def test_context_overflow_warns_without_evicting_active_syncs(caplog):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(auth_routes, "_login_device_id", lambda: "A" * 16)
     db_path = tmp_path / "api.db"
     generate_demo_data(Database(db_path), days=30)
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
@@ -878,7 +879,7 @@ def test_overview_uses_the_date_in_its_cache_key(client, monkeypatch):
 
 def test_qr_client_has_the_same_user_agent_as_the_adapter(monkeypatch):
     monkeypatch.setattr(auth_routes, "build_async_http_client", lambda **kw: kw)
-    assert auth_routes._get_qr_http_client(SimpleNamespace())["headers"] == {
+    assert auth_routes._get_qr_http_client({"device_id": "synthetic"})["headers"] == {
         "User-Agent": auth_routes.XIAOMI_USER_AGENT,
     }
 
@@ -1365,3 +1366,71 @@ def test_docs_respect_key_gate(client, monkeypatch, url):
     monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
     assert client.get(url).status_code == 401
     assert client.get(url, headers={"X-API-Key": "test-api"}).status_code == 200
+
+
+
+def test_qr_ticket_region_and_session_cookies(client, monkeypatch):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    clients = []
+    seen = []
+
+    def transport(req):
+        assert "deviceId=" + "A" * 16 in req.headers["cookie"]
+        if req.url.path.endswith("/image"):
+            assert "ticket=demo" in req.headers["cookie"]
+            return httpx.Response(200, content=b"fake")
+        if req.url.path.endswith("/poll"):
+            seen.append(req.headers["cookie"])
+            return httpx.Response(200, json={"code": 1})
+        return httpx.Response(200, headers={"set-cookie": "ticket=demo; Path=/"}, json={
+            "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll",
+            "loginUrl": "https://account.xiaomi.com/login?dc=cn",
+        })
+
+    def build(**kw):
+        clients.append(httpx.AsyncClient(transport=httpx.MockTransport(transport), **kw))
+        return clients[-1]
+
+    monkeypatch.setattr(auth_routes, "build_async_http_client", build)
+    assert client.post("/api/auth/qr/start?region=sg").status_code == 409
+    assert clients[0].is_closed and not state.qr_sessions
+    for _ in range(2):
+        data = client.post("/api/auth/qr/start?region=cn").json()
+        assert "设置" in data["instruction"] and "运动健康" not in data["instruction"]
+        token = data["qr_token"]
+        assert client.get("/api/auth/qr/poll", params={"token": token}).json()["status"] == "waiting"
+    assert len(clients) == 3 and clients[1] is not clients[2]
+    assert len(seen) == 2 and all("ticket=demo" in cookie for cookie in seen)
+
+
+async def test_qr_poll_single_inflight(monkeypatch):
+    started, finish = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def get(*_, **__):
+        calls.append(1)
+        started.set()
+        await finish.wait()
+        return httpx.Response(200, json={"code": 1})
+
+    state = SimpleNamespace(demo=False, qr_sessions={})
+    seed_qr_session(state)
+    req = SimpleNamespace(app=SimpleNamespace(state=state))
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    task = asyncio.create_task(auth_routes.qr_poll("fixture", req))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        assert await asyncio.wait_for(auth_routes.qr_poll("fixture", req), 2) == {"status": "waiting"}
+        assert calls == [1]
+    finally:
+        finish.set()
+        await task
+
+
+def test_qr_proxy_error_has_no_credentials(client, monkeypatch):
+    monkeypatch.setattr(client.app.state, "demo", False)
+    monkeypatch.setenv("HTTPS_PROXY", "bad://private.invalid")
+    monkeypatch.setattr(httpx.AsyncClient, "send", lambda *a, **kw: pytest.fail("unexpected cloud request"))
+    response = client.post("/api/auth/qr/start")
+    assert response.status_code == 503 and "NO_PROXY" in response.text and "private" not in response.text

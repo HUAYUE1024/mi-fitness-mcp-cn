@@ -344,15 +344,12 @@ def test_host_allowed_rejects_spoofed_suffixes_supports_ipv6_and_handles_whitesp
 
 
 @pytest.mark.asyncio
-async def test_build_async_http_client_accepts_explicit_trust_env_true(monkeypatch):
+async def test_bad_proxy_never_falls_back_to_direct_connection(monkeypatch):
     from mi_fitness_mcp.security import build_async_http_client
 
     monkeypatch.setenv("NO_PROXY", "localhost,[::1]")
-    client = build_async_http_client(trust_env=True)
-    try:
-        assert client._trust_env is False
-    finally:
-        await client.aclose()
+    with pytest.raises(ValueError, match="NO_PROXY"):
+        build_async_http_client(trust_env=True)
 
 
 def test_save_mi_fitness_token_rolls_back_on_partial_keyring_failure(monkeypatch):

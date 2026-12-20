@@ -178,7 +178,6 @@ async def lifespan(app: FastAPI):
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
     app.state.response_cache = TTLCache("api_json", copy_on_read=False)
     app.state.key_last_touched = {}
-    app.state.qr_http_client = None
     try:
         yield
     finally:
@@ -205,10 +204,10 @@ async def lifespan(app: FastAPI):
                 if ctx.adapter:
                     with suppress(Exception):
                         await ctx.adapter.close()
-            if app.state.qr_http_client is not None:
-                with suppress(Exception):
-                    await app.state.qr_http_client.aclose()
-                app.state.qr_http_client = None
+            for session in app.state.qr_sessions.values():
+                if client := session.get("client"):
+                    with suppress(Exception):
+                        await client.aclose()
         finally:
             if hasattr(db, "close"):
                 await asyncio.to_thread(db.close)
