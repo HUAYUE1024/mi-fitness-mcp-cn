@@ -27,6 +27,7 @@ from mi_fitness_mcp.auth.password_login import (
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.security import (
     ProxyConfigurationError,
+    api_key_id,
     build_async_http_client,
     xiaomi_https_url,
 )
@@ -100,7 +101,8 @@ def _create_key_record(
     db: Database, user_id: str, pass_token: str, region: str, label: str | None
 ) -> str:
     key = "mif_sk_" + secrets.token_hex(20)
-    if not contexts.store_api_key_secret(key, pass_token):
+    identifier = api_key_id(key)
+    if not contexts.store_api_key_secret(identifier, pass_token):
         raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
     try:
         with db._write_lock, db._get_connection() as conn:
@@ -108,17 +110,17 @@ def _create_key_record(
             conn.execute(
                 "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
                 "VALUES (?,?,?,'',?,?)",
-                (key, label, user_id, region, datetime.now(UTC).isoformat()),
+                (identifier, label, user_id, region, datetime.now(UTC).isoformat()),
             )
             conn.commit()
     except Exception:
-        contexts.delete_api_key_secret(key)
+        contexts.delete_api_key_secret(identifier)
         raise
     return key
 
 
 def _mask(key: str) -> str:
-    return key[:12] + "…" + key[-4:]
+    return key[:16] + "…"
 
 
 async def _issue_verified_key(
@@ -313,7 +315,7 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
             active_rows = conn.execute(
                 "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
             ).fetchall()
-            matches = [r for r in active_rows if r["key"].startswith(key_prefix)]
+            matches = [r for r in active_rows if r["key"][:16].startswith(key_prefix) or r["key"] == api_key_id(key_prefix)]
             if not matches:
                 conn.rollback()
                 raise HTTPException(status_code=404, detail="没有匹配的 Key")

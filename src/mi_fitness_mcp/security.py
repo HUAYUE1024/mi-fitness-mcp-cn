@@ -458,9 +458,17 @@ def delete_secret(account: str) -> None:
     delete_secrets((account,))
 
 
+def api_key_id(raw: str) -> str:
+    """One-way lookup for random bearer keys. Never trust a header as a stored ID."""
+    digest = hashlib.sha256(raw.encode()).hexdigest()
+    prefix = raw[:16] if len(raw) >= 40 else "mif_sk_" + digest[:9]
+    return f"{prefix}:sha256:{digest}"
+
+
 def _account_for(api_key: str) -> str:
-    digest = hashlib.sha256(api_key.encode()).hexdigest()[:16]
-    return f"apikey_{digest}"
+    # Match the historical vault address without keeping the bearer in SQLite.
+    digest = api_key.partition(":sha256:")[2] or hashlib.sha256(api_key.encode()).hexdigest()
+    return f"apikey_{digest[:16]}"
 
 
 def store_api_key_secret(api_key: str, pass_token: str) -> bool:

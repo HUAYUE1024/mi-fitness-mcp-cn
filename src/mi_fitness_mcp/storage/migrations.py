@@ -6,10 +6,19 @@ import sqlite3
 import time
 from pathlib import Path
 
+from mi_fitness_mcp.security import api_key_id
+
 from .schema import TABLES, Table
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 8  # Completed sync days are not observations.
+SCHEMA_VERSION = 9  # 8: completed days, 9: non-replayable API key identifiers.
+
+
+def migrate_key_ids(conn: sqlite3.Connection) -> None:
+    legacy = conn.execute("SELECT key FROM api_keys WHERE instr(key, ':sha256:') = 0").fetchall()
+    if legacy:
+        conn.execute("PRAGMA secure_delete=ON")
+        conn.executemany("UPDATE api_keys SET key=? WHERE key=?", ((api_key_id(k), k) for k, in legacy))
 
 
 class StorageMigrations:
@@ -65,6 +74,7 @@ class StorageMigrations:
                     closed INTEGER NOT NULL, PRIMARY KEY(user_id, data_type, day)
                 ) WITHOUT ROWID
             """)
+            migrate_key_ids(conn)
             self._migrate_legacy_cursor(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()

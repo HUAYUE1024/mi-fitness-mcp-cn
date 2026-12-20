@@ -764,7 +764,7 @@ def test_revoke_key_evicts_and_closes_cached_user_context(client, monkeypatch):
 
     state = client.app.state
     key = auth_routes._create_key_record(state.db, "u-rev", "secret-tok", "cn", "rev-test")
-    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: "secret-tok" if k == key else None)
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: "secret-tok" if k == auth_routes.api_key_id(key) else None)
     ctx = state.contexts[("u-rev", "secret-tok", "cn")] = api_context.UserContext(
         "u-rev", "cn", adapter=FakeAdapter()
     )
@@ -1011,14 +1011,14 @@ def test_revocation_during_context_resolution_does_not_recreate_context(client, 
 
     def revoke_while_loading(_key):
         with state.db._write_lock, state.db._get_connection() as conn:
-            conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (key,))
+            conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (auth_routes.api_key_id(key),))
             conn.commit()
         return "fixture"
 
     monkeypatch.setattr(api_context, "load_api_key_secret", revoke_while_loading)
     response = client.get("/api/overview", headers={"X-API-Key": key})
     assert response.status_code == 401
-    assert not state.contexts and state.secret_cache.get(key)[0] is False
+    assert not state.contexts and state.secret_cache.get(auth_routes.api_key_id(key))[0] is False
 
 
 def test_revocation_reads_sibling_secrets_outside_map_lock(client, monkeypatch):
@@ -1434,3 +1434,17 @@ def test_qr_proxy_error_has_no_credentials(client, monkeypatch):
     monkeypatch.setattr(httpx.AsyncClient, "send", lambda *a, **kw: pytest.fail("unexpected cloud request"))
     response = client.post("/api/auth/qr/start")
     assert response.status_code == 503 and "NO_PROXY" in response.text and "private" not in response.text
+
+
+
+def test_stored_api_key_is_not_a_bearer_and_revocation_still_works(client):
+    db = client.app.state.db
+    key = auth_routes._create_key_record(db, "u", "fake", "cn", None)
+    row = db.api_key_row(key)
+    identifier = row["key"]
+    assert key not in identifier and identifier[:16] == key[:16]
+    assert db.api_key_row(identifier) is None
+    assert client.get("/api/info", headers={"X-API-Key": identifier}).status_code == 401
+    assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 200
+    assert client.delete("/api/auth/keys/" + key[:16]).status_code == 200
+    assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 401

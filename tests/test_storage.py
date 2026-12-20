@@ -278,3 +278,25 @@ def test_two_openers_serialize_one_legacy_migration(tmp_path):
     with ThreadPoolExecutor(max_workers=2) as pool:
         opened = [pool.submit(open_db) for _ in range(2)]
         assert [f.result(timeout=6) for f in opened] == [1, 1]
+
+
+
+def test_api_key_upgrade_keeps_keyring_address_and_revoked_flag(tmp_path):
+    from mi_fitness_mcp.security import _account_for
+
+    path = tmp_path / "upgrade.db"
+    key = "mif_sk_" + "a" * 40
+    db = Database(path)
+    with db._get_connection() as conn:
+        conn.execute("INSERT INTO api_keys(key,user_id,pass_token,created_at,revoked) VALUES (?, 'u', '', 'now', 1)", (key,))
+        conn.execute("PRAGMA user_version=7")
+        conn.commit()
+    db.close()
+    db = Database(path)
+    try:
+        row = db.api_key_row(key)
+        assert row["revoked"] and key not in row["key"]
+        assert _account_for(key) == _account_for(row["key"])
+        assert db.api_key_row(row["key"]) is None
+    finally:
+        db.close()

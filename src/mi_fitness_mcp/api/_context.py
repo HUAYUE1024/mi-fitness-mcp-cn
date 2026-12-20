@@ -32,6 +32,7 @@ from mi_fitness_mcp.services.sync_service import (
     SyncService,
 )
 from mi_fitness_mcp.storage import Database
+from mi_fitness_mcp.storage.migrations import migrate_key_ids
 
 logger = logging.getLogger(__name__)
 MAX_USER_CONTEXTS = 64
@@ -133,6 +134,7 @@ def _migrate_key_secrets(db: Database) -> None:
     """历史版本把 passToken 明文存在 api_keys 表：移入系统 keyring 并清空列，已吊销的一并清理。"""
     with db._write_lock, db._get_connection() as conn:
         conn.execute("BEGIN IMMEDIATE")
+        migrate_key_ids(conn)
         for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
             if store_api_key_secret(row["key"], row["pass_token"]):
                 conn.execute("UPDATE api_keys SET pass_token = '' WHERE key = ?", (row["key"],))
@@ -263,17 +265,18 @@ def _resolve_context(request: Request) -> UserContext:
             row = dict(db_row) if db_row is not None else None
         if row is None or row["revoked"]:
             raise HTTPException(status_code=401, detail="Invalid API key")
+        identifier = row["key"]
         # passToken 优先读内存短 TTL 缓存 → 系统 keyring → DB 降级列
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
         hit, cached_secret = (
-            secret_cache.get(header) if secret_cache is not None else (False, None)
+            secret_cache.get(identifier) if secret_cache is not None else (False, None)
         )
         if hit:
             pass_token = cached_secret
         else:
-            pass_token = load_api_key_secret(header) or row["pass_token"]
+            pass_token = load_api_key_secret(identifier) or row["pass_token"]
             if pass_token and secret_cache is not None:
-                secret_cache.set(header, pass_token, API_KEY_SECRET_TTL_SECONDS)
+                secret_cache.set(identifier, pass_token, API_KEY_SECRET_TTL_SECONDS)
         if not pass_token:
             raise HTTPException(status_code=401, detail="API key credentials unavailable")
         cache_key = (row["user_id"], pass_token, row["region"])
@@ -286,7 +289,7 @@ def _resolve_context(request: Request) -> UserContext:
                 current = state.db.api_key_row(header)
                 if current is None or current["revoked"]:
                     if secret_cache is not None:
-                        secret_cache.delete(header)
+                        secret_cache.delete(identifier)
                     raise HTTPException(status_code=401, detail="Invalid API key")
                 with state.context_lock:
                     ctx = state.contexts.get(cache_key)
@@ -303,14 +306,14 @@ def _resolve_context(request: Request) -> UserContext:
                 state.contexts.move_to_end(cache_key)
             now_mono = time.monotonic()
             touched = state.key_last_touched
-            should_touch = now_mono - touched.get(header, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
+            should_touch = now_mono - touched.get(identifier, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
             if should_touch:
-                touched[header] = now_mono
+                touched[identifier] = now_mono
         if should_touch:
             with state.db._write_lock, state.db._get_connection() as conn:
                 conn.execute(
                     "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
-                    (datetime.now(UTC).isoformat(), header),
+                    (datetime.now(UTC).isoformat(), identifier),
                 )
                 conn.commit()
     if ctx is None or ctx.query_service is None:

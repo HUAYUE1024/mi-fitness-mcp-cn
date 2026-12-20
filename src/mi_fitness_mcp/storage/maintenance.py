@@ -17,7 +17,7 @@ _COLUMNS["sync_days"] = ["closed", "data_type", "day", "user_id"]
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
     version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
-    if version not in (7, SCHEMA_VERSION):
+    if version not in (7, 8, SCHEMA_VERSION):
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")

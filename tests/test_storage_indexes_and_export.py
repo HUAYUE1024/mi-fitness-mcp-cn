@@ -539,7 +539,7 @@ def test_api_key_write_helpers_serialize_with_db_write_lock(tmp_path, monkeypatc
             )
             conn.commit()
         _migrate_key_secrets(db)
-        assert secrets_store["mif_sk_legacy"] == "plain_secret"
+        assert secrets_store[db.api_key_row("mif_sk_legacy")["key"]] == "plain_secret"
         assert db.api_key_row("mif_sk_legacy")["pass_token"] == ""
     finally:
         db.close()

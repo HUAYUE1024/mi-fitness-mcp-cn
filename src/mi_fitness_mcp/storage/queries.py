@@ -10,6 +10,8 @@ from contextlib import AbstractContextManager, contextmanager
 from datetime import date, datetime, timedelta
 from typing import Any
 
+from mi_fitness_mcp.security import api_key_id
+
 from .schema import STEP_OBSERVED, TABLES, Table
 
 _DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
@@ -808,4 +810,4 @@ class StorageQueries:
 
     def api_key_row(self, key: str) -> sqlite3.Row | None:
         with self._get_connection() as conn:
-            return conn.execute("SELECT * FROM api_keys WHERE key = ?", (key,)).fetchone()
+            return conn.execute("SELECT * FROM api_keys WHERE key = ?", (api_key_id(key),)).fetchone()
