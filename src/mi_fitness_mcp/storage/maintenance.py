@@ -12,14 +12,20 @@ from .schema import TABLES
 _COLUMNS = {t.name: sorted(t.all_columns) for t in TABLES.values()}
 _COLUMNS["sync_cursor"] = ["data_type", "last_record_timestamp", "last_sync_at", "user_id"]
 
+_COLUMNS["sync_days"] = ["closed", "data_type", "day", "user_id"]
+
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
-    if conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0] != SCHEMA_VERSION:
+    version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
+    if version not in (7, SCHEMA_VERSION):
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")
     counts, duplicates = {}, {}
     for table, expected in _COLUMNS.items():
+        if version == 7 and table == "sync_days":
+            counts[table] = 0
+            continue
         kind = conn.execute(
             f"SELECT type FROM {schema}.sqlite_schema WHERE name = ?", (table,)
         ).fetchone()
@@ -58,6 +64,8 @@ def maintain(source: Path, output: Path | None = None) -> dict:
                 conn.execute("BEGIN")
                 original = _inspect(conn, "src")
                 for table, columns in _COLUMNS.items():
+                    if not original["rows"][table]:
+                        continue
                     names = ", ".join(columns)
                     conn.execute(f"INSERT INTO main.{table} ({names}) SELECT {names} FROM src.{table}")
             if conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()[0]:

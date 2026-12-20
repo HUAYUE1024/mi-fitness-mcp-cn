@@ -144,7 +144,7 @@ class SyncService:
 
         if start_dt is None:
             state = None if force_full else self.db.get_sync_state(self.user_id, data_type)
-            cursor = state and state.get("last_record_timestamp")
+            cursor = state and (state.get("completed_through") or state.get("last_record_timestamp"))
             if cursor:
                 last = datetime.fromisoformat(cursor).toordinal()
                 # Daily activity can receive the previous day's data throughout today.
@@ -258,7 +258,10 @@ class SyncService:
             "chunks": chunks,
         }
 
-    def _persist_chunk(self, data_type: str, records: list[Any], cursor_attr: str | None) -> dict[str, int]:
+    def _persist_chunk(
+        self, data_type: str, records: list[Any], cursor_attr: str | None,
+        completed: tuple[str, str] | None = None,
+    ) -> dict[str, int]:
         if cursor_attr is None:
             # A historical repair is not proof of continuous incremental coverage.
             return self.db.upsert_with_cursor(data_type, records, self.user_id, None)
@@ -269,8 +272,8 @@ class SyncService:
                 t = get_time(rec)
                 if t is not None and (latest is None or t > latest):
                     latest = t
-        if latest is not None and hasattr(self.db, "upsert_with_cursor"):
-            return self.db.upsert_with_cursor(data_type, records, self.user_id, latest)
+        if hasattr(self.db, "upsert_with_cursor"):
+            return self.db.upsert_with_cursor(data_type, records, self.user_id, latest, completed=completed)
         stats = self.db.upsert(data_type, records)
         if latest is not None:
             # Compatibility for lightweight storage implementations without chunk transactions.
@@ -311,11 +314,11 @@ class SyncService:
                 timeout.reschedule(None)
             if len(records) >= 50:
                 write = asyncio.get_running_loop().run_in_executor(
-                    None, self._persist_chunk, data_type, records, cursor_attr
+                    None, self._persist_chunk, data_type, records, cursor_attr, (start_date, end_date)
                 )
                 stats = await _finish_worker_on_cancel(write)
             else:
-                stats = self._persist_chunk(data_type, records, cursor_attr)
+                stats = self._persist_chunk(data_type, records, cursor_attr, (start_date, end_date))
 
         logger.info("Synced %s %s..%s: %s", data_type, start_date, end_date, stats)
         return {"data_type": data_type, **stats, "start_date": start_date, "end_date": end_date}

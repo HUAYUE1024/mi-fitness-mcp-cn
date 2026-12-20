@@ -10,7 +10,7 @@ import time
 import weakref
 from collections.abc import Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -238,6 +238,7 @@ class Database(StorageMigrations, StorageQueries):
         records: Iterable[BaseModel],
         user_id: str,
         last_record_ts: datetime | str | None = None,
+        *, completed: tuple[str, str] | None = None,
     ) -> dict[str, int]:
         """Commit a synchronized chunk and its cursor in one transaction."""
         def account_records() -> Iterator[BaseModel]:
@@ -246,14 +247,14 @@ class Database(StorageMigrations, StorageQueries):
                     raise ValueError("Synchronized rows must belong to the cursor's account")
                 yield record
 
-        cursor = (user_id, last_record_ts) if last_record_ts is not None else None
+        cursor = (user_id, last_record_ts, completed) if last_record_ts is not None or completed else None
         return self._upsert(data_type, account_records(), cursor)
 
     def _upsert(
         self,
         data_type: str,
         records: Iterable[BaseModel],
-        sync_cursor: tuple[str, datetime | str] | None = None,
+        sync_cursor: tuple[str, datetime | str | None, tuple[str, str] | None] | None = None,
     ) -> dict[str, int]:
         if data_type == "sleep":
             return self._upsert_sleep(cast("Iterable[SleepSession]", records), sync_cursor)
@@ -306,8 +307,8 @@ class Database(StorageMigrations, StorageQueries):
                 stats["updated"] += updated
                 stats["skipped"] += existing - updated
             if sync_cursor is not None:
-                user_id, last_record_ts = sync_cursor
-                self._write_sync_cursor(conn, user_id, data_type, last_record_ts)
+                user_id, last_record_ts, completed = sync_cursor
+                self._write_sync_cursor(conn, user_id, data_type, last_record_ts, completed)
             conn.commit()
             if stats["added"] or stats["updated"] or sync_cursor is not None:
                 self._write_seq += 1
@@ -316,7 +317,7 @@ class Database(StorageMigrations, StorageQueries):
     def _upsert_sleep(
         self,
         records: Iterable[SleepSession],
-        sync_cursor: tuple[str, datetime | str] | None,
+        sync_cursor: tuple[str, datetime | str | None, tuple[str, str] | None] | None,
     ) -> dict[str, int]:
         batch = list(records)
         if not batch and sync_cursor is None:
@@ -326,8 +327,8 @@ class Database(StorageMigrations, StorageQueries):
             before = conn.total_changes
             stats = write_sleep_sessions(conn, batch)
             if sync_cursor is not None:
-                user_id, last_record_ts = sync_cursor
-                self._write_sync_cursor(conn, user_id, "sleep", last_record_ts)
+                user_id, last_record_ts, completed = sync_cursor
+                self._write_sync_cursor(conn, user_id, "sleep", last_record_ts, completed)
             conn.commit()
             if conn.total_changes != before:
                 self._write_seq += 1
@@ -372,8 +373,20 @@ class Database(StorageMigrations, StorageQueries):
 
     @staticmethod
     def _write_sync_cursor(
-        conn: sqlite3.Connection, user_id: str, data_type: str, last_record_ts: datetime | str | None
+        conn: sqlite3.Connection, user_id: str, data_type: str, last_record_ts: datetime | str | None,
+        completed: tuple[str, str] | None = None,
     ) -> None:
+        if completed:
+            start, end = map(date.fromisoformat, completed)
+            today = date.today()
+            if start > today:
+                return
+            days = (start + timedelta(days=i) for i in range((min(today, end) - start).days + 1))
+            conn.executemany(
+                "INSERT INTO sync_days VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET "
+                "closed = MAX(closed, excluded.closed)",
+                ((user_id, data_type, day.isoformat(), day < today) for day in days),
+            )
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
         )
@@ -392,10 +405,22 @@ class Database(StorageMigrations, StorageQueries):
 
     # ------------------------------------------------------------------- reads
 
+    def synced_days(self, user_id: str, data_type: str, start: str, end: str) -> list[str]:
+        """Only a successful fetch after a day ended can prove a full day without events."""
+        with self._get_connection() as conn:
+            return [r[0] for r in conn.execute(
+                "SELECT day FROM sync_days WHERE user_id=? AND data_type=? "
+                "AND day BETWEEN ? AND ? AND closed=1 ORDER BY day",
+                (user_id, data_type, start, end),
+            )]
+
+    _CURSORS = """SELECT c.*, (SELECT MAX(day) FROM sync_days d WHERE
+        d.user_id=c.user_id AND d.data_type=c.data_type) AS completed_through FROM sync_cursor c"""
+
     def get_sync_state(self, user_id: str, data_type: str) -> dict[str, Any] | None:
         with self._get_connection() as conn:
             row = conn.execute(
-                "SELECT * FROM sync_cursor WHERE user_id = ? AND data_type = ?",
+                self._CURSORS + " WHERE user_id = ? AND data_type = ?",
                 (user_id, data_type),
             ).fetchone()
         if row is None:
@@ -408,7 +433,7 @@ class Database(StorageMigrations, StorageQueries):
         """Batch fetch all sync cursors for one user in a single SQL round-trip."""
         with self._get_connection() as conn:
             rows = conn.execute(
-                "SELECT * FROM sync_cursor WHERE user_id = ?",
+                self._CURSORS + " WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
         states: dict[str, dict[str, Any]] = {}

@@ -9,7 +9,7 @@ from pathlib import Path
 from .schema import TABLES, Table
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 7  # Preserve step-count provenance without rewriting old values.
+SCHEMA_VERSION = 8  # Completed sync days are not observations.
 
 
 class StorageMigrations:
@@ -59,6 +59,12 @@ class StorageMigrations:
                 )
                 """
             )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS sync_days (
+                    user_id TEXT NOT NULL, data_type TEXT NOT NULL, day TEXT NOT NULL,
+                    closed INTEGER NOT NULL, PRIMARY KEY(user_id, data_type, day)
+                ) WITHOUT ROWID
+            """)
             self._migrate_legacy_cursor(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()

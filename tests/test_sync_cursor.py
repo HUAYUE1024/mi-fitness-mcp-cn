@@ -227,7 +227,7 @@ async def test_incomplete_page_does_not_publish_a_chunk_and_retry_deduplicates(d
 
 
 @pytest.mark.parametrize(("kind", "field"), [("spo2", "data_list"), ("workouts", "sport_records")])
-async def test_explicit_empty_page_is_success_without_inventing_records_or_cursor(db, monkeypatch, kind, field):
+async def test_explicit_empty_page_is_success_without_inventing_records(db, monkeypatch, kind, field):
     adapter = MiFitnessCloudAdapter(user_id="u1", region="cn")
     adapter._connected, adapter._client = True, object()
     adapter._available_types = [kind]
@@ -240,11 +240,13 @@ async def test_explicit_empty_page_is_success_without_inventing_records_or_curso
     result = await SyncService(adapter, db).sync_many([kind], day, day)
     assert result["status"] == "ok" and result["records_added"] == 0
     assert result["results"][0]["chunks"][0]["status"] == "ok"
-    assert db.count(kind, "u1", day, day) == 0 and db.get_sync_state("u1", kind) is None
+    assert db.count(kind, "u1", day, day) == 0
+    state = db.get_sync_state("u1", kind)
+    assert state["completed_through"] == day and state["last_record_timestamp"] is None
 
 
 @pytest.mark.parametrize("values", [[], [None, "", "null", {}, "{}", {"steps": None, "distance": -1}]])
-async def test_absent_activity_values_are_success_without_inventing_records_or_cursor(db, monkeypatch, values):
+async def test_absent_activity_values_are_success_without_inventing_records(db, monkeypatch, values):
     day = "2026-04-06"
     records = [
         {**activity_upload(f"{day}T12:00", f"{day}T12:00", 8), "value": value} for value in values
@@ -253,7 +255,7 @@ async def test_absent_activity_values_are_success_without_inventing_records_or_c
     result = await service.sync_data_type("daily_activity", day, day)
     assert result["status"] == "ok" and result["added"] == 0
     assert db.count("daily_activity", "u1", day, day) == 0
-    assert db.get_sync_state("u1", "daily_activity") is None
+    assert db.get_sync_state("u1", "daily_activity")["completed_through"] == day
 
 
 async def test_corrupt_steps_block_whole_chunk_but_keep_previous_chunk_and_independent_type(db, monkeypatch, caplog):
@@ -449,7 +451,8 @@ async def test_incremental_sync_starts_from_cursor_day(db):
     await service.sync_data_type("heart_rate", start_date=(now - timedelta(days=10)).strftime("%Y-%m-%d"))
     stub.calls.clear()
     await service.sync_data_type("heart_rate")
-    assert stub.calls[0][0] == day.strftime("%Y-%m-%d")
+    assert stub.calls[0][0] == today.isoformat()
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == day.isoformat()
 
 
 @pytest.mark.asyncio
@@ -589,3 +592,37 @@ async def test_gap_repair_skips_present_days_and_never_moves_cursor(db):
     assert done["status"] == "ok" and done["results"][0]["chunks"] == []
     assert stub.calls == [("2025-04-02", "2025-04-02"), ("2025-04-04", "2025-04-05")]
     assert db.get_sync_state("u1", "heart_rate") == cursor
+
+
+
+async def test_empty_month_resumes_from_boundary_without_faking_samples(db):
+    cloud = CloudStub([])
+    service = SyncService(cloud, db)
+    first, last = "2026-01-01", "2026-01-30"
+    await service.sync_many(["heart_rate"], first, last)
+    assert len(db.synced_days("u1", "heart_rate", first, last)) == 30
+    assert not db.synced_days("u2", "heart_rate", first, last)
+    assert not db.synced_days("u1", "workouts", first, last)
+    cloud.calls.clear()
+    await service.sync_many(["heart_rate"], end_date=last)
+    assert cloud.calls == [(last, last)]
+    assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] is None
+
+
+
+def test_upgrade_v7_does_not_infer_coverage_from_last_record(db):
+    when = datetime(2026, 1, 1, tzinfo=TZ)
+    db.upsert_with_cursor("heart_rate", [sample(when)], "u1", when)
+    with db._get_connection() as conn:
+        conn.execute("DROP TABLE sync_days")
+        conn.execute("PRAGMA user_version=7")
+        conn.commit()
+    db.close()
+    migrated = Database(db.db_path)
+    try:
+        state = migrated.get_sync_state("u1", "heart_rate")
+        assert state["last_record_timestamp"] == when.isoformat()
+        assert state["completed_through"] is None
+        assert migrated.count("heart_rate", "u1", "2026-01-01", "2026-01-01") == 1
+    finally:
+        migrated.close()
