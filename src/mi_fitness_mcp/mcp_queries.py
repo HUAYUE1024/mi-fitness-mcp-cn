@@ -330,10 +330,13 @@ def register_query_tools(
             }
             return _ok({"metric": metric, "summary": summary, "count": len(series), "evidence": {metric: evidence}})
         if detail == "compact":
-            compact_rows = [[p["date"], p["value"]] for p in series]
+            columns = ["date", "value"]
+            if granularity != "day":
+                columns += ["start_date", "end_date", "observed_days"]
+            compact_rows = [[p[c] for c in columns] for p in series]
             return _ok({
                 "metric": metric,
-                "columns": ["date", "value"],
+                "columns": columns,
                 "series": compact_rows,
                 "count": len(series),
                 "evidence": {metric: evidence},
@@ -699,7 +702,9 @@ def register_query_tools(
         "personal baseline and optional comparison. Steps are daily mean; heart rate prefers resting samples. "
         "No recorded workout is not proof of inactivity.",
         {
-            "end_date": {**DATE, "description": "Anchor end date (default today)"},
+            "start_date": {**DATE, "description": "Inclusive start; omit days if provided"},
+            "end_date": {**DATE, "description": "Inclusive end (default today)"},
+            "include_baseline": {"type": "boolean", "description": "Independent pre-period baseline; defaults off for compare=none, on otherwise"},
             "days": {
                 "type": "integer",
                 "minimum": 1,
@@ -737,7 +742,7 @@ def register_query_tools(
         end_date = arguments.get("end_date")
         if end_date is not None and not isinstance(end_date, str):
             raise ValueError("end_date must be a YYYY-MM-DD string")
-        days = _strict_int(arguments.get("days"), "days", default=30, minimum=1, maximum=365)
+        days = _strict_int(arguments.get("days"), "days", default=30, minimum=1, maximum=365) if "days" in arguments else None
         metrics = _optional_str_list(arguments.get("metrics"), "metrics")
         compare = _strict_enum(arguments.get("compare"), "compare", ("previous_period", "none"), default="previous_period")
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="compact")
@@ -745,7 +750,8 @@ def register_query_tools(
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         return _ok(
             _need_query().get_health_context(
-                end_date=end_date,
+                start_date=arguments.get("start_date"), end_date=end_date,
+                include_baseline=_strict_bool(arguments.get("include_baseline"), "include_baseline", default=compare != "none"),
                 days=days,
                 metrics=metrics,
                 compare=compare,
@@ -768,9 +774,10 @@ def register_query_tools(
 
     @tool(
         "get_period_report",
-        "Period health report across all metrics with change_pct vs prior period and per-metric evidence.",
+        "Period report with matched-day evidence. A single chart scopes the report unless metrics are supplied.",
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,
+            "metrics": {"type": "array", "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)}},
             "chart_metric": {
                 "type": "string", "enum": [*REPORT_CHARTS, "all"],
                 "description": "Optional daily comparison (1–366 days). Index 0 is each period's start. "
@@ -787,13 +794,13 @@ def register_query_tools(
             arguments["start_date"],
             arguments["end_date"],
             force_refresh=force,
-            chart_metric=chart,
+            chart_metric=chart, metrics=_optional_str_list(arguments.get("metrics"), "metrics"),
         )
         if detail != "full":
             keys = ["period", "metrics", "change_pct", "evidence"]
             if detail == "compact" or chart:
                 keys.append("previous_period")
-            if detail == "compact":
+            if detail == "compact" and "sleep" in report:
                 keys.append("sleep")
             if chart:
                 keys.append("daily")

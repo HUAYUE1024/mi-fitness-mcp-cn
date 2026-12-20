@@ -458,3 +458,27 @@ async def test_mcp_v2_version_and_english_tool_schemas():
         for prop_name, prop in t.input_schema["properties"].items():
             desc = prop.get("description", "")
             assert not any("\u4e00" <= ch <= "\u9fff" for ch in desc), f"{t.name}.{prop_name}"
+
+
+
+async def test_agent_strict_range_selectors_and_legacy_text(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    window = {"start_date": "2025-06-01", "end_date": "2025-06-02"}
+    for extra in ({"days": 2}, {"startDate": "oops"}, {"metrics": None}):
+        assert (await call("get_health_context", {**window, **extra}))["error_code"] == "invalid_argument"
+    args = {**window, "metrics": ["steps"], "compare": "none", "detail": "full"}
+    params = SimpleNamespace(name="get_health_context", arguments=args)
+    out = await server._on_call_tool(None, params)
+    data = out.structured_content["data"]
+    assert not out.is_error and data["period"]["days"] == 2
+    assert set(data["metrics"]) == {"steps"} and "associations" not in data
+    assert "未知" in out.content[0].text and "heart_rate" not in str(data)
+    monkeypatch.setenv("MI_FITNESS_MCP_TEXT", "json")
+    old = await server._on_call_tool(None, params)
+    assert json.loads(old.content[0].text) == out.structured_content
+    series = {**window, "end_date": "2025-07-02", "metric": "steps"}
+    assert (await call("query_metric_series", series))["error_code"] == "invalid_argument"
+    assert (await call("query_metric_series", {**series, "granularity": "week"}))["status"] == "ok"

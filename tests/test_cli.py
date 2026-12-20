@@ -50,7 +50,9 @@ def test_agent_brief_limits_fields_and_has_no_identifiers(capsys):
     assert brief["source"] == "demo" and brief["period"]["days"] == 14
     assert set(brief["metrics"]) == {"avg_daily_steps"}
     metric = brief["metrics"]["avg_daily_steps"]
-    assert set(metric) == {"value", "unit", "observed_days", "missing_days", "quality", "data_through"}
+    assert set(metric) == {"value", "unit", "observed_days", "missing_days", "quality", "data_through",
+                           "complete_days", "denominator_days", "in_progress_days", "future_days"}
+    assert metric["quality"] == "in_progress" and metric["denominator_days"] == 13
     assert metric["observed_days"] + metric["missing_days"] == 14
     empty = json.loads(run(capsys, "brief", "--demo", "--end-date", "2000-01-01", "--metrics", "workouts"))
     assert empty["metrics"]["workout_count"]["value"] is None

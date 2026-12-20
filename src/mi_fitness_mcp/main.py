@@ -302,7 +302,7 @@ def cmd_overview(args):
     print(f"🫁 血氧 {_fmt(data['latest_spo2'], '%')}   🧠 压力 {_fmt(data['latest_stress'])}")
     if weight:
         print(f"⚖️  体重      {weight['weight_kg']} kg   BMI {_fmt(weight['bmi'])}   体脂 {_fmt(weight['body_fat_pct'], '%')}")
-    print(f"\n近 7 天：日均 {_fmt(week['avg_steps'])} 步，最佳 {_fmt(week['best_steps'])} 步，步数有效 {week['days_with_data']} 天、缺失 {week['missing_days']} 天，运动 {week['workouts']} 次")
+    print(f"\n近 7 天：日均 {_fmt(week['avg_steps'])} 步，最佳 {_fmt(week['best_steps'])} 步，步数有效 {week['days_with_data']} 天、缺失 {week['missing_days']} 天，运动 {_fmt(week['workouts'])} 次")
 
 
 def _arrow(change):
@@ -315,7 +315,9 @@ def cmd_brief(args):
     """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
     service, _ = _open_service(args)
     context = service.get_health_context(
-        end_date=args.end_date, days=args.days, metrics=args.metrics, compare="none", detail="summary",
+        start_date=args.start_date, end_date=args.end_date,
+        days=7 if args.start_date is None and args.days is None else args.days,
+        metrics=args.metrics, compare="none", detail="summary",
     )
     metrics = {}
     for name, entry in context["metrics"].items():
@@ -323,7 +325,10 @@ def cmd_brief(args):
         if entry.get("source") == "all_samples_fallback":
             statistic = "avg_heart_rate"
         metrics[statistic] = {
-            "value": entry["value"] if entry["observed_days"] else None,
+            "value": entry["value"],
+            **{k: entry[k] for k in ("aggregation", "source") if k in entry and name in ("sleep", "workouts")},
+            **{k: v for k, v in context["evidence"][name]["coverage"].items()
+               if k in ("in_progress_days", "future_days", "complete_days", "denominator_days")},
             **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality")},
         }
     _print_json({
@@ -554,7 +559,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     serve = sub.add_parser("serve", help="运行 MCP Server（stdio）")
     serve.add_argument("--demo", action="store_true", help="使用合成演示数据，无需小米账号")
-    serve.add_argument("--agent", action="store_true", help="仅开放本地聚合查询，不提供同步、账号或原始记录工具")
+    serve.add_argument("--agent", action="store_true", help="仅开放本地只读查询（含短期逐日趋势），不提供同步、账号或原始记录工具")
     serve.set_defaults(func=cmd_serve)
 
     login = sub.add_parser("login", help="使用小米账号密码登录并保存凭据（密码不落盘）")
@@ -591,7 +596,9 @@ def build_parser() -> argparse.ArgumentParser:
     overview.set_defaults(func=cmd_overview)
 
     brief = sub.add_parser("brief", help="为个人 Agent 输出所选指标的区间摘要 JSON，无账号标识和原始记录")
-    brief.add_argument("--days", type=int, default=7, help="最近 1–365 天，默认 7 天")
+    span = brief.add_mutually_exclusive_group()
+    span.add_argument("--days", type=int, help="最近 1–365 天，默认 7 天")
+    span.add_argument("--start-date", help="起始日期（YYYY-MM-DD，含）")
     brief.add_argument("--end-date", help="截止日期（YYYY-MM-DD），默认今天")
     brief.add_argument("--metrics", nargs="+", choices=list(HEALTH_CONTEXT_METRICS), default=["steps", "sleep"])
     brief.add_argument("--demo", action="store_true", help="使用合成演示数据")

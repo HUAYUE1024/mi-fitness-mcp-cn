@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
@@ -208,6 +208,20 @@ async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
 
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
     payload, text = await _call_tool_payload(params.name, params.arguments)
+    if agent_mode and payload.get("status") == "ok" and os.environ.get("MI_FITNESS_MCP_TEXT") != "json":
+        data = payload["data"]
+        period = data.get("period", params.arguments or {})
+        span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
+        parts = []
+        if params.name == "get_health_context":
+            for key, item in data["metrics"].items():
+                value = "未知" if item["value"] is None else f'{item["value"]} {item["unit"]}'
+                parts.append(f'{key}: {value}（实测 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
+        elif "count" in data:
+            parts.append(f'{data["count"]} 个点')
+        else:
+            parts.append("结果见 structuredContent")
+        text = f'{payload["data_mode"]} {span} · {"；".join(parts)}。'
     content = [TextContent(type="text", text=text)]
     is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
     if params.name in _STRUCTURED_TOOLS:
@@ -219,7 +233,8 @@ app = Server(
     "mi-fitness-mcp",
     version=__version__,
     instructions=(
-        "Local Xiaomi fitness history. Start with get_health_context using only requested metrics and days. "
+        "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
+        "set compare='none' and include_baseline=false. Use structuredContent. Agent daily series/charts: 31 days max. "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
         "and data_through. Missing is not zero. Never ask for login secrets. Do not diagnose from these data."
     ),
@@ -374,7 +389,7 @@ class ToolSpec:
     handler: Callable[[dict], dict | Awaitable[dict]]
 
     def tool(self, name: str) -> Tool:
-        schema: dict[str, Any] = {"type": "object", "properties": self.properties}
+        schema: dict[str, Any] = {"type": "object", "properties": self.properties, "additionalProperties": False}
         if self.required:
             schema["required"] = list(self.required)
         output = _TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None
@@ -449,6 +464,20 @@ async def _call_tool_payload(
 
     args = arguments or {}
     try:
+        if args.keys() - spec.properties.keys():
+            raise ValueError("unknown argument; check tool input schema")
+        if name in _AGENT_TOOLS and any(args[k] is None for k in ("start_date", "end_date", "days", "metrics") if k in args):
+            raise ValueError("omit optional date/metric arguments instead of sending null")
+        if agent_mode and (
+            (name == "query_metric_series" and args.get("granularity") in (None, "day")
+             and args.get("detail", "full") != "summary")
+            or (name == "get_period_report" and "chart_metric" in args)
+        ):
+            start, end = args.get("start_date"), args.get("end_date")
+            if not isinstance(start, str) or not isinstance(end, str):
+                raise ValueError("start_date and end_date are required")
+            if (date.fromisoformat(end) - date.fromisoformat(start)).days >= 31:
+                raise ValueError("agent daily series limit: 31 days per period; use week, month or summary")
         force_refresh = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
         timeout = _query_timeout_seconds()
         if name in _CACHEABLE_TOOLS and query_service is not None:

@@ -194,13 +194,21 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         assert len(tools) == 5 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
         for name, args in (
             ("get_data_coverage", {"include_fields": True}),
-            ("get_health_context", {"metrics": ["steps"], "days": 7}),
+            ("get_health_context", {**window, "metrics": ["steps"], "compare": "none"}),
+            ("get_personal_insights", {"end_date": window["end_date"]}),
+            ("get_period_report", {**window, "chart_metric": "sleep_minutes"}),
+            ("query_metric_series", {**window, "metric": "steps"}),
         ):
             response = await client.call_tool(name, args)
-            assert not response.is_error and response.structured_content == json.loads(response.content[0].text)
+            assert not response.is_error and response.content[0].text.startswith("demo ")
+            if name == "get_health_context":
+                data = response.structured_content["data"]
+                assert set(data["metrics"]) == {"steps"} and "baseline_period" not in data
+            if name == "get_period_report":
+                assert set(response.structured_content["data"]["metrics"]) == {"avg_sleep_minutes"}
             assert response.structured_content["data_mode"] == "demo"
         assert (await client.call_tool("sync_data", {})).is_error
-    print("PASS agent stdio: 5 read-only tools, JSON/text parity, direct sync blocked; CLI brief", flush=True)
+    print("PASS agent stdio: 5 read-only tools, structured results + short text, direct sync blocked; CLI brief", flush=True)
 
 
 def main() -> None:
