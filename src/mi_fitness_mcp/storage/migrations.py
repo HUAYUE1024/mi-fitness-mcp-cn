@@ -36,6 +36,11 @@ def begin_write(conn: sqlite3.Connection) -> int:
     return _checked_version(conn)
 
 
+def pending_credential_migrations(conn: sqlite3.Connection) -> int:
+    """Local diagnostics: return only the count, never a credential or account."""
+    return conn.execute("SELECT COUNT(*) FROM api_keys WHERE pass_token != ''").fetchone()[0]
+
+
 def mark_secret_cleanup(conn: sqlite3.Connection) -> None:
     """Persist the purge request in the same transaction as the sensitive update."""
     conn.execute("PRAGMA secure_delete=ON")

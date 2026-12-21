@@ -1691,3 +1691,19 @@ async def test_report_calendar_consistent_across_rest_mcp_pool_and_midnight(clie
         await check("America/Los_Angeles", day, 1)
         instant += timedelta(days=1)
         await check("America/Los_Angeles", "2025-07-01", 2)
+
+
+def test_only_admin_sees_pending_migration_count_and_revoke_clears_legacy_secret(client, monkeypatch):
+    db = client.app.state.db
+    key = auth_routes._create_key_record(db, "u", "temporary", "cn", None)
+    with db._write_connection() as conn:
+        conn.execute("UPDATE api_keys SET pass_token='legacy-fixture'")
+    monkeypatch.setattr(api_context, "store_api_key_secret", lambda *_: False)
+    api_context._migrate_key_secrets(db)
+    assert "pending_credential_migrations" not in client.get("/api/info").json()
+    assert client.get("/api/auth/keys", headers={"X-Admin-Key": "bad"}).status_code == 401
+    res = client.get("/api/auth/keys")
+    assert res.json()["pending_credential_migrations"] == 1 and "legacy-fixture" not in res.text
+    assert client.delete("/api/auth/keys/" + key[:16]).status_code == 200
+    assert client.get("/api/auth/keys").json()["pending_credential_migrations"] == 0
+    assert db.api_key_row(key)["pass_token"] == ""

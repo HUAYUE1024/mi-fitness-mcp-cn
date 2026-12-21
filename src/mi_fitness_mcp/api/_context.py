@@ -37,6 +37,7 @@ from mi_fitness_mcp.storage.migrations import (
     finish_secret_cleanup,
     mark_secret_cleanup,
     migrate_key_ids,
+    pending_credential_migrations,
 )
 
 logger = logging.getLogger(__name__)
@@ -139,10 +140,13 @@ def _migrate_key_secrets(db: Database) -> None:
     """历史版本把 passToken 明文存在 api_keys 表：移入系统 keyring 并清空列，已吊销的一并清理。"""
     with db._write_connection() as conn:
         migrate_key_ids(conn)
-        for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
-            if store_api_key_secret(row["key"], row["pass_token"]):
+        for row in conn.execute("SELECT key, pass_token, revoked FROM api_keys WHERE pass_token != ''").fetchall():
+            if row["revoked"] or store_api_key_secret(row["key"], row["pass_token"]):
                 mark_secret_cleanup(conn)
                 conn.execute("UPDATE api_keys SET pass_token = '' WHERE key = ?", (row["key"],))
+        pending = pending_credential_migrations(conn)
+        if pending:
+            logger.warning("仍有 %d 条旧凭据待迁移，原记录已保留。请修复凭据库并重启，再运行 doctor --offline。", pending)
         revoked = [r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 1")]
         conn.commit()
         finish_secret_cleanup(conn)

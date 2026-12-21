@@ -168,8 +168,14 @@ export async function request(method, path, { body, params, signal, cache } = {}
         responseCache.delete(key);
       }
     }
-    if (method !== 'GET' || startEpoch === cacheEpoch) log.last = out;
-    listeners.forEach((fn) => fn(out));
+    // The caller needs the one-time result. Diagnostics must not retain it or QR query strings.
+    const event = path.startsWith('/api/auth/') ? {
+      ok, status, method, path: '/api/auth/', ms: out.ms,
+      pendingMigrations: path === '/api/auth/keys' && ok && Number.isInteger(json?.pending_credential_migrations)
+        ? json.pending_credential_migrations : undefined,
+    } : out;
+    if (method !== 'GET' || startEpoch === cacheEpoch) log.last = event;
+    listeners.forEach((fn) => fn(event));
     if (status === 401) emitAuth('auth-required');
     return out;
   };

@@ -335,3 +335,36 @@ def test_proxy_admin_bind_warns_about_private_upstream(monkeypatch, capsys):
     cli_module._ensure_allowed_hosts_for_bind("0.0.0.0")
     warning = capsys.readouterr().err
     assert "TLS" in warning and "禁止公网" in warning and "test-only" not in warning
+
+
+def test_offline_doctor_reports_pending_secrets_without_reading_credentials(tmp_path, monkeypatch, capsys, caplog):
+    from mi_fitness_mcp import config
+    from mi_fitness_mcp.api import _context
+    from mi_fitness_mcp.storage.migrations import mark_secret_cleanup
+
+    path = tmp_path / "pending.db"
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    config.save_config(config.Config(database_path=path))
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_default_account", lambda: pytest.fail("credential access"))
+    monkeypatch.setattr(_context, "load_api_key_secret", lambda _: pytest.fail("vault read"))
+    monkeypatch.setattr(_context, "store_api_key_secret", lambda *_: False)
+    db = Database(path)
+    try:
+        with db._write_connection() as conn:
+            conn.execute("INSERT INTO api_keys(key,user_id,pass_token,created_at) VALUES(?,?,?,?)",
+                         ("fixture-api-key", "fixture-user", "fixture-secret", "now"))
+        _context._migrate_key_secrets(db)
+        assert "1 条" in caplog.text and "凭据库" in caplog.text
+        with db._write_connection() as conn:
+            mark_secret_cleanup(conn)
+        out = run(capsys, "doctor", "--offline")
+        assert "待迁移凭据：1" in out and "WAL 清理待重试" in out
+        assert "fixture-" not in out + caplog.text
+        assert db.api_key_row("fixture-api-key")["pass_token"]
+        monkeypatch.setattr(_context, "store_api_key_secret", lambda *_: True)
+        _context._migrate_key_secrets(db)
+        out = run(capsys, "doctor", "--offline")
+        assert "待迁移凭据：0" in out and "WAL 清理待重试" not in out
+        assert not db.api_key_row("fixture-api-key")["pass_token"]
+    finally:
+        db.close()

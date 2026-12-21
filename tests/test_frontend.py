@@ -1581,3 +1581,20 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         assert.ok(!JSON.stringify(closed).includes('weight_kg_end'));
         assert.ok(!('comparison' in agentBrief(report, keys, false)));
     """)
+
+
+def test_auth_response_diagnostics_exclude_tokens_and_credentials(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { post, get, log, onResponse } = await import('./js/lib/api.js');
+        const events = [];
+        onResponse(r => events.push(r));
+        globalThis.fetch = async () => new Response(JSON.stringify({
+          api_key: 'secret-key', user_id: 'secret-id', verification_url: 'secret-url',
+        }));
+        const response = await post('/api/auth/login', {password: 'secret-password'});
+        assert.equal(response.raw.api_key, 'secret-key');
+        await get('/api/auth/qr/poll', { token:'secret-ticket' });
+        assert.equal(events.length, 2);
+        assert.doesNotMatch(JSON.stringify([log.last, events]), /secret-/);
+    """)

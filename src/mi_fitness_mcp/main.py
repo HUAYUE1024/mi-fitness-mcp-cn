@@ -182,6 +182,7 @@ def cmd_doctor(args):
     from mi_fitness_mcp.config import get_config_path, load_config
     from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
     from mi_fitness_mcp.storage import SCHEMA_VERSION
+    from mi_fitness_mcp.storage.migrations import pending_credential_migrations
 
     offline = getattr(args, "offline", False)
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
@@ -212,7 +213,17 @@ def cmd_doctor(args):
             # Inspect before opening Database: its constructor migrates the file.
             uri = db_path.resolve().as_uri() + "?mode=ro"
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                conn.execute("PRAGMA trusted_schema=OFF")
                 actual = conn.execute("PRAGMA user_version").fetchone()[0]
+                if actual <= SCHEMA_VERSION:
+                    if any(row[1] == "pass_token" for row in conn.execute("PRAGMA table_info(api_keys)")):
+                        pending = pending_credential_migrations(conn)
+                        print(f"待迁移凭据：{pending}")
+                        if pending:
+                            print("旧凭据仍在数据库中。请检查系统凭据库或加密库配置，重启 Web 服务后复查。")
+                    if (conn.execute("SELECT 1 FROM sqlite_schema WHERE name='secret_cleanup'").fetchone()
+                            and conn.execute("SELECT 1 FROM secret_cleanup LIMIT 1").fetchone()):
+                        print("WAL 清理待重试：请关闭其他连接并重启，不要手动删除 WAL。")
             print(f"当前数据库版本：v{actual}")
             if actual < SCHEMA_VERSION:
                 print("请先停止旧进程并备份，正常打开时将离线升级；本次诊断不执行迁移。")

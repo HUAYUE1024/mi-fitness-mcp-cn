@@ -38,6 +38,11 @@ from mi_fitness_mcp.services.sync_service import (
     SyncService,
 )
 from mi_fitness_mcp.storage import Database
+from mi_fitness_mcp.storage.migrations import (
+    finish_secret_cleanup,
+    mark_secret_cleanup,
+    pending_credential_migrations,
+)
 
 from . import _context as contexts
 from ._queries import _listing
@@ -304,11 +309,12 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
 @router.get("/api/auth/keys")
 def list_keys(request: Request) -> dict:
     with request.app.state.db._get_connection() as conn:
+        pending = pending_credential_migrations(conn)
         rows = conn.execute(
             "SELECT key, label, user_id, region, created_at, last_used_at, revoked "
             "FROM api_keys ORDER BY created_at DESC"
         ).fetchall()
-    return _listing(
+    listing = _listing(
         [
             {
                 "key_masked": _mask(r["key"]),
@@ -323,6 +329,7 @@ def list_keys(request: Request) -> dict:
             for r in rows
         ]
     )
+    return {**listing, "pending_credential_migrations": pending}
 
 
 @router.delete("/api/auth/keys/{key_prefix}")
@@ -348,7 +355,15 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
                 raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
             target = matches[0]
             target_key = target["key"]
-            conn.execute("UPDATE api_keys SET revoked = 1 WHERE key = ?", (target_key,))
+            if target["pass_token"]:
+                mark_secret_cleanup(conn)
+            conn.execute("UPDATE api_keys SET revoked = 1, pass_token = '' WHERE key = ?", (target_key,))
+            if target["pass_token"]:
+                conn.commit()
+                try:
+                    finish_secret_cleanup(conn)
+                except RuntimeError:
+                    logger.warning("已吊销旧 Key，WAL 清理待重试。请关闭其他连接并重启。")
             remaining_rows = [
                 r
                 for r in active_rows

@@ -1,7 +1,7 @@
 import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
-import { get } from './lib/api.js';
+import { get, onResponse } from './lib/api.js';
 import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
@@ -200,6 +200,11 @@ function bind() {
     dates.returnValue = '';
   });
   subscribe(route);
+  onResponse(({ pendingMigrations }) => {
+    if (pendingMigrations > 0) {
+      toast(`仍有 ${pendingMigrations} 条旧凭据待迁移。请检查凭据库并重启服务，再运行 doctor --offline。`, 'error', '凭据迁移未完成');
+    }
+  });
   document.addEventListener('auth-changed', () => { void paintStatus(); });
   document.addEventListener('sync-completed', () => { void paintStatus(); });
   document.addEventListener('auth-required', () => {
