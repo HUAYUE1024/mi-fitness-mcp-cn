@@ -1,7 +1,7 @@
 import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
-import { get, onResponse } from './lib/api.js';
+import { clearCache, get, onResponse } from './lib/api.js';
 import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
@@ -96,6 +96,14 @@ function renderTools(view) {
   });
 }
 
+function refreshCalendar() {
+  const { preset, end } = state.range;
+  if (document.hidden || preset === 'custom' || end === todayStr()) return;
+  clearCache();
+  // Login and sync own their in-flight forms; only date-driven views need to reload.
+  setRange({ preset }, { notify: !!current?.range });
+}
+
 async function paintStatus() {
   const seq = ++statusSeq;
   const res = await get('/api/status', { deep: false }).catch(() => ({
@@ -107,9 +115,7 @@ async function paintStatus() {
   const s = res.data || {};
   if (s.timezone) {
     setReportingZone(s.timezone);
-    if (state.range.preset !== 'custom' && state.range.end !== todayStr()) {
-      setRange({ preset: state.range.preset }, { notify: !!current });
-    }
+    refreshCalendar();
   }
   const box = $('#source');
   if (!box) return;
@@ -174,6 +180,9 @@ const route = () => show(routeId());
 
 function bind() {
   window.addEventListener('hashchange', route);
+  window.addEventListener('pageshow', refreshCalendar);
+  document.addEventListener('visibilitychange', refreshCalendar);
+  window.setInterval(refreshCalendar, 60000);
   on($('#app'), 'click', '[data-theme-toggle]', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;

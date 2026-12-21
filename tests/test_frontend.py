@@ -683,7 +683,11 @@ def test_shell_routes_when_status_or_browser_storage_fails(tmp_path, storage_den
           };
         }
         globalThis.location = { hash: '#access' };
-        globalThis.window = { addEventListener() {}, scrollTo() {} };
+        let tick;
+        globalThis.window = {
+          addEventListener(type,fn) { listeners.set('win:' + type, fn); }, scrollTo() {},
+          setInterval(fn, ms) { assert.equal(ms, 60000); tick = fn; },
+        };
         globalThis.CustomEvent = class { constructor(type) { this.type = type; } };
         let toasts = 0;
         globalThis.setTimeout = () => 1;
@@ -744,6 +748,50 @@ def test_shell_routes_when_status_or_browser_storage_fails(tmp_path, storage_den
         assert.match(lookup('#app').innerHTML, /topbar-theme[^>]*data-theme-toggle/);
         listeners.get('#app:click')({target:{closest:(sel)=>sel==='[data-theme-toggle]'?{}:null}});
         assert.equal(document.documentElement.dataset.theme, 'dark');
+
+        // A suspended tab crosses local New Year while UTC is still on Dec 31.
+        await new Promise(setImmediate);
+        const { state, setRange } = await import('./js/state.js');
+        const { setReportingZone } = await import('./js/lib/format.js');
+        const { seedCache } = await import('./js/lib/api.js');
+        const Clock = Date;
+        let time = Clock.parse('2025-12-31T15:59:30Z');
+        globalThis.Date = class extends Clock {
+          constructor(...a) { super(...(a.length ? a : [time])); }
+        };
+        setReportingZone('Asia/Shanghai');
+        setRange({preset:'month'}, {notify:false});
+        const login = lookup('#view');
+        document.hidden = true;
+        time += 60000;
+        listeners.get('doc:visibilitychange')();
+        assert.equal(state.range.end, '2025-12-31');
+        document.hidden = false;
+        listeners.get('doc:visibilitychange')();
+        assert.deepEqual(state.range,{preset:'month',start:'2026-01-01',end:'2026-01-01'});
+        await new Promise(setImmediate);
+        assert.equal(login,lookup('#view')); // don't discard a login or an in-progress QR poll
+        const { default: overview } = await import('./js/views/overview.js');
+        let renders = 0;
+        overview.load = async () => { renders++; };
+        location.hash = '#overview';
+        await listeners.get('win:hashchange')();
+        seedCache('/api/overview', {}, {ok:true, data:'old'});
+        time += 86400000;
+        tick();
+        listeners.get('win:pageshow')();
+        await new Promise(setImmediate);
+        assert.equal(renders,2);
+        assert.equal(state.range.end,'2026-01-02');
+        assert.notEqual((await get('/api/overview')).data,'old');
+        const custom = {preset:'custom',start:'2025-01-03',end:'2025-01-05'};
+        setRange(custom, {notify:false});
+        time += 86400000;
+        tick();
+        listeners.get('doc:visibilitychange')();
+        await new Promise(setImmediate);
+        assert.deepEqual(state.range, custom);
+        assert.equal(renders,2);
     """)
 
 
