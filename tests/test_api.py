@@ -1659,7 +1659,7 @@ async def test_report_calendar_consistent_across_rest_mcp_pool_and_midnight(clie
             assert http["timezone"] == zone and http["data"]["date"] == expected_day
             past, _ = await tool("get_health_context", days=1, metrics=["steps"], end_date=yesterday)
             item = past["data"]["metrics"]["steps"]
-            assert (item["staleness_days"], item["stale"]) == (age, age > 1)
+            assert (item["staleness_days"], item["stale"]) == (age if age <= 1 else 0, False)
             assert item["quality"] == ("in_progress" if not age else "complete")
 
         await check("UTC", day, 1)

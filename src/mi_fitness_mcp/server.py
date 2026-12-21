@@ -327,7 +327,7 @@ app = Server(
         "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
         "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30,end_date=日期); "
         "覆盖→get_data_coverage(include_fields=true)。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
-        "stale=true 必须说明数据截至日期或未知，不得当作今天。仅当用户授权且工具可用时调用 sync_recent 再查询；"
+        "历史区间的 staleness_days 相对末日，stale=false 不代表完整。仅近期 stale=true 才提示过期，须说明截至日或未知。仅当用户授权且工具可用时调用 sync_recent 再查询；"
         "失败请用户手动登录或同步，绝不索要密码。"
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
         "set compare='none' and include_baseline=false. Use structuredContent. Changes use matched closed days, "

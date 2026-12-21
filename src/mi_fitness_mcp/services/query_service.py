@@ -120,9 +120,11 @@ def metric_evidence(
     if closed != days:
         coverage.update(complete_days=complete, in_progress_days=ongoing, future_days=days - closed - ongoing,
                         denominator_days=closed)
-    age = (today - date.fromisoformat(data_through)).days if data_through else None
+    historical = (today - last).days > 1
+    reference = last if historical else today
+    age = (reference - date.fromisoformat(data_through)).days if data_through else None
     ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-          "staleness_days": age, "stale": age is None or age > 1 or age < 0,
+          "staleness_days": age, "stale": not historical and (age is None or age > 1 or age < 0),
           "coverage": coverage, "quality": _quality_label(coverage),
           "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
     if unit in ("steps", "steps/day"):
@@ -172,7 +174,7 @@ def workout_evidence(
                        provisional_recorded_days=len(observed) - sum(d <= cutoff.isoformat() for d in observed),
                        observed_days=complete, missing_days=mature - complete,
                        ratio=complete / mature if mature else 0.0)
-            if days and max(days) >= cutoff.isoformat():
+            if days and cutoff.isoformat() <= max(days) <= local_today_str():
                 ev["stale"] = False
             eligible = mature
     if not additive and empty:
@@ -190,7 +192,8 @@ def workout_evidence(
         if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
             ev.update(quality="in_progress", note="仅已确认日期为零；近期日期仍可补传，不代表全期无运动。")
     elif not measured:
-        ev.update(source="field_missing", quality="empty", data_through=None, stale=True, staleness_days=None,
+        ev.update(source="field_missing", quality="empty", data_through=None,
+                  stale=metric_evidence(start, end, unit, 0, None)["stale"], staleness_days=None,
                   includes_in_progress_day=False)
     elif measured < total:
         ev.update(source="device_recorded", quality="partial")

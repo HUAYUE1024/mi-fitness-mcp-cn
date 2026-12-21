@@ -310,7 +310,8 @@ def test_morning_brief_wake_date_and_missing_night(capsys, brief_demo):
     missing = json.loads(run(capsys, "brief", "--demo", "--morning", "--end-date", "2000-01-01"))
     assert missing["morning"]["anomalies"] == []
     for entry in missing["metrics"].values():
-        assert entry["value"] is None and entry["quality"] == "empty" and entry["stale"]
+        assert entry["value"] is None and entry["quality"] == "empty" and not entry["stale"]
+        assert entry["staleness_days"] is None
 
 
 def test_brief_calendar_and_invalid_zone(capsys, monkeypatch):

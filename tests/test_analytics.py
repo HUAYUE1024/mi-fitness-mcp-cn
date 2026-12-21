@@ -680,6 +680,10 @@ def test_metric_staleness_and_baseline_deviations(tmp_path, monkeypatch):
         ev = query_service.metric_evidence("2025-06-27", LAST, "min", int(through is not None), through)
         assert (ev["staleness_days"], ev["stale"]) == (age, stale)
 
+    past = query_service.metric_evidence("2025-05-01", "2025-05-31", "steps", 31, "2025-05-31")
+    assert past["staleness_days"] == 0 and not past["stale"]
+    past = query_service.metric_evidence("2025-05-01", "2025-05-31", "steps", 1, "2025-05-28")
+    assert past["staleness_days"] == 3 and not past["stale"] and past["quality"] == "partial"
     db = Database(tmp_path / "deviations.db")
     svc = AnalyticsService(db, "u")
 
