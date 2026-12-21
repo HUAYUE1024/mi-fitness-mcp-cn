@@ -37,6 +37,12 @@ def test_context_overflow_warns_without_evicting_active_syncs(caplog):
     assert len(caplog.records) == 1 and f"{cap + 1} > {cap}" in caplog.text
 
 
+@pytest.fixture(autouse=True)
+def local_test_access(monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")
+    monkeypatch.delenv("MI_FITNESS_ADMIN_VIA_PROXY", raising=False)
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(auth_routes, "_login_device_id", lambda: "A" * 16)
@@ -1234,6 +1240,7 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
 
     monkeypatch.setattr(auth_routes, "login_with_password", return_2fa)
     r_2fa = client.post("/api/auth/login", json={"username": "u", "password": "p", "region": "cn"})
+    assert not state.login_attempts
     assert r_2fa.status_code == 200 and "no-store" in r_2fa.headers["cache-control"]
     assert r_2fa.json() == {
         "status": "verification_required",
@@ -1245,7 +1252,8 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
         raise PasswordLoginError("wrong password", code="invalid_credentials", status_code=400)
 
     monkeypatch.setattr(auth_routes, "login_with_password", return_bad_pw)
-    assert client.post("/api/auth/login", json={"username": "u", "password": "bad"}).status_code == 400
+    assert client.post("/api/auth/login", json={"username": "alice@example.com", "password": "bad"}).status_code == 400
+    assert state.login_attempts
 
     # Happy path verifies credentials via adapter, issues API key, warms context, and configures default account once.
     monkeypatch.setattr(state, "default_context", None)
@@ -1271,6 +1279,7 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
     monkeypatch.setattr(auth_routes, "login_with_password", return_ok)
 
     ok = client.post("/api/auth/login", json={"username": "alice@example.com", "password": "secret", "region": "SG", "label": "laptop"})
+    assert not state.login_attempts
     assert ok.status_code == 200 and "no-store" in ok.headers["cache-control"]
     assert ok.headers.get("content-encoding") != "gzip"
     payload = ok.json()
@@ -1364,11 +1373,14 @@ def test_password_login_budget_per_worker(client, monkeypatch):
     for _ in range(5):
         assert client.post("/api/auth/login", json=payload).status_code == 400
     response = client.post("/api/auth/login", json=payload)
-    assert response.status_code == 429 and response.headers["retry-after"] == "60"
-    assert len(calls) == 5
-    clock.monotonic = lambda: 61
-    assert client.post("/api/auth/login", json=payload).status_code == 400
+    assert response.status_code == 429 and response.headers["retry-after"] == "900"
+    assert client.post("/api/auth/login", json={**payload, "username": "another"}).status_code == 400
+    assert client.post("/api/auth/login", json={**payload, "username": " FAKE "}).status_code == 429
+    assert "fake" not in str(client.app.state.login_attempts)
     assert len(calls) == 6
+    clock.monotonic = lambda: 901
+    assert client.post("/api/auth/login", json=payload).status_code == 400
+    assert len(calls) == 7 and len(client.app.state.login_attempts) == 1
 
 
 
@@ -1531,3 +1543,48 @@ async def test_workout_field_coverage_rest_mcp_and_agent(client, monkeypatch):
     next_report = svc.get_period_report(after, after, metrics=["workouts"])
     assert next_report["metrics"]["workout_kcal"] == 10
     assert "workout_kcal" not in next_report["change_pct"]  # Previous period was only a subtotal.
+
+
+def test_loopback_requires_opt_in_and_no_proxy_markers(client, monkeypatch):
+    monkeypatch.delenv("MI_FITNESS_TRUST_LOOPBACK")
+    assert client.get("/api/info").status_code == client.post("/api/sync").status_code == 403
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")
+    assert client.get("/api/info").status_code == 200
+    for name in ("Via", "Forwarded", "X-Real-IP", "X-Forwarded-Port", "X-Forwarded-Host",
+                 "X-Forwarded-Other", "CF-Connecting-IP", "True-Client-IP"):
+        assert client.get("/api/info", headers={name: "fixture"}).status_code == 403
+
+
+def test_issued_remote_key_and_proxy_admin_require_separate_opt_in(client, monkeypatch):
+    remote = TestClient(client.app, base_url="http://127.0.0.1", client=("172.17.0.2", 12000))
+    key = auth_routes._create_key_record(client.app.state.db, "u1", "tok", "cn", None)
+    remote.headers.update({"X-API-Key": key, "X-Admin-Key": "test-admin"})
+    assert remote.get("/api/info").status_code == 200
+    assert remote.get("/api/auth/keys").status_code == 403
+    monkeypatch.setenv("MI_FITNESS_ADMIN_VIA_PROXY", "1")
+    assert remote.get("/api/auth/keys", headers={"X-Admin-Key": "wrong"}).status_code == 403
+    assert remote.get("/api/auth/keys").status_code == 200
+
+
+@pytest.mark.parametrize(("dc", "region", "host", "expected"), [
+    ("sgp", "cn", "account", 409), ("sgp", "sg", "account", 200),
+    (None, "cn", "sgp.account", 409), (None, "sg", "sgp.account", 200),
+    ("cn", "cn", "account", 200), ("cn", "cn", "sgp.account", 409),
+    (None, "cn", "account", 409), ("ak", "cn", "account", 409),
+    ("in", "i2", "account", 200), ("unknown", "cn", "account", 409),
+])
+def test_qr_ticket_dc_aliases_and_host(client, monkeypatch, dc, region, host, expected):
+    monkeypatch.setattr(client.app.state, "demo", False)
+
+    def fake(req):
+        if req.url.path == "/image":
+            assert expected == 200
+            return httpx.Response(200, content=b"image")
+        data = {"lp": f"https://{host}.xiaomi.com/poll", "qr": "https://account.xiaomi.com/image"}
+        if dc is not None:
+            data["dc"] = dc
+        return httpx.Response(200, json=data)
+
+    monkeypatch.setattr(auth_routes, "build_async_http_client",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(fake), **kw))
+    assert client.post("/api/auth/qr/start", params={"region": region}).status_code == expected

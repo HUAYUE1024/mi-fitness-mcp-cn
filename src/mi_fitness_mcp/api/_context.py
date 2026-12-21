@@ -176,7 +176,7 @@ async def lifespan(app: FastAPI):
     app.state.sync_tasks = {}
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
-    app.state.login_attempts = []
+    app.state.login_attempts = {}
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
     app.state.response_cache = TTLCache("api_json", copy_on_read=False)
     app.state.key_last_touched = {}
@@ -224,9 +224,12 @@ def _direct_local(request: Request) -> bool:
         request.client is not None
         and request.client.host in ("127.0.0.1", "::1")
         and host_allowed(request.headers.get("host", ""), LOOPBACK_HOSTS)
-        and not any(h in request.headers for h in (
-            "forwarded", "x-forwarded-for", "x-forwarded-host", "x-forwarded-proto", "x-real-ip"
-        ))
+        and not any(
+            name.startswith("x-forwarded-") or name in {
+                "forwarded", "x-real-ip", "via", "cf-connecting-ip", "true-client-ip",
+            }
+            for name in request.headers
+        )
     )
 
 
@@ -239,12 +242,14 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     ):
         return
     env_key = os.environ.get("MI_FITNESS_API_KEY")
-    if not (env_key or "").strip() and not _direct_local(request):
-        raise HTTPException(status_code=403, detail="非本机请求需要配置 MI_FITNESS_API_KEY")
+    if not (env_key or "").strip():
+        env_key = None
     if x_api_key is None:
         if env_key:
             raise HTTPException(status_code=401, detail="Missing X-API-Key header")
-        return
+        if os.environ.get("MI_FITNESS_TRUST_LOOPBACK") == "1" and _direct_local(request):
+            return
+        raise HTTPException(403, "请配置 MI_FITNESS_API_KEY 或提供已签发的 X-API-Key")
     if _secret_equals(x_api_key, env_key):
         return
     row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, x_api_key)
@@ -325,10 +330,11 @@ def _require_admin(request: Request) -> None:
     env_key = os.environ.get("MI_FITNESS_ADMIN_KEY")
     if not (env_key or "").strip():
         raise HTTPException(status_code=403, detail="管理端点已关闭，请配置 MI_FITNESS_ADMIN_KEY 后重启")
-    if request.scope["scheme"] != "https" and not _direct_local(request):
-        raise HTTPException(status_code=403, detail="管理操作需要本机直连或 HTTPS")
+    via_http_proxy = request.scope["scheme"] != "https" and not _direct_local(request)
+    if via_http_proxy and os.environ.get("MI_FITNESS_ADMIN_VIA_PROXY") != "1":
+        raise HTTPException(status_code=403, detail="管理操作需要本机直连或受信任的 TLS 反代")
     if not _secret_equals(request.headers.get("x-admin-key"), env_key):
-        raise HTTPException(status_code=401, detail="Invalid X-Admin-Key")
+        raise HTTPException(status_code=403 if via_http_proxy else 401, detail="Invalid X-Admin-Key")
 
 
 def _qs(request: Request) -> AnalyticsService:

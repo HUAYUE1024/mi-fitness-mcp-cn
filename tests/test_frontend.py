@@ -305,6 +305,7 @@ def test_export_download_stream_and_fallback(tmp_path):
 
 @pytest.fixture
 def client(monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
     with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:

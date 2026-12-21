@@ -242,7 +242,7 @@ async def fake(self, request, **kwargs):
     if request.url.path == "/poll":
         return httpx.Response(200, request=request, json={"code": 1})
     return httpx.Response(200, request=request, json={
-        "qr": "https://account.xiaomi.com/qr", "lp": "https://account.xiaomi.com/poll",
+        "dc": "cn", "qr": "https://account.xiaomi.com/qr", "lp": "https://account.xiaomi.com/poll",
     })
 
 async def run():

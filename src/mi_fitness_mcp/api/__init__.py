@@ -3,7 +3,7 @@
 把同步/查询/分析能力以 REST 形式暴露，供其他程序直接调用。启动：mi-fitness-mcp api
 
 鉴权模型：
-- 默认凭据：来自本地配置（config.json + keyring），不带头直接访问即可用（仅建议本机）。
+- 默认凭据：来自本地配置。无静态 Key 时，需显式 MI_FITNESS_TRUST_LOOPBACK=1 才允许无头本机直连。
 - 静态 Key：设置环境变量 MI_FITNESS_API_KEY 后，所有请求必须带 X-API-Key。
 - 发放 Key：管理员调 POST /api/auth/keys，用 userId+passToken 换取 mif_sk_* Key；
   调用方之后只带 Key，不接触小米凭据。Key 记录在主库 api_keys 表，passToken 存系统 keyring。

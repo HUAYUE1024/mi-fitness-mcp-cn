@@ -1,7 +1,9 @@
 """Key management and QR login endpoints."""
 
+import hashlib
 import json
 import logging
+import math
 import secrets
 import time
 import uuid
@@ -235,13 +237,24 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(body.region)
-    # Shared by all users on this event loop; never retain identifiers or credentials.
+    # Reserve before awaiting so concurrent failures cannot bypass the budget.
     now = time.monotonic()
     attempts = state.login_attempts
-    attempts[:] = [t for t in attempts if now - t < 60]
-    if len(attempts) >= 5:
-        raise HTTPException(429, "登录过于频繁，请稍后再试", headers={"Retry-After": "60"})
-    attempts.append(now)
+    for key, bucket in list(attempts.items()):
+        for token, failed_at in list(bucket.items()):
+            if failed_at is not None and now - failed_at >= 900:
+                del bucket[token]
+        if not bucket:
+            del attempts[key]
+    identity = hashlib.sha256(body.username.strip().casefold().encode()).digest()
+    key = (request.client.host if request.client else None, identity)
+    bucket = attempts.setdefault(key, {})
+    if len(bucket) >= 5:
+        oldest = min((t for t in bucket.values() if t is not None), default=now)
+        delay = max(1, math.ceil(oldest + 900 - now))
+        raise HTTPException(429, "登录失败次数过多，请稍后再试", headers={"Retry-After": str(delay)})
+    token = object()
+    bucket[token] = None
     try:
         result = await login_with_password(
             body.username,
@@ -249,9 +262,16 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             timeout=state.config.http_timeout_seconds,
         )
     except PasswordLoginError as exc:
+        if exc.code in ("invalid_credentials", "login_rejected", "invalid_input"):
+            bucket[token] = time.monotonic()
         if exc.code in ("invalid_credentials", "login_rejected"):
             raise HTTPException(400, "登录未通过，请检查账号和密码或改用扫码") from None
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
+    finally:
+        if bucket.get(token) is None:
+            bucket.pop(token, None)
+        if not bucket:
+            attempts.pop(key, None)
 
     if result.status != "ok":
         return {
@@ -260,6 +280,11 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             "verification_url": result.verification_url,
         }
 
+    for token, timestamp in list(bucket.items()):
+        if timestamp is not None:
+            del bucket[token]
+    if not bucket:
+        attempts.pop(key, None)
     assert result.user_id and result.pass_token
     label = (body.label or "").strip() or "password-login"
     key, canonical_uid, canonical_token = await _issue_verified_key(
@@ -400,6 +425,22 @@ async def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
         raise HTTPException(429, "扫码会话过多，请稍后再试")
 
 
+def _check_ticket_region(data: dict, urls: tuple[str, ...], region: str) -> None:
+    # "ak" indicates a non-CN route but does not identify a supported country reliably.
+    aliases = {"sgp": "sg", "in": "i2", "ak": "overseas_unknown"}
+    codes = [str(data["dc"])] if "dc" in data else []
+    for url in urls:
+        parts = urlsplit(url)
+        for name, values in parse_qs(parts.query, keep_blank_values=True).items():
+            if name.lower() == "dc":
+                codes.extend(values)
+        labels = (parts.hostname or "").split(".")[:-2]
+        codes.extend(label for label in labels if label in aliases or label in KNOWN_REGIONS)
+    normalized = {aliases.get(c.strip().lower(), c.strip().lower()) for c in codes}
+    if region not in KNOWN_REGIONS or normalized != {region}:
+        raise HTTPException(409, "扫码票据区域未知或与所选区域不符，请核对出口 IP 区域与账号区域，或改用密码登录")
+
+
 @router.post("/api/auth/qr/start")
 async def qr_start(request: Request, region: str = "cn") -> dict:
     """生成小米扫码登录二维码（sid=xiaomiio，与米家/小米账号 App 扫码兼容）。"""
@@ -430,11 +471,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         if login_url:
             login_url = xiaomi_https_url(login_url)
         qr_url = xiaomi_https_url(data["qr"])
-        regions = [str(data.get("dc", ""))]
-        for url in (login_url, poll_url, qr_url):
-            regions.extend(parse_qs(urlsplit(url).query).get("dc", []))
-        if any(dc.lower() in KNOWN_REGIONS and dc.lower() != region for dc in regions):
-            raise HTTPException(409, "扫码票据与所选区域不符，请检查账号区域和网络出口，或改用密码登录")
+        _check_ticket_region(data, (login_url, poll_url, qr_url), region)
         qr_resp = await client.get(qr_url)
         qr_resp.raise_for_status()
         if not 0 < expires_in <= 3600 or not qr_resp.content:

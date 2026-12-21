@@ -500,6 +500,8 @@ def cmd_serve(args):
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
     """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
     if host in LOOPBACK:
+        if not os.environ.get("MI_FITNESS_API_KEY", "").strip() and os.getenv("MI_FITNESS_TRUST_LOOPBACK") != "1":
+            print("本机 API 默认也要密钥：配置 MI_FITNESS_API_KEY 或使用已签发的 Key。", file=sys.stderr)
         return
     if not os.environ.get("MI_FITNESS_API_KEY", "").strip():
         raise ValueError("非本机监听必须先配置 MI_FITNESS_API_KEY")
@@ -512,6 +514,7 @@ def cmd_api(args):
 
     if args.demo:
         os.environ["MI_FITNESS_DEMO"] = "1"
+        os.environ.setdefault("MI_FITNESS_TRUST_LOOPBACK", "1")
     _ensure_allowed_hosts_for_bind(args.host)
     # 关闭访问日志：查询串中的日期等参数不再落入终端/日志
     uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False, proxy_headers=False)
@@ -535,6 +538,7 @@ def cmd_dashboard(args):
 
     if getattr(args, "demo", False):
         os.environ["MI_FITNESS_DEMO"] = "1"
+        os.environ.setdefault("MI_FITNESS_TRUST_LOOPBACK", "1")
     host = getattr(args, "host", "127.0.0.1")
     _ensure_allowed_hosts_for_bind(host)
     browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
