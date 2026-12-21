@@ -79,6 +79,23 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
         await adapter.close()
 
 
+def _open_verification(url: str | None, *, no_browser: bool) -> None:
+    """Only the interactive login command may launch an official challenge page."""
+    import webbrowser
+
+    from mi_fitness_mcp.security import xiaomi_https_url
+
+    if not url or not sys.stdin.isatty() or not sys.stdout.isatty():
+        _fail("需要二次验证，请在本机交互终端登录，或改用扫码。")
+    url = xiaomi_https_url(url)
+    if not no_browser:
+        with contextlib.suppress(OSError, webbrowser.Error):
+            if webbrowser.open_new_tab(url):
+                print("请在小米官方页面完成二次验证，然后回到此终端。")
+                return
+    _fail("请在浏览器打开小米官方页面完成二次验证后重新登录：", url)
+
+
 def _setup_with_password(args) -> None:
     import asyncio
     import getpass
@@ -102,38 +119,39 @@ def _setup_with_password(args) -> None:
         username = (getattr(args, "username", None) or "").strip() or input("小米账号（手机号 / 邮箱 / 小米 ID）： ").strip()
         if not username:
             _fail("必须提供小米账号")
-        password = getpass.getpass("小米账号密码（输入不可见）： ")
-        if not password:
-            _fail("必须提供小米账号密码")
         region = explicit_region or MiFitnessCloudAdapter.normalize_region(input("区域 [cn]： ").strip() or "cn")
+        for attempt in range(2):
+            prompt = "验证后请重新输入密码（回车退出）： " if attempt else "小米账号密码（输入不可见）： "
+            password = getpass.getpass(prompt)
+            if not password:
+                _fail("已取消登录")
+            try:
+                result = asyncio.run(login_with_password(username, password))
+            finally:
+                del password
+            if result.status != "verification_required":
+                break
+            if attempt:
+                _fail("仍需二次验证，已停止重试。请核对手机确认结果或改用扫码。")
+            _open_verification(result.verification_url, no_browser=args.no_browser)
     except EOFError:
         _fail("输入已中止（未检测到交互式输入）")
-
-    try:
-        result = asyncio.run(login_with_password(username, password))
     except PasswordLoginError as exc:
         _fail(exc.message)
 
     if result.status == "captcha_required":
-        _fail(
-            result.message or "小米触发了图形验证码校验",
-            f"请运行 `{PROGRAM_NAME} dashboard` 在「接入」页使用扫码登录",
-        )
-    if result.status == "verification_required":
-        hint = (
-            f"请在浏览器打开官方验证链接完成确认后重试：\n   {result.verification_url}\n   或运行 `{PROGRAM_NAME} dashboard` 改用扫码登录"
-            if result.verification_url
-            else f"请运行 `{PROGRAM_NAME} dashboard` 改用扫码登录"
-        )
-        _fail(result.message or "小米账号要求二次安全验证", hint)
+        _fail(result.message or "小米要求图形验证码", f"请运行 `{PROGRAM_NAME} dashboard` 改用扫码登录")
 
     assert result.user_id and result.pass_token
+    adapter = MiFitnessCloudAdapter(user_id=result.user_id, pass_token=result.pass_token, region=region)
+    connected, _, _ = asyncio.run(_check_adapter_health(adapter))
+    if not connected or adapter.user_id != result.user_id or not adapter.pass_token:
+        _fail("未验证运动健康服务会话，原登录未替换", adapter.last_error)
     try:
-        save_default_account(result.user_id, result.pass_token, region)
+        save_default_account(result.user_id, adapter.pass_token, region)
     except (RuntimeError, OSError) as exc:
         _fail(f"保存凭据失败：{exc}")
-    print(f"✅ 登录成功，配置已保存（User ID: {result.user_id}，区域: {region}）")
-    print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
+    print(f"✅ 已连接运动健康服务，配置已保存（区域: {region}），未同步健康数据。")
 
 
 def cmd_login(args):
@@ -188,8 +206,12 @@ def cmd_doctor(args):
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
     print(f"构建提交：{build_commit()}  目标数据库版本：v{SCHEMA_VERSION}")
     if not offline:
+        from urllib.request import getproxies
+
         try:
             asyncio.run(build_async_http_client().aclose())
+            if {"https", "all"}.intersection(getproxies()):
+                print("检测到系统或环境代理配置，不代表实际路由。扫码区域不符时请核对代理 / VPN 出口。")
             print("✅ HTTP 客户端与代理配置可加载（未测试网络连通性）")
         except ProxyConfigurationError as exc:
             _fail(str(exc))
@@ -234,6 +256,8 @@ def cmd_doctor(args):
         if offline:
             return
         if user_id and pass_token:
+            if not config.region.strip():
+                _fail("请先配置账号区域，再检查连接。")
             print("✅ 已找到 Mi Fitness 凭据")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
             connected, data_types, _ = asyncio.run(_check_adapter_health(adapter))
@@ -682,6 +706,7 @@ def build_parser() -> argparse.ArgumentParser:
     login = sub.add_parser("login", help="使用小米账号密码登录并保存凭据（密码不落盘）")
     login.add_argument("-u", "--username", help="小米账号（手机号 / 邮箱 / 小米 ID）")
     login.add_argument("--region", help="云端区域（cn/de/i2/ru/sg/us）")
+    login.add_argument("--no-browser", action="store_true", help="二次验证时仅在交互终端显示官方链接")
     login.set_defaults(func=cmd_login)
 
     setup = sub.add_parser("setup", help="配置小米账号凭据（支持 passToken 或账号密码登录）")
@@ -691,6 +716,7 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("-u", "--username", help="小米账号（使用账号密码登录换取 passToken）")
     setup.add_argument("--password-login", action="store_true", help="使用交互式小米账号密码登录")
     setup.add_argument("--region", help="云端区域（cn/de/i2/ru/sg/us）")
+    setup.add_argument("--no-browser", action="store_true", help="密码登录二次验证时不自动打开浏览器")
     setup.set_defaults(func=cmd_setup)
 
     doctor = sub.add_parser("doctor", help="检查构建、数据库版本、配置和连接")

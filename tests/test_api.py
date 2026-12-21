@@ -1607,7 +1607,18 @@ def test_qr_ticket_dc_aliases_and_host(client, monkeypatch, dc, region, host, ex
 
     monkeypatch.setattr(auth_routes, "build_async_http_client",
                         lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(fake), **kw))
-    assert client.post("/api/auth/qr/start", params={"region": region}).status_code == expected
+    response = client.post("/api/auth/qr/start", params={"region": region})
+    assert response.status_code == expected
+    if expected == 409:
+        detail = response.json()["detail"]
+        assert "代理" in detail and "VPN" in detail and "密码登录" in detail
+        assert "xiaomi.com" not in detail and "unknown" not in detail
+        if dc == "sgp":
+            assert "sg" in detail and "cn" in detail
+        elif dc == "cn":
+            assert "冲突" in detail
+        elif dc in {"ak", "unknown"}:
+            assert "无法确认" in detail
 
 
 
@@ -1707,3 +1718,24 @@ def test_only_admin_sees_pending_migration_count_and_revoke_clears_legacy_secret
     assert client.delete("/api/auth/keys/" + key[:16]).status_code == 200
     assert client.get("/api/auth/keys").json()["pending_credential_migrations"] == 0
     assert db.api_key_row(key)["pass_token"] == ""
+
+
+@pytest.mark.parametrize("reply", ["timeout", "proxy", 204, 408, 403, 502])
+def test_qr_waiting_is_distinct_from_proxy_and_http_errors(client, monkeypatch, reply):
+    monkeypatch.setattr(client.app.state, "demo", False)
+    seed_qr_session(client.app.state)
+
+    async def get(*_, **__):
+        if reply == "timeout":
+            raise httpx.ReadTimeout("private")
+        if reply == "proxy":
+            raise httpx.ProxyError("private")
+        return httpx.Response(reply, text="private")
+
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    r = client.get("/api/auth/qr/poll", params={"token": "fixture"})
+    if reply in {"timeout", 204, 408}:
+        assert r.json() == {"status": "waiting"}
+    else:
+        assert r.status_code == 502 and "代理" in r.json()["detail"] and "private" not in r.text
+    assert not client.app.state.qr_sessions["fixture"].get("polling")

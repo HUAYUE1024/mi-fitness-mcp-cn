@@ -235,6 +235,12 @@ def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, caps
     monkeypatch.setattr("mi_fitness_mcp.auth.save_mi_fitness_token", lambda u, t: saved.update(user_id=u, pass_token=t))
     monkeypatch.setattr("getpass.getpass", lambda _: "cli-secret-pw")
 
+    async def session(adapter, uid, token):
+        assert uid == "u-cli-9" and token == "pt-cli-9"
+        adapter.pass_token = "verified"
+
+    monkeypatch.setattr("mi_fitness_mcp.adapters.mi_fitness_cloud.MiFitnessCloudAdapter._login_with_token", session)
+
     async def fake_ok(username, password, **_):
         assert username == "alice@example.com" and password == "cli-secret-pw"
         return pw_mod.PasswordLoginResult(status="ok", user_id="u-cli-9", pass_token="pt-cli-9")
@@ -242,11 +248,11 @@ def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, caps
     monkeypatch.setattr(pw_mod, "login_with_password", fake_ok)
     main(["login", "--username", "alice@example.com", "--region", "sg"])
     out = capsys.readouterr().out
-    assert "u-cli-9" in out and "cli-secret-pw" not in out
-    assert saved == {"user_id": "u-cli-9", "pass_token": "pt-cli-9"}
+    assert "已连接" in out and "cli-secret-pw" not in out and "u-cli-9" not in out
+    assert saved == {"user_id": "u-cli-9", "pass_token": "verified"}
     assert config_mod.load_config().region == "sg"
 
-    # Secondary verification exits cleanly with official URL.
+    # A non-interactive agent must not receive a one-time verification URL.
     async def fake_2fa(*_, **__):
         return pw_mod.PasswordLoginResult(
             status="verification_required",
@@ -259,7 +265,43 @@ def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, caps
         main(["setup", "--username", "alice@example.com", "--region", "cn"])
     assert exc.value.code == 1
     out2 = capsys.readouterr().out
-    assert "https://account.xiaomi.com/pass/verify" in out2 and "cli-secret-pw" not in out2
+    assert "二次验证" in out2 and "https://" not in out2 and "cli-secret-pw" not in out2
+
+    # Only an interactive terminal opens the allowlisted URL. A fresh input is required.
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    opened, passwords = [], iter(["first-input", "second-input"])
+    monkeypatch.setattr("webbrowser.open_new_tab", lambda url: opened.append(url) or True)
+    monkeypatch.setattr("getpass.getpass", lambda _: next(passwords))
+
+    async def verify(username, password):
+        if password == "first-input":
+            return await fake_2fa()
+        assert password == "second-input"
+        return pw_mod.PasswordLoginResult(status="ok", user_id="u-cli-9", pass_token="pt-cli-9")
+
+    monkeypatch.setattr(pw_mod, "login_with_password", verify)
+    main(["login", "--username", "alice@example.com", "--region", "cn"])
+    assert opened == ["https://account.xiaomi.com/pass/verify"]
+    assert "https://" not in capsys.readouterr().out
+    assert config_mod.load_config().region == "cn"
+
+    async def fail_session(*_):
+        raise RuntimeError("fixture")
+
+    monkeypatch.setattr("mi_fitness_mcp.adapters.mi_fitness_cloud.MiFitnessCloudAdapter._login_with_token", fail_session)
+    monkeypatch.setattr("getpass.getpass", lambda _: "second-input")
+    saved.clear()
+    with pytest.raises(SystemExit, match="1"):
+        main(["login", "--username", "alice@example.com", "--region", "sg"])
+    assert not saved and config_mod.load_config().region == "cn"
+
+    monkeypatch.setattr(pw_mod, "login_with_password", fake_2fa)
+    monkeypatch.setattr("getpass.getpass", lambda _: "first-input")
+    with pytest.raises(SystemExit, match="1"):
+        main(["login", "--username", "alice@example.com", "--region", "cn", "--no-browser"])
+    assert len(opened) == 1 and "https://account.xiaomi.com/pass/verify" in capsys.readouterr().out
+    assert not saved
 
 
 def test_database_offline_copy_round_trip_without_credentials(tmp_path, capsys):
@@ -375,6 +417,7 @@ def test_doctor_exit_matches_session_without_health_requests(tmp_path, monkeypat
     from mi_fitness_mcp import auth, config
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 
+    monkeypatch.setattr("urllib.request.getproxies", lambda: {"https": "http://private-proxy"})
     cfg = config.Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "absent.db")
     monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
     config.save_config(cfg)
@@ -395,6 +438,7 @@ def test_doctor_exit_matches_session_without_health_requests(tmp_path, monkeypat
             main(["doctor"])
         assert exc.value.code == 1
     out = capsys.readouterr().out
+    assert "代理配置" in out and "VPN" in out and "private-proxy" not in out
     assert ("已连接" in out) == (state == "connected")
     assert "fixture-user" not in out and "fixture-token" not in out
     assert not cfg.database_path.exists()

@@ -163,6 +163,7 @@ async def test_password_login_challenge_precedence_strict_fields_and_repr_redact
     monkeypatch.setattr(password_login, "build_async_http_client", _make_mock_client(handler))
     res_2fa = await password_login.login_with_password("alice", "pw")
     assert res_2fa.status == "verification_required"
+    assert res_2fa.verification_url not in repr(res_2fa)
 
     for _ in range(3):
         with pytest.raises(password_login.PasswordLoginError) as err:

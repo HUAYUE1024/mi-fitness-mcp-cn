@@ -11,11 +11,11 @@ const ENDPOINTS = [
   ['GET', '/api/gaps', '缺数据的日期'], ['GET', '/api/export', '导出 CSV / JSON'], ['POST', '/api/sync', '同步（可后台运行）'],
   ['POST', '/api/auth/login', '小米账号密码登录换取 Key'],
 ];
-const ui = { qr: null, timer: null, tick: null, qrUrl: null, qrRun: 0, seq: 0, loginNotice: null, region: null };
+const ui = { loginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrRun: 0, seq: 0, loginNotice: null, region: null };
 const when = (v, fallback = '从未') => (v ? v.slice(0, 16).replace('T', ' ') : fallback);
 
 function safeXiaomiUrl(rawUrl) {
-  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  if (typeof rawUrl !== 'string' || !/^https:\/\//i.test(rawUrl) || /[\\\s]/.test(rawUrl)) return '';
   try {
     const u = new URL(rawUrl.trim());
     const host = u.hostname.toLowerCase();
@@ -29,6 +29,7 @@ function safeXiaomiUrl(rawUrl) {
 
 function loginNoticeMarkup(notice) {
   if (!notice) return '';
+  if (notice.status === 'qr_region') return html`<p class="muted" role="alert">${notice.message}</p>`;
   const safeUrl = safeXiaomiUrl(notice.verificationUrl);
   return html`<div id="password-login-notice" role="status" style="margin-top:14px;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2)">
     <p style="margin:0 0 10px;font-size:13px">${notice.message}</p>
@@ -102,11 +103,13 @@ export default {
           region: String(f.get('region') ?? 'cn'),
           label: String(f.get('label') ?? '').trim() || null,
         };
+        const loginRun = ++ui.loginRun;
+        setLoginNotice(root, null);
         const pwInput = form.querySelector?.('input[name="password"]');
         if (pwInput) pwInput.value = '';
         busy(form.querySelector('button[type=submit]'), async () => {
           const res = await post('/api/auth/login', payload);
-          if (!root.isConnected) return;
+          if (loginRun !== ui.loginRun || !root.isConnected || form.isConnected === false) return;
           if (!res.ok) {
             setLoginNotice(root, null);
             toast(res.error, 'error', '登录失败');
@@ -119,11 +122,16 @@ export default {
             this.reveal(root, res.raw.api_key, true);
             return;
           }
+          const verificationUrl = res.raw?.status === 'verification_required' ? safeXiaomiUrl(res.raw.verification_url) : '';
           setLoginNotice(root, {
-            status: res.raw?.status || 'verification_required',
-            message: res.raw?.message || '小米账号要求额外验证，请改用扫码登录。',
-            verificationUrl: res.raw?.verification_url || '',
+            status: res.raw?.status,
+            message: verificationUrl ? '请在小米官方页面完成验证，然后回到这里重新输入密码。若未自动打开，请点击下方按钮。'
+              : res.raw?.message || '小米账号要求额外验证，请改用扫码登录。',
+            verificationUrl,
           });
+          if (verificationUrl && e.isTrusted) {
+            try { window.open(verificationUrl, '_blank', 'noopener,noreferrer'); } catch { /* use the visible link */ }
+          }
         });
         return;
       }
@@ -176,6 +184,11 @@ export default {
     const region = root.querySelector?.(regionSelector)?.value || root.querySelector?.('#qr-region')?.value || 'cn';
     const res = await post('/api/auth/qr/start', {}, { region });
     if (runId !== ui.qrRun || !root.isConnected) return;
+    if (res.status === 409) {
+      setLoginNotice(root, { status: 'qr_region', message: res.error });
+      root.querySelector('#pw-user')?.focus();
+      return;
+    }
     if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
     const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
     let left = ttl;
@@ -227,10 +240,11 @@ export default {
         }
         return;
       }
-      if (r.raw?.status === 'expired' || r.status === 404 || r.status === 401) {
+      if (!r.ok || r.raw?.status === 'expired') {
         this.stopQr();
         const msg = m.el.querySelector('#qr-msg');
-        if (msg) msg.textContent = '二维码已过期，请关闭后重新生成。';
+        if (msg) msg.textContent = r.ok || r.status === 404 ? '二维码已过期，请关闭后重新生成。'
+          : r.error || '扫码连接中断，请检查网络后重试。';
         return;
       }
       ui.timer = setTimeout(pollNext, 1000);
@@ -252,6 +266,7 @@ export default {
   cleanup() {
     const m = ui.qr;
     ui.qr = null;
+    ui.loginRun += 1;
     ui.loginNotice = null;
     this.stopQr();
     m?.close();

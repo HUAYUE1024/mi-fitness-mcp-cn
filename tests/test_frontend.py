@@ -969,6 +969,21 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.deepEqual(revoked, ['blob:qr-fixture']);
         assert.match(modalEl._msg.textContent, /已过期/);
         assert.ok(clearedTimeouts >= 1);
+
+        const notice = {innerHTML: ''};
+        let focused = false;
+        const regionRoot = {
+          isConnected: true,
+          querySelector: (s) => ({
+            '#qr-region': {value: 'cn'}, '#pw-user': {focus() { focused = true; }},
+            '#password-login-notice-slot': notice,
+          })[s],
+        };
+        globalThis.fetch = async () => new Response(JSON.stringify({detail:'检查代理 / VPN 出口'}), {status:409});
+        await access.startQr(regionRoot);
+        assert.match(notice.innerHTML, /VPN/);
+        assert.equal(focused, true);
+        assert.equal(scheduled.length, 0);
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,
@@ -1318,6 +1333,8 @@ def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tm
         import assert from 'node:assert/strict';
         globalThis.localStorage = { getItem: () => '', setItem() {}, removeItem() {} };
         globalThis.sessionStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+        const opened = [];
+        globalThis.window = { open(...args) { opened.push(args); return null; } };
         let mode = 'ver';
         const posted = [];
         globalThis.fetch = async (url, init) => {
@@ -1402,19 +1419,23 @@ def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tm
 
         // 1) 2FA renders official https link, clears password input, and redacts log.last.body.
         const f1 = makeForm('my-secret-pw');
-        listeners.get('submit')({ target: f1, preventDefault() {} });
+        listeners.get('submit')({ target: f1, isTrusted: true, preventDefault() {} });
         for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.equal(f1.pwInput.value, '');
         assert.equal(log.last.body, undefined);
         assert.match(noticeSlot.innerHTML, /https:\/\/account\.xiaomi\.com\/pass\/verify/);
         assert.match(noticeSlot.innerHTML, /data-qr/);
+        assert.deepEqual(opened, [['https://account.xiaomi.com/pass/verify','_blank','noopener,noreferrer']]);
+        assert.equal(posted.length, 1);
+        assert.doesNotMatch(JSON.stringify(log.last), /verify/);
 
         // 2) Non-Xiaomi https URL is never rendered as an official link.
         mode = 'xss';
         const f2 = makeForm('my-secret-pw');
-        listeners.get('submit')({ target: f2, preventDefault() {} });
+        listeners.get('submit')({ target: f2, isTrusted: true, preventDefault() {} });
         for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.doesNotMatch(noticeSlot.innerHTML, /javascript:|href=/);
+        assert.equal(opened.length, 1);
 
         // 3) Successful password login resets form, clears notice slot, and opens reveal modal.
         mode = 'ok';

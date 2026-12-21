@@ -60,7 +60,7 @@ class PasswordLoginResult:
     pass_token: str | None = field(default=None, repr=False)
     ssecurity: str | None = field(default=None, repr=False)
     location: str | None = field(default=None, repr=False)
-    verification_url: str | None = None
+    verification_url: str | None = field(default=None, repr=False)
     message: str | None = None
 
 

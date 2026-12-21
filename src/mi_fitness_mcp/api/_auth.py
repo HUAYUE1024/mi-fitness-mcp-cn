@@ -448,8 +448,15 @@ def _check_ticket_region(data: dict, urls: tuple[str, ...], region: str) -> None
         labels = (parts.hostname or "").split(".")[:-2]
         codes.extend(label for label in labels if label in aliases or label in KNOWN_REGIONS)
     normalized = {aliases.get(c.strip().lower(), c.strip().lower()) for c in codes}
-    if region not in KNOWN_REGIONS or normalized != {region}:
-        raise HTTPException(409, "扫码票据区域未知或与所选区域不符，请核对出口 IP 区域与账号区域，或改用密码登录")
+    if region in KNOWN_REGIONS and normalized == {region}:
+        return
+    if len(normalized) > 1:
+        reason = "小米扫码票据中的区域信息冲突"
+    elif region in KNOWN_REGIONS and normalized and normalized.issubset(KNOWN_REGIONS):
+        reason = f"小米扫码票据为 {next(iter(normalized))}，与所选区域 {region} 不符"
+    else:
+        reason = "无法确认小米扫码票据的区域"
+    raise HTTPException(409, f"{reason}。请核对账号区域，并检查服务端的代理 / VPN 出口，或改用密码登录。")
 
 
 @router.post("/api/auth/qr/start")
@@ -473,6 +480,8 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
     try:
         client = _get_qr_http_client(session)
         resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
+        if resp.status_code != 200:
+            raise HTTPException(502, "小米登录服务未返回扫码票据，请检查网络和代理设置")
         data = _parse_login_payload(resp.text)
         if "qr" not in data or "lp" not in data:
             raise HTTPException(status_code=502, detail="小米未返回完整二维码")
@@ -542,9 +551,15 @@ async def qr_poll(token: str, request: Request) -> dict:
     try:
         client = _get_qr_http_client(sess)
         resp = await client.get(sess["lp"], timeout=15)
-        body = _parse_login_payload(resp.text) if resp.status_code == 200 else {}
-    except httpx.HTTPError:
+        if resp.status_code in (204, 408):
+            return {"status": "waiting"}
+        if resp.status_code != 200:
+            raise HTTPException(502, "小米扫码轮询异常，请检查网络和代理设置")
+        body = _parse_login_payload(resp.text)
+    except httpx.ReadTimeout:
         return {"status": "waiting"}
+    except httpx.HTTPError:
+        raise HTTPException(502, "无法连接小米扫码服务，请检查网络和代理设置") from None
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
     finally:
