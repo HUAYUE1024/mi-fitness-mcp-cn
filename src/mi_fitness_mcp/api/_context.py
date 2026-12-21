@@ -137,8 +137,7 @@ def _build_context(db: Database, config, user_id: str, pass_token: str, region: 
 
 def _migrate_key_secrets(db: Database) -> None:
     """历史版本把 passToken 明文存在 api_keys 表：移入系统 keyring 并清空列，已吊销的一并清理。"""
-    with db._write_lock, db._get_connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
+    with db._write_connection() as conn:
         migrate_key_ids(conn)
         for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
             if store_api_key_secret(row["key"], row["pass_token"]):
@@ -330,12 +329,11 @@ def _resolve_context(request: Request) -> UserContext:
             if should_touch:
                 touched[identifier] = now_mono
         if should_touch:
-            with state.db._write_lock, state.db._get_connection() as conn:
+            with state.db._write_connection() as conn:
                 conn.execute(
                     "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
                     (datetime.now(UTC).isoformat(), identifier),
                 )
-                conn.commit()
     if ctx is None or ctx.query_service is None:
         raise HTTPException(status_code=503, detail="Server not configured")
     return ctx

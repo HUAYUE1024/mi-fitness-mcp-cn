@@ -21,7 +21,7 @@ from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES
 
 from .migrations import LEGACY_TABLE_SUFFIX as LEGACY_TABLE_SUFFIX
 from .migrations import SCHEMA_VERSION as SCHEMA_VERSION
-from .migrations import StorageMigrations
+from .migrations import StorageMigrations, begin_write
 from .queries import StorageQueries
 from .queries import validate_date as validate_date
 from .sleep import write_sleep_sessions
@@ -162,6 +162,12 @@ class Database(StorageMigrations, StorageQueries):
             self._release_lease()
 
     @contextmanager
+    def _write_connection(self) -> Iterator[sqlite3.Connection]:
+        with self._write_lock, self._get_connection() as conn, conn:
+            begin_write(conn)
+            yield conn
+
+    @contextmanager
     def query_deadline(self, timeout_seconds: float | None) -> Iterator[None]:
         """Interrupt SQLite statements on the current thread if they exceed timeout_seconds."""
         if timeout_seconds is None or timeout_seconds <= 0:
@@ -281,9 +287,7 @@ class Database(StorageMigrations, StorageQueries):
         sql = table.upsert_sql
         encode = table._encode_fn
         batch = list(unique.items())
-        with self._write_lock, self._get_connection() as conn:
-            # The existence probe must share the writer reservation with the UPSERT.
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write_connection() as conn:
             variable_limit = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
             probe_batch = max(1, min(UPSERT_CHUNK, variable_limit - 1))
             multi_batch = min(table.multi_insert_batch, variable_limit // len(table.insert_columns))
@@ -325,8 +329,7 @@ class Database(StorageMigrations, StorageQueries):
         batch = list(records)
         if not batch and sync_cursor is None:
             return {"added": 0, "updated": 0, "skipped": 0}
-        with self._write_lock, self._get_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with self._write_connection() as conn:
             before = conn.total_changes
             stats = write_sleep_sessions(conn, batch)
             if sync_cursor is not None:
@@ -367,7 +370,7 @@ class Database(StorageMigrations, StorageQueries):
 
     def recent_sync_wait(self, user_id: str) -> int:
         """Call under the per-account recent lock. Pre-1.0.3 attempts expire as before."""
-        with self._get_connection() as conn:
+        with self._write_connection() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_failures "
                          "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)")
             deadline = conn.execute(
@@ -378,19 +381,18 @@ class Database(StorageMigrations, StorageQueries):
             return max(0, (deadline or 0) - int(time.time()))
 
     def finish_recent_sync(self, user_id: str, success: bool) -> None:
-        with self._write_lock, self._get_connection() as conn:
+        with self._write_connection() as conn:
             if success:
                 conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, int(time.time())))
                 conn.execute("DELETE FROM agent_sync_failures WHERE user_id=?", (user_id,))
             else:
                 conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, int(time.time())))
-            conn.commit()
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None
     ) -> None:
         """记录同步时间；游标只前进不后退（补拉历史区间不会把增量起点拉回去）。"""
-        with self._write_lock, self._get_connection() as conn:
+        with self._write_connection() as conn:
             self._write_sync_cursor(conn, user_id, data_type, last_record_ts)
             conn.commit()
             self._write_seq += 1

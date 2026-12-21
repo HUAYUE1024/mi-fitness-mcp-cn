@@ -20,6 +20,22 @@ SCHEMA_VERSION = 10  # Grace period for recent syncs and per-account Agent sync 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
 
 
+def _checked_version(conn: sqlite3.Connection) -> int:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version > SCHEMA_VERSION:
+        raise ValueError(
+            f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝写入。"
+            "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+        )
+    return version
+
+
+def begin_write(conn: sqlite3.Connection) -> int:
+    # A newer app may have upgraded the file while this process waited for the writer.
+    conn.execute("BEGIN IMMEDIATE")
+    return _checked_version(conn)
+
+
 def mark_secret_cleanup(conn: sqlite3.Connection) -> None:
     """Persist the purge request in the same transaction as the sensitive update."""
     conn.execute("PRAGMA secure_delete=ON")
@@ -29,7 +45,7 @@ def mark_secret_cleanup(conn: sqlite3.Connection) -> None:
 def finish_secret_cleanup(conn: sqlite3.Connection) -> None:
     # A v10 created before this marker could have committed while a WAL reader was busy.
     if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_cleanup'").fetchone():
-        conn.execute("BEGIN IMMEDIATE")
+        begin_write(conn)
         conn.execute(_CLEANUP_TABLE)
         mark_secret_cleanup(conn)
         conn.commit()
@@ -39,6 +55,7 @@ def finish_secret_cleanup(conn: sqlite3.Connection) -> None:
     if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
         raise RuntimeError("数据库已提交，WAL 清理被占用；请关闭其他连接后重启，程序将自动重试")
     # A newer purge request may have been committed since the checkpoint.
+    begin_write(conn)
     conn.execute("DELETE FROM secret_cleanup WHERE pending=?", (row[0],))
     conn.commit()
 
@@ -64,20 +81,15 @@ class StorageMigrations:
             with contextlib.suppress(FileExistsError, OSError):
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= SCHEMA_VERSION:
-                if version == SCHEMA_VERSION:
-                    finish_secret_cleanup(conn)
+            if _checked_version(conn) == SCHEMA_VERSION:
+                finish_secret_cleanup(conn)
                 return
             if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 self._enable_wal(conn)
             # DDL, row copy, cursor migration and schema version are one commit.
-            conn.execute("BEGIN IMMEDIATE")
-            version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if version >= SCHEMA_VERSION:
+            if begin_write(conn) == SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
-                if version == SCHEMA_VERSION:
-                    finish_secret_cleanup(conn)
+                finish_secret_cleanup(conn)
                 return
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)

@@ -376,3 +376,51 @@ def test_busy_secret_checkpoint_retried_after_v10_commit(tmp_path, monkeypatch):
             if f.exists():
                 blob = f.read_bytes()
                 assert key.encode() not in blob and token.encode() not in blob
+
+
+def test_newer_schema_blocks_open_and_live_writers(tmp_path):
+    from contextlib import closing
+
+    from mi_fitness_mcp.storage import SCHEMA_VERSION
+
+    path = tmp_path / "future.db"
+    db = Database(path)
+    future = SCHEMA_VERSION + 1
+    try:
+        with closing(sqlite3.connect(path)) as other:
+            other.execute(f"PRAGMA user_version={future}")
+            # Already running processes must check again after reserving the writer.
+            for write in (
+                lambda: db.upsert("heart_rate", [hr("u", 0)]),
+                lambda: db.update_sync_state("u", "heart_rate"),
+                lambda: db.recent_sync_wait("u"),
+            ):
+                with pytest.raises(ValueError, match=f"v{future}.*v{SCHEMA_VERSION}"):
+                    write()
+            assert other.execute("SELECT COUNT(*) FROM heart_rate_samples").fetchone()[0] == 0
+            assert other.execute("SELECT COUNT(*) FROM sync_cursor").fetchone()[0] == 0
+            assert not other.execute("SELECT 1 FROM sqlite_schema WHERE name='agent_sync_failures'").fetchone()
+    finally:
+        db.close()
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="doctor --offline"):
+        Database(path)
+    assert path.read_bytes() == before
+
+
+def test_newer_schema_after_writer_wait_blocks_migration(tmp_path, monkeypatch):
+    from mi_fitness_mcp.storage import SCHEMA_VERSION
+
+    path = tmp_path / "upgrade-race.db"
+    enable = Database._enable_wal
+
+    def upgrade_before_lock(conn):
+        enable(conn)
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION + 1}")
+
+    monkeypatch.setattr(Database, "_enable_wal", staticmethod(upgrade_before_lock))
+    with pytest.raises(ValueError, match="doctor --offline"):
+        Database(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
+        assert conn.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()[0] == 0

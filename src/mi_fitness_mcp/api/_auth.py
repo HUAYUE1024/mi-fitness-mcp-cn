@@ -108,14 +108,12 @@ def _create_key_record(
     if not contexts.store_api_key_secret(identifier, pass_token):
         raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
     try:
-        with db._write_lock, db._get_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with db._write_connection() as conn:
             conn.execute(
                 "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
                 "VALUES (?,?,?,'',?,?)",
                 (identifier, label, user_id, region, datetime.now(UTC).isoformat()),
             )
-            conn.commit()
     except Exception:
         contexts.delete_api_key_secret(identifier)
         raise
@@ -336,8 +334,7 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
     db = state.db
 
     def _revoke_sync() -> tuple[str, list[contexts.UserContext]]:
-        with db._write_lock, db._get_connection() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with db._write_connection() as conn:
             active_rows = conn.execute(
                 "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
             ).fetchall()
@@ -359,7 +356,6 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
                 and r["user_id"] == target["user_id"]
                 and r["region"] == target["region"]
             ]
-            conn.commit()
 
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
         revoked_token: str | None = None
