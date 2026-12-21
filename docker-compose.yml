@@ -33,6 +33,7 @@ services:
       MI_FITNESS_ADMIN_KEY: "${MI_FITNESS_ADMIN_KEY:-}"
       # Only behind a trusted TLS terminator on a private link, with a strong admin key.
       MI_FITNESS_ADMIN_VIA_PROXY: "${MI_FITNESS_ADMIN_VIA_PROXY:-0}"
+      MI_FITNESS_ADMIN_PROXY_IPS: "${MI_FITNESS_ADMIN_PROXY_IPS:-127.0.0.1,::1}"
       MI_FITNESS_CORS_ORIGINS: "${MI_FITNESS_CORS_ORIGINS:-}"
       MI_FITNESS_ALLOWED_HOSTS: "${MI_FITNESS_ALLOWED_HOSTS:-127.0.0.1,localhost}"
 

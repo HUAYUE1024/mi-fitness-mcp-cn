@@ -584,6 +584,9 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
         if not os.environ.get("MI_FITNESS_API_KEY", "").strip() and os.getenv("MI_FITNESS_TRUST_LOOPBACK") != "1":
             print("本机 API 默认也要密钥：配置 MI_FITNESS_API_KEY 或使用已签发的 Key。", file=sys.stderr)
         return
+    if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") == "1":
+        print("警告：已启用反代管理。必须用可信代理终止 TLS、覆盖 X-Forwarded-Proto，"
+              "限制 MI_FITNESS_ADMIN_PROXY_IPS 并禁止公网访问 HTTP 回源端口。", file=sys.stderr)
     if not os.environ.get("MI_FITNESS_API_KEY", "").strip():
         raise ValueError("非本机监听必须先配置 MI_FITNESS_API_KEY")
     if host not in ("0.0.0.0", "::"):

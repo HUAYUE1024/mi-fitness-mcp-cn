@@ -1560,6 +1560,13 @@ def test_issued_remote_key_and_proxy_admin_require_separate_opt_in(client, monke
     assert remote.get("/api/info").status_code == 200
     assert remote.get("/api/auth/keys").status_code == 403
     monkeypatch.setenv("MI_FITNESS_ADMIN_VIA_PROXY", "1")
+    monkeypatch.delenv("MI_FITNESS_ADMIN_PROXY_IPS", raising=False)
+    assert remote.get("/api/auth/keys", headers={"X-Forwarded-Proto": "https"}).status_code == 403
+    monkeypatch.setenv("MI_FITNESS_ADMIN_PROXY_IPS", "172.17.0.2")
+    assert remote.get("/api/auth/keys").status_code == 403
+    for proto in ("http", "https, http", "https,https"):
+        assert remote.get("/api/auth/keys", headers={"X-Forwarded-Proto": proto}).status_code == 403
+    remote.headers["X-Forwarded-Proto"] = "https"
     assert remote.get("/api/auth/keys", headers={"X-Admin-Key": "wrong"}).status_code == 403
     assert remote.get("/api/auth/keys").status_code == 200
 

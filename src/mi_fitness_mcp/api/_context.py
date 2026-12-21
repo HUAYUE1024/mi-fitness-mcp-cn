@@ -330,12 +330,21 @@ def _resolve_context(request: Request) -> UserContext:
     return ctx
 
 
+def _trusted_tls_proxy(request: Request) -> bool:
+    if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") != "1" or request.client is None:
+        return False
+    # Match the socket peer, never a forwarded client IP. Require a single rewritten scheme.
+    peers = os.getenv("MI_FITNESS_ADMIN_PROXY_IPS", "127.0.0.1,::1").split(",")
+    return (request.client.host in {ip.strip() for ip in peers if ip.strip()}
+            and [v.lower() for v in request.headers.getlist("x-forwarded-proto")] == ["https"])
+
+
 def _require_admin(request: Request) -> None:
     env_key = os.environ.get("MI_FITNESS_ADMIN_KEY")
     if not (env_key or "").strip():
         raise HTTPException(status_code=403, detail="管理端点已关闭，请配置 MI_FITNESS_ADMIN_KEY 后重启")
     via_http_proxy = request.scope["scheme"] != "https" and not _direct_local(request)
-    if via_http_proxy and os.environ.get("MI_FITNESS_ADMIN_VIA_PROXY") != "1":
+    if via_http_proxy and not _trusted_tls_proxy(request):
         raise HTTPException(status_code=403, detail="管理操作需要本机直连或受信任的 TLS 反代")
     if not _secret_equals(request.headers.get("x-admin-key"), env_key):
         raise HTTPException(status_code=403 if via_http_proxy else 401, detail="Invalid X-Admin-Key")
