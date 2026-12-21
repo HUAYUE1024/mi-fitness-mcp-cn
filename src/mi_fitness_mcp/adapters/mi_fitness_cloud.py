@@ -68,6 +68,8 @@ RATE_LIMIT_MARKERS = (
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 300.0
+# sync_recent discards the credential-bearing adapter after every attempt.
+_LONG_COOLDOWNS = TTLCache("long_cooldown", max_entries=128)
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
 _RC4_DROP = bytes(1024)
 _RAW_PAGE_CACHE_BYTES = 16 * 1024 * 1024
@@ -270,7 +272,7 @@ class MiFitnessCloudAdapter(
         self._connect_lock = asyncio.Lock()
         self._reauth_lock = asyncio.Lock()
         self._auth_epoch = 0
-        self._cooldown_until = 0.0
+        self._cooldown_until = _LONG_COOLDOWNS.get(user_id or "")[1] or 0.0
         self._max_concurrency = max_concurrency or _env_concurrency()
         self._request_sem: tuple[int, asyncio.Semaphore] | None = None
         self._cloud_cache = TTLCache("cloud", budget=(_RAW_PAGE_CACHE_BYTES, _raw_page_weight))
@@ -594,6 +596,9 @@ class MiFitnessCloudAdapter(
                     if retry_after is not None and (not math.isfinite(retry_after) or retry_after < 0):
                         retry_after = None
                     if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+                        self._record_cooldown(retry_after)
+                        if self.user_id:
+                            _LONG_COOLDOWNS.set(self.user_id, self._cooldown_until, MAX_RETRY_AFTER_SECONDS)
                         try:
                             resume = (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
                         except OverflowError:

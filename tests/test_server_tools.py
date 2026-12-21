@@ -649,6 +649,8 @@ def test_agent_config_example():
     path = Path(__file__).resolve().parents[1] / "mcp-server-config.example.json"
     conf = json.loads(path.read_text("utf-8"))["mcpServers"]["mi-fitness"]
     assert conf == {"command": "mi-fitness-mcp", "args": ["serve", "--agent", "--demo"]}
+    local = json.loads(path.with_name("mcp-server-config.local.example.json").read_text("utf-8"))
+    assert local["mcpServers"]["mi-fitness"] == {"command": "mi-fitness-mcp", "args": ["serve", "--agent"]}
 
 
 
