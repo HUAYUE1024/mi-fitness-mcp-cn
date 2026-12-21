@@ -46,6 +46,8 @@ function summary(r) {
   return html`<section class="card report-table" aria-label="指标对照">
     <div class="card-head"><div><h2>指标对照</h2><p>上期 ${span(r.previous_period)}</p>
       ${r.comparison ? html`<p>变化仅比较已结束日：${span(r.comparison.period)} vs ${span(r.comparison.previous_period)}</p>` : ''}
+      ${Object.entries(r.comparison?.metric_periods || {}).map(([name, w]) =>
+        html`<p>${name === 'workouts' ? '运动（不含上传宽限期）' : name}：${span(w.period)} vs ${span(w.previous_period)}</p>`)}
     </div></div>
     <table>
       <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">${r.comparison ? '已结束日变化' : '变化'}</th></tr></thead>
@@ -65,6 +67,7 @@ function summary(r) {
       ${[['本期', c.current, r.metrics], ['上期', c.previous, r.previous_metrics]].map(([period, stats, metrics]) =>
         stats.workout_kcal_records < metrics.workout_count
           ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
+      ${r.evidence?.workout_count?.note ? html`<p>运动：${r.evidence.workout_count.note}</p>` : ''}
       <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。展示值可含今天；变化率只用双方等长、已结束的日期。</p>
     </div>` : ''}
   </section>`;
@@ -103,7 +106,7 @@ function plot(r, metric, compare) {
   const change = metricValue(r.metrics, key) != null && prior != null ? r.change_pct[key] : null;
   return html`<div class="plot-head">
     <div><h3>${label}</h3>${change != null ? html`<b>${percent(change)}</b>` : ''}
-      ${r.comparison && change != null ? html`<span>已结束 ${r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
+      ${r.comparison && change != null ? html`<span>已结束 ${(metric === 'workout_minutes' && r.comparison.metric_periods?.workouts?.period.days) || r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
       ${r.change_pct_suppressed?.[key] === 'no_closed_days' ? html`<span>当天尚未结束，暂不比较</span>` : ''}
       ${r.change_pct_suppressed?.[key] === 'insufficient_coverage' ? html`<span>覆盖不足，未计算变化率</span>` : ''}
       <span>上期${metric === 'steps' ? '日均' : ''} ${value(metric, prior)} ${prior == null ? '' : unit}</span></div>
@@ -178,6 +181,9 @@ export function agentBrief(r, keys, compare) {
     if (r.comparison) {
       const { basis, period, previous_period } = r.comparison;
       brief.comparison = { basis, period, previous_period };
+      if (keys.some(k => k.startsWith('workout_')) && r.comparison.metric_periods?.workouts) {
+        brief.comparison.metric_periods = { workouts: r.comparison.metric_periods.workouts };
+      }
     }
     for (const key of keys) {
       if (r.comparison) {

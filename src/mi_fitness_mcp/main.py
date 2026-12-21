@@ -422,8 +422,11 @@ def cmd_report(args):
     comparison = report.get("comparison")
     if comparison:
         left, right = comparison["period"], comparison["previous_period"]
-        print(f"展示区间包含今天。变化仅比较已结束日：{left['start_date']} ~ {left['end_date']} "
+        print(f"变化仅比较已结束日：{left['start_date']} ~ {left['end_date']} "
               f"vs {right['start_date']} ~ {right['end_date']}")
+        for group, pair in comparison.get("metric_periods", {}).items():
+            print(f"  {group} 单独比较：{pair['period']['start_date']} ~ {pair['period']['end_date']} "
+                  f"vs {pair['previous_period']['start_date']} ~ {pair['previous_period']['end_date']}")
     coverage = report["coverage"]
     current, previous = coverage["current"], coverage["previous"]
     print(f"活动记录：本期 {current['activity_days']}/{p['days']} 天，上期 {previous['activity_days']}/{p['days']} 天")

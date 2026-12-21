@@ -247,7 +247,10 @@ def _agent_text(name: str, payload: dict) -> str:
     if comparison:
         windows = [comparison[k] for k in ("period", "previous_period") if k in comparison]
         dates = " vs ".join(f'{w["start_date"]}–{w["end_date"]}' for w in windows)
-        parts.append(f"展示值含进行中日期；变化只比较已结束日 {dates}")
+        parts.append(f"变化只比较已结束日 {dates}")
+        for group, pair in comparison.get("metric_periods", {}).items():
+            parts.append(f'{group} 单独比较 {pair["period"]["start_date"]}–{pair["period"]["end_date"]} '
+                         f'vs {pair["previous_period"]["start_date"]}–{pair["previous_period"]["end_date"]}')
     for key, ev in evidence.items():
         cov = ev["coverage"]
         item = data.get("metrics", {}).get(key)
@@ -268,9 +271,12 @@ def _agent_text(name: str, payload: dict) -> str:
         desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
                  f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
         if comparison and name == "get_period_report":
-            desc += f' 已结束日={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
+            if key in comparison["metrics"]:
+                desc += f' 已结束日={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
         if ev["stale"]:
             desc += " 数据非最新"
+        if cov.get("grace_days"):
+            desc += f' 上传宽限期 {cov["grace_days"]} 天不参与对比'
         if cov.get("not_applicable_days"):
             desc += f' {cov["not_applicable_days"]} 天已同步无运动'
         if ev.get("weighting") and (label == key or name == "query_metric_series"):

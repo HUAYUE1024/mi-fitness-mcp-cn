@@ -817,3 +817,41 @@ def test_closed_totals_ignore_partial_today(tmp_path, monkeypatch, days, prior, 
         assert [item["change_pct"] for item in ctx["highlights"]] == ([expected] if expected else [])
     finally:
         db.close()
+
+
+def test_workouts_compare_matched_mature_days_only(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from mi_fitness_mcp import reporting
+    from mi_fitness_mcp.models import Workout
+
+    monkeypatch.setattr(reporting, "_now", lambda _: datetime(2025, 6, 30, 8, tzinfo=UTC))
+    db = Database(tmp_path / "grace.db")
+    svc = AnalyticsService(db, "u")
+    dates = [(END - timedelta(days=i)).isoformat() for i in range(60)]
+    try:
+        db.upsert_with_cursor("workouts", [], "u", completed=(dates[-1], LAST))
+        report = svc.get_period_report(dates[29], LAST, metrics=["workouts"])
+        for key in ("workout_count", "workout_minutes", "workout_kcal"):
+            assert report["metrics"][key] == 0 and report["change_pct_suppressed"][key] == "zero_baseline"
+            ev = report["evidence"][key]
+            assert not ev["stale"] and ev["data_through"] == dates[3]
+            assert ev["coverage"]["grace_days"] == 2
+            assert ev["coverage"]["denominator_days"] == ev["coverage"]["observed_days"] == 27
+            assert ev["coverage"]["missing_days"] == 0 and ev["note"]
+        assert report["comparison"]["previous_period"]["days"] == 27
+        assert not svc.get_metric_series("workout_minutes", dates[2], LAST)
+        recent = svc.get_period_report(dates[2], LAST, metrics=["workouts"])
+        assert recent["metrics"]["workout_count"] is None
+        assert recent["change_pct_suppressed"]["workout_count"] == "upload_grace"
+        db.upsert("workouts", [
+            Workout(id=d, workout_id=d, user_id="u", provider="mi_fitness", source_type="cloud_session",
+                    activity_type="run", duration_minutes=60, start_at=d+"T09:00:00", end_at=d+"T10:00:00")
+            for d in (dates[1], dates[5], dates[30], dates[35])
+        ])
+        mixed = svc.get_period_report(dates[29], LAST, metrics=["workouts", "steps"])
+        assert mixed["metrics"]["workout_count"] == 2 and mixed["change_pct"]["workout_count"] == 0
+        assert mixed["comparison"]["metrics"]["workout_count"] == 1
+        assert mixed["comparison"]["metric_periods"]["workouts"]["period"]["days"] == 27
+    finally:
+        db.close()

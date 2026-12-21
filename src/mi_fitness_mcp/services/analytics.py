@@ -23,6 +23,7 @@ from mi_fitness_mcp.services.query_service import (
     _round,
     main_sleep_by_day,
     metric_evidence,
+    workout_cutoff,
     workout_evidence,
     workout_total,
 )
@@ -220,28 +221,55 @@ class AnalyticsService(QueryService):
                               change_pct_suppressed=suppressed)
                 # Compare the same positions in both original windows. Never divide a
                 # partial day by a full day, even if today's observation is missing.
+                blocked = "future_days" if end_date > today else None
+                trim = int(end_date == today)
+                trims = {name: trim for name in wanted}
+                if "workouts" in trims and not blocked:
+                    trims["workouts"] = max(0, (end - workout_cutoff()).days)
                 left, right = current, previous
-                blocked = None
-                if end_date > today:
-                    blocked = "future_days"
-                elif end_date == today and length == 1:
-                    blocked = "no_closed_days"
-                elif end_date == today:
-                    closed = {"start_date": start_date, "end_date": (end - timedelta(days=1)).isoformat()}
-                    matched = {**prior, "end_date": (start - timedelta(days=2)).isoformat()}
-                    left = self._period_metrics(**closed, **options, summary=False)
-                    right = self._period_metrics(**matched, **options, summary=False)
-                    result["comparison"] = {
-                        "basis": "closed_days", "period": {**closed, "days": length - 1},
-                        "previous_period": {**matched, "days": length - 1},
-                        "metrics": left["metrics"], "previous_metrics": right["metrics"],
-                        "coverage": {"current": left["coverage"], "previous": right["coverage"]},
-                    }
+                unavailable = set()
+                if not blocked and any(trims.values()):
+                    left, right = ({k: {} for k in ("metrics", "evidence", "coverage")} for _ in range(2))
+                    windows = {}
+                    for skip in sorted(set(trims.values())):
+                        groups = tuple(k for k in wanted if trims[k] == skip)
+                        if skip >= length:
+                            if "workouts" in groups:
+                                unavailable.update(("workout_count", "workout_minutes", "workout_kcal"))
+                            continue
+                        pair = {}
+                        for field, first, target in (("period", start, left),
+                                                     ("previous_period", start - timedelta(days=length), right)):
+                            bounds = {"start_date": first.isoformat(),
+                                      "end_date": (first + timedelta(days=length - skip - 1)).isoformat()}
+                            pair[field] = {**bounds, "days": length - skip}
+                            part = self._period_metrics(**bounds, wanted=groups, activity=all_activity,
+                                                        force_refresh=force_refresh, summary=False)
+                            for k in target:
+                                target[k].update(part[k])
+                        windows[skip] = pair
+                    if any(windows):
+                        primary = trim if trim in windows else next(iter(windows))
+                        result["comparison"] = {
+                            "basis": "closed_days", **windows[primary],
+                            "metrics": left["metrics"], "previous_metrics": right["metrics"],
+                            "coverage": {"current": left["coverage"], "previous": right["coverage"]},
+                        }
+                        if len(windows) > 1:
+                            result["comparison"]["metric_periods"] = {
+                                name: windows[n] for name, n in trims.items() if n != primary and n in windows
+                            }
+                    elif not windows:
+                        blocked = "no_closed_days"
+                    for key in current["metrics"].keys() - left["metrics"].keys():
+                        left["metrics"][key] = right["metrics"][key] = None
                 for key, value in left["metrics"].items():
                     if key.endswith("_change"):
                         continue
                     old = right["metrics"][key]
-                    if blocked:
+                    if key in unavailable:
+                        suppressed[key] = "upload_grace"
+                    elif blocked:
                         suppressed[key] = blocked
                     elif value is None or old is None or not all(
                         _comparable(key, w["evidence"][key]) for w in (left, right)
@@ -484,9 +512,9 @@ class AnalyticsService(QueryService):
                     **steps,
                     "start_date": week_start,
                     "end_date": day,
-                    "workouts": self.db.count("workouts", self.user_id, week_start, day) or (
-                        0 if len(self.db.synced_days(self.user_id, "workouts", week_start, day)) == 7 else None
-                    ),
+                    "workouts": self._period_metrics(
+                        week_start, day, wanted=("workouts",), activity=False, force_refresh=force_refresh,
+                    )["metrics"]["workout_count"],
                 },
             }
 
@@ -939,7 +967,7 @@ class AnalyticsService(QueryService):
                 "evidence": evidence,
             }
             if comparison:
-                result["comparison"] = {k: comparison[k] for k in ("basis", "period", "previous_period") if k in comparison}
+                result["comparison"] = {k: comparison[k] for k in ("basis", "period", "previous_period", "metric_periods") if k in comparison}
             if "previous_period" in report:
                 result["previous_period"] = report["previous_period"]
                 result["change_pct_suppressed"] = report["change_pct_suppressed"]

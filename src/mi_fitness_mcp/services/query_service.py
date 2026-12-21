@@ -23,6 +23,7 @@ from mi_fitness_mcp.constants import (
     METRIC_UNITS,
     OPTIONAL_BODY_FIELDS,
     SERIES_METRICS,
+    SYNC_LOOKBACK_DAYS,
 )
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.storage import Database, validate_date
@@ -145,6 +146,11 @@ def field_coverage(total: int, observed: int) -> dict:
             "ratio": observed / total if total else None}
 
 
+def workout_cutoff() -> date:
+    """Last date for which even an empty result can be final."""
+    return date.fromisoformat(local_today_str()) - timedelta(days=SYNC_LOOKBACK_DAYS)
+
+
 def workout_evidence(
     start: str, end: str, unit: str, synced: set[str] | None, recorded: set[str], observed: set[str],
     *, total: int, measured: int, additive: bool = True,
@@ -154,8 +160,21 @@ def workout_evidence(
     days = observed | empty if additive else observed
     ev = metric_evidence(start, end, unit, len(days), max(days, default=None))
     cov = ev["coverage"]
+    eligible = cov.get("denominator_days", cov["days_in_range"])
     if synced is not None:
         cov.update(synced_days=len(synced), synced_empty_days=len(empty))
+        cutoff = workout_cutoff()
+        mature = min(eligible, max(0, (cutoff - date.fromisoformat(start)).days + 1))
+        grace = eligible - mature
+        if grace:
+            complete = sum(d <= cutoff.isoformat() for d in days)
+            cov.update(grace_days=grace, denominator_days=mature, complete_days=complete,
+                       provisional_recorded_days=len(observed) - sum(d <= cutoff.isoformat() for d in observed),
+                       observed_days=complete, missing_days=mature - complete,
+                       ratio=complete / mature if mature else 0.0)
+            if days and max(days) >= cutoff.isoformat():
+                ev["stale"] = False
+            eligible = mature
     if not additive and empty:
         denominator = cov.get("denominator_days", cov["days_in_range"]) - len(empty)
         missing = cov["missing_days"] - len(empty)
@@ -166,9 +185,10 @@ def workout_evidence(
     if not total and synced is None:
         ev["source"] = "no_matching_records"
     elif not total:
-        ev["source"] = "synced_empty" if len(synced) == cov["days_in_range"] else (
-            "partial_sync" if synced else "no_sync_evidence"
-        )
+        proven = eligible > 0 and len(synced) == eligible and not cov.get("future_days")
+        ev["source"] = "synced_empty" if proven else ("partial_sync" if synced else "no_sync_evidence")
+        if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
+            ev.update(quality="in_progress", note="仅已确认日期为零；近期日期仍可补传，不代表全期无运动。")
     elif not measured:
         ev.update(source="field_missing", quality="empty", data_through=None, stale=True, staleness_days=None,
                   includes_in_progress_day=False)
@@ -176,6 +196,8 @@ def workout_evidence(
         ev.update(source="device_recorded", quality="partial")
     else:
         ev["source"] = "device_recorded"
+        if cov.get("grace_days") and not cov["missing_days"]:
+            ev["quality"] = "in_progress"
     if measured < total:
         name = "热量" if unit.startswith("kcal") else "距离"
         ev["note"] = f"仅统计有{name}记录的运动" if measured else f"运动未记录{name}"
