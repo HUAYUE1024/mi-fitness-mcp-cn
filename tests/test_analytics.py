@@ -786,3 +786,34 @@ def test_closed_comparison_keeps_today_for_display_not_deltas(tmp_path, monkeypa
         assert svc.get_personal_insights(LAST)["baseline"]["steps"]["delta"] is not None
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(("days", "prior", "current", "expected"), [(7, 1000, 1000, 0), (30, 100, 200, 100)])
+def test_closed_totals_ignore_partial_today(tmp_path, monkeypatch, days, prior, current, expected):
+    from datetime import UTC, datetime
+
+    from mi_fitness_mcp import reporting
+
+    monkeypatch.setattr(reporting, "_now", lambda _: datetime(2025, 6, 30, 8, tzinfo=UTC))
+    db = Database(tmp_path / "aligned.db")
+    svc = AnalyticsService(db, "u")
+    try:
+        rows = []
+        for i in range(2 * days):
+            day = (END - timedelta(days=i)).isoformat()
+            value = 10 if not i else current if i < days else prior
+            rows.append(DailyActivity(id=day, date=day, user_id="u", provider="mi_fitness",
+                                      source_type="cloud_session", steps=value, distance_m=value, active_kcal=value))
+        db.upsert("daily_activity", rows)
+        report = svc.get_period_report(rows[days - 1].date, LAST)
+        assert report["metrics"]["total_steps"] == current * (days - 1) + 10
+        comparison = report["comparison"]
+        assert comparison["period"]["days"] == comparison["previous_period"]["days"] == days - 1
+        assert comparison["metrics"]["total_steps"] == current * (days - 1)
+        for key in ("avg_daily_steps", "total_steps", "total_distance_km", "total_active_kcal"):
+            assert report["change_pct"][key] == expected
+        assert report["change_pct"]["days_with_activity"] == 0
+        ctx = svc.get_health_context(days=days, metrics=["steps"])
+        assert [item["change_pct"] for item in ctx["highlights"]] == ([expected] if expected else [])
+    finally:
+        db.close()
