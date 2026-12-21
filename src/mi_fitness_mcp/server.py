@@ -304,14 +304,56 @@ def _agent_text(name: str, payload: dict) -> str:
             counts = field["field_coverage"]
             parts.append(f'{field["note"]}（{counts["observed_records"]}/{counts["total_records"]} 次）')
     if name == "get_anomalies":
-        parts.append("偏离个人基线：" + ("、".join(a["metric"] for a in data["anomalies"]) or "无符合条件的记录"))
+        changes = (f'{a["metric"]} {a["deviation_pct"]:+g}%（观测 {a["observed_days"]} 天）'
+                   for a in data["anomalies"])
+        parts.append("偏离个人基线：" + ("、".join(changes) or "无符合条件的记录"))
     return f'{payload["data_mode"]} {span} · {"；".join(parts) or "暂无记录"}。'
+
+
+def _compact_context(data: dict) -> dict:
+    """Trim duplicate Agent evidence without modifying the shared cached response."""
+    result = dict(data)
+    repeated = {"unit", "coverage", "observed_days", "missing_days", "source", "aggregation", "weighting",
+                "change_pct_suppressed"}
+    result["metrics"] = {
+        name: {k: v for k, v in item.items() if k not in repeated}
+        for name, item in data["metrics"].items()
+    }
+    result["evidence"] = {}
+    for name, evidence in data["evidence"].items():
+        ev = dict(evidence)
+        if not ev.get("includes_in_progress_day"):
+            ev.pop("includes_in_progress_day", None)
+        if "fields" in ev:
+            # Subfields inherit the parent's period and day coverage unless different.
+            ev["fields"] = {
+                field: sub if sub.get("field_coverage", {}).get("missing_records") else
+                {k: v for k, v in sub.items()
+                        if k in {"field_coverage", "unit", "quality", "data_through"} or v != ev.get(k)}
+                for field, sub in ev["fields"].items()
+            }
+        result["evidence"][name] = ev
+    if "baseline_evidence" in data:
+        result["baseline_evidence"] = {
+            k: {"quality": ev["quality"], "data_through": ev["data_through"],
+                "observed_days": ev["coverage"]["observed_days"], "missing_days": ev["coverage"]["missing_days"]}
+            for k, ev in data["baseline_evidence"].items()
+        }
+    if "gaps" in data:
+        result["gaps"] = [g for g in data["gaps"] if g["missing_days"]]
+    return result
 
 
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
     payload, text = await _call_tool_payload(params.name, params.arguments)
-    if agent_mode and payload.get("status") == "ok" and os.environ.get("MI_FITNESS_MCP_TEXT") != "json":
-        text = _agent_text(params.name, payload)
+    if agent_mode and payload.get("status") == "ok":
+        json_text = os.environ.get("MI_FITNESS_MCP_TEXT") == "json"
+        if not json_text:
+            text = _agent_text(params.name, payload)
+        if params.name == "get_health_context" and payload["data"]["detail"] != "full":
+            payload = {**payload, "data": _compact_context(payload["data"])}
+            if json_text:
+                text = _serialize(payload)
     content = [TextContent(type="text", text=text)]
     is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
     if params.name in _STRUCTURED_TOOLS:
@@ -324,7 +366,7 @@ app = Server(
     version=__version__,
     instructions=(
         "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
-        "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30,end_date=日期); "
+        "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30)，默认昨天; "
         "覆盖→get_data_coverage(include_fields=true)。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
         "历史区间的 staleness_days 相对末日，stale=false 不代表完整。仅近期 stale=true 才提示过期，须说明截至日或未知。仅当用户授权且工具可用时调用 sync_recent 再查询；"
         "失败请用户手动登录或同步，绝不索要密码。"
@@ -632,7 +674,7 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
             if (
                 name == "get_personal_records"
                 or (name == "get_health_overview" and not cache_params.get("date"))
-                or (name == "get_health_context" and not cache_params.get("end_date"))
+                or (name in {"get_health_context", "get_personal_insights", "get_anomalies"} and not cache_params.get("end_date"))
             ):
                 cache_params["_today"] = local_today_str()
             cache_key = make_cache_key(

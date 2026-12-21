@@ -797,11 +797,10 @@ def register_query_tools(
 
     @tool(
         "get_personal_insights",
-        "个人基线：end_date + window=30. Compare a day against its prior 30/90 days with non-causal correlations.",
+        "个人基线：默认昨天，window=30. Optional end_date defaults to yesterday. Compare a day against its prior 30/90 days with non-causal correlations.",
         {"end_date": DATE, "window": {"type": "integer", "enum": [30, 90], "default": 30},
          "metrics": {"type": "array", "items": {"type": "string", "enum": list(BASELINE_SERIES)}},
          **FORCE_REFRESH},
-        ("end_date",),
     )
     def _handle_personal_insights(arguments: dict) -> dict:
         window = _strict_int(arguments.get("window"), "window", default=30)
@@ -811,7 +810,7 @@ def register_query_tools(
             raise ValueError("unsupported personal insight metrics")
         selected = tuple(BASELINE_SERIES[k] for k in dict.fromkeys(groups)) if groups else None
         return _ok(_need_query().get_personal_insights(
-            arguments["end_date"], window, force_refresh=force, selected=selected,
+            arguments.get("end_date"), window, force_refresh=force, selected=selected,
         ))
 
     @tool(

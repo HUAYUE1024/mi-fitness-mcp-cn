@@ -632,12 +632,14 @@ class AnalyticsService(QueryService):
         }
 
     def get_personal_insights(
-        self, end_date: str, window: int = 30, *, force_refresh: bool = False, steps_only: bool = False,
+        self, end_date: str | None = None, window: int = 30, *, force_refresh: bool = False, steps_only: bool = False,
         selected: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Compare a day to observed days strictly before it. Pair by calendar date, never row index."""
         if type(window) is not int or window not in (30, 90):
             raise ValueError("window must be 30 or 90")
+        if end_date is None:
+            end_date = (date.fromisoformat(local_today_str()) - timedelta(days=1)).isoformat()
         day = date.fromisoformat(validate_date(end_date, "end_date"))
         if day.toordinal() <= window:
             raise ValueError("date is out of supported bounds")

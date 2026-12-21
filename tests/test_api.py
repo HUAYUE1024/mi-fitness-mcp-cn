@@ -1192,7 +1192,9 @@ async def test_mcp_tool_handles_explicit_null_and_rejects_negative_limit_or_stri
         db.close()
 
 
-def test_personal_insights_history_and_window_validation(client):
+def test_personal_insights_history_and_window_validation(client, monkeypatch):
+    monkeypatch.setattr("mi_fitness_mcp.services.analytics.local_today_str", lambda: "2025-01-01")
+    assert client.get("/api/personal-insights").json()["data"]["date"] == "2024-12-31"
     end = window(client)["end_date"]
     for days in (30, 90):
         res = client.get("/api/personal-insights", params={"end_date": end, "window": days})

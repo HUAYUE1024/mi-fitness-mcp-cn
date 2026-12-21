@@ -706,3 +706,36 @@ async def test_report_chart_schema_limit_and_recovery(demo_server, monkeypatch):
     assert (await call("get_period_report", {**args, "chart_metric": None}))["status"] == "ok"
     monkeypatch.setattr(server, "agent_mode", False)
     assert "366" in await description()
+
+
+async def test_agent_compact_coverage_anomaly_text_and_default_yesterday(fixed_agent_day, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp.constants import HEALTH_CONTEXT_METRICS
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    insight = next(t for t in await server.list_tools() if t.name == "get_personal_insights")
+    assert "end_date" not in insight.input_schema.get("required", [])
+    assert (await call(insight.name))["data"]["date"] == "2025-12-20"
+    params = SimpleNamespace(name="get_health_context", arguments={
+        "days": 7, "end_date": "2025-12-14", "metrics": list(HEALTH_CONTEXT_METRICS),
+    })
+    response = await server._on_call_tool(None, params)
+    compact = response.structured_content["data"]
+    cached = (await call(params.name, params.arguments))["data"]
+    assert len(server._serialize(response.structured_content).encode()) < 6000
+    for k, ev in compact["evidence"].items():
+        for field in ("quality", "data_through", "coverage", "unit"):
+            assert ev[field] == cached["evidence"][k][field]
+        assert compact["metrics"][k].get("change_pct") == cached["metrics"][k].get("change_pct")
+    assert "coverage" in cached["baseline_evidence"]["steps"]
+    assert "coverage" not in compact["baseline_evidence"]["steps"]
+    assert "field_coverage" in compact["evidence"]["workouts"]["fields"]["workout_kcal"]
+    monkeypatch.setenv("MI_FITNESS_MCP_TEXT", "json")
+    assert json.loads((await server._on_call_tool(None, params)).content[0].text) == response.structured_content
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT")
+    anomaly = {"metric": "heart_rate", "deviation_pct": 19.0, "observed_days": 1}
+    monkeypatch.setattr(server.query_service, "get_anomalies", lambda **_: {"anomalies": [anomaly]})
+    response = await server._on_call_tool(None, SimpleNamespace(name="get_anomalies", arguments={"days": 1}))
+    assert "heart_rate +19%（观测 1 天）" in response.content[0].text

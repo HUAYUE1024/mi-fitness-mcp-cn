@@ -320,8 +320,8 @@ async def get_dashboard(request: Request, start_date: Date, end_date: Date, comp
 
 
 @router.get("/api/personal-insights")
-async def personal_insights(request: Request, end_date: Date, window: int = 30) -> Response:
-    """与此前 30 或 90 天个人均值比较，并返回配对天数和本地相关性。"""
+async def personal_insights(request: Request, end_date: Date | None = None, window: int = 30) -> Response:
+    """指定日（默认昨天）与此前 30 或 90 天个人均值比较，并返回配对天数和本地相关性。"""
     return await _cached_json(
         request, "personal_insights", {"end_date": end_date, "window": window}, end_date,
         lambda qs: {"status": "ok", "data": qs.get_personal_insights(end_date, window)},
