@@ -33,7 +33,7 @@ from mi_fitness_mcp.services.sync_service import (
     SyncService,
 )
 from mi_fitness_mcp.storage import Database
-from mi_fitness_mcp.storage.migrations import migrate_key_ids
+from mi_fitness_mcp.storage.migrations import finish_secret_cleanup, mark_secret_cleanup, migrate_key_ids
 
 logger = logging.getLogger(__name__)
 MAX_USER_CONTEXTS = 64
@@ -138,9 +138,11 @@ def _migrate_key_secrets(db: Database) -> None:
         migrate_key_ids(conn)
         for row in conn.execute("SELECT key, pass_token FROM api_keys WHERE pass_token != ''"):
             if store_api_key_secret(row["key"], row["pass_token"]):
+                mark_secret_cleanup(conn)
                 conn.execute("UPDATE api_keys SET pass_token = '' WHERE key = ?", (row["key"],))
         revoked = [r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 1")]
         conn.commit()
+        finish_secret_cleanup(conn)
     for key in revoked:
         delete_api_key_secret(key)
 
@@ -155,7 +157,11 @@ async def lifespan(app: FastAPI):
         config, user_id, pass_token = await anyio.to_thread.run_sync(load_default_account)
     with reporting_time(config.timezone):
         db = demo_database() if demo else Database(config.database_path)
-    _migrate_key_secrets(db)
+    try:
+        _migrate_key_secrets(db)
+    except BaseException:
+        db.close()
+        raise
 
     default_context = None
     default_credentials = None

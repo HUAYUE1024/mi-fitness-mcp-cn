@@ -17,10 +17,36 @@ LEGACY_TABLE_SUFFIX = "_legacy_v2"
 SCHEMA_VERSION = 10  # Grace period for recent syncs and per-account Agent sync budget.
 
 
+_CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
+
+
+def mark_secret_cleanup(conn: sqlite3.Connection) -> None:
+    """Persist the purge request in the same transaction as the sensitive update."""
+    conn.execute("PRAGMA secure_delete=ON")
+    conn.execute("INSERT OR REPLACE INTO secret_cleanup VALUES (1, randomblob(16))")
+
+
+def finish_secret_cleanup(conn: sqlite3.Connection) -> None:
+    # A v10 created before this marker could have committed while a WAL reader was busy.
+    if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_cleanup'").fetchone():
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute(_CLEANUP_TABLE)
+        mark_secret_cleanup(conn)
+        conn.commit()
+    row = conn.execute("SELECT pending FROM secret_cleanup WHERE id=1").fetchone()
+    if not row:
+        return
+    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+        raise RuntimeError("数据库已提交，WAL 清理被占用；请关闭其他连接后重启，程序将自动重试")
+    # A newer purge request may have been committed since the checkpoint.
+    conn.execute("DELETE FROM secret_cleanup WHERE pending=?", (row[0],))
+    conn.commit()
+
+
 def migrate_key_ids(conn: sqlite3.Connection) -> None:
     legacy = conn.execute("SELECT key FROM api_keys WHERE instr(key, ':sha256:') = 0").fetchall()
     if legacy:
-        conn.execute("PRAGMA secure_delete=ON")
+        mark_secret_cleanup(conn)
         conn.executemany("UPDATE api_keys SET key=? WHERE key=?", ((api_key_id(k), k) for k, in legacy))
 
 
@@ -38,14 +64,20 @@ class StorageMigrations:
             with contextlib.suppress(FileExistsError, OSError):
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
-            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version >= SCHEMA_VERSION:
+                if version == SCHEMA_VERSION:
+                    finish_secret_cleanup(conn)
                 return
             if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 self._enable_wal(conn)
             # DDL, row copy, cursor migration and schema version are one commit.
             conn.execute("BEGIN IMMEDIATE")
-            if conn.execute("PRAGMA user_version").fetchone()[0] >= SCHEMA_VERSION:
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version >= SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
+                if version == SCHEMA_VERSION:
+                    finish_secret_cleanup(conn)
                 return
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
@@ -86,12 +118,14 @@ class StorageMigrations:
             conn.execute("""CREATE TABLE IF NOT EXISTS agent_sync_limits (
                 user_id TEXT PRIMARY KEY, attempted_at INTEGER NOT NULL
             ) WITHOUT ROWID""")
+            conn.execute(_CLEANUP_TABLE)
+            if not fresh:
+                mark_secret_cleanup(conn)
             migrate_key_ids(conn)
             self._migrate_legacy_cursor(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
-            if not fresh and conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-                raise RuntimeError("数据库升级已提交，但 WAL 清理被占用；请关闭其他连接并完成检查点后重试")
+            finish_secret_cleanup(conn)
         if fresh:
             # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
             for path in (

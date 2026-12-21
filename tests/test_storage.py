@@ -324,3 +324,55 @@ def test_key_upgrade_truncates_wal_and_preserves_access(tmp_path):
             db.close()
     finally:
         legacy.close()
+
+
+def test_busy_secret_checkpoint_retried_after_v10_commit(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from mi_fitness_mcp.api import _context
+
+    path = tmp_path / "pending.db"
+    key = "mif_sk_" + "z" * 40
+    token = "synthetic-old-pass-token-" + "x" * 42
+    Database(path).close()
+    original = Database._open_thread_connection
+
+    def no_wait(db):
+        conn = original(db)
+        conn.execute("PRAGMA busy_timeout=10")
+        conn.execute("PRAGMA secure_delete=OFF")
+        return conn
+
+    monkeypatch.setattr(Database, "_open_thread_connection", no_wait)
+    with closing(sqlite3.connect(path)) as reader:
+        reader.execute("PRAGMA user_version=9")
+        reader.execute("INSERT INTO api_keys(key,user_id,pass_token,created_at) VALUES(?,?,?,?)",
+                       (key, "u", token, "2025-01-01"))
+        reader.commit()
+        reader.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        reader.execute("BEGIN")
+        assert reader.execute("SELECT key FROM api_keys").fetchone()[0] == key
+        with pytest.raises(RuntimeError, match="WAL"):
+            Database(path)
+        reader.rollback()
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == 10
+        assert reader.execute("SELECT COUNT(*) FROM secret_cleanup").fetchone()[0] == 1
+        db = Database(path)
+        try:
+            assert db.api_key_row(key)["user_id"] == "u"
+            assert reader.execute("SELECT COUNT(*) FROM secret_cleanup").fetchone()[0] == 0
+            reader.execute("BEGIN")
+            assert reader.execute("SELECT pass_token FROM api_keys").fetchone()[0] == token
+            monkeypatch.setattr(_context, "store_api_key_secret", lambda _, t: t == token)
+            with pytest.raises(RuntimeError, match="WAL"):
+                _context._migrate_key_secrets(db)
+            reader.rollback()
+        finally:
+            db.close()
+        Database(path).close()
+        assert reader.execute("SELECT pass_token FROM api_keys").fetchone()[0] == ""
+        assert reader.execute("SELECT COUNT(*) FROM secret_cleanup").fetchone()[0] == 0
+        for f in (path, tmp_path / "pending.db-wal"):
+            if f.exists():
+                blob = f.read_bytes()
+                assert key.encode() not in blob and token.encode() not in blob
