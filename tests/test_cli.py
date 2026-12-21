@@ -274,10 +274,15 @@ def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, caps
     monkeypatch.setattr("webbrowser.open_new_tab", lambda url: opened.append(url) or True)
     monkeypatch.setattr("getpass.getpass", lambda _: next(passwords))
 
-    async def verify(username, password):
+    import httpx
+
+    jar = httpx.Cookies({"challenge": "fixture"})
+
+    async def verify(username, password, **kwargs):
         if password == "first-input":
-            return await fake_2fa()
-        assert password == "second-input"
+            return pw_mod.PasswordLoginResult(status="verification_required", continuation=jar,
+                                              verification_url="https://account.xiaomi.com/pass/verify")
+        assert password == "second-input" and kwargs.get("continuation") is jar
         return pw_mod.PasswordLoginResult(status="ok", user_id="u-cli-9", pass_token="pt-cli-9")
 
     monkeypatch.setattr(pw_mod, "login_with_password", verify)
@@ -290,7 +295,8 @@ def test_cli_login_and_setup_username_password_flows(tmp_path, monkeypatch, caps
         raise RuntimeError("fixture")
 
     monkeypatch.setattr("mi_fitness_mcp.adapters.mi_fitness_cloud.MiFitnessCloudAdapter._login_with_token", fail_session)
-    monkeypatch.setattr("getpass.getpass", lambda _: "second-input")
+    monkeypatch.setattr(pw_mod, "login_with_password", fake_ok)
+    monkeypatch.setattr("getpass.getpass", lambda _: "cli-secret-pw")
     saved.clear()
     with pytest.raises(SystemExit, match="1"):
         main(["login", "--username", "alice@example.com", "--region", "sg"])

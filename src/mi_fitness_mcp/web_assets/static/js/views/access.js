@@ -103,6 +103,7 @@ export default {
           region: String(f.get('region') ?? 'cn'),
           label: String(f.get('label') ?? '').trim() || null,
         };
+        if (ui.loginNotice?.verificationId) payload.verification_id = ui.loginNotice.verificationId;
         const loginRun = ++ui.loginRun;
         setLoginNotice(root, null);
         const pwInput = form.querySelector?.('input[name="password"]');
@@ -128,6 +129,7 @@ export default {
             message: verificationUrl ? '请在小米官方页面完成验证，然后回到这里重新输入密码。若未自动打开，请点击下方按钮。'
               : res.raw?.message || '小米账号要求额外验证，请改用扫码登录。',
             verificationUrl,
+            verificationId: verificationUrl ? res.raw.verification_id : null,
           });
           if (verificationUrl && e.isTrusted) {
             try { window.open(verificationUrl, '_blank', 'noopener,noreferrer'); } catch { /* use the visible link */ }

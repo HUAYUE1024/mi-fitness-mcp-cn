@@ -1345,7 +1345,7 @@ def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tm
               return new Response(JSON.stringify({
                 status: 'verification_required',
                 message: '需要二次验证',
-                verification_url: 'https://account.xiaomi.com/pass/verify',
+                verification_url: 'https://account.xiaomi.com/pass/verify', verification_id: 'only-once',
               }));
             }
             if (mode === 'xss') {
@@ -1436,6 +1436,8 @@ def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tm
         for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.doesNotMatch(noticeSlot.innerHTML, /javascript:|href=/);
         assert.equal(opened.length, 1);
+        assert.equal(posted[1].verification_id, 'only-once');
+        assert.doesNotMatch(JSON.stringify(log.last) + noticeSlot.innerHTML, /only-once/);
 
         // 3) Successful password login resets form, clears notice slot, and opens reveal modal.
         mode = 'ok';
@@ -1443,6 +1445,7 @@ def test_access_password_login_form_clears_secret_redacts_log_and_handles_2fa(tm
         listeners.get('submit')({ target: f3, preventDefault() {} });
         for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.equal(f3.pwInput.value, '');
+        assert.equal(posted[2].verification_id, undefined);
         assert.equal(f3.resetCount, 1);
         assert.equal(noticeSlot.innerHTML, '');
         assert.match(modalHtml, /mif_sk_password_fixture/);

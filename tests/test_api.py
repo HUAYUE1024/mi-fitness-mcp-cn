@@ -1739,3 +1739,35 @@ def test_qr_waiting_is_distinct_from_proxy_and_http_errors(client, monkeypatch, 
     else:
         assert r.status_code == 502 and "代理" in r.json()["detail"] and "private" not in r.text
     assert not client.app.state.qr_sessions["fixture"].get("polling")
+
+
+def test_login_continuation_scoped_single_use_and_expiring(client, monkeypatch):
+    from mi_fitness_mcp.auth.password_login import PasswordLoginResult
+
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    jar = httpx.Cookies({"fixture": "not-for-the-browser"})
+    uses = []
+
+    async def challenge(*_, continuation=None, **kw):
+        uses.append(continuation is jar)
+        return PasswordLoginResult(status="verification_required", verification_url="https://account.xiaomi.com/",
+                                   continuation=jar)
+
+    monkeypatch.setattr(auth_routes, "login_with_password", challenge)
+    path = "/api/auth/login"
+    payload = {"username": "alice", "password": "private", "region": "cn"}
+    start = client.post(path, json=payload)
+    assert "not-for-the-browser" not in start.text and "private" not in start.text
+    resume = {**payload, "verification_id": start.json()["verification_id"]}
+    for changed in ({"username": "bob"}, {"region": "sg"}):
+        assert client.post(path, json={**resume, **changed}).status_code == 409
+    assert uses == [False]
+    assert client.post(path, json=resume).status_code == 409  # challenge again: stop, no loop
+    assert client.post(path, json=resume).status_code == 409
+    assert uses == [False, True] and not state.login_verifications
+    again = client.post(path, json=payload).json()["verification_id"]
+    now = time.monotonic()
+    monkeypatch.setattr(auth_routes, "time", SimpleNamespace(monotonic=lambda: now + 301))
+    assert client.post(path, json={**payload, "verification_id": again}).status_code == 409
+    assert uses == [False, True, False] and not state.login_verifications

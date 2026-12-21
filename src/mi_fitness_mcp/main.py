@@ -120,13 +120,14 @@ def _setup_with_password(args) -> None:
         if not username:
             _fail("必须提供小米账号")
         region = explicit_region or MiFitnessCloudAdapter.normalize_region(input("区域 [cn]： ").strip() or "cn")
+        continuation = None
         for attempt in range(2):
             prompt = "验证后请重新输入密码（回车退出）： " if attempt else "小米账号密码（输入不可见）： "
             password = getpass.getpass(prompt)
             if not password:
                 _fail("已取消登录")
             try:
-                result = asyncio.run(login_with_password(username, password))
+                result = asyncio.run(login_with_password(username, password, continuation=continuation))
             finally:
                 del password
             if result.status != "verification_required":
@@ -134,6 +135,7 @@ def _setup_with_password(args) -> None:
             if attempt:
                 _fail("仍需二次验证，已停止重试。请核对手机确认结果或改用扫码。")
             _open_verification(result.verification_url, no_browser=args.no_browser)
+            continuation = result.continuation
     except EOFError:
         _fail("输入已中止（未检测到交互式输入）")
     except PasswordLoginError as exc:

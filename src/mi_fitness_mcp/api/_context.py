@@ -194,6 +194,7 @@ async def lifespan(app: FastAPI):
     app.state.qr_sessions = {}
     app.state.qr_failures = 0.0
     app.state.login_attempts = {}
+    app.state.login_verifications = {}
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
     app.state.response_cache = TTLCache("api_json", copy_on_read=False)
     app.state.key_last_touched = {}
@@ -223,6 +224,7 @@ async def lifespan(app: FastAPI):
                 if ctx.adapter:
                     with suppress(Exception):
                         await ctx.adapter.close()
+            app.state.login_verifications.clear()
             for session in app.state.qr_sessions.values():
                 if client := session.get("client"):
                     with suppress(Exception):

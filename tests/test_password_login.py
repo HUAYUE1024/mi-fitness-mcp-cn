@@ -180,3 +180,26 @@ async def test_password_login_challenge_precedence_strict_fields_and_repr_redact
     )
     rendered = repr(secret_result)
     assert "PT_SECRET_XYZ" not in rendered and "SSEC_XYZ" not in rendered and "ticket=SECRET" not in rendered
+
+
+async def test_verification_keeps_only_its_own_login_cookies(monkeypatch):
+    attempts = []
+
+    def handler(request):
+        if request.url.path == "/pass/serviceLogin":
+            return httpx.Response(200, json={"_sign": "fixture"})
+        attempts.append(request.headers.get("cookie", ""))
+        if "challenge=isolated" not in attempts[-1]:
+            return httpx.Response(200, headers={"set-cookie": "challenge=isolated; Path=/; Secure"},
+                                  json={"notificationUrl": "/pass/verify", "passToken": "not-valid", "userId": 7})
+        return httpx.Response(200, json={"code": 0, "userId": 7, "passToken": "verified"})
+
+    monkeypatch.setattr(password_login, "build_async_http_client", _make_mock_client(handler))
+    first = await password_login.login_with_password("alice", "fixture")
+    assert first.status == "verification_required" and first.pass_token is None
+    assert "isolated" not in repr(first)
+    assert (await password_login.login_with_password("bob", "fixture")).status == "verification_required"
+    assert len(attempts) == 2
+    resumed = await password_login.login_with_password("alice", "fixture", continuation=first.continuation)
+    assert resumed.status == "ok" and resumed.pass_token == "verified"
+    assert resumed.continuation is None

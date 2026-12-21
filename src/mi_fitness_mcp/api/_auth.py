@@ -1,5 +1,6 @@
 """Key management and QR login endpoints."""
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -96,6 +97,7 @@ class CreateKeyRequest(BaseModel):
 class PasswordLoginRequest(BaseModel):
     username: str
     password: str = Field(repr=False)
+    verification_id: str | None = Field(default=None, repr=False, min_length=1, max_length=64)
     region: str = "cn"
     label: str | None = None
 
@@ -251,6 +253,18 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             del attempts[key]
     identity = hashlib.sha256(body.username.strip().casefold().encode()).digest()
     key = (request.client.host if request.client else None, identity)
+    sessions = state.login_verifications
+    owner = (key, region, hashlib.sha256(request.headers.get("x-api-key", "").encode()).digest())
+    continuation = None
+    if body.verification_id:
+        # Consume before awaiting. A stale, foreign or reused handle never starts a new login.
+        saved = sessions.get(body.verification_id)
+        if saved and now >= saved[0]:
+            sessions.pop(body.verification_id)
+            saved = None
+        if not saved or saved[1] != owner:
+            raise HTTPException(409, "验证会话已过期或账号、区域已变化，请重新登录。")
+        continuation = sessions.pop(body.verification_id)[2]
     bucket = attempts.setdefault(key, {})
     if len(bucket) >= 5:
         oldest = min((t for t in bucket.values() if t is not None), default=now)
@@ -262,6 +276,7 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
         result = await login_with_password(
             body.username,
             body.password,
+            continuation=continuation,
             timeout=state.config.http_timeout_seconds,
         )
     except PasswordLoginError as exc:
@@ -277,11 +292,21 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             attempts.pop(key, None)
 
     if result.status != "ok":
-        return {
+        response = {
             "status": result.status,
             "message": result.message,
             "verification_url": result.verification_url,
         }
+        if result.status == "verification_required" and result.continuation is not None:
+            if body.verification_id:
+                raise HTTPException(409, "小米仍要求二次验证，请核对账号和网络出口，稍后重试或改用扫码。")
+            if len(sessions) >= 20:
+                raise HTTPException(429, "待验证会话过多，请稍后重试。")
+            handle = secrets.token_urlsafe(32)
+            sessions[handle] = (time.monotonic() + 300, owner, result.continuation)
+            asyncio.get_running_loop().call_later(300, sessions.pop, handle, None)
+            response["verification_id"] = handle
+        return response
 
     for token, timestamp in list(bucket.items()):
         if timestamp is not None:

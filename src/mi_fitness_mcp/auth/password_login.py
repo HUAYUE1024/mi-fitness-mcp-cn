@@ -61,6 +61,7 @@ class PasswordLoginResult:
     ssecurity: str | None = field(default=None, repr=False)
     location: str | None = field(default=None, repr=False)
     verification_url: str | None = field(default=None, repr=False)
+    continuation: httpx.Cookies | None = field(default=None, repr=False)
     message: str | None = None
 
 
@@ -119,11 +120,13 @@ async def login_with_password(
     password: str,
     *,
     sid: str = DEFAULT_SID,
+    continuation: httpx.Cookies | None = None,
     timeout: float = 20.0,
 ) -> PasswordLoginResult:
     """Exchange Xiaomi username/password for `(user_id, pass_token)`.
 
-    Uses a fresh, isolated HTTP client per call so session cookies never leak across callers.
+    A new login gets its own cookies. Only the same challenged login can resume
+    its server-side cookie jar; no browser cookies or passwords are imported.
     """
     cleaned_user, raw_password = _validate_inputs(username, password)
     pw_hash = hashlib.md5(raw_password.encode("utf-8")).hexdigest().upper()
@@ -141,7 +144,7 @@ async def login_with_password(
             follow_redirects=False,
             timeout=client_timeout,
             headers={"User-Agent": XIAOMI_USER_AGENT},
-            cookies={"sdkVersion": "3.9", "deviceId": device_id},
+            cookies=continuation if continuation is not None else {"sdkVersion": "3.9", "deviceId": device_id},
         ) as client:
             step1_resp = await client.get(
                 SERVICE_LOGIN_URL,
@@ -229,6 +232,7 @@ async def login_with_password(
         return PasswordLoginResult(
             status="verification_required",
             verification_url=validated,
+            continuation=client.cookies,
             message="小米账号触发了二次安全验证。请先在浏览器打开官方验证链接完成确认，或改用「扫码登录」。",
         )
 
