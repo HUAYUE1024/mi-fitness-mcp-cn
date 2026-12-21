@@ -1524,3 +1524,31 @@ def test_trends_custom_metric_popover_opens_selects_and_cleans_up(tmp_path):
         assert.equal(docListeners.has('click'), false);
         assert.equal(docListeners.has('keydown'), false);
     """)
+
+
+
+def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '' };
+        const { agentBrief } = await import('./js/views/report.js');
+        const ev = { coverage: { observed_days: 1 }, stale: true, data_through: '2024-03-01' };
+        const evidence = { avg_sleep_minutes: ev, avg_daily_steps: ev, weight_kg_end: ev };
+        const report = {
+          metrics: { avg_sleep_minutes: null, avg_daily_steps: 0, weight_kg_end: 51 },
+          previous_metrics: { avg_sleep_minutes: 420, avg_daily_steps: 2000, weight_kg_end: 52 },
+          evidence, previous_evidence: evidence, change_pct: { avg_daily_steps: -100 },
+          previous_period: { days: 7 }, period: { days: 7 },
+        };
+        const keys = ['avg_sleep_minutes', 'avg_daily_steps'];
+        const brief = agentBrief(report, keys, true);
+        assert.ok(Date.parse(brief.generated_at));
+        assert.deepEqual(Object.keys(brief.metrics), keys);
+        assert.deepEqual(Object.keys(brief.previous_metrics), keys);
+        assert.equal(brief.metrics.avg_daily_steps.value, 0);
+        assert.equal(brief.metrics.avg_daily_steps.change_pct, -100);
+        assert.equal(brief.metrics.avg_sleep_minutes.value, null);
+        assert.equal(brief.previous_metrics.avg_sleep_minutes.stale, true);
+        assert.equal(brief.previous_metrics.avg_sleep_minutes.value, 420);
+        assert.ok(!('previous_metrics' in agentBrief(report, keys, false)));
+    """)

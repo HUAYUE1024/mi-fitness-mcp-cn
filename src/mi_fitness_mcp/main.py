@@ -319,10 +319,42 @@ def _arrow(change):
 def cmd_brief(args):
     """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
     service, _ = _open_service(args)
+    header = {"schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
+              "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+    if args.morning:
+        from mi_fitness_mcp.storage import validate_date
+
+        anchor = datetime.fromisoformat(validate_date(args.end_date if args.end_date is not None else _today(), "end_date")).date()
+        if anchor.toordinal() < 32:
+            raise ValueError("晨报需要此前 30 天的日期范围")
+        yesterday = (anchor - timedelta(days=1)).isoformat()
+        selected = args.metrics or ["sleep", "steps", "heart_rate"]
+        if set(selected) - {"sleep", "steps", "heart_rate"}:
+            raise ValueError("晨报仅支持 sleep、steps、heart_rate")
+        metrics, anomalies = {}, []
+        for day, names in ((anchor.isoformat(), ["sleep"]), (yesterday, ["steps", "heart_rate"])):
+            groups = [name for name in names if name in selected]
+            if not groups:
+                continue
+            result = service.get_anomalies(end_date=day, days=1, metrics=groups)
+            for name, item in result["metrics"].items():
+                ev = result["evidence"][name]
+                metrics[HEALTH_CONTEXT_METRICS[name][0]] = {
+                    **item, "date": day, "baseline_period": result["baseline_period"],
+                    "missing_days": ev["coverage"]["missing_days"],
+                    **{key: ev[key] for key in ("quality", "data_through", "staleness_days", "stale")},
+                }
+            anomalies.extend({**item, "date": day} for item in result["anomalies"])
+        dates = {item["date"] for item in metrics.values()}
+        return _print_json({
+            **header, "period": {"start_date": min(dates), "end_date": max(dates), "days": len(dates)},
+            "metrics": metrics, "morning": {"date": anchor.isoformat(), "anomalies": anomalies, "threshold_pct": 20},
+        })
+
     context = service.get_health_context(
         start_date=args.start_date, end_date=args.end_date,
         days=7 if args.start_date is None and args.days is None else args.days,
-        metrics=args.metrics, compare="none", detail="summary",
+        metrics=args.metrics or ["steps", "sleep"], compare="none", detail="summary",
     )
     metrics = {}
     for name, entry in context["metrics"].items():
@@ -333,10 +365,10 @@ def cmd_brief(args):
                if k in entry and name in ("sleep", "workouts", "heart_rate")},
             **{k: v for k, v in context["evidence"][name]["coverage"].items()
                if k in ("in_progress_days", "future_days", "complete_days", "denominator_days")},
-            **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality")},
+            **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality", "stale", "staleness_days")},
         }
     _print_json({
-        "schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
+        **header,
         "period": context["period"], "metrics": metrics,
     })
 
@@ -610,10 +642,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     brief = sub.add_parser("brief", help="为个人 Agent 输出所选指标的区间摘要 JSON，无账号标识和原始记录")
     span = brief.add_mutually_exclusive_group()
+    span.add_argument("--morning", action="store_true", help="晨报：醒来日主睡眠、昨日步数和实测静息心率，含 30 天基线")
     span.add_argument("--days", type=int, help="最近 1–365 天，默认 7 天")
     span.add_argument("--start-date", help="起始日期（YYYY-MM-DD，含）")
     brief.add_argument("--end-date", help="截止日期（YYYY-MM-DD），默认今天")
-    brief.add_argument("--metrics", nargs="+", choices=list(HEALTH_CONTEXT_METRICS), default=["steps", "sleep"])
+    brief.add_argument("--metrics", nargs="+", choices=list(HEALTH_CONTEXT_METRICS))
     brief.add_argument("--demo", action="store_true", help="使用合成演示数据")
     brief.set_defaults(func=cmd_brief)
 

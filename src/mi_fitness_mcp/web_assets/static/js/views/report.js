@@ -1,4 +1,5 @@
-import { html } from '../lib/dom.js';
+import { html, raw } from '../lib/dom.js';
+import { get } from '../lib/api.js';
 import { addDays, mdLabel, num, shortDate } from '../lib/format.js';
 import { copy, modal } from '../lib/ui.js';
 import { state } from '../state.js';
@@ -59,7 +60,7 @@ function summary(r) {
       ${[['本期', c.current, r.metrics], ['上期', c.previous, r.previous_metrics]].map(([period, stats, metrics]) =>
         stats.workout_kcal_records < metrics.workout_count
           ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
-      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。只有两个周期数据都完整才显示变化率。</p>
+      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。变化率按指标检查有效日，今天有记录时均值包含今天；当日不计入完整日门槛。</p>
     </div>` : ''}
   </section>`;
 }
@@ -152,28 +153,69 @@ export function reportBoard(r) {
   </article>`;
 }
 
+export function agentBrief(r, keys, compare) {
+  const extract = (values, evidence) => Object.fromEntries(keys.map(key => {
+    const { coverage, data_through, unit, source, quality, aggregation, weighting, stale,
+      staleness_days, includes_in_progress_day, field_coverage, note } = evidence[key];
+    return [key, { value: metricValue(values, key), unit, quality, source, aggregation, weighting,
+      data_through, stale, staleness_days, includes_in_progress_day, field_coverage, note, ...coverage }];
+  }));
+  const brief = {
+    schema: 'mi-fitness.brief.v1', generated_at: new Date().toISOString(),
+    source: state.status?.mode === 'demo' ? 'demo' : state.status?.mode ? 'local' : 'unknown',
+    period: r.period, metrics: extract(r.metrics, r.evidence),
+  };
+  if (compare) {
+    brief.previous_period = r.previous_period;
+    brief.previous_metrics = extract(r.previous_metrics, r.previous_evidence);
+    for (const key of keys) {
+      brief.metrics[key].change_pct = r.change_pct[key];
+      brief.metrics[key].change_pct_suppressed = r.change_pct_suppressed?.[key];
+    }
+  }
+  return brief;
+}
+
 function previewBrief(r, metric) {
-  const [key, title] = CHARTS[metric];
-  const ev = r.evidence[key] ?? r.evidence.workout_count;
-  const { observed_days, missing_days, in_progress_days, future_days, complete_days, denominator_days } = ev.coverage;
-  const summary = JSON.stringify({
-    schema: 'mi-fitness.brief.v1', source: state.status?.mode === 'demo' ? 'demo' : state.status?.mode ? 'local' : 'unknown',
-    period: r.period,
-    metrics: { [key]: {
-      value: metricValue(r.metrics, key), unit: metric === 'workout_minutes' ? 'min' : ev.unit,
-      observed_days, missing_days, data_through: ev.data_through,
-      in_progress_days, future_days, complete_days, denominator_days,
-      source: ev.source, aggregation: ev.aggregation, weighting: ev.weighting,
-      quality: ev.quality ?? (future_days === r.period.days ? 'future' : in_progress_days && !missing_days
-        ? 'in_progress' : !observed_days ? 'empty' : missing_days || future_days ? 'partial' : 'complete'),
-    } },
-  }, null, 2);
-  const dialog = modal(html`<h2 class="card-title">给 Agent · ${title}</h2>
-    <p class="muted">仅包含本期这一个指标和覆盖信息。请先检查内容，复制后由你决定是否分享。</p>
-    <textarea class="report-preview" readonly aria-label="摘要预览">${summary}</textarea>
+  const choices = [...Object.values(CHARTS), ['avg_resting_heart_rate', '静息心率'], ['workout_kcal', '运动消耗']];
+  const { el } = modal(html`<h2 class="card-title">给 Agent</h2>
+    <p class="muted">只复制勾选的汇总与覆盖信息，不含账号或明细。请先预览。</p>
+    <fieldset class="actions"><legend>分享指标</legend>${choices.map(([key, title]) => html`
+      <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
+    </fieldset>
+    <label class="field">比较范围<select data-compare>
+      <option value="current">仅本期</option><option value="prior">本期 vs 等长上期</option>
+      <option value="week">本周 vs 上周（截至所选末日，近 7 天 vs 前 7 天）</option>
+    </select></label>
+    <textarea class="report-preview" readonly aria-label="摘要预览"></textarea>
     <div class="actions"><button class="btn" data-close>关闭</button>
       <button class="btn btn-primary" data-copy-brief>复制摘要</button></div>`);
-  dialog.el.querySelector('[data-copy-brief]').addEventListener('click', () => copy(summary, '已复制本期摘要'));
+  const preview = el.querySelector('textarea'), button = el.querySelector('[data-copy-brief]');
+  let seq = 0;
+  async function refresh() {
+    const request = ++seq;
+    const keys = Array.from(el.querySelectorAll('[data-brief]:checked'), box => box.value);
+    const compare = el.querySelector('[data-compare]').value;
+    button.disabled = true;
+    preview.value = keys.length ? '正在准备…' : '请至少选择一个指标。';
+    if (!keys.length) return;
+    let report = r;
+    if (compare === 'week' && r.period.days !== 7) {
+      const end = r.period.end_date;
+      const groups = [...new Set(keys.map(k => k.startsWith('workout') ? 'workouts' :
+        k.includes('heart_rate') ? 'heart_rate' : k === 'avg_daily_steps' ? 'steps' : 'sleep'))];
+      const res = await get('/api/report', { start_date: addDays(end, -6), end_date: end,
+        chart_metric: 'all', metrics: groups.join(',') });
+      if (request !== seq || !el.isConnected) return;
+      if (!res.ok) { preview.value = '读取失败，请重新选择日期。'; return; }
+      report = res.data;
+    }
+    preview.value = JSON.stringify(agentBrief(report, keys, compare !== 'current'), null, 2);
+    button.disabled = false;
+  }
+  el.addEventListener('change', refresh);
+  button.addEventListener('click', () => copy(preview.value, '已复制所选摘要'));
+  refresh();
 }
 
 export function mountReport(root, r) {

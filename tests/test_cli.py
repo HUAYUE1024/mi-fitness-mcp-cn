@@ -3,6 +3,7 @@
 import json
 import sys
 from contextlib import contextmanager
+from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import pytest
@@ -21,9 +22,9 @@ def demo_db(tmp_path, monkeypatch):
     monkeypatch.setattr(demo_module, "demo_database", lambda: _fresh(path))
 
 
-def _fresh(path):
+def _fresh(path, end=None):
     db = Database(path)
-    demo_module.generate_demo_data(db, days=60)
+    demo_module.generate_demo_data(db, days=60, end=end)
     return db
 
 
@@ -44,14 +45,27 @@ def test_overview_text_and_json(capsys):
     assert data["last_7_days"]["days_with_data"] > 0
 
 
-def test_agent_brief_limits_fields_and_has_no_identifiers(capsys):
+@pytest.fixture
+def brief_demo(tmp_path, monkeypatch):
+    # Demo wear gaps and the latest recorded night depend on the weekday and wake time.
+    from mi_fitness_mcp.services import analytics, query_service
+
+    end = date(2026, 12, 20)
+    monkeypatch.setattr(demo_module, "demo_database", lambda: _fresh(tmp_path / "brief.db", end))
+    monkeypatch.setattr(analytics, "local_today_str", end.isoformat)
+    monkeypatch.setattr(query_service, "local_today_str", end.isoformat)
+    monkeypatch.setattr(cli_module, "_today", end.isoformat)
+
+
+def test_agent_brief_limits_fields_and_has_no_identifiers(capsys, brief_demo):
     brief = json.loads(run(capsys, "brief", "--demo", "--days", "14", "--metrics", "steps"))
-    assert set(brief) == {"schema", "source", "period", "metrics"}
+    assert set(brief) == {"schema", "source", "period", "metrics", "generated_at"}
+    assert datetime.fromisoformat(brief["generated_at"]).utcoffset() is not None
     assert brief["source"] == "demo" and brief["period"]["days"] == 14
     assert set(brief["metrics"]) == {"avg_daily_steps"}
     metric = brief["metrics"]["avg_daily_steps"]
     assert set(metric) == {"value", "unit", "observed_days", "missing_days", "quality", "data_through",
-                           "complete_days", "denominator_days", "in_progress_days", "future_days"}
+                           "complete_days", "denominator_days", "in_progress_days", "future_days", "stale", "staleness_days"}
     assert metric["quality"] == "in_progress" and metric["denominator_days"] == 13
     assert metric["observed_days"] + metric["missing_days"] == 14
     empty = json.loads(run(capsys, "brief", "--demo", "--end-date", "2000-01-01", "--metrics", "workouts"))
@@ -280,3 +294,21 @@ def test_database_offline_copy_round_trip_without_credentials(tmp_path, capsys):
     with pytest.raises(SystemExit):
         main(["database", "restore", "--source", str(bad), "--output", str(tmp_path / "partial.db")])
     assert not (tmp_path / "partial.db").exists()
+
+
+
+def test_morning_brief_wake_date_and_missing_night(capsys, brief_demo):
+    brief = json.loads(run(capsys, "brief", "--demo", "--morning"))
+    assert brief["schema"] == "mi-fitness.brief.v1" and brief["generated_at"]
+    anchor = date.fromisoformat(brief["morning"]["date"])
+    sleep = brief["metrics"]["avg_sleep_minutes"]
+    steps = brief["metrics"]["avg_daily_steps"]
+    hr = brief["metrics"]["avg_resting_heart_rate"]
+    assert sleep["date"] == anchor.isoformat()
+    assert steps["date"] == hr["date"] == (anchor - timedelta(days=1)).isoformat()
+    assert steps["baseline_mean"] is not None and steps["deviation_pct"] is not None
+    assert "baseline_delta" in sleep and "stale" in hr and "anomalies" in brief["morning"]
+    missing = json.loads(run(capsys, "brief", "--demo", "--morning", "--end-date", "2000-01-01"))
+    assert missing["morning"]["anomalies"] == []
+    for entry in missing["metrics"].values():
+        assert entry["value"] is None and entry["quality"] == "empty" and entry["stale"]
