@@ -312,26 +312,47 @@ def _agent_text(name: str, payload: dict) -> str:
 
 def _compact_context(data: dict) -> dict:
     """Trim duplicate Agent evidence without modifying the shared cached response."""
-    result = dict(data)
+    result = {k: v for k, v in data.items() if k != "sleep"}  # Stage breakdown is full-only.
     repeated = {"unit", "coverage", "observed_days", "missing_days", "source", "aggregation", "weighting",
                 "change_pct_suppressed"}
-    result["metrics"] = {
+    metrics = result["metrics"] = {
         name: {k: v for k, v in item.items() if k not in repeated}
         for name, item in data["metrics"].items()
     }
+    period = result["period"] = dict(data["period"])
+    comparison = data.get("comparison", {})
+    if windows := comparison.get("metric_periods"):
+        # Completed nights and point readings can use the untrimmed display windows.
+        full = [name for name, pair in windows.items() if pair["period"]["end_date"] == period["end_date"]]
+        if full:
+            result["comparison"] = {**comparison, "full_period_metrics": full,
+                                    "metric_periods": {k: v for k, v in windows.items() if k not in full}}
+            for name in full:
+                metrics[name].pop("comparison_value", None)
+                metrics[name].pop("comparison_previous_value", None)
+
     result["evidence"] = {}
     for name, evidence in data["evidence"].items():
-        ev = dict(evidence)
+        ev = {k: v for k, v in evidence.items() if k not in ("stale", "staleness_days")}
         if not ev.get("includes_in_progress_day"):
             ev.pop("includes_in_progress_day", None)
+        # Calendar boundaries apply to every metric; leave metric-specific counts in place.
+        cov = ev["coverage"] = dict(ev["coverage"])
+        for key in ("in_progress_days", "future_days"):
+            if key in cov:
+                period[key] = cov.pop(key)
+        if "denominator_days" in cov:
+            closed = period["days"] - period.get("in_progress_days", 0) - period.get("future_days", 0)
+            if cov["denominator_days"] == closed:
+                period["denominator_days"] = cov.pop("denominator_days")
         if "fields" in ev:
-            # Subfields inherit the parent's period and day coverage unless different.
-            ev["fields"] = {
-                field: sub if sub.get("field_coverage", {}).get("missing_records") else
-                {k: v for k, v in sub.items()
-                        if k in {"field_coverage", "unit", "quality", "data_through"} or v != ev.get(k)}
-                for field, sub in ev["fields"].items()
-            }
+            ev["fields"] = {}
+            for field, sub in evidence["fields"].items():
+                # Keep incomplete readings self-contained. Other fields inherit identical evidence.
+                ev["fields"][field] = sub if sub.get("field_coverage", {}).get("missing_records") else {
+                    k: v for k, v in sub.items() if k == "unit" or v != evidence.get(k)
+                    or (k == "field_coverage" and field == "workout_kcal")
+                }
         result["evidence"][name] = ev
     if "baseline_evidence" in data:
         result["baseline_evidence"] = {
@@ -374,6 +395,8 @@ app = Server(
         "set compare='none' and include_baseline=false. Use structuredContent. Changes use matched closed days, "
         "not in-progress display values. Agent: get_period_report charts ≤31 days; omit chart_metric or use "
         "query_metric_series (31 days, 104 weeks, 60 months or detail=summary). "
+        "Compact context: check metrics for stale, period for common day counts, evidence for units and coverage. "
+        "comparison.full_period_metrics use value vs previous_value on the original dates. "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
         "and data_through. Missing is not zero. Check field_coverage before quoting workout totals. "
         "Do not substitute all HR for resting HR or mix sample- and day-weighted means. "

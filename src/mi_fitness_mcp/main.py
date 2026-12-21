@@ -343,6 +343,8 @@ def cmd_overview(args):
     if weight:
         print(f"⚖️  体重      {weight['weight_kg']} kg   BMI {_fmt(weight['bmi'])}   体脂 {_fmt(weight['body_fat_pct'], '%')}")
     print(f"\n近 7 天：日均 {_fmt(week['avg_steps'])} 步，最佳 {_fmt(week['best_steps'])} 步，步数有效 {week['days_with_data']} 天、缺失 {week['missing_days']} 天，运动 {_fmt(week['workouts'])} 次")
+    if note := data["evidence"]["workouts"].get("note"):
+        print(note)
 
 
 def _arrow(change):
@@ -402,7 +404,9 @@ def cmd_brief(args):
             **{k: entry[k] for k in ("aggregation", "weighting", "source")
                if k in entry and name in ("sleep", "workouts", "heart_rate")},
             **{k: v for k, v in context["evidence"][name]["coverage"].items()
-               if k in ("in_progress_days", "future_days", "complete_days", "denominator_days")},
+               if k in ("in_progress_days", "future_days", "complete_days", "denominator_days", "grace_days",
+                        "provisional_recorded_days")},
+            **{k: v for k, v in context["evidence"][name].items() if k == "note"},
             **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality", "stale", "staleness_days")},
         }
     _print_json({

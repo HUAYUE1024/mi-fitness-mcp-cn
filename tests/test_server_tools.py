@@ -733,6 +733,24 @@ async def test_agent_compact_coverage_anomaly_text_and_default_yesterday(fixed_a
         assert compact["metrics"][k].get("change_pct") == cached["metrics"][k].get("change_pct")
     assert "coverage" in cached["baseline_evidence"]["steps"]
     assert "coverage" not in compact["baseline_evidence"]["steps"]
+    today = SimpleNamespace(name=params.name, arguments={**params.arguments, "end_date": "2025-12-21"})
+    live = (await server._on_call_tool(None, today)).structured_content
+    data = live["data"]
+    assert len(server._serialize(live).encode()) < 6000
+    assert data["period"]["in_progress_days"] == 1 and data["period"]["future_days"] == 0
+    assert data["period"]["denominator_days"] == 6
+    assert set(data["comparison"]["full_period_metrics"]) == {"sleep", "weight"}
+    assert data["comparison"]["metric_periods"]["workouts"]["period"]["days"] == 4
+    assert data["evidence"]["workouts"]["coverage"]["denominator_days"] == 4
+    assert data["metrics"]["steps"]["comparison_value"] is not None
+    full = await server._on_call_tool(None, SimpleNamespace(name=params.name, arguments={**today.arguments, "detail": "full"}))
+    raw = full.structured_content["data"]
+    for key, item in data["metrics"].items():
+        assert item.get("comparison_value", item["value"]) == raw["metrics"][key]["comparison_value"]
+        assert item.get("change_pct") == raw["metrics"][key].get("change_pct")
+        assert item["stale"] == raw["evidence"][key]["stale"]
+        assert data["evidence"][key]["coverage"]["observed_days"] == raw["evidence"][key]["coverage"]["observed_days"]
+    assert "sleep" in raw and "sleep" not in data
     assert "field_coverage" in compact["evidence"]["workouts"]["fields"]["workout_kcal"]
     monkeypatch.setenv("MI_FITNESS_MCP_TEXT", "json")
     assert json.loads((await server._on_call_tool(None, params)).content[0].text) == response.structured_content

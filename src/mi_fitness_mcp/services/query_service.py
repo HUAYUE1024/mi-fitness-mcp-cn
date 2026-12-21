@@ -170,13 +170,13 @@ def workout_evidence(
         cutoff = workout_cutoff()
         mature = min(eligible, max(0, (cutoff - date.fromisoformat(start)).days + 1))
         grace = eligible - mature
-        if grace:
+        if grace or cov.get("in_progress_days"):
             complete = sum(d <= cutoff.isoformat() for d in days)
             cov.update(grace_days=grace, denominator_days=mature, complete_days=complete,
                        provisional_recorded_days=len(observed) - sum(d <= cutoff.isoformat() for d in observed),
                        observed_days=complete, missing_days=mature - complete,
                        ratio=complete / mature if mature else 0.0)
-            if days and cutoff.isoformat() <= max(days) <= local_today_str():
+            if not mature or days and cutoff.isoformat() <= max(days) <= local_today_str():
                 ev["stale"] = False
             eligible = mature
     if not additive and empty:
@@ -201,7 +201,7 @@ def workout_evidence(
         ev.update(source="device_recorded", quality="partial")
     else:
         ev["source"] = "device_recorded"
-        if cov.get("grace_days") and not cov["missing_days"]:
+        if (cov.get("grace_days") or cov.get("in_progress_days")) and not cov["missing_days"]:
             ev["quality"] = "in_progress"
     if measured < total:
         name = "热量" if unit.startswith("kcal") else "距离"

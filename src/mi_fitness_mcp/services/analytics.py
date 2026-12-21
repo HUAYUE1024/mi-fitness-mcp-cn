@@ -535,6 +535,9 @@ class AnalyticsService(QueryService):
                 columns=("timestamp", "weight_kg", "bmi", "body_fat_pct"),
             )
             evidence = metric_evidence(week_start, day, "steps", steps["days_with_data"], steps["data_through"])
+            workouts = self._period_metrics(
+                week_start, day, wanted=("workouts",), activity=False, force_refresh=force_refresh,
+            )
             return {
                 "date": day,
                 "today": today,
@@ -546,14 +549,13 @@ class AnalyticsService(QueryService):
                 "latest_weight": body[0] if body else None,
                 "evidence": {
                     "avg_steps": {**evidence, "unit": "steps/day"}, "total_steps": evidence,
+                    "workouts": workouts["evidence"]["workout_count"],
                 },
                 "last_7_days": {
                     **steps,
                     "start_date": week_start,
                     "end_date": day,
-                    "workouts": self._period_metrics(
-                        week_start, day, wanted=("workouts",), activity=False, force_refresh=force_refresh,
-                    )["metrics"]["workout_count"],
+                    "workouts": workouts["metrics"]["workout_count"],
                 },
             }
 

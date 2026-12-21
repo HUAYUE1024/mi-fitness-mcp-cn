@@ -11,7 +11,6 @@ from urllib.parse import urlencode
 
 import httpx
 
-
 LOGIN_PREFIX = b"&&&START&&&"
 DEFAULT_KEYS = [
     "weight",

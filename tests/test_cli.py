@@ -71,6 +71,8 @@ def test_agent_brief_limits_fields_and_has_no_identifiers(capsys, brief_demo):
     empty = json.loads(run(capsys, "brief", "--demo", "--end-date", "2000-01-01", "--metrics", "workouts"))
     assert empty["metrics"]["workout_count"]["value"] is None
     assert empty["metrics"]["workout_count"]["quality"] == "empty"
+    recent = json.loads(run(capsys, "brief", "--demo", "--days", "3", "--metrics", "workouts"))
+    assert recent["metrics"]["workout_count"]["grace_days"] == 2
     with pytest.raises(SystemExit) as exc:
         run(capsys, "brief", "--demo", "--days", "0")
     assert exc.value.code == 1

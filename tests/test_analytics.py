@@ -849,6 +849,10 @@ def test_workouts_compare_matched_mature_days_only(tmp_path, monkeypatch):
         recent = svc.get_period_report(dates[2], LAST, metrics=["workouts"])
         assert recent["metrics"]["workout_count"] is None
         assert recent["change_pct_suppressed"]["workout_count"] == "upload_grace"
+        assert not recent["evidence"]["workout_count"]["stale"]
+        overview = svc.get_overview(LAST)
+        assert overview["last_7_days"]["workouts"] == 0
+        assert overview["evidence"]["workouts"]["note"] == ev["note"]
         db.upsert("workouts", [
             Workout(id=d, workout_id=d, user_id="u", provider="mi_fitness", source_type="cloud_session",
                     activity_type="run", duration_minutes=60, start_at=d+"T09:00:00", end_at=d+"T10:00:00")
