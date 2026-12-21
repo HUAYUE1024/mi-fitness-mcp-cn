@@ -368,3 +368,33 @@ def test_offline_doctor_reports_pending_secrets_without_reading_credentials(tmp_
         assert not db.api_key_row("fixture-api-key")["pass_token"]
     finally:
         db.close()
+
+
+@pytest.mark.parametrize("state", ["connected", "unreachable", "missing"])
+def test_doctor_exit_matches_session_without_health_requests(tmp_path, monkeypatch, capsys, state):
+    from mi_fitness_mcp import auth, config
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
+    cfg = config.Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "absent.db")
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    config.save_config(cfg)
+    creds = (None, None) if state == "missing" else ("fixture-user", "fixture-token")
+    monkeypatch.setattr(auth, "load_default_account", lambda: (cfg, *creds))
+
+    async def login(*_):
+        if state == "unreachable":
+            raise RuntimeError("do not echo fixture-token")
+        assert state == "connected"
+
+    monkeypatch.setattr(MiFitnessCloudAdapter, "_login_with_token", login)
+    monkeypatch.setattr(MiFitnessCloudAdapter, "_fetch_key", lambda *_: pytest.fail("health data requested"))
+    if state == "connected":
+        main(["doctor"])
+    else:
+        with pytest.raises(SystemExit) as exc:
+            main(["doctor"])
+        assert exc.value.code == 1
+    out = capsys.readouterr().out
+    assert ("已连接" in out) == (state == "connected")
+    assert "fixture-user" not in out and "fixture-token" not in out
+    assert not cfg.database_path.exists()

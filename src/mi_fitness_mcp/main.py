@@ -237,13 +237,14 @@ def cmd_doctor(args):
             print("✅ 已找到 Mi Fitness 凭据")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
             connected, data_types, _ = asyncio.run(_check_adapter_health(adapter))
-            print(f"   连接状态： {'✅ 已连接' if connected else '❌ 连接失败 — ' + str(adapter.last_error)}")
-            if connected:
-                print(f"   可同步的数据类型： {', '.join(data_types)}")
+            if not connected:
+                _fail(f"连接失败：{adapter.last_error or '小米服务不可用'}", "请核对网络和代理，登录过期时请重新登录。")
+            print("   连接状态： ✅ 已连接")
+            print(f"   可同步的数据类型： {', '.join(data_types)}")
         else:
-            print(f"❌ 未找到 Mi Fitness 凭据，请运行： {PROGRAM_NAME} setup")
+            _fail("未找到 Mi Fitness 凭据", f"请运行： {PROGRAM_NAME} login")
     except Exception as e:
-        _fail(f"诊断失败： {e}")
+        _fail(f"诊断失败：{type(e).__name__}", "请检查配置文件、数据库和凭据库是否可用。")
 
 
 async def cmd_sync_async(args):

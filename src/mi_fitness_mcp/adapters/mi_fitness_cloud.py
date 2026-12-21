@@ -28,7 +28,11 @@ from mi_fitness_mcp.cache import (
     ttl_for_date_range,
 )
 from mi_fitness_mcp.constants import DATA_TYPES
-from mi_fitness_mcp.security import build_async_http_client, xiaomi_https_url
+from mi_fitness_mcp.security import (
+    ProxyConfigurationError,
+    build_async_http_client,
+    xiaomi_https_url,
+)
 
 from .cloud_activity import ActivityRecords
 from .cloud_measurements import MeasurementRecords
@@ -132,13 +136,15 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         return None
 
 
-def _login_error(exc: Exception) -> str:
-    # HTTPX errors can embed a cloud-supplied login URL with session material.
+def _connection_error(exc: Exception) -> str:
+    # Shared by doctor, REST and MCP: never include arbitrary exception text or URLs.
+    if isinstance(exc, ProxyConfigurationError):
+        return str(exc)  # Fixed local guidance from build_async_http_client.
     if isinstance(exc, httpx.HTTPStatusError):
         return f"HTTP {exc.response.status_code}"
-    if isinstance(exc, (httpx.HTTPError, httpx.InvalidURL)):
-        return type(exc).__name__
-    return f"{type(exc).__name__}: {exc}"
+    if isinstance(exc, KeyError):
+        return "小米未返回完整会话，请检查登录是否过期"
+    return type(exc).__name__
 
 
 def _read_login_payload(text: str) -> dict:
@@ -354,7 +360,7 @@ class MiFitnessCloudAdapter(
                 self.last_error = None
                 return self._connected
             except Exception as exc:
-                self.last_error = _login_error(exc)
+                self.last_error = _connection_error(exc)
                 logger.warning("Mi Fitness connection failed (%s)", type(exc).__name__)
                 self._connected = False
                 self._last_health_ok_monotonic = None
@@ -396,7 +402,7 @@ class MiFitnessCloudAdapter(
                 hc_key, _probe, ttl, force_refresh=force
             )
         except Exception as exc:
-            self.last_error = f"{type(exc).__name__}: {exc}"
+            self.last_error = _connection_error(exc)
             self._last_health_ok_monotonic = None
             # Request handling already marks explicit HTTP authentication failures
             # disconnected. Keep a valid session on transient network/API failures.
@@ -480,7 +486,7 @@ class MiFitnessCloudAdapter(
                     self._connected = was_connected
                 raise
             except Exception as exc:
-                self.last_error = f"Authentication refresh failed: {_login_error(exc)}"
+                self.last_error = f"Authentication refresh failed: {_connection_error(exc)}"
             else:
                 self._connected = not self._closed
                 self._last_health_ok_monotonic = time.monotonic()
@@ -559,10 +565,10 @@ class MiFitnessCloudAdapter(
                 if body.get("code") != 0:
                     message = str(body.get("message", "unknown mi fitness error"))
                     if _is_authentication_error(body.get("code"), message):
-                        raise MiFitnessAuthenticationError(message)
+                        raise MiFitnessAuthenticationError("Mi Fitness authentication failed")
                     if _is_rate_limit_error(body.get("code"), message):
-                        raise MiFitnessRateLimitError(message)
-                    raise RuntimeError(message)
+                        raise MiFitnessRateLimitError("Mi Fitness rate limit reached")
+                    raise RuntimeError("Mi Fitness rejected the request")
                 res = body.get("result")
                 if not isinstance(res, dict):
                     raise IncompletePageError("Upstream success has no result object")
@@ -629,7 +635,7 @@ class MiFitnessCloudAdapter(
                 await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
         if isinstance(last_error, (MiFitnessAuthenticationError, IncompletePageError)):
             raise last_error
-        raise RuntimeError(f"Mi Fitness request failed: {last_error}") from last_error
+        raise RuntimeError(f"Mi Fitness request failed: {_connection_error(last_error)}") from None
 
     @staticmethod
     def normalize_region(region_name: str | None) -> str:

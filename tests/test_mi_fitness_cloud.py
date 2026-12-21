@@ -267,7 +267,7 @@ async def test_connect_failure_closes_client(monkeypatch):
     monkeypatch.setattr(adapter, "_login_with_token", failed_login)
     assert await adapter.connect() is False
     assert adapter._client is None
-    assert "invalid credentials" in adapter.last_error
+    assert adapter.last_error == "RuntimeError"
 
 
 def test_authentication_error_detection():
@@ -621,7 +621,9 @@ async def test_connect_handles_malformed_no_proxy_and_client_build_error(monkeyp
     adapter2 = MiFitnessCloudAdapter(user_id="u1", pass_token="p1", region="cn")
     monkeypatch.setattr(adapter2, "_build_client", boom)
     assert await adapter2.connect() is False
-    assert adapter2.last_error and "proxy init exploded" in adapter2.last_error
+    assert adapter2.last_error == "RuntimeError"
+    assert not await adapter.connect()
+    assert "NO_PROXY" in adapter.last_error
 
 
 def test_sleep_stage_unverified_code_logs_warning_once(caplog):
@@ -815,3 +817,16 @@ async def test_login_with_token_rejects_empty_cookies(monkeypatch):
     adapter._client = FakeClient()
     with pytest.raises(RuntimeError, match="incomplete session"):
         await adapter._login_with_token("u1", "p1")
+
+
+async def test_health_error_omits_upstream_data(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture", region="cn")
+    adapter._connected, adapter._client = True, object()
+
+    async def fail(*_):
+        raise RuntimeError("upstream response: fixture-sensitive-data")
+
+    monkeypatch.setattr(adapter, "_fetch_key", fail)
+    assert not await adapter.health_check(force=True)
+    assert adapter.last_error and "fixture-sensitive-data" not in adapter.last_error
+    assert adapter.is_connected()
