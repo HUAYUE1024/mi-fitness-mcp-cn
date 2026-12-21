@@ -9,10 +9,12 @@ from mi_fitness_mcp.cache import cache_enabled, local_today_str
 from mi_fitness_mcp.constants import (
     ANOMALY_SERIES,
     BASELINE_SERIES,
+    DEVIATION_RULES,
     HEALTH_CONTEXT_METRICS,
     METRIC_UNITS,
     REPORT_CHARTS,
     SERIES_METRICS,
+    SINGLE_DAY_FACTOR,
 )
 from mi_fitness_mcp.services.query_service import (
     QueryService,
@@ -40,6 +42,25 @@ _CHART_GROUP = {"steps": "steps", "sleep_minutes": "sleep", "avg_heart_rate": "h
 
 _SAMPLED_MEANS = {"avg_sleep_minutes", "avg_heart_rate", "avg_resting_heart_rate",
                   "avg_spo2", "min_spo2", "avg_stress"}
+
+
+def _deviation_level(name: str, values: list[float], prior: float) -> tuple[str | None, int]:
+    """Require a window-level change plus two supporting days or one large observation."""
+    rule = DEVIATION_RULES[name]
+    limits = []
+    if "percent" in rule:
+        limits.append(prior * rule["percent"] / 100)
+    if "absolute" in rule:
+        limits.append(rule["absolute"])
+    limit = min(limits) if rule.get("either") else max(limits)
+    delta = statistics.fmean(values) - prior
+    if abs(delta) < limit or rule["direction"] not in ("both", "up" if delta > 0 else "down"):
+        return None, 0
+    aligned = [(v - prior) * (1 if delta > 0 else -1) for v in values]
+    count = sum(v >= limit for v in aligned)
+    if abs(delta) >= limit * SINGLE_DAY_FACTOR and max(aligned) >= limit * SINGLE_DAY_FACTOR:
+        return "large", count
+    return ("repeated" if count >= 2 else None), count
 
 
 def _comparable(key: str, ev: dict) -> bool:
@@ -533,9 +554,9 @@ class AnalyticsService(QueryService):
         """Compare observed daily means to a disjoint baseline, not a clinical threshold."""
         if type(days) is not int or not 1 <= days <= 31:
             raise ValueError("days must be 1–31")
-        wanted = list(ANOMALY_SERIES) if metrics is None else list(dict.fromkeys(metrics))
+        wanted = ["sleep", "steps", "heart_rate"] if metrics is None else list(dict.fromkeys(metrics))
         if not wanted or set(wanted) - ANOMALY_SERIES.keys():
-            raise ValueError("metrics must select sleep, steps or heart_rate")
+            raise ValueError("metrics must select " + ", ".join(ANOMALY_SERIES))
         today = date.fromisoformat(local_today_str())
         end = date.fromisoformat(validate_date(end_date, "end_date")) if end_date is not None else today - timedelta(days=1)
         if end > today or end.toordinal() < days + 30:
@@ -568,22 +589,28 @@ class AnalyticsService(QueryService):
             elif prior == 0:
                 reason = "zero_baseline"
             pct = _pct_change(value, prior) if reason is None else None
+            level, count = _deviation_level(name, values, prior) if reason is None else (None, 0)
+            if count == 1 and not level:
+                reason = "needs_repeated_deviation"
             item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
                     "baseline_mean": prior, "baseline_days": history["coverage"]["observed_days"],
                     "baseline_delta": _round(value - prior) if value is not None and prior is not None and reason != "insufficient_observations" else None,
-                    "deviation_pct": pct, "reason": reason}
+                    "deviation_pct": pct, "reason": reason, "level": level, "supporting_days": count,
+                    "threshold": dict(DEVIATION_RULES[name])}
             results[name] = item
             if name == "heart_rate":
                 ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
                       "source": "resting" if values else "none", "day_mean": value}
             evidence[name] = {**ev, "weighting": "day", "baseline": history}
-            if pct is not None and abs(pct) >= 20:
+            if level:
                 deviations.append(item)
         return {
             "period": {"start_date": start, "end_date": last, "days": days},
             "baseline_period": _previous_period(start, 30), "metrics": results, "evidence": evidence,
-            "anomalies": deviations, "threshold_pct": 20, "minimum_baseline_days": 7,
-            "note": "仅描述偏离个人基线：有效日等权，至少覆盖本期一半，绝对变化达到 20%。缺测不补零。",
+            "anomalies": deviations, "threshold_pct": DEVIATION_RULES["sleep"]["percent"],
+            "threshold_pct_scope": "legacy_sleep_only", "single_day_factor": SINGLE_DAY_FACTOR,
+            "minimum_baseline_days": 7,
+            "note": "仅描述偏离个人基线。以各项 threshold 为准；有效日等权，需两天同向或大幅偏离。缺测不补零。",
         }
 
     def get_personal_insights(

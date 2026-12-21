@@ -859,3 +859,34 @@ def test_workouts_compare_matched_mature_days_only(tmp_path, monkeypatch):
         assert mixed["comparison"]["metric_periods"]["workouts"]["period"]["days"] == 27
     finally:
         db.close()
+
+
+@pytest.mark.parametrize(("metric", "prior", "current", "expected"), [
+    ("steps", 1000, [730, 730], None), ("steps", 1000, [600], None),
+    ("heart_rate", 58, [69], "large"), ("heart_rate", 58, [63], None),
+    ("heart_rate", 58, [63, 63], "repeated"), ("heart_rate", 58, [70, 52], None),
+    ("sleep", 180, [140, 140], None), ("sleep", 400, [320, 320], "repeated"),
+    ("spo2", 98, [96, 96], "repeated"), ("stress", 40, [50, 50], "repeated"),
+    ("weight", 50, [51, 51], "repeated"),
+])
+def test_personal_deviation_thresholds(tmp_path, monkeypatch, metric, prior, current, expected):
+    from mi_fitness_mcp.services.query_service import metric_evidence
+
+    def series(name, start, end, **kwargs):
+        vals = [prior] * 31 if (date.fromisoformat(end) - date.fromisoformat(start)).days == 30 else current
+        points = [{"date": (date.fromisoformat(start) + timedelta(days=i)).isoformat(), "value": v}
+                  for i, v in enumerate(vals)]
+        return points, metric_evidence(start, end, "unit", len(vals), end)
+
+    db = Database(tmp_path / "deviations.db")
+    try:
+        svc = AnalyticsService(db, "u")
+        monkeypatch.setattr(svc, "get_metric_series_with_evidence", series)
+        result = svc.get_anomalies(end_date=LAST, days=len(current), metrics=[metric])
+    finally:
+        db.close()
+    item = result["metrics"][metric]
+    assert item["level"] == expected and bool(result["anomalies"]) == bool(expected)
+    assert item["observed_days"] == len(current) and item["threshold"]
+    if len(current) == 1 and not expected:
+        assert item["reason"] == "needs_repeated_deviation"

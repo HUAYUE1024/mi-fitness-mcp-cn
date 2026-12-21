@@ -9,7 +9,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from mi_fitness_mcp import __version__
-from mi_fitness_mcp.constants import DATA_TYPES, HEALTH_CONTEXT_METRICS
+from mi_fitness_mcp.constants import DATA_TYPES, DEVIATION_RULES, HEALTH_CONTEXT_METRICS, SINGLE_DAY_FACTOR
 from mi_fitness_mcp.reporting import (
     bind_reporting_time,
     local_now,
@@ -378,7 +378,10 @@ def cmd_brief(args):
         dates = {item["date"] for item in metrics.values()}
         return _print_json({
             **header, "period": {"start_date": min(dates), "end_date": max(dates), "days": len(dates)},
-            "metrics": metrics, "morning": {"date": anchor.isoformat(), "anomalies": anomalies, "threshold_pct": 20},
+            "metrics": metrics, "morning": {
+                "date": anchor.isoformat(), "anomalies": anomalies, "threshold_pct": DEVIATION_RULES["sleep"]["percent"],
+                "threshold_pct_scope": "legacy_sleep_only", "single_day_factor": SINGLE_DAY_FACTOR,
+            },
         })
 
     context = service.get_health_context(

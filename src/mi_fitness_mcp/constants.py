@@ -26,7 +26,20 @@ HEALTH_CONTEXT_METRICS = {
     "weight": ("weight_kg_end", None, "body_measurements"),
 }
 
-ANOMALY_SERIES = {"sleep": "sleep_minutes", "steps": "steps", "heart_rate": "resting_heart_rate"}
+ANOMALY_SERIES = {
+    "sleep": "sleep_minutes", "steps": "steps", "heart_rate": "resting_heart_rate",
+    "spo2": "spo2", "stress": "stress", "weight": "weight_kg",
+}
+# Descriptive notification filters, not clinical cutoffs. Absolute deltas use the series unit.
+DEVIATION_RULES = {
+    "steps": {"direction": "down", "percent": 40},
+    "sleep": {"direction": "both", "percent": 20, "absolute": 45},
+    "heart_rate": {"direction": "up", "percent": 8, "absolute": 5, "either": True},
+    "spo2": {"direction": "down", "absolute": 2},
+    "stress": {"direction": "up", "absolute": 10},
+    "weight": {"direction": "both", "percent": 2},
+}
+SINGLE_DAY_FACTOR = 1.5
 
 BASELINE_SERIES = {
     key: series for key, (_, series, _) in HEALTH_CONTEXT_METRICS.items() if series is not None

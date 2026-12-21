@@ -783,7 +783,7 @@ def register_query_tools(
     @tool(
         "get_anomalies",
         "最近怎么样/异常提醒：偏离个人基线。Compare daily means to the prior 30 days, default through yesterday. "
-        "Report observed days, not a diagnosis. An empty list can mean insufficient observations; inspect metrics.reason.",
+        "Report observed days and per-metric thresholds; one day needs a large deviation. Not a diagnosis. Inspect metrics.reason.",
         {"end_date": DATE, "days": {"type": "integer", "minimum": 1, "maximum": 31, "default": 7},
          "metrics": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(ANOMALY_SERIES)}},
          **FORCE_REFRESH},
