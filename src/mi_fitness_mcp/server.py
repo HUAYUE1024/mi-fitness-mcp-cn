@@ -516,6 +516,7 @@ class ToolSpec:
         if name == "sync_recent":
             output = {"type": "object", "required": ["status"], "properties": {
                 "status": {"enum": ["ok", "error"]},
+                "retry_after_seconds": {"type": "integer", "minimum": 1},
                 "data": {"type": "object", "required": ["added_days", "data_through"],
                          "properties": {"added_days": {"type": "integer", "minimum": 0},
                                         "data_through": {"type": ["string", "null"]}},
@@ -1086,7 +1087,8 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
 
 @tool(
     "sync_recent",
-    "受限同步：only after user authorization. Sync 1–7 days including today, once/hour, then query again. "
+    "受限同步：only after authorization. Sync 1–7 days including today. Success: 1/hour; failure: 60s cooldown. "
+    "Respect retry_after_seconds and query again after success. "
     "Defaults to steps, main sleep and heart rate. Never request login secrets.",
     {"days": {"type": "integer", "minimum": 1, "maximum": 7, "default": 3},
      "data_types": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(DATA_TYPES)}}},
@@ -1109,16 +1111,29 @@ async def _handle_sync_recent(arguments: dict) -> dict:
         return {(kind, d) for kind in types for d in query.db.distinct_dates(kind, query.user_id, start, end)
                 if start <= d <= end and len(d) == 10 and date.fromisoformat(d).isoformat() == d}
 
+    from mi_fitness_mcp.security import FileLockBusyError
+
     failure = _error("同步未完成，请用户在本机检查登录或手动同步；不要索要密码。", code="sync_failed")
     try:
-        if not await asyncio.to_thread(query.db.claim_recent_sync, query.user_id):
-            return _error("每个账号每小时限一次，请稍后再试", code="rate_limited", retryable=True)
-        before = await asyncio.to_thread(recorded)
-        if not await _recent_cloud_sync(query, types, start, end):
-            return failure
-        after = await asyncio.to_thread(recorded)
+        # Independent of the cloud writer lock: keep the budget reserved even during a long login.
+        with query.db.sync_lock(query.user_id, recent=True):
+            wait = await asyncio.to_thread(query.db.recent_sync_wait, query.user_id)
+            if wait:
+                return {**_error("同步冷却中，请稍后再试", code="rate_limited", retryable=True),
+                        "retry_after_seconds": wait}
+            before = await asyncio.to_thread(recorded)
+            success = False
+            try:
+                success = await _recent_cloud_sync(query, types, start, end)
+            finally:
+                await asyncio.to_thread(query.db.finish_recent_sync, query.user_id, success)
+            if not success:
+                return {**failure, "retry_after_seconds": 60}
+            after = await asyncio.to_thread(recorded)
+    except FileLockBusyError:
+        return {**_error("同步进行中", code="sync_in_progress", retryable=True), "retry_after_seconds": 60}
     except Exception:
-        return failure  # No upstream error, profile, paths or credentials on the Agent surface.
+        return {**failure, "retry_after_seconds": 60}  # Never expose upstream errors or credentials.
     return _ok({"added_days": len({day for _, day in after - before}),
                 "data_through": max((day for _, day in after), default=None)})
 

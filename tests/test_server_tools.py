@@ -593,8 +593,8 @@ async def test_sync_recent_opt_in_window_and_persistent_limit(demo_server, monke
     assert (await call("sync_recent"))["error_code"] == "rate_limited"
     other = Database(demo_server.db_path)
     try:
-        assert not other.claim_recent_sync(DEMO_USER_ID)
-        assert other.claim_recent_sync("independent")
+        assert 3595 <= other.recent_sync_wait(DEMO_USER_ID) <= 3600
+        assert other.recent_sync_wait("independent") == 0
     finally:
         other.close()
     assert seen == [(["daily_activity"], "2000-01-01", "2000-01-07")]
@@ -610,7 +610,38 @@ async def test_sync_recent_redacts_upstream_failure(demo_server, monkeypatch):
     monkeypatch.setattr(server, "_recent_cloud_sync", fail)
     out = await call("sync_recent")
     assert out["error_code"] == "sync_failed" and "synthetic-secret" not in str(out)
+    assert out["retry_after_seconds"] == 60
     assert (await call("sync_recent"))["error_code"] == "rate_limited"
+
+
+async def test_recent_sync_separate_budget_and_short_failure_cooldown(demo_server, monkeypatch):
+    import time
+
+    now = 10000
+    monkeypatch.setattr(time, "time", lambda: now)
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "demo_mode", False)
+    monkeypatch.setattr(server, "recent_sync_enabled", True)
+    outcomes = iter([False, True, True])
+
+    async def sync(*_):
+        with pytest.raises(OSError):
+            with demo_server.sync_lock(DEMO_USER_ID, recent=True):
+                pytest.fail("budget lock must cover the complete attempt")
+        return next(outcomes)
+
+    monkeypatch.setattr(server, "_recent_cloud_sync", sync)
+    assert (await call("sync_recent"))["error_code"] == "sync_failed"
+    now += 1
+    limited = await call("sync_recent")
+    assert (limited["error_code"], limited["retry_after_seconds"]) == ("rate_limited", 59)
+    now += 59
+    assert (await call("sync_recent"))["status"] == "ok"
+    assert (await call("sync_recent"))["retry_after_seconds"] == 3600
+    now += 3599
+    assert (await call("sync_recent"))["retry_after_seconds"] == 1
+    now += 1
+    assert (await call("sync_recent"))["status"] == "ok"
 
 
 def test_agent_config_example():

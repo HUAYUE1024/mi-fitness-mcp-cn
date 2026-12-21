@@ -200,11 +200,12 @@ class Database(StorageMigrations, StorageQueries):
             self._observer = None
             self._local = threading.local()
 
-    def sync_lock(self, user_id: str) -> AbstractContextManager[None]:
+    def sync_lock(self, user_id: str, *, recent: bool = False) -> AbstractContextManager[None]:
         """Reserve a user's cloud sync across services sharing this database."""
         path = self.db_path.resolve()
         account = hashlib.sha256(user_id.encode()).hexdigest()[:24]
-        return file_lock(path.with_name(f"{path.name}.sync-{account}.lock"), wait=False)
+        scope = "recent" if recent else "sync"
+        return file_lock(path.with_name(f"{path.name}.{scope}-{account}.lock"), wait=False)
 
     def cache_token(self) -> tuple[int, int]:
         """Only compare PRAGMA data_version readings from the same observer connection."""
@@ -364,17 +365,26 @@ class Database(StorageMigrations, StorageQueries):
             ).fetchone()[0]
         return existing
 
-    def claim_recent_sync(self, user_id: str) -> bool:
-        """One attempt per account per hour, also across multiple stdio processes."""
+    def recent_sync_wait(self, user_id: str) -> int:
+        """Call under the per-account recent lock. Pre-1.0.3 attempts expire as before."""
+        with self._get_connection() as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_failures "
+                         "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)")
+            deadline = conn.execute(
+                "SELECT MAX(deadline) FROM (SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits "
+                "WHERE user_id=? UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=?)",
+                (user_id, user_id),
+            ).fetchone()[0]
+            return max(0, (deadline or 0) - int(time.time()))
+
+    def finish_recent_sync(self, user_id: str, success: bool) -> None:
         with self._write_lock, self._get_connection() as conn:
-            claimed = conn.execute(
-                "INSERT INTO agent_sync_limits VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
-                "SET attempted_at=excluded.attempted_at "
-                "WHERE agent_sync_limits.attempted_at <= excluded.attempted_at - 3600",
-                (user_id, int(time.time())),
-            ).rowcount
+            if success:
+                conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, int(time.time())))
+                conn.execute("DELETE FROM agent_sync_failures WHERE user_id=?", (user_id,))
+            else:
+                conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, int(time.time())))
             conn.commit()
-            return claimed == 1
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None
