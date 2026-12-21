@@ -108,7 +108,14 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
             client.get("/static/js/views/report.js").raise_for_status()
             charts = client.get("/api/report", params={**window, "chart_metric": "all"}).raise_for_status().json()["data"]
             assert set(charts.pop("daily")) == {"steps", "workout_minutes", "avg_heart_rate", "sleep_minutes"}
+            previous = charts.pop("previous_evidence")
+            assert previous["avg_daily_steps"]["end_date"] == report["previous_period"]["end_date"]
             assert charts == report
+            subset = client.get("/api/report", params={**window, "chart_metric": "all",
+                                                       "metrics": "sleep,steps"}).raise_for_status().json()["data"]
+            assert set(subset["previous_evidence"]) == set(subset["evidence"]) == {
+                "avg_sleep_minutes", "avg_daily_steps", "total_steps", "days_with_activity",
+            }
             fields = client.get("/api/coverage?include_fields=true&data_types=daily_activity").raise_for_status()
             assert fields.json()["data"][0]["field_counts"]["steps"] > 0
             dashboard = client.get("/api/dashboard", params=window).raise_for_status().json()["data"]

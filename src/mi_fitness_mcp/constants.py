@@ -26,6 +26,8 @@ HEALTH_CONTEXT_METRICS = {
     "weight": ("weight_kg_end", None, "body_measurements"),
 }
 
+ANOMALY_SERIES = {"sleep": "sleep_minutes", "steps": "steps", "heart_rate": "resting_heart_rate"}
+
 BASELINE_SERIES = {
     key: series for key, (_, series, _) in HEALTH_CONTEXT_METRICS.items() if series is not None
 }

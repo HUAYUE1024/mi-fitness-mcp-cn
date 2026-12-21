@@ -259,7 +259,7 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
             assert not response.is_error and response.structured_content == json.loads(response.content[0].text)
             data = response.structured_content["data"]
             assert {k: data[k] for k in expected} == expected
-            assert data["evidence"][metric] == {
+            assert {k: data["evidence"][metric][k] for k in (*interval, "data_through", "unit", "coverage")} == {
                 **interval, "data_through": "2026-04-07", "unit": "steps/day",
                 "coverage": {"days_in_range": 7, "observed_days": 2, "missing_days": 5, "ratio": 2 / 7},
             }

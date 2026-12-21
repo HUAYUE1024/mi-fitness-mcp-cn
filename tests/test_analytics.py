@@ -498,7 +498,7 @@ def test_personal_baseline_excludes_target_and_pairs_only_shared_days(tmp_path):
     ])
     result = svc.get_personal_insights(LAST)
     assert result["baseline"]["steps"] == {"value": 2900, "mean": 350, "delta": 2550}
-    assert result["evidence"]["steps"] == {
+    assert {k: result["evidence"]["steps"][k] for k in ("start_date", "end_date", "data_through", "unit", "coverage")} == {
         "start_date": "2025-05-31", "end_date": "2025-06-29", "data_through": "2025-06-08",
         "unit": "steps", "coverage": {"days_in_range": 30, "observed_days": 8, "missing_days": 22, "ratio": 8 / 30},
     }
@@ -622,5 +622,85 @@ def test_resting_average_identifies_sample_and_day_weights(tmp_path):
                 assert pts[0]["value"] == 80 and pts[0]["observed_days"] == 2
                 assert (ev["aggregation"], ev["weighting"]) == ("mean_of_daily_means", "day")
         assert svc.get_metric_series("resting_heart_rate", first, last, aggregation="min")[0]["value"] == 58
+    finally:
+        db.close()
+
+
+def test_today_comparison_and_metric_specific_coverage(tmp_path, monkeypatch):
+    from mi_fitness_mcp.models import BodyMeasurement, SleepSession
+    from mi_fitness_mcp.services import query_service
+
+    monkeypatch.setattr(query_service, "local_today_str", lambda: LAST)
+    db = Database(tmp_path / "comparison.db")
+    svc = AnalyticsService(db, "u")
+    base = {"user_id": "u", "provider": "mi_fitness", "source_type": "cloud_session"}
+    dates = [(END - timedelta(days=i)).isoformat() for i in range(60)]
+
+    def nights(indices):
+        return [SleepSession(id=d, sleep_id=d, start_at=d+"T00:00:00", end_at=d+"T08:00:00",
+                             duration_minutes=480, time_asleep_minutes=400 if i < 30 else 320,
+                             time_awake_minutes=0, **base) for i in indices for d in [dates[i]]]
+
+    try:
+        rows = [DailyActivity(id=d, date=d, steps=200 if i < 30 else 100,
+                              active_kcal=1, distance_m=1, **base) for i, d in enumerate(dates)]
+        db.upsert("daily_activity", rows[:4] + rows[5:])
+        db.upsert("sleep", nights(range(1, 31)))
+        db.upsert("body_measurements", [
+            BodyMeasurement(id=d, timestamp=d+"T08:00:00", weight_kg=w, **base)
+            for d, w in ((dates[2], 63), (dates[44], 60))
+        ])
+        report = svc.get_period_report(dates[29], LAST)
+        assert report["change_pct_suppressed"]["avg_sleep_minutes"] == "insufficient_coverage"
+        assert report["change_pct"]["weight_kg_end"] == 5
+        db.upsert("sleep", nights(range(31, 40)))
+        result = svc.get_health_context(days=30, end_date=LAST, metrics=["steps", "sleep"])
+        assert result["metrics"]["sleep"]["change_pct"] == 25
+        assert result["change_pct_suppressed"]["avg_daily_steps"] == "insufficient_coverage"
+        assert [h["metric"] for h in result["highlights"]] == ["sleep"]
+        db.upsert("daily_activity", [rows[4]])
+        ctx = svc.get_health_context(days=30, end_date=LAST, metrics=["steps"])
+        assert ctx["metrics"]["steps"]["change_pct"] == ctx["highlights"][0]["change_pct"] == 100
+        assert ctx["evidence"]["steps"]["includes_in_progress_day"]
+        assert ctx["evidence"]["steps"]["quality"] == "in_progress"
+    finally:
+        db.close()
+
+
+
+def test_metric_staleness_and_baseline_deviations(tmp_path, monkeypatch):
+    from mi_fitness_mcp.models import SleepSession
+    from mi_fitness_mcp.services import query_service
+
+    monkeypatch.setattr(query_service, "local_today_str", lambda: LAST)
+    for through, age, stale in [(LAST, 0, False), ("2025-06-27", 3, True), (None, None, True)]:
+        ev = query_service.metric_evidence("2025-06-27", LAST, "min", int(through is not None), through)
+        assert (ev["staleness_days"], ev["stale"]) == (age, stale)
+
+    db = Database(tmp_path / "deviations.db")
+    svc = AnalyticsService(db, "u")
+
+    def nights(indices, minutes):
+        return [SleepSession(id=d, sleep_id=d, start_at=d+"T00:00:00", end_at=d+"T08:00:00",
+                             duration_minutes=480, time_asleep_minutes=minutes, time_awake_minutes=0,
+                             user_id="u", provider="mi_fitness", source_type="cloud_session")
+                for i in indices for d in [(END - timedelta(days=i)).isoformat()]]
+
+    def check():
+        return svc.get_anomalies(days=3, end_date=LAST, metrics=["sleep"])
+
+    try:
+        db.upsert("sleep", nights(range(3, 33), 480) + nights([0], 300))
+        sparse = check()
+        assert sparse["anomalies"] == [] and sparse["metrics"]["sleep"]["reason"] == "insufficient_observations"
+        assert sparse["metrics"]["sleep"]["deviation_pct"] is None
+        db.upsert("sleep", nights([1, 2], 300))
+        out = check()
+        item, = out["anomalies"]
+        assert (item["metric"], item["observed_days"], item["baseline_days"]) == ("sleep", 3, 30)
+        assert (item["value"], item["baseline_mean"], item["deviation_pct"]) == (300, 480, -37.5)
+        assert out["evidence"]["sleep"]["baseline"]["end_date"] < out["period"]["start_date"]
+        db.upsert("sleep", nights(range(3), 480))
+        assert check()["anomalies"] == [] and check()["metrics"]["sleep"]["reason"] is None
     finally:
         db.close()

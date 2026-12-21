@@ -7,6 +7,7 @@ from typing import Any
 
 from mi_fitness_mcp.cache import cache_enabled, local_today_str
 from mi_fitness_mcp.constants import (
+    ANOMALY_SERIES,
     BASELINE_SERIES,
     HEALTH_CONTEXT_METRICS,
     METRIC_UNITS,
@@ -36,6 +37,23 @@ _CHART_GROUP = {"steps": "steps", "sleep_minutes": "sleep", "avg_heart_rate": "h
                 "workout_minutes": "workouts"}
 
 
+_SAMPLED_MEANS = {"avg_sleep_minutes", "avg_heart_rate", "avg_resting_heart_rate",
+                  "avg_spo2", "min_spo2", "avg_stress"}
+
+
+def _comparable(key: str, ev: dict) -> bool:
+    cov = ev["coverage"]
+    closed = cov.get("denominator_days", cov["days_in_range"])
+    if not closed or cov.get("future_days") or ev.get("field_coverage", {}).get("missing_records"):
+        return False
+    observed = closed - cov["missing_days"]
+    if key == "weight_kg_end":
+        return observed > 0
+    if key in _SAMPLED_MEANS:
+        return observed >= min(7, max(3, (cov["days_in_range"] + 1) // 2))
+    return observed == closed
+
+
 def _rich_evidence(
     start: str,
     end: str,
@@ -47,7 +65,6 @@ def _rich_evidence(
     sample_count: int | None = None,
 ) -> dict[str, Any]:
     ev = metric_evidence(start, end, unit, observed_days, data_through)
-    ev["quality"] = _quality_label(ev["coverage"])
     if source is not None:
         ev["source"] = source
     if sample_count is not None:
@@ -195,26 +212,33 @@ class AnalyticsService(QueryService):
             if prior:
                 previous = self._period_metrics(**prior, **options, summary=False)
                 cov["previous"] = previous["coverage"]
-                result.update(previous_period=prior, previous_metrics=previous["metrics"])
+                suppressed = {}
+                if chart_metric == "all":
+                    result["previous_evidence"] = previous["evidence"]
+                result.update(previous_period=prior, previous_metrics=previous["metrics"],
+                              change_pct_suppressed=suppressed)
                 for key, value in current["metrics"].items():
-                    if key.endswith("_change") or value is None:
+                    if key.endswith("_change"):
                         continue
-                    comparable = all(
-                        (ev.get("quality") or _quality_label(ev["coverage"])) == "complete"
-                        for ev in (current["evidence"][key], previous["evidence"][key])
-                    )
-                    change = _pct_change(value, previous["metrics"][key]) if comparable else None
-                    if change is not None:
-                        result["change_pct"][key] = change
+                    old = previous["metrics"][key]
+                    if value is None or old is None or not all(
+                        _comparable(key, window["evidence"][key]) for window in (current, previous)
+                    ):
+                        suppressed[key] = "insufficient_coverage"
+                    elif not old:
+                        suppressed[key] = "zero_baseline"
+                    else:
+                        result["change_pct"][key] = _pct_change(value, old)
                 for name, key in (("steps", "total_steps"), ("activity", "total_distance_km")):
                     if key in current["metrics"]:
                         cov[name + "_comparable"] = all(
-                            _quality_label(w["evidence"][key]["coverage"]) == "complete" for w in (current, previous)
+                            _comparable(key, w["evidence"][key]) for w in (current, previous)
                         )
             return result
 
         report = self._cached(
-            "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity, "compare": compare},
+            "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
+                              "compare": compare, "prior_ev": chart_metric == "all"},
             end_date, _compute, force_refresh=force_refresh,
         )
         if chart_metric is None:
@@ -318,6 +342,7 @@ class AnalyticsService(QueryService):
                         ) if start <= r["bucket"] <= end]
                     else:
                         days = self._valid_days_in_range("heart_rate", start, end)
+                cov[key + "_days"] = len(days)
                 source = ("resting" if count else "none") if i else "all_samples"
                 put("avg_" + key, self.db.sample_mean(sum(r[i] for r in heart), count), "bpm", days,
                     source=source, sample_count=count)
@@ -328,6 +353,7 @@ class AnalyticsService(QueryService):
             stats = self._sample_stats(key, start, end, daily=daily_samples, force_refresh=force_refresh)
             count = cov[key + "_samples"] = stats["count"]
             days = self._valid_days_in_range(key, start, end) if count else []
+            cov[key + "_days"] = len(days)
             put("avg_" + key, stats["avg"], unit, days, sample_count=count)
             if key == "spo2":
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
@@ -449,6 +475,60 @@ class AnalyticsService(QueryService):
             _compute,
             force_refresh=force_refresh,
         )
+
+    def get_anomalies(
+        self, *, end_date: str | None = None, days: int = 7, metrics: list[str] | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Compare observed daily means to a disjoint baseline, not a clinical threshold."""
+        if type(days) is not int or not 1 <= days <= 31:
+            raise ValueError("days must be 1–31")
+        wanted = list(ANOMALY_SERIES) if metrics is None else list(dict.fromkeys(metrics))
+        if not wanted or set(wanted) - ANOMALY_SERIES.keys():
+            raise ValueError("metrics must select sleep, steps or heart_rate")
+        today = date.fromisoformat(local_today_str())
+        end = date.fromisoformat(validate_date(end_date, "end_date")) if end_date is not None else today - timedelta(days=1)
+        if end > today or end.toordinal() < days + 30:
+            raise ValueError("end_date must allow 30 baseline days and be no later than today")
+        start = (end - timedelta(days=days - 1)).isoformat()
+        last = end.isoformat()
+        baseline = self.get_personal_insights(
+            start, 30, selected=tuple(ANOMALY_SERIES[k] for k in wanted), force_refresh=force_refresh,
+        )
+        results, evidence, deviations = {}, {}, []
+        for name in wanted:
+            metric = ANOMALY_SERIES[name]
+            points, ev = self.get_metric_series_with_evidence(metric, start, last, force_refresh=force_refresh)
+            values = [p["value"] for p in points if name != "steps" or p["date"] < today.isoformat()]
+            if len(values) != len(points):
+                ev = metric_evidence(start, last, ev["unit"], len(values), points[-2]["date"] if values else None)
+            value = _round(statistics.fmean(values)) if values else None
+            prior = baseline["baseline"][metric]["mean"]
+            history = baseline["evidence"][metric]
+            reason = None
+            if len(values) < (days + 1) // 2:
+                reason = "insufficient_observations"
+            elif prior is None:
+                reason = "insufficient_baseline"
+            elif prior == 0:
+                reason = "zero_baseline"
+            pct = _pct_change(value, prior) if reason is None else None
+            item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
+                    "baseline_mean": prior, "baseline_days": history["coverage"]["observed_days"],
+                    "baseline_delta": _round(value - prior) if value is not None and prior is not None and reason != "insufficient_observations" else None,
+                    "deviation_pct": pct, "reason": reason}
+            results[name] = item
+            if name == "heart_rate":
+                ev = {**ev, "aggregation": "mean_of_daily_means"}
+            evidence[name] = {**ev, "weighting": "day", "baseline": history}
+            if pct is not None and abs(pct) >= 20:
+                deviations.append(item)
+        return {
+            "period": {"start_date": start, "end_date": last, "days": days},
+            "baseline_period": _previous_period(start, 30), "metrics": results, "evidence": evidence,
+            "anomalies": deviations, "threshold_pct": 20, "minimum_baseline_days": 7,
+            "note": "仅描述偏离个人基线：有效日等权，至少覆盖本期一半，绝对变化达到 20%。缺测不补零。",
+        }
 
     def get_personal_insights(
         self, end_date: str, window: int = 30, *, force_refresh: bool = False, steps_only: bool = False,
@@ -753,6 +833,7 @@ class AnalyticsService(QueryService):
                     "missing_days": ev["coverage"]["missing_days"],
                     "coverage": round(ev["coverage"]["ratio"], 3),
                     "data_through": ev["data_through"],
+                    "stale": ev["stale"], "staleness_days": ev["staleness_days"],
                     "quality": ev.get("quality") or _quality_label(ev["coverage"]),
                 }
                 for field in ("aggregation", "weighting", "source"):
@@ -760,6 +841,8 @@ class AnalyticsService(QueryService):
                         entry[field] = ev[field]
                 if compare == "previous_period":
                     entry["previous_value"] = rep_prev.get(rep_key)
+                    if rep_key in report.get("change_pct_suppressed", {}):
+                        entry["change_pct_suppressed"] = report["change_pct_suppressed"][rep_key]
                     if rep_key in rep_change:
                         entry["change_pct"] = rep_change[rep_key]
                         if abs(rep_change[rep_key]) >= 10.0:
@@ -807,6 +890,7 @@ class AnalyticsService(QueryService):
             }
             if "previous_period" in report:
                 result["previous_period"] = report["previous_period"]
+                result["change_pct_suppressed"] = report["change_pct_suppressed"]
             if insights:
                 result["baseline_period"] = _previous_period(start, baseline_window)
                 result["baseline_evidence"] = insights["evidence"]

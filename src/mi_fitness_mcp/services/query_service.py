@@ -118,17 +118,23 @@ def metric_evidence(
     if closed != days:
         coverage.update(complete_days=complete, in_progress_days=ongoing, future_days=days - closed - ongoing,
                         denominator_days=closed)
-    return {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-            "coverage": coverage}
+    age = (today - date.fromisoformat(data_through)).days if data_through else None
+    ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
+          "staleness_days": age, "stale": age is None or age > 1 or age < 0,
+          "coverage": coverage, "quality": _quality_label(coverage),
+          "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
+    if unit in ("steps", "steps/day"):
+        ev["source"] = "device_recorded" if observed else "none"
+    return ev
 
 
 def _quality_label(coverage: dict) -> str:
     if coverage.get("future_days") == coverage["days_in_range"]:
         return "future"
-    if coverage.get("in_progress_days") and not coverage["missing_days"]:
-        return "in_progress"
     if not coverage["observed_days"]:
         return "empty"
+    if coverage.get("in_progress_days") and not coverage["missing_days"]:
+        return "in_progress"
     eligible = coverage["days_in_range"] - coverage.get("not_applicable_days", 0)
     return "complete" if coverage["observed_days"] == eligible else "partial"
 
@@ -163,7 +169,8 @@ def workout_evidence(
             "partial_sync" if synced else "no_sync_evidence"
         )
     elif not measured:
-        ev.update(source="field_missing", quality="empty", data_through=None)
+        ev.update(source="field_missing", quality="empty", data_through=None, stale=True, staleness_days=None,
+                  includes_in_progress_day=False)
     elif measured < total:
         ev.update(source="device_recorded", quality="partial")
     else:
@@ -307,7 +314,7 @@ class QueryService:
         if token_fn is None:
             return "0"
         write_seq, data_ver = token_fn()
-        return f"{write_seq}.{data_ver}"
+        return f"{write_seq}.{data_ver}.{local_today_str()}"
 
     def _cached(
         self,
