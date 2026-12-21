@@ -625,9 +625,8 @@ async def test_recent_sync_separate_budget_and_short_failure_cooldown(demo_serve
     outcomes = iter([False, True, True])
 
     async def sync(*_):
-        with pytest.raises(OSError):
-            with demo_server.sync_lock(DEMO_USER_ID, recent=True):
-                pytest.fail("budget lock must cover the complete attempt")
+        with pytest.raises(OSError), demo_server.sync_lock(DEMO_USER_ID, recent=True):
+            pytest.fail("budget lock must cover the complete attempt")
         return next(outcomes)
 
     monkeypatch.setattr(server, "_recent_cloud_sync", sync)

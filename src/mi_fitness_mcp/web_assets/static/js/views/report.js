@@ -16,8 +16,8 @@ const ROWS = [
   ['total_distance_km', '总距离', 'km', 2], ['total_active_kcal', '活动消耗', 'kcal'],
   ['workout_count', '运动次数', '次'], ['workout_minutes', '运动时长', '分钟'],
   ['workout_kcal', '运动消耗', 'kcal', 2],
-  ['avg_heart_rate', '平均心率（按样本）', 'bpm', 1], ['avg_resting_heart_rate', '平均静息心率（按样本）', 'bpm', 1],
-  ['avg_spo2', '平均血氧', '%', 1], ['avg_stress', '平均压力', '分', 1],
+  ['avg_heart_rate', '平均心率（按样本）', 'bpm', 1], ['avg_resting_heart_rate', '平均静息心率（按有效日）', 'bpm', 1],
+  ['avg_spo2', '平均血氧', '%', 1], ['avg_stress', '平均压力（按有效日）', '分', 1],
   ['avg_sleep_minutes', '平均睡眠', '分钟'],
 ];
 
@@ -45,12 +45,12 @@ function summary(r) {
   const c = r.coverage;
   return html`<section class="card report-table" aria-label="指标对照">
     <div class="card-head"><div><h2>指标对照</h2><p>上期 ${span(r.previous_period)}</p>
-      ${r.comparison ? html`<p>变化仅比较已结束日：${span(r.comparison.period)} vs ${span(r.comparison.previous_period)}</p>` : ''}
+      ${r.comparison ? html`<p>可比区间（累计量仅已结束日）：${span(r.comparison.period)} vs ${span(r.comparison.previous_period)}</p>` : ''}
       ${Object.entries(r.comparison?.metric_periods || {}).map(([name, w]) =>
-        html`<p>${name === 'workouts' ? '运动（不含上传宽限期）' : name}：${span(w.period)} vs ${span(w.previous_period)}</p>`)}
+        html`<p>${name === 'workouts' ? '运动（不含上传宽限期）' : name === 'sleep' ? '主睡眠' : '体重'}：${span(w.period)} vs ${span(w.previous_period)}</p>`)}
     </div></div>
     <table>
-      <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">${r.comparison ? '已结束日变化' : '变化'}</th></tr></thead>
+      <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">${r.comparison ? '可比区间变化' : '变化'}</th></tr></thead>
       <tbody>${ROWS.map(([key, label, unit, digits]) => {
         const now = metricValue(r.metrics, key), prev = metricValue(r.previous_metrics, key);
         const change = now == null || prev == null ? null : r.change_pct[key];
@@ -68,7 +68,7 @@ function summary(r) {
         stats.workout_kcal_records < metrics.workout_count
           ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
       ${r.evidence?.workout_count?.note ? html`<p>运动：${r.evidence.workout_count.note}</p>` : ''}
-      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。展示值可含今天；变化率只用双方等长、已结束的日期。</p>
+      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}普通心率按样本、静息心率和压力按有效日等权。主睡眠按醒来日，不含小睡。已结束的睡眠和体重读数可计入今天。</p>
     </div>` : ''}
   </section>`;
 }
@@ -106,7 +106,7 @@ function plot(r, metric, compare) {
   const change = metricValue(r.metrics, key) != null && prior != null ? r.change_pct[key] : null;
   return html`<div class="plot-head">
     <div><h3>${label}</h3>${change != null ? html`<b>${percent(change)}</b>` : ''}
-      ${r.comparison && change != null ? html`<span>已结束 ${(metric === 'workout_minutes' && r.comparison.metric_periods?.workouts?.period.days) || r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
+      ${r.comparison && change != null ? html`<span>可比 ${r.comparison.metric_periods?.[metric === 'workout_minutes' ? 'workouts' : metric === 'sleep_minutes' ? 'sleep' : '']?.period.days || r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
       ${r.change_pct_suppressed?.[key] === 'no_closed_days' ? html`<span>当天尚未结束，暂不比较</span>` : ''}
       ${r.change_pct_suppressed?.[key] === 'insufficient_coverage' ? html`<span>覆盖不足，未计算变化率</span>` : ''}
       <span>上期${metric === 'steps' ? '日均' : ''} ${value(metric, prior)} ${prior == null ? '' : unit}</span></div>
@@ -181,9 +181,9 @@ export function agentBrief(r, keys, compare) {
     if (r.comparison) {
       const { basis, period, previous_period } = r.comparison;
       brief.comparison = { basis, period, previous_period };
-      if (keys.some(k => k.startsWith('workout_')) && r.comparison.metric_periods?.workouts) {
-        brief.comparison.metric_periods = { workouts: r.comparison.metric_periods.workouts };
-      }
+      const windows = Object.entries(r.comparison.metric_periods || {}).filter(([name]) =>
+        keys.some(k => name === 'workouts' ? k.startsWith('workout_') : name === 'sleep' && k === 'avg_sleep_minutes'));
+      if (windows.length) brief.comparison.metric_periods = Object.fromEntries(windows);
     }
     for (const key of keys) {
       if (r.comparison) {

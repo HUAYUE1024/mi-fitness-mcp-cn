@@ -235,9 +235,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
             **window, "metrics": ["workouts", "heart_rate"], "compare": "none",
         })
         evidence = bundle.structured_content["data"]["evidence"]
-        assert not bundle.is_error and "按样本" in bundle.content[0].text
+        assert not bundle.is_error and "按有效日" in bundle.content[0].text
         assert "field_coverage" in evidence["workouts"]["fields"]["workout_kcal"]
-        assert evidence["heart_rate"]["weighting"] == "sample"
+        assert evidence["heart_rate"]["weighting"] == "day"
         trend = await client.call_tool("query_metric_series", {
             **window, "metric": "resting_heart_rate", "granularity": "week",
         })

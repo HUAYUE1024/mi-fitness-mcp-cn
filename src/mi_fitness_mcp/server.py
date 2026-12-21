@@ -247,14 +247,14 @@ def _agent_text(name: str, payload: dict) -> str:
     if comparison:
         windows = [comparison[k] for k in ("period", "previous_period") if k in comparison]
         dates = " vs ".join(f'{w["start_date"]}–{w["end_date"]}' for w in windows)
-        parts.append(f"变化只比较已结束日 {dates}")
+        parts.append(f"已结束日对比（已醒主睡眠、称重按实测）{dates}")
         for group, pair in comparison.get("metric_periods", {}).items():
-            parts.append(f'{group} 单独比较 {pair["period"]["start_date"]}–{pair["period"]["end_date"]} '
-                         f'vs {pair["previous_period"]["start_date"]}–{pair["previous_period"]["end_date"]}')
+            spans = (f'{w["start_date"]}–{w["end_date"]}' for w in pair.values())
+            parts.append(f"{group} 单独比较 " + " vs ".join(spans))
     for key, ev in evidence.items():
         cov = ev["coverage"]
         item = data.get("metrics", {}).get(key)
-        label = "静息心率（按样本）" if key == "heart_rate" and name == "get_health_context" else key
+        label = "静息心率（按有效日等权）" if key == "heart_rate" and name == "get_health_context" else key
         value = item.get("value") if isinstance(item, dict) else item
         if name == "query_metric_series":
             value = data.get("summary", {}).get("avg")
@@ -270,9 +270,8 @@ def _agent_text(name: str, payload: dict) -> str:
             desc = label
         desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
                  f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
-        if comparison and name == "get_period_report":
-            if key in comparison["metrics"]:
-                desc += f' 已结束日={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
+        if comparison and name == "get_period_report" and key in comparison["metrics"]:
+            desc += f' 对比值={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
         if ev["stale"]:
             desc += " 数据非最新"
         if cov.get("grace_days"):

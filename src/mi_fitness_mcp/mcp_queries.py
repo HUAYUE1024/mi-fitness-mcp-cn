@@ -718,7 +718,7 @@ def register_query_tools(
         "get_health_context",
         "日常/睡眠：metrics=['sleep']; 近一周比前一周：days=7, compare='previous_period'. "
         "Use start_date OR days; compare='none' skips previous, include_baseline controls baseline. "
-        "personal baseline and optional comparison. Steps are daily mean; heart_rate.value is resting only, "
+        "personal baseline and optional comparison. Steps are daily mean; heart_rate.value weights measured resting days equally, "
         "avg_heart_rate is separate. Check evidence.workouts.fields.workout_kcal for missing calories.",
         {
             "start_date": {**DATE, "description": "Inclusive start; omit days if provided"},
@@ -816,7 +816,7 @@ def register_query_tools(
 
     @tool(
         "get_period_report",
-        "区间报告/周报：start_date + end_date. HR means weight samples, unlike weekly/monthly trends. Missing workout calories are not zero; "
+        "区间报告/周报：start_date + end_date. All HR weights samples; resting HR and stress weight observed days. Missing workout calories are not zero; "
         "check evidence.workout_kcal.field_coverage. A single chart scopes the report unless metrics are supplied.",
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,
@@ -881,7 +881,7 @@ def register_query_tools(
 
     @tool(
         "get_heart_rate_summary",
-        "Heart rate: daily resting minimum (resting samples only), all-sample min/avg/max and zone counts.",
+        "Heart rate: daily resting mean (resting samples only), all-sample min/avg/max and zone counts.",
         {**RANGE, **DETAIL, **FORCE_REFRESH},
         ("start_date", "end_date"),
     )
@@ -900,8 +900,8 @@ def register_query_tools(
             except ValueError:
                 continue
         ev = metric_evidence(start, end, "bpm", len(valid_days), valid_days[-1] if valid_days else None)
-        ev.update(source="all_samples", aggregation="mean_of_samples", weighting="sample",
-                  resting_bpm_aggregation="min_of_resting_samples")
+        ev.update(source="all_samples" if valid_days else "none", aggregation="mean_of_samples", weighting="sample",
+                  resting_bpm_aggregation="mean_of_resting_samples")
         if detail == "summary":
             return _ok({
                 "overall": summary.get("overall"),

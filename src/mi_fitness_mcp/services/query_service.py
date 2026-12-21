@@ -127,8 +127,10 @@ def metric_evidence(
           "staleness_days": age, "stale": not historical and (age is None or age > 1 or age < 0),
           "coverage": coverage, "quality": _quality_label(coverage),
           "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
-    if unit in ("steps", "steps/day"):
-        ev["source"] = "device_recorded" if observed else "none"
+    if not observed:
+        ev["source"] = "none"
+    elif unit in ("steps", "steps/day"):
+        ev["source"] = "device_recorded"
     return ev
 
 

@@ -33,7 +33,11 @@ from mi_fitness_mcp.services.sync_service import (
     SyncService,
 )
 from mi_fitness_mcp.storage import Database
-from mi_fitness_mcp.storage.migrations import finish_secret_cleanup, mark_secret_cleanup, migrate_key_ids
+from mi_fitness_mcp.storage.migrations import (
+    finish_secret_cleanup,
+    mark_secret_cleanup,
+    migrate_key_ids,
+)
 
 logger = logging.getLogger(__name__)
 MAX_USER_CONTEXTS = 64

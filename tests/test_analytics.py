@@ -186,7 +186,7 @@ def test_monthly_report_weights_samples_before_rounding_and_clips_chart_edges(tm
         span = ("2024-01-02", "2024-07-30")
         report = svc.get_period_report(*span)
         metrics = report["metrics"]
-        assert metrics["avg_heart_rate"] == metrics["avg_resting_heart_rate"] == 60.3
+        assert metrics["avg_heart_rate"] == 60.3 and metrics["avg_resting_heart_rate"] == 60.33
         assert metrics["avg_spo2"] == 96.3 and metrics["min_spo2"] == 96
         assert metrics["avg_stress"] == 0.3
         assert report["coverage"]["current"]["stress_samples"] == 4
@@ -614,10 +614,11 @@ def test_resting_average_identifies_sample_and_day_weights(tmp_path):
         ])
         svc = AnalyticsService(db, "u")
         rep = svc.get_period_report(first, last, metrics=["heart_rate"])
-        for metric in ("avg_heart_rate", "avg_resting_heart_rate"):
-            assert rep["metrics"][metric] == 70
-            ev = rep["evidence"][metric]
-            assert (ev["aggregation"], ev["weighting"], ev["sample_count"]) == ("mean_of_samples", "sample", 4)
+        assert rep["metrics"]["avg_heart_rate"] == 70
+        assert rep["metrics"]["avg_resting_heart_rate"] == 80
+        assert rep["evidence"]["avg_heart_rate"]["weighting"] == "sample"
+        assert rep["evidence"]["avg_resting_heart_rate"]["weighting"] == "day"
+        assert [r["resting_bpm"] for r in svc.get_heart_rate_summary(first, last)["days"]] == [60, 100]
         for gran in ("week", "month"):
             for agg in (None, "avg"):
                 pts, ev = svc.get_metric_series_with_evidence("resting_heart_rate", first, last, gran, agg)
@@ -890,3 +891,52 @@ def test_personal_deviation_thresholds(tmp_path, monkeypatch, metric, prior, cur
     assert item["observed_days"] == len(current) and item["threshold"]
     if len(current) == 1 and not expected:
         assert item["reason"] == "needs_repeated_deviation"
+
+
+def test_closed_thresholds_for_sleep_weight_oxygen_and_stress(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from mi_fitness_mcp import reporting
+    from mi_fitness_mcp.models import BodyMeasurement, SleepSession, SpO2Sample, StressSample
+
+    monkeypatch.setattr(reporting, "_now", lambda _: datetime(2025, 6, 30, 12, tzinfo=UTC))
+    db = Database(tmp_path / "thresholds.db")
+    svc = AnalyticsService(db, "u")
+    base = {"user_id": "u", "provider": "mi_fitness", "source_type": "cloud_session"}
+    dates = [(END - timedelta(days=i)).isoformat() for i in range(33)]
+    try:
+        db.upsert("sleep", [
+            SleepSession(id=d, sleep_id=d, start_at=d+"T00:00:00", end_at=d+"T08:00:00",
+                         duration_minutes=480, time_asleep_minutes=420 if i < 3 else 360,
+                         time_awake_minutes=0, **base) for i, d in enumerate(dates[:6])
+        ])
+        db.upsert("body_measurements", [
+            BodyMeasurement(id=d, timestamp=d+"T08:00:00", weight_kg=w, **base)
+            for d, w in ((LAST, 63), (dates[4], 60))
+        ])
+        report = svc.get_period_report(dates[2], LAST, metrics=["sleep", "steps", "weight"])
+        assert report["change_pct"]["avg_sleep_minutes"] == pytest.approx(16.67, abs=0.05)
+        assert report["change_pct"]["weight_kg_end"] == 5
+        assert report["comparison"]["metric_periods"]["sleep"]["period"]["days"] == 3
+        empty = report["evidence"]["avg_daily_steps"]
+        assert empty["quality"] == "empty" and empty["source"] == "none"
+        ctx = svc.get_health_context(days=1, end_date=LAST, metrics=["steps", "sleep"], compare="none",
+                                     include_baseline=True)
+        assert ctx["metrics"]["sleep"]["value"] == 420
+        db.upsert("spo2", [
+            SpO2Sample(id=d, timestamp=d+"T10:00:00", spo2_pct=95 if i <= 14 else 96, **base)
+            for i, d in enumerate(dates[1:22], 1)
+        ])
+        oxygen = svc.get_period_report(dates[14], dates[1], metrics=["spo2"])
+        assert "avg_spo2" in oxygen["change_pct"] and "min_spo2" not in oxygen["change_pct"]
+        assert oxygen["change_pct_suppressed"]["min_spo2"] == "unequal_observation_days"
+        db.upsert("stress", [
+            StressSample(id=f"{d}-{h}", timestamp=f"{d}T{h}:00:00", level="low", **base,
+                         stress_score=30 if i == 1 else 70 if i == 2 else 50)
+            for i, d in enumerate(dates[1:], 1) for h in range(10, 13 if i == 1 else 11)
+        ])
+        stress = svc.get_health_context(days=2, end_date=dates[1], metrics=["stress"],
+                                        compare="none", include_baseline=True)["metrics"]["stress"]
+        assert stress["value"] == 50 and stress["baseline_delta"] == 0 and stress["weighting"] == "day"
+    finally:
+        db.close()

@@ -9,7 +9,12 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from mi_fitness_mcp import __version__
-from mi_fitness_mcp.constants import DATA_TYPES, DEVIATION_RULES, HEALTH_CONTEXT_METRICS, SINGLE_DAY_FACTOR
+from mi_fitness_mcp.constants import (
+    DATA_TYPES,
+    DEVIATION_RULES,
+    HEALTH_CONTEXT_METRICS,
+    SINGLE_DAY_FACTOR,
+)
 from mi_fitness_mcp.reporting import (
     bind_reporting_time,
     local_now,
@@ -371,7 +376,7 @@ def cmd_brief(args):
                 ev = result["evidence"][name]
                 metrics[HEALTH_CONTEXT_METRICS[name][0]] = {
                     **item, "date": day, "baseline_period": result["baseline_period"],
-                    "missing_days": ev["coverage"]["missing_days"],
+                    "missing_days": int(item["observed_days"] == 0),  # One expected reading per morning metric.
                     **{key: ev[key] for key in ("quality", "data_through", "staleness_days", "stale")},
                 }
             anomalies.extend({**item, "date": day} for item in result["anomalies"])
@@ -448,9 +453,9 @@ def cmd_report(args):
         ("活动消耗", m["total_active_kcal"], " kcal", "total_active_kcal"),
         ("平均睡眠", m["avg_sleep_minutes"], " 分钟", "avg_sleep_minutes"),
         ("平均心率（按样本）", m["avg_heart_rate"], " bpm", "avg_heart_rate"),
-        ("平均静息心率（按样本）", m["avg_resting_heart_rate"], " bpm", "avg_resting_heart_rate"),
+        ("平均静息心率（按有效日）", m["avg_resting_heart_rate"], " bpm", "avg_resting_heart_rate"),
         ("平均血氧", m["avg_spo2"], "%", "avg_spo2"),
-        ("平均压力", m["avg_stress"], "", "avg_stress"),
+        ("平均压力（按有效日）", m["avg_stress"], "", "avg_stress"),
         ("运动次数", m["workout_count"], " 次", "workout_count"),
         ("运动时长", m["workout_minutes"], " 分钟", "workout_minutes"),
         ("运动消耗", m["workout_kcal"], " kcal", "workout_kcal"),

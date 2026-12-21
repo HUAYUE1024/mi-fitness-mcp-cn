@@ -485,7 +485,7 @@ class StorageQueries:
         bounds = [bound for _, low, high in edges for bound in (low, high)]
         type_index = table.filtered_range_index("sample_type")
         stats = self._stats_sql("bpm")
-        with_resting = stats + ", MIN(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
+        with_resting = stats + ", AVG(CASE WHEN sample_type = 'resting' THEN bpm END) AS resting_bpm"
         for i in range(len(edges)):
             with_resting += (
                 f", SUM(CASE WHEN sample_type = 'passive' AND bpm >= ? AND bpm < ? THEN 1 ELSE 0 END) AS z_{i}"
@@ -513,7 +513,7 @@ class StorageQueries:
                     resting_by_day = {
                         r[0]: r[1]
                         for r in conn.execute(
-                            f"SELECT substr(timestamp, 1, 10) AS bucket, MIN(bpm) "
+                            f"SELECT substr(timestamp, 1, 10) AS bucket, AVG(bpm) "
                             f"FROM {table.name} INDEXED BY {type_index} "
                             f"WHERE user_id = ? AND sample_type = 'resting' "
                             f"AND timestamp >= ? AND timestamp < ? GROUP BY bucket",
@@ -575,17 +575,17 @@ class StorageQueries:
         raw_rows: list[sqlite3.Row],
         edges: tuple[tuple[str, float, float], ...],
         *,
-        resting_by_day: dict[str, int | None] | None = None,
+        resting_by_day: dict[str, float | None] | None = None,
         non_passive_zones: list[int] | None = None,
     ) -> dict[str, Any]:
+        def resting_average(row):
+            value = resting_by_day.get(row["bucket"]) if resting_by_day is not None else row["resting_bpm"]
+            return round(value, 2) if value is not None else None
+
         days = [
             {
                 "date": r["bucket"],
-                "resting_bpm": (
-                    resting_by_day.get(r["bucket"])
-                    if resting_by_day is not None
-                    else r["resting_bpm"]
-                ),
+                "resting_bpm": resting_average(r),
                 "min_bpm": r["min"],
                 "avg_bpm": r["avg"],
                 "max_bpm": r["max"],

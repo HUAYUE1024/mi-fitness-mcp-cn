@@ -312,6 +312,7 @@ def test_morning_brief_wake_date_and_missing_night(capsys, brief_demo):
     for entry in missing["metrics"].values():
         assert entry["value"] is None and entry["quality"] == "empty" and not entry["stale"]
         assert entry["staleness_days"] is None
+        assert entry["missing_days"] == 1
 
 
 def test_brief_calendar_and_invalid_zone(capsys, monkeypatch):

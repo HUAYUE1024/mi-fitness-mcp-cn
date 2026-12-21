@@ -77,11 +77,12 @@ def test_dates_partition_by_stored_civil_day_and_account(db, start, density):
         for daily in summary["days"]:
             group = [r for r in scoped if r.timestamp.date().isoformat() == daily["date"]]
             values = [r.bpm for r in group]
+            resting = [r.bpm for r in group if r.sample_type == "resting"]
             expected_mean = (Decimal(sum(values)) / len(values)).quantize(Decimal(".1"), rounding=ROUND_HALF_UP)
             assert daily == {
                 "date": daily["date"], "samples": len(values), "min_bpm": min(values), "max_bpm": max(values),
                 "avg_bpm": float(expected_mean),
-                "resting_bpm": min((r.bpm for r in group if r.sample_type == "resting"), default=None),
+                "resting_bpm": round(sum(resting) / len(resting), 2) if resting else None,
             }
 
 

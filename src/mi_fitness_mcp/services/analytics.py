@@ -18,6 +18,7 @@ from mi_fitness_mcp.constants import (
 )
 from mi_fitness_mcp.services.query_service import (
     QueryService,
+    _combine,
     _date,
     _day,
     _pct_change,
@@ -65,14 +66,18 @@ def _deviation_level(name: str, values: list[float], prior: float) -> tuple[str 
 
 def _comparable(key: str, ev: dict) -> bool:
     cov = ev["coverage"]
+    if cov.get("future_days") or ev.get("field_coverage", {}).get("missing_records"):
+        return False
+    if key == "weight_kg_end":
+        return cov["observed_days"] > 0
     closed = cov.get("denominator_days", cov["days_in_range"])
-    if not closed or cov.get("future_days") or ev.get("field_coverage", {}).get("missing_records"):
+    if key == "avg_sleep_minutes" and ev["includes_in_progress_day"]:
+        closed += 1  # The wake date can still be in progress, the recorded night is complete.
+    if not closed:
         return False
     observed = closed - cov["missing_days"]
-    if key == "weight_kg_end":
-        return observed > 0
     if key in _SAMPLED_MEANS:
-        return observed >= min(7, max(3, (cov["days_in_range"] + 1) // 2))
+        return observed >= min(7, max(3, (closed + 1) // 2))
     return observed == closed
 
 
@@ -88,7 +93,7 @@ def _rich_evidence(
 ) -> dict[str, Any]:
     ev = metric_evidence(start, end, unit, observed_days, data_through)
     if source is not None:
-        ev["source"] = source
+        ev["source"] = source if observed_days else "none"
     if sample_count is not None:
         ev["sample_count"] = sample_count
     return ev
@@ -244,7 +249,11 @@ class AnalyticsService(QueryService):
                 # partial day by a full day, even if today's observation is missing.
                 blocked = "future_days" if end_date > today else None
                 trim = int(end_date == today)
-                trims = {name: trim for name in wanted}
+                trims = dict.fromkeys(wanted, trim)
+                if "weight" in trims:
+                    trims["weight"] = 0
+                if "sleep" in trims and current["evidence"]["avg_sleep_minutes"]["includes_in_progress_day"]:
+                    trims["sleep"] = 0
                 if "workouts" in trims and not blocked:
                     trims["workouts"] = max(0, (end - workout_cutoff()).days)
                 left, right = current, previous
@@ -269,7 +278,7 @@ class AnalyticsService(QueryService):
                             for k in target:
                                 target[k].update(part[k])
                         windows[skip] = pair
-                    if any(windows):
+                    if any(windows):  # A sole untrimmed window (skip=0) uses the displayed dates.
                         primary = trim if trim in windows else next(iter(windows))
                         result["comparison"] = {
                             "basis": "closed_days", **windows[primary],
@@ -290,19 +299,24 @@ class AnalyticsService(QueryService):
                     old = right["metrics"][key]
                     if key in unavailable:
                         suppressed[key] = "upload_grace"
-                    elif blocked:
-                        suppressed[key] = blocked
+                    elif blocked or key not in left["evidence"]:
+                        suppressed[key] = blocked or "no_closed_days"
                     elif value is None or old is None or not all(
                         _comparable(key, w["evidence"][key]) for w in (left, right)
                     ):
                         suppressed[key] = "insufficient_coverage"
+                    elif key == "min_spo2" and (
+                        min(left["coverage"]["spo2_days"], right["coverage"]["spo2_days"]) * 4
+                        < max(left["coverage"]["spo2_days"], right["coverage"]["spo2_days"]) * 3
+                    ):
+                        suppressed[key] = "unequal_observation_days"
                     elif not old:
                         suppressed[key] = "zero_baseline"
                     else:
                         result["change_pct"][key] = _pct_change(value, old)
                 for name, key in (("steps", "total_steps"), ("activity", "total_distance_km")):
                     if key in left["metrics"]:
-                        cov[name + "_comparable"] = not blocked and all(
+                        cov[name + "_comparable"] = not blocked and key in left["evidence"] and all(
                             _comparable(key, w["evidence"][key]) for w in (left, right)
                         )
             return result
@@ -333,6 +347,10 @@ class AnalyticsService(QueryService):
         self, metric: str, start: str, end: str, *, daily: bool = False, force_refresh: bool = False,
     ) -> dict[str, Any]:
         data_type, column, _ = SERIES_METRICS[metric]
+        if metric == "stress":  # Use the same daily means as the personal baseline.
+            rows = self._daily_stats(data_type, column, start, end, force_refresh=force_refresh)
+            return {"count": sum(r["count"] for r in rows), "days": [r["bucket"] for r in rows],
+                    "avg": _round(statistics.fmean(r["avg"] for r in rows)) if rows else None}
         if daily and cache_enabled():  # The overview also needs these exact rows for the charts.
             rows = self._daily_stats(data_type, column, start, end, force_refresh=force_refresh)
         else:  # Avoid calculating hundreds of daily buckets for a single report value.
@@ -405,27 +423,27 @@ class AnalyticsService(QueryService):
             )
             for i, key in enumerate(("heart_rate", "resting_heart_rate")):
                 count = cov[key + "_samples"] = sum(r[i + 2] for r in heart)
-                days = []
-                if count:
-                    if i:
-                        days = [r["bucket"] for r in self._daily_stats(
-                            "heart_rate", "bpm", start, end, is_resting=True, force_refresh=force_refresh
-                        ) if start <= r["bucket"] <= end]
-                    else:
-                        days = self._valid_days_in_range("heart_rate", start, end)
+                if i:
+                    rows = self._daily_stats("heart_rate", "bpm", start, end, is_resting=True, force_refresh=force_refresh)
+                    days = [r["bucket"] for r in rows]
+                    value = _combine([r["sum"] / r["count"] for r in rows], "avg") if rows else None
+                else:
+                    days = self._valid_days_in_range(key, start, end) if count else []
+                    value = self.db.sample_mean(sum(r[i] for r in heart), count)
                 cov[key + "_days"] = len(days)
-                source = ("resting" if count else "none") if i else "all_samples"
-                put("avg_" + key, self.db.sample_mean(sum(r[i] for r in heart), count), "bpm", days,
-                    source=source, sample_count=count)
-                evidence["avg_" + key].update(aggregation="mean_of_samples", weighting="sample")
+                put("avg_" + key, value, "bpm", days, source="resting" if i else "all_samples", sample_count=count)
+                evidence["avg_" + key].update(aggregation="mean_of_daily_means" if i else "mean_of_samples",
+                                              weighting="day" if i else "sample")
         for key, unit in (("spo2", "%"), ("stress", "score")):
             if key not in wanted:
                 continue
             stats = self._sample_stats(key, start, end, daily=daily_samples, force_refresh=force_refresh)
             count = cov[key + "_samples"] = stats["count"]
-            days = self._valid_days_in_range(key, start, end) if count else []
+            days = stats["days"] if key == "stress" else self._valid_days_in_range(key, start, end) if count else []
             cov[key + "_days"] = len(days)
             put("avg_" + key, stats["avg"], unit, days, sample_count=count)
+            if key == "stress":
+                evidence["avg_stress"].update(aggregation="mean_of_daily_means", weighting="day")
             if key == "spo2":
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
@@ -903,6 +921,8 @@ class AnalyticsService(QueryService):
                         **closed, wanted=wanted, activity=False, force_refresh=force_refresh, summary=False,
                     )["metrics"],
                 }
+                if rep_evidence.get("avg_sleep_minutes", {}).get("includes_in_progress_day"):
+                    comparison["metric_periods"] = {"sleep": {"period": report["period"]}}
             compared = comparison or report
             rep_prev = compared.get("previous_metrics", {})
             day_not_closed = not comparison and anchor >= local_today_str()
@@ -938,6 +958,8 @@ class AnalyticsService(QueryService):
                     if field in ev:
                         entry[field] = ev[field]
                 comparison_value = None if day_not_closed else compared["metrics"].get(rep_key)
+                if anchor == local_today_str() and (name == "weight" or name == "sleep" and ev["includes_in_progress_day"]):
+                    comparison_value = val
                 if comparison:
                     entry["comparison_value"] = comparison_value
                 if compare == "previous_period":

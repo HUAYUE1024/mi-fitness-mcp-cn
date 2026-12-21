@@ -435,7 +435,7 @@ def test_report_draws_isolated_zero_and_does_not_bridge_missing_days(tmp_path):
             metrics: { avg_daily_steps: 100 }, previous_metrics: { avg_daily_steps: 100 },
           },
         }));
-        assert.match(partial, /已结束日变化/);
+        assert.match(partial, /可比区间变化/);
         assert.match(partial, /100 vs 100/);
         report.daily.steps.current.fill(null);
         assert.match(String(reportBoard(report)), /暂无每日步数记录/);
@@ -445,7 +445,7 @@ def test_report_draws_isolated_zero_and_does_not_bridge_missing_days(tmp_path):
         const table = String(reportBoard(report));
         assert.match(table, /本期运动消耗：仅统计有热量记录的运动（1 \/ 2 次）/);
         assert.match(table, /上期运动消耗：运动未记录热量/);
-        assert.match(table, /平均静息心率（按样本）/);
+        assert.match(table, /平均静息心率（按有效日）/);
     """)
 
 
