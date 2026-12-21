@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from mi_fitness_mcp.constants import (
     AGGREGATIONS,
+    ANOMALY_SERIES,
     BASELINE_SERIES,
     DATA_TYPES,
     GRANULARITIES,
@@ -280,7 +281,7 @@ def register_query_tools(
 
     @tool(
         "query_metric_series",
-        "Trend with coverage. Resting HR never substitutes other samples; avg_heart_rate includes all. "
+        "趋势：metric='steps', granularity='week'. Resting HR never substitutes other samples; avg_heart_rate includes all. "
         "Weekly/monthly HR means weight observed days equally. Check workout field_coverage before using totals. "
         "Use detail='summary' or granularity='month' for long ranges.",
         {
@@ -663,7 +664,7 @@ def register_query_tools(
 
     @tool(
         "get_data_coverage",
-        "Local SQLite date range, day count, and row count per data type.",
+        "数据覆盖/缺记录：get_data_coverage(include_fields=true). Local range, day count and rows by type.",
         {
             "data_types": {
                 "type": "array",
@@ -689,7 +690,15 @@ def register_query_tools(
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         fields = _strict_bool(arguments.get("include_fields"), "include_fields")
         coverage = _need_query().get_data_coverage(data_types, force_refresh=force, include_fields=fields)
-        return _ok({"coverage": coverage})
+        evidence = {}
+        for row in coverage:
+            try:
+                evidence[row["data_type"]] = metric_evidence(
+                    row["first_date"], row["last_date"], "days", row["days_with_data"], row["last_date"],
+                )
+            except (ValueError, TypeError):
+                continue  # Keep legacy date issues visible in coverage, not invalid date fields.
+        return _ok({"coverage": coverage, "evidence": evidence})
 
     # ------------------------------------------------------------------ analytics
 
@@ -707,7 +716,8 @@ def register_query_tools(
 
     @tool(
         "get_health_context",
-        "Start here for a check-in. Select only requested metrics. Includes coverage, last observed dates, "
+        "日常/睡眠：metrics=['sleep']; 近一周比前一周：days=7, compare='previous_period'. "
+        "Use start_date OR days; compare='none' skips previous, include_baseline controls baseline. "
         "personal baseline and optional comparison. Steps are daily mean; heart_rate.value is resting only, "
         "avg_heart_rate is separate. Check evidence.workouts.fields.workout_kcal for missing calories.",
         {
@@ -771,8 +781,23 @@ def register_query_tools(
         )
 
     @tool(
+        "get_anomalies",
+        "最近怎么样/异常提醒：偏离个人基线。Compare daily means to the prior 30 days, default through yesterday. "
+        "Report observed days, not a diagnosis. An empty list can mean insufficient observations; inspect metrics.reason.",
+        {"end_date": DATE, "days": {"type": "integer", "minimum": 1, "maximum": 31, "default": 7},
+         "metrics": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(ANOMALY_SERIES)}},
+         **FORCE_REFRESH},
+    )
+    def _handle_anomalies(arguments: dict) -> dict:
+        return _ok(_need_query().get_anomalies(
+            end_date=arguments.get("end_date"), days=_strict_int(arguments.get("days"), "days", default=7),
+            metrics=_optional_str_list(arguments.get("metrics"), "metrics"),
+            force_refresh=_strict_bool(arguments.get("force_refresh"), "force_refresh"),
+        ))
+
+    @tool(
         "get_personal_insights",
-        "Compare a day against its prior 30/90-day baseline with non-causal correlations.",
+        "个人基线：end_date + window=30. Compare a day against its prior 30/90 days with non-causal correlations.",
         {"end_date": DATE, "window": {"type": "integer", "enum": [30, 90], "default": 30},
          "metrics": {"type": "array", "items": {"type": "string", "enum": list(BASELINE_SERIES)}},
          **FORCE_REFRESH},
@@ -791,7 +816,7 @@ def register_query_tools(
 
     @tool(
         "get_period_report",
-        "Period report. HR means weight samples, unlike weekly/monthly trends. Missing workout calories are not zero; "
+        "区间报告/周报：start_date + end_date. HR means weight samples, unlike weekly/monthly trends. Missing workout calories are not zero; "
         "check evidence.workout_kcal.field_coverage. A single chart scopes the report unless metrics are supplied.",
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,

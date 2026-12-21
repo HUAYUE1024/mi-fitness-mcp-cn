@@ -494,7 +494,7 @@ def cmd_serve(args):
 
     from mi_fitness_mcp.server import main as server_main
 
-    asyncio.run(server_main(demo=args.demo, agent=args.agent))
+    asyncio.run(server_main(demo=args.demo, agent=args.agent, allow_recent_sync=args.allow_recent_sync))
 
 
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
@@ -571,6 +571,8 @@ def build_parser() -> argparse.ArgumentParser:
     serve = sub.add_parser("serve", help="运行 MCP Server（stdio）")
     serve.add_argument("--demo", action="store_true", help="使用合成演示数据，无需小米账号")
     serve.add_argument("--agent", action="store_true", help="仅开放本地只读查询（含短期逐日趋势），不提供同步、账号或原始记录工具")
+    serve.add_argument("--allow-recent-sync", action="store_true",
+                       help="仅配合 --agent 显式允许最近 1–7 天同步，每账号每小时最多一次")
     serve.set_defaults(func=cmd_serve)
 
     login = sub.add_parser("login", help="使用小米账号密码登录并保存凭据（密码不落盘）")

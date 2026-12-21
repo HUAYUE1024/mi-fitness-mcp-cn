@@ -199,9 +199,10 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
     async with asyncio.timeout(30), stdio_client(agent) as streams, ClientSession(*streams) as client:
         await client.initialize()
         tools = (await client.list_tools()).tools
-        assert len(tools) == 5 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
+        assert len(tools) == 6 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
         for name, args in (
             ("get_data_coverage", {"include_fields": True}),
+            ("get_anomalies", {"days": 7, "metrics": ["sleep"]}),
             ("get_health_context", {**window, "metrics": ["steps"], "compare": "none"}),
             ("get_personal_insights", {"end_date": window["end_date"]}),
             ("get_period_report", {**window, "chart_metric": "sleep_minutes"}),
@@ -212,6 +213,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
             if name == "get_health_context":
                 data = response.structured_content["data"]
                 assert set(data["metrics"]) == {"steps"} and "baseline_period" not in data
+                assert "quality=" in response.content[0].text and "data_through=" in response.content[0].text
+            if name == "get_anomalies":
+                assert "stale" in response.structured_content["data"]["evidence"]["sleep"]
             if name == "get_period_report":
                 assert set(response.structured_content["data"]["metrics"]) == {"avg_sleep_minutes"}
             assert response.structured_content["data_mode"] == "demo"
@@ -229,7 +233,8 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         assert not trend.is_error and "按有效日等权" in trend.content[0].text
         assert (await client.call_tool("query_workouts", window)).is_error
         assert (await client.call_tool("sync_data", {})).is_error
-    print("PASS agent stdio: 5 read-only tools, structured results + short text, direct sync blocked; CLI brief", flush=True)
+        assert (await client.call_tool("sync_recent", {})).is_error
+    print("PASS agent stdio: 6 read-only tools, structured results + short text, direct sync blocked; CLI brief", flush=True)
 
 
 def smoke_qr(home: Path, env: dict[str, str]) -> None:

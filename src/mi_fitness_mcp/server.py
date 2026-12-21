@@ -14,7 +14,7 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
@@ -37,6 +37,7 @@ from mi_fitness_mcp.mcp_queries import (
     RANGE,
     _optional_str_list,
     _strict_bool,
+    _strict_int,
     _strict_str,
     register_query_tools,
 )
@@ -48,8 +49,10 @@ logger = logging.getLogger(__name__)
 
 _AGENT_TOOLS = frozenset({
     "get_health_context", "get_period_report", "get_data_coverage", "query_metric_series", "get_personal_insights",
+    "get_anomalies", "sync_recent",
 })
 _STRUCTURED_TOOLS = frozenset({
+    "get_anomalies", "sync_recent",
     "get_data_coverage",
     "get_health_overview",
     "get_health_context",
@@ -73,6 +76,9 @@ _METRIC_EVIDENCE_SCHEMA = {
         "source": {"type": ["string", "null"]},
         "quality": {"type": "string", "enum": ["complete", "partial", "empty", "in_progress", "future"]},
         "sample_count": {"type": "integer", "minimum": 0},
+        "stale": {"type": "boolean"},
+        "staleness_days": {"type": ["integer", "null"]},
+        "includes_in_progress_day": {"type": "boolean"},
         "aggregation": {"type": "string"},
         "fields": {"type": "object", "description": "Per-field evidence; a complete count does not prove calorie coverage."},
         "note": {"type": "string"},
@@ -225,45 +231,71 @@ async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
     return ListToolsResult(tools=await list_tools())
 
 
+def _agent_text(name: str, payload: dict) -> str:
+    """Keep evidence legible even when the host ignores structuredContent."""
+    data = payload["data"]
+    if name == "sync_recent":
+        return f'{payload["data_mode"]} 新增 {data["added_days"]} 天；data_through={data["data_through"] or "未知"}'
+    evidence = data.get("evidence", {})
+    period = data.get("period") or next(iter(evidence.values()), {})
+    span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
+    parts = []
+    for key, ev in evidence.items():
+        cov = ev["coverage"]
+        item = data.get("metrics", {}).get(key)
+        label = "静息心率（按样本）" if key == "heart_rate" and name == "get_health_context" else key
+        value = item.get("value") if isinstance(item, dict) else item
+        if name == "query_metric_series":
+            value = data.get("summary", {}).get("avg")
+            label += f' {data["count"]} 个点' + (" 均值" if "summary" in data else "")
+        if name == "get_personal_insights":
+            item = data["baseline"][key]
+            label += " 基线"
+            value = item["mean"]
+        if name == "get_data_coverage":
+            value = cov["observed_days"]
+        desc = f'{label}: ' + ("未知" if value is None else f'{value} {ev["unit"]}')
+        if name == "query_metric_series" and "summary" not in data and data["count"]:
+            desc = label
+        desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
+                 f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
+        if ev["stale"]:
+            desc += " 数据非最新"
+        if cov.get("not_applicable_days"):
+            desc += f' {cov["not_applicable_days"]} 天已同步无运动'
+        if ev.get("weighting") and (label == key or name == "query_metric_series"):
+            by_day = data.get("summary", {}).get("avg_weighting") == "day" or ev["weighting"] == "day"
+            desc += " 按有效日等权" if by_day else " 按样本平均"
+        if name == "get_personal_insights" and item.get("value") is not None:
+            desc += f' 当日={item["value"]}'
+        if isinstance(item, dict):
+            for field in ("change_pct", "change_pct_suppressed", "baseline_mean", "baseline_delta", "baseline_days",
+                          "workout_minutes_baseline_mean", "deviation_pct", "reason"):
+                if item.get(field) is not None:
+                    desc += f" {field}={item[field]}"
+        if key in data.get("change_pct", {}):
+            desc += f' change_pct={data["change_pct"][key]}'
+        if key in data.get("change_pct_suppressed", {}):
+            desc += f' change_pct_suppressed={data["change_pct_suppressed"][key]}'
+        if ev.get("note"):
+            desc += " " + ev["note"]
+        parts.append(desc)
+    if name == "get_health_context" and "workouts" in evidence:
+        kcal = data["metrics"]["workouts"]["workout_kcal"]
+        field = evidence["workouts"]["fields"]["workout_kcal"]
+        parts.append("运动热量未知" if kcal is None else f"运动热量 {kcal} kcal")
+        if field.get("note"):
+            counts = field["field_coverage"]
+            parts.append(f'{field["note"]}（{counts["observed_records"]}/{counts["total_records"]} 次）')
+    if name == "get_anomalies":
+        parts.append("偏离个人基线：" + ("、".join(a["metric"] for a in data["anomalies"]) or "无符合条件的记录"))
+    return f'{payload["data_mode"]} {span} · {"；".join(parts) or "暂无记录"}。'
+
+
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
     payload, text = await _call_tool_payload(params.name, params.arguments)
     if agent_mode and payload.get("status") == "ok" and os.environ.get("MI_FITNESS_MCP_TEXT") != "json":
-        data = payload["data"]
-        period = data.get("period", params.arguments or {})
-        span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
-        parts = []
-        if params.name == "get_health_context":
-            for key, item in data["metrics"].items():
-                value = "未知" if item["value"] is None else f'{item["value"]} {item["unit"]}'
-                label = "静息心率（按样本）" if key == "heart_rate" else key
-                parts.append(f'{label}: {value}（覆盖 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
-            if "workouts" in data["metrics"]:
-                kcal = data["metrics"]["workouts"]["workout_kcal"]
-                field = data["evidence"]["workouts"]["fields"]["workout_kcal"]
-                parts.append("运动热量未知" if kcal is None else f"运动热量 {kcal} kcal")
-                if field.get("note"):
-                    coverage = field["field_coverage"]
-                    parts.append(f'{field["note"]}（{coverage["observed_records"]}/{coverage["total_records"]} 次）')
-        elif params.name == "query_metric_series":
-            metric = data["metric"]
-            ev = data["evidence"][metric]
-            cov = ev["coverage"]
-            parts.append(f'{metric}: {data["count"]} 个点，缺 {cov["missing_days"]} 天')
-            if ev.get("weighting"):
-                by_day = data.get("summary", {}).get("avg_weighting") == "day" or ev["weighting"] == "day"
-                parts.append("按有效日等权" if by_day else "按样本平均")
-            if cov.get("not_applicable_days"):
-                parts.append(f'{cov["not_applicable_days"]} 天已同步无运动')
-            if ev.get("note"):
-                parts.append(ev["note"])
-        else:
-            parts.append("结果见 structuredContent")
-            if params.name == "get_period_report":
-                if "avg_resting_heart_rate" in data["metrics"]:
-                    parts.append("心率按样本平均")
-                if note := data["evidence"].get("workout_kcal", {}).get("note"):
-                    parts.append(note)
-        text = f'{payload["data_mode"]} {span} · {"；".join(parts)}。'
+        text = _agent_text(params.name, payload)
     content = [TextContent(type="text", text=text)]
     is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
     if params.name in _STRUCTURED_TOOLS:
@@ -275,8 +307,13 @@ app = Server(
     "mi-fitness-mcp",
     version=__version__,
     instructions=(
+        "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
+        "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30,end_date=日期); "
+        "覆盖→get_data_coverage(include_fields=true)。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
+        "stale=true 必须说明数据截至日期或未知，不得当作今天。仅当用户授权且工具可用时调用 sync_recent 再查询；"
+        "失败请用户手动登录或同步，绝不索要密码。"
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
-        "set compare='none' and include_baseline=false. Use structuredContent. Agent daily series/charts: 31 days max. "
+        "set compare='none' and include_baseline=false. Use structuredContent. Agent: 31 days, 104 weeks or 60 months; otherwise summary. "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
         "and data_through. Missing is not zero. Check field_coverage before quoting workout totals. "
         "Do not substitute all HR for resting HR or mix sample- and day-weighted means. "
@@ -293,6 +330,7 @@ sync_service = None
 query_service = None
 demo_mode = False
 agent_mode = False
+recent_sync_enabled = False
 _lazy_credentials: tuple[str, str] | None = None
 sync_tasks: dict[str, dict[str, Any]] = {}
 sync_active = False
@@ -318,6 +356,7 @@ _CACHEABLE_TOOLS = frozenset(
         "get_data_coverage",
         "get_health_overview",
         "get_health_context",
+        "get_anomalies",
         "get_period_report",
         "get_sleep_summary",
         "get_heart_rate_summary",
@@ -433,7 +472,11 @@ class ToolSpec:
     handler: Callable[[dict], dict | Awaitable[dict]]
 
     def tool(self, name: str) -> Tool:
-        schema: dict[str, Any] = {"type": "object", "properties": self.properties, "additionalProperties": False}
+        properties = {
+            k: value if k in self.required else {"anyOf": [value, {"type": "null"}]}
+            for k, value in self.properties.items()
+        }
+        schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": not agent_mode}
         if self.required:
             schema["required"] = list(self.required)
         output = _TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None
@@ -442,10 +485,18 @@ class ToolSpec:
                 "status": {"enum": ["ok", "error"]},
                 "data": {"type": "object", "required": ["coverage"], "properties": {"coverage": {"type": "array"}}},
             }}
+        if name == "sync_recent":
+            output = {"type": "object", "required": ["status"], "properties": {
+                "status": {"enum": ["ok", "error"]},
+                "data": {"type": "object", "required": ["added_days", "data_through"],
+                         "properties": {"added_days": {"type": "integer", "minimum": 0},
+                                        "data_through": {"type": ["string", "null"]}},
+                         "additionalProperties": False},
+            }}
         return Tool(
             name=name, description=self.description, input_schema=schema,
             output_schema=output,
-            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+            annotations=ToolAnnotations(readOnlyHint=name != "sync_recent", destructiveHint=False, openWorldHint=name == "sync_recent")
             if name in _AGENT_TOOLS else None,
         )
 
@@ -467,6 +518,8 @@ def tool(
 
 
 def _enabled(name: str) -> bool:
+    if name == "sync_recent":
+        return agent_mode and recent_sync_enabled
     return not agent_mode or name in _AGENT_TOOLS
 
 
@@ -508,20 +561,30 @@ async def _call_tool_payload(
 
     args = arguments or {}
     try:
-        if args.keys() - spec.properties.keys():
-            raise ValueError("unknown argument; check tool input schema")
-        if name in _AGENT_TOOLS and any(args[k] is None for k in ("start_date", "end_date", "days", "metrics") if k in args):
-            raise ValueError("omit optional date/metric arguments instead of sending null")
+        if agent_mode and args.keys() - spec.properties.keys():
+            raise ValueError(f"unknown argument; use only: {', '.join(spec.properties)}")
+        args = {k: v for k, v in args.items() if k in spec.properties and (v is not None or k in spec.required)}
+        start, end = args.get("start_date"), args.get("end_date")
+        if isinstance(start, str) and isinstance(end, str):
+            try:
+                first, last = date.fromisoformat(start), date.fromisoformat(end)
+            except ValueError:
+                raise ValueError("日期格式应为 YYYY-MM-DD，例 2026-04-01") from None
+            if first > last:
+                raise ValueError("日期顺序错误：start_date must not be after end_date，例 2026-04-01 至 2026-04-07")
         if agent_mode and (
-            (name == "query_metric_series" and args.get("granularity") in (None, "day")
-             and args.get("detail", "full") != "summary")
+            (name == "query_metric_series" and args.get("detail") != "summary")
             or (name == "get_period_report" and "chart_metric" in args)
         ):
-            start, end = args.get("start_date"), args.get("end_date")
             if not isinstance(start, str) or not isinstance(end, str):
-                raise ValueError("start_date and end_date are required")
-            if (date.fromisoformat(end) - date.fromisoformat(start)).days >= 31:
+                raise ValueError("start_date and end_date are required; e.g. 2026-04-01 to 2026-04-07")
+            granularity = args.get("granularity", "day")
+            if granularity == "day" and (last - first).days >= 31:
                 raise ValueError("agent daily series limit: 31 days per period; use week, month or summary")
+            if granularity == "week" and (last - first).days + first.weekday() >= 104 * 7:
+                raise ValueError("agent weekly series limit: 104 weeks; use month or summary")
+            if granularity == "month" and (last.year - first.year) * 12 + last.month - first.month >= 60:
+                raise ValueError("agent monthly series limit: 60 months; use detail=summary")
         force_refresh = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
         timeout = _query_timeout_seconds()
         if name in _CACHEABLE_TOOLS and query_service is not None:
@@ -602,7 +665,7 @@ def _ok(data: dict[str, Any]) -> dict[str, Any]:
         "status": "ok",
         "source": "cache",
         "data_mode": "demo" if demo_mode else "local",
-        "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "timezone": config.timezone if config else "UTC",
         "data": data,
     }
@@ -953,7 +1016,7 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
     return {
         "status": "ok",
         "source": config.mode if config else "unknown",
-        "generated_at": datetime.now(UTC).replace(tzinfo=None).isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
         "timezone": config.timezone if config else "UTC",
         "data": {
             "profile": {
@@ -963,6 +1026,63 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
             }
         },
     }
+
+
+async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: str, end: str) -> bool:
+    global _lazy_credentials, adapter, sync_service
+    from mi_fitness_mcp.auth import load_default_account
+
+    current, uid, token = await asyncio.to_thread(load_default_account)
+    if not token or uid != query.user_id or current.database_path != config.database_path or current.region != config.region:
+        return False
+    _lazy_credentials = (uid, token)
+    try:
+        result = await _run_sync_data({"data_types": types, "start_date": start, "end_date": end})
+        return result.get("status") == "ok"
+    finally:
+        client = adapter
+        adapter = sync_service = _lazy_credentials = None
+        if client is not None:
+            await client.close()
+
+
+@tool(
+    "sync_recent",
+    "受限同步：only after user authorization. Sync 1–7 days including today, once/hour, then query again. "
+    "Defaults to steps, main sleep and heart rate. Never request login secrets.",
+    {"days": {"type": "integer", "minimum": 1, "maximum": 7, "default": 3},
+     "data_types": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(DATA_TYPES)}}},
+)
+async def _handle_sync_recent(arguments: dict) -> dict:
+    if not agent_mode or not recent_sync_enabled or demo_mode:
+        return _error("仅显式授权的本地 Agent 支持此操作", code="not_configured")
+    days = _strict_int(arguments.get("days"), "days", default=3, minimum=1, maximum=7)
+    types = _optional_str_list(arguments.get("data_types"), "data_types")
+    if types is None:
+        types = ["daily_activity", "sleep", "heart_rate"]
+    if not types or not set(types).issubset(DATA_TYPES):
+        raise ValueError("data_types must select supported types, e.g. ['sleep']")
+    types = list(dict.fromkeys(types))
+    query = _need_query()
+    end = local_today_str()
+    start = (date.fromisoformat(end) - timedelta(days=days - 1)).isoformat()
+
+    def recorded():
+        return {(kind, d) for kind in types for d in query.db.distinct_dates(kind, query.user_id, start, end)
+                if start <= d <= end and len(d) == 10 and date.fromisoformat(d).isoformat() == d}
+
+    failure = _error("同步未完成，请用户在本机检查登录或手动同步；不要索要密码。", code="sync_failed")
+    try:
+        if not await asyncio.to_thread(query.db.claim_recent_sync, query.user_id):
+            return _error("每个账号每小时限一次，请稍后再试", code="rate_limited", retryable=True)
+        before = await asyncio.to_thread(recorded)
+        if not await _recent_cloud_sync(query, types, start, end):
+            return failure
+        after = await asyncio.to_thread(recorded)
+    except Exception:
+        return failure  # No upstream error, profile, paths or credentials on the Agent surface.
+    return _ok({"added_days": len({day for _, day in after - before}),
+                "data_through": max((day for _, day in after), default=None)})
 
 
 register_query_tools(tool, _need_query, _ok, _default_sample_limit)
@@ -981,14 +1101,17 @@ def configure_demo() -> None:
     demo_mode = True
 
 
-async def main(demo: bool = False, *, agent: bool = False):
+async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bool = False):
     global config, db, adapter, sync_service, query_service, demo_mode, _query_pool, _lazy_credentials
-    global agent_mode
+    global agent_mode, recent_sync_enabled
     from mcp.server.stdio import stdio_server
 
     from mi_fitness_mcp.config import load_config
 
+    if allow_recent_sync and not agent:
+        raise ValueError("--allow-recent-sync 只能配合 --agent 使用")
     agent_mode = agent
+    recent_sync_enabled = allow_recent_sync
     demo_mode = False
     db = adapter = sync_service = query_service = None
     _lazy_credentials = None
@@ -1034,7 +1157,7 @@ async def main(demo: bool = False, *, agent: bool = False):
                 with suppress(Exception):
                     await adapter.close()
         finally:
-            agent_mode = False
+            agent_mode = recent_sync_enabled = False
             if db and hasattr(db, "close"):
                 db.close()
 

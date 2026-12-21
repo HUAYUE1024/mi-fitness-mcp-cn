@@ -20,11 +20,13 @@ authors = [
 maintainers = [
     {name = "HUAYUE1024", email = "HUAYUE1024@users.noreply.github.com"},
 ]
-keywords = ["mcp", "model-context-protocol", "mi-fitness", "xiaomi", "mi-band", "fitness", "health", "sqlite"]
+keywords = ["mcp", "model-context-protocol", "mi-fitness", "xiaomi", "mi-band", "fitness", "health", "sqlite", "personal-agent", "claude-desktop", "cursor"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: End Users/Desktop",
     "Intended Audience :: Developers",
+    "Environment :: Console",
+    "Topic :: Utilities",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",

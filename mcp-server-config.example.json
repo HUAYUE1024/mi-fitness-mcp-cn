@@ -1,8 +1,8 @@
 {
   "mcpServers": {
     "mi-fitness": {
-      "command": "/absolute/path/to/.venv/bin/python",
-      "args": ["-m", "mi_fitness_mcp", "serve", "--agent", "--demo"]
+      "command": "mi-fitness-mcp",
+      "args": ["serve", "--agent", "--demo"]
     }
   }
 }

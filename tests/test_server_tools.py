@@ -14,7 +14,7 @@ EXPECTED_TOOLS = {
     "query_metric_series", "query_heart_rate", "query_body_measurements", "query_sleep",
     "query_workouts", "query_spo2", "query_stress", "query_abnormal_heart_beat", "get_data_coverage",
     "get_health_overview", "get_health_context", "get_period_report", "get_sleep_summary", "get_heart_rate_summary",
-    "get_personal_records", "find_data_gaps", "get_personal_insights",
+    "get_personal_records", "find_data_gaps", "get_personal_insights", "get_anomalies",
 }
 
 
@@ -54,9 +54,10 @@ async def test_agent_profile_filters_discovery_and_direct_calls_even_after_cache
     tools = await server.list_tools()
     assert {t.name for t in tools} == {
         "get_health_context", "get_data_coverage", "get_period_report", "get_personal_insights", "query_metric_series",
+        "get_anomalies",
     }
     assert all(t.output_schema and t.annotations.read_only_hint and not t.annotations.open_world_hint for t in tools)
-    for name in EXPECTED_TOOLS - {t.name for t in tools}:
+    for name in (EXPECTED_TOOLS | {"sync_recent"}) - {t.name for t in tools}:
         assert (await call(name, dates))["error_code"] == "unknown_tool"
     assert (await call("get_health_context", {"days": 7, "metrics": ["steps"]}))["data_mode"] == "demo"
     monkeypatch.setattr(server, "query_service", None)
@@ -449,12 +450,13 @@ async def test_review_regressions_queued_cancel_per_key_cache_cursor_and_context
 
 
 @pytest.mark.asyncio
-async def test_mcp_v2_version_and_english_tool_schemas():
+async def test_mcp_v2_version_and_bilingual_agent_tools():
     from mi_fitness_mcp import __version__
 
     assert server.app.server_info.version == __version__
     for t in await server.list_tools():
-        assert not any("\u4e00" <= ch <= "\u9fff" for ch in (t.description or "")), t.name
+        has_alias = any("\u4e00" <= ch <= "\u9fff" for ch in (t.description or ""))
+        assert has_alias == (t.name in server._AGENT_TOOLS), t.name
         for prop_name, prop in t.input_schema["properties"].items():
             desc = prop.get("description", "")
             assert not any("\u4e00" <= ch <= "\u9fff" for ch in desc), f"{t.name}.{prop_name}"
@@ -467,7 +469,8 @@ async def test_agent_strict_range_selectors_and_legacy_text(demo_server, monkeyp
     monkeypatch.setattr(server, "agent_mode", True)
     monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
     window = {"start_date": "2025-06-01", "end_date": "2025-06-02"}
-    for extra in ({"days": 2}, {"startDate": "oops"}, {"metrics": None}):
+    assert (await call("get_health_context", {**window, "metrics": None}))["status"] == "ok"
+    for extra in ({"days": 2}, {"startDate": "oops"}):
         assert (await call("get_health_context", {**window, **extra}))["error_code"] == "invalid_argument"
     args = {**window, "metrics": ["steps"], "compare": "none", "detail": "full"}
     params = SimpleNamespace(name="get_health_context", arguments=args)
@@ -485,7 +488,19 @@ async def test_agent_strict_range_selectors_and_legacy_text(demo_server, monkeyp
 
 
 
-async def test_explicit_metrics_scope_insights_and_schema_matches_today(demo_server):
+@pytest.fixture
+def fixed_agent_day(demo_server, monkeypatch):
+    from datetime import date
+
+    from mi_fitness_mcp.services import analytics, query_service
+
+    end = date(2025, 12, 21)
+    generate_demo_data(demo_server, days=45, end=end)
+    monkeypatch.setattr(analytics, "local_today_str", end.isoformat)
+    monkeypatch.setattr(query_service, "local_today_str", end.isoformat)
+
+
+async def test_explicit_metrics_scope_insights_and_schema_matches_today(fixed_agent_day):
     from types import SimpleNamespace
 
     today = (await call("get_health_context", {"metrics": ["sleep"], "days": 1}))["data"]["period"]["end_date"]
@@ -516,3 +531,122 @@ async def test_agent_hr_summary_weights_observed_days_not_weeks(demo_server, mon
     summary = reply.structured_content["data"]["summary"]
     assert summary["points"] == 2 and summary["avg"] == 70 and summary["avg_weighting"] == "day"
     assert "按有效日等权" in reply.content[0].text
+
+
+async def test_agent_bucket_caps_and_optional_null(demo_server, monkeypatch):
+    args = {"metric": "steps", "start_date": "2000-01-01", "end_date": "2010-01-01", "aggregation": None}
+    assert (await call("query_metric_series", {**args, "unknown": 1}))["status"] == "ok"
+    monkeypatch.setattr(server, "agent_mode", True)
+    for gran in ("week", "month"):
+        series = {**args, "granularity": gran}
+        assert (await call("query_metric_series", series))["error_code"] == "invalid_argument"
+        assert (await call("query_metric_series", {**series, "detail": "summary"}))["status"] == "ok"
+
+
+
+async def test_compact_agent_evidence_and_guidance(fixed_agent_day, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    hints = server.app.create_initialization_options().instructions
+    for keyword in ("metrics=['sleep']", "query_metric_series", "get_personal_insights", "get_data_coverage",
+                    "get_anomalies", "stale", "sync_recent"):
+        assert keyword in hints
+    bad = await call("get_health_context", {"start_date": "2024-02-02", "end_date": "2024-02-01"})
+    assert bad["error_code"] == "invalid_argument" and "日期顺序" in bad["error"]
+    params = SimpleNamespace(name="get_health_context", arguments={"metrics": ["steps"], "days": 7})
+    response = await server._on_call_tool(None, params)
+    text = response.content[0].text
+    item = response.structured_content["data"]["metrics"]["steps"]
+    for key in ("data_through", "quality", "baseline_mean", "change_pct"):
+        assert f"{key}={item[key]}" in text
+    assert "覆盖" in text and item["stale"] is False
+
+
+async def test_sync_recent_opt_in_window_and_persistent_limit(demo_server, monkeypatch):
+    from mi_fitness_mcp.models import DailyActivity
+
+    seen = []
+
+    async def sync(query, types, start, end):
+        seen.append((types, start, end))
+        query.db.upsert("daily_activity", [
+            DailyActivity(id="demo-recent", user_id=DEMO_USER_ID, provider="mi_fitness", source_type="cloud_session",
+                          date=end, steps=0, active_kcal=0, distance_m=0),
+        ])
+        return True
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "_recent_cloud_sync", sync)
+    monkeypatch.setattr(server, "local_today_str", lambda: "2000-01-07")
+    assert (await call("sync_recent"))["error_code"] == "unknown_tool"
+    monkeypatch.setattr(server, "recent_sync_enabled", True)
+    assert (await call("sync_recent"))["error_code"] == "not_configured"
+    monkeypatch.setattr(server, "demo_mode", False)
+    tool = next(t for t in await server.list_tools() if t.name == "sync_recent")
+    assert not tool.annotations.read_only_hint and tool.annotations.open_world_hint
+    for args in ({"days": 8}, {"days": False}, {"data_types": ["invalid"]}, {"start_date": "2024-01-01"}):
+        assert (await call("sync_recent", args))["error_code"] == "invalid_argument"
+    result = await call("sync_recent", {"days": 7, "data_types": ["daily_activity"]})
+    assert result["data"] == {"added_days": 1, "data_through": "2000-01-07"}
+    assert (await call("sync_recent"))["error_code"] == "rate_limited"
+    other = Database(demo_server.db_path)
+    try:
+        assert not other.claim_recent_sync(DEMO_USER_ID)
+        assert other.claim_recent_sync("independent")
+    finally:
+        other.close()
+    assert seen == [(["daily_activity"], "2000-01-01", "2000-01-07")]
+
+
+async def test_sync_recent_redacts_upstream_failure(demo_server, monkeypatch):
+    async def fail(*_):
+        raise RuntimeError("synthetic-secret")
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "demo_mode", False)
+    monkeypatch.setattr(server, "recent_sync_enabled", True)
+    monkeypatch.setattr(server, "_recent_cloud_sync", fail)
+    out = await call("sync_recent")
+    assert out["error_code"] == "sync_failed" and "synthetic-secret" not in str(out)
+    assert (await call("sync_recent"))["error_code"] == "rate_limited"
+
+
+def test_agent_config_example():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "mcp-server-config.example.json"
+    conf = json.loads(path.read_text("utf-8"))["mcpServers"]["mi-fitness"]
+    assert conf == {"command": "mi-fitness-mcp", "args": ["serve", "--agent", "--demo"]}
+
+
+
+async def test_recent_sync_binds_original_account_and_drops_credentials(demo_server, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from mi_fitness_mcp import auth
+
+    cfg = SimpleNamespace(database_path=demo_server.db_path, region="cn")
+    monkeypatch.setattr(server, "config", cfg)
+    monkeypatch.setattr(server, "adapter", None)
+    monkeypatch.setattr(server, "_lazy_credentials", None)
+    monkeypatch.setattr(server, "sync_service", None)
+    monkeypatch.setattr(auth, "load_default_account", lambda: (cfg, "different-user", "fixture"))
+    args = server.query_service, ["sleep"], "2025-01-01", "2025-01-01"
+    close = AsyncMock()
+
+    async def run(data):
+        assert server._lazy_credentials == (DEMO_USER_ID, "fixture")
+        assert data == {"data_types": ["sleep"], "start_date": "2025-01-01", "end_date": "2025-01-01"}
+        server.adapter = SimpleNamespace(close=close)
+        return {"status": "partial"}
+
+    monkeypatch.setattr(server, "_run_sync_data", run)
+    assert not await server._recent_cloud_sync(*args)
+    close.assert_not_awaited()
+    monkeypatch.setattr(auth, "load_default_account", lambda: (cfg, DEMO_USER_ID, "fixture"))
+    assert not await server._recent_cloud_sync(*args)
+    close.assert_awaited_once()
+    assert server._lazy_credentials is server.adapter is server.sync_service is None
