@@ -132,7 +132,7 @@ async def test_incremental_activity_revisits_unfinished_days_without_reusing_raw
     assert total() == 3500
     steps.append(activity_upload(f"{first}T23:20", f"{second}T19:00", 8, steps=100))
     repeated = await service.sync_data_type("daily_activity", end_date=second)
-    assert repeated["start_date"] == first and repeated["status"] == "ok"
+    assert repeated["start_date"] == "2026-03-30" and repeated["status"] == "ok"
     assert total() == 3600
 
 
@@ -442,7 +442,7 @@ async def test_incremental_sync_after_same_day_record_does_not_crash(db):
 
 
 @pytest.mark.asyncio
-async def test_incremental_sync_starts_from_cursor_day(db):
+async def test_incremental_sync_rechecks_three_days_before_cursor(db):
     today = datetime.now().date()
     now = datetime(today.year, today.month, today.day, 12, 0, tzinfo=TZ)
     day = now - timedelta(days=3)
@@ -451,7 +451,7 @@ async def test_incremental_sync_starts_from_cursor_day(db):
     await service.sync_data_type("heart_rate", start_date=(now - timedelta(days=10)).strftime("%Y-%m-%d"))
     stub.calls.clear()
     await service.sync_data_type("heart_rate")
-    assert stub.calls[0][0] == today.isoformat()
+    assert stub.calls[0][0] == (today - timedelta(days=3)).isoformat()
     assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] == day.isoformat()
 
 
@@ -605,7 +605,7 @@ async def test_empty_month_resumes_from_boundary_without_faking_samples(db):
     assert not db.synced_days("u1", "workouts", first, last)
     cloud.calls.clear()
     await service.sync_many(["heart_rate"], end_date=last)
-    assert cloud.calls == [(last, last)]
+    assert cloud.calls == [("2026-01-27", last)]
     with db._get_connection() as conn:
         assert conn.execute("SELECT last_record_timestamp FROM sync_cursor").fetchone()[0] is None
     assert db.get_sync_state("u1", "heart_rate")["last_record_timestamp"] is None
@@ -628,3 +628,47 @@ def test_upgrade_v7_does_not_infer_coverage_from_last_record(db):
         assert migrated.count("heart_rate", "u1", "2026-01-01", "2026-01-01") == 1
     finally:
         migrated.close()
+
+
+async def test_late_workout_and_grace_period(db, monkeypatch):
+    from datetime import date
+
+    from mi_fitness_mcp import storage
+    from mi_fitness_mcp.models import Workout
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    day = "2025-01-01"
+    current = date.fromisoformat(day)
+
+    class Clock(date):
+        @classmethod
+        def today(cls):
+            return current
+
+    class Late(CloudStub):
+        async def iter_workouts(self, start, end):
+            if self.samples and start <= day <= end:
+                yield self.samples[0]
+
+    monkeypatch.setattr(storage, "date", Clock)
+    cloud = Late([])
+    svc = SyncService(cloud, db)
+    query = AnalyticsService(db, "u1")
+
+    def count(d):
+        return query.get_period_report(d, d, metrics=["workouts"])["metrics"]["workout_count"]
+
+    await svc.sync_data_type("workouts", day, day)
+    assert count(day) is None
+    current = date(2025, 1, 3)
+    await svc.sync_data_type("workouts", end_date=current.isoformat())
+    assert count(day) is None and count("2025-01-02") is None
+    cloud.samples.append(Workout(id="late", workout_id="late", user_id="u1", provider="mi_fitness",
+                                 source_type="cloud_session", activity_type="run", duration_minutes=60,
+                                 start_at=day + "T09:00:00", end_at=day + "T10:00:00"))
+    assert (await svc.sync_data_type("workouts", end_date=current.isoformat()))["added"] == 1
+    assert count(day) == 1
+    current = date(2025, 1, 5)
+    assert count("2025-01-02") is None
+    await svc.sync_data_type("workouts", end_date=current.isoformat())
+    assert count("2025-01-02") == 0 and count("2025-01-03") is None

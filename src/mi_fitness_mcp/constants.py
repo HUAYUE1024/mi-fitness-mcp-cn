@@ -1,6 +1,8 @@
 """Zero-dependency domain constants shared by CLI, MCP server, models and services."""
 
 MAX_SQLITE_LIMIT = (1 << 63) - 1
+# A day can prove absence only after two full subsequent local calendar days.
+SYNC_LOOKBACK_DAYS = 3
 
 DATA_TYPES: tuple[str, ...] = (
     "daily_activity",

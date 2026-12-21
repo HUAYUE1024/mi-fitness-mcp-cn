@@ -300,3 +300,27 @@ def test_api_key_upgrade_keeps_keyring_address_and_revoked_flag(tmp_path):
         assert db.api_key_row(row["key"]) is None
     finally:
         db.close()
+
+
+def test_key_upgrade_truncates_wal_and_preserves_access(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old-key.db"
+    Database(path).close()
+    key = "mif_sk_" + "a" * 40
+    legacy = sqlite3.connect(path)
+    try:
+        legacy.execute("PRAGMA user_version=8")
+        legacy.execute("INSERT INTO api_keys(key,user_id,pass_token,created_at) VALUES(?,?,?,?)",
+                       (key, "synthetic", "", "2025-01-01"))
+        legacy.commit()
+        wal = tmp_path / "old-key.db-wal"
+        assert key.encode() in wal.read_bytes()
+        for _ in range(2):
+            db = Database(path)
+            assert db.api_key_row(key)["user_id"] == "synthetic"
+            assert key.encode() not in path.read_bytes()
+            assert not wal.exists() or key.encode() not in wal.read_bytes()
+            db.close()
+    finally:
+        legacy.close()

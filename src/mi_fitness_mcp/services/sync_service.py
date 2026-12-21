@@ -14,6 +14,7 @@ from pydantic import ValidationError
 
 from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
 from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import DEFAULT_GAP_TYPES, AnalyticsService
@@ -149,9 +150,7 @@ class SyncService:
             )
             if cursor:
                 last = datetime.fromisoformat(cursor).toordinal()
-                # Daily activity can receive the previous day's data throughout today.
-                lookback = 1 if data_type == "daily_activity" else 0
-                start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - lookback))
+                start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - SYNC_LOOKBACK_DAYS))
             else:
                 lookback = max(0, self.default_lookback_days - 1)
                 start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))

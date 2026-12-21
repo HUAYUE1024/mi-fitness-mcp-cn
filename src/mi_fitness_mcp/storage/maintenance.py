@@ -7,6 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import SCHEMA_VERSION, Database
+from .migrations import reopen_recent_days
 from .schema import TABLES
 
 _COLUMNS = {t.name: sorted(t.all_columns) for t in TABLES.values()}
@@ -17,7 +18,7 @@ _COLUMNS["sync_days"] = ["closed", "data_type", "day", "user_id"]
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
     version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
-    if version not in (7, 8, SCHEMA_VERSION):
+    if version not in (7, 8, 9, SCHEMA_VERSION):
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")
@@ -68,6 +69,7 @@ def maintain(source: Path, output: Path | None = None) -> dict:
                         continue
                     names = ", ".join(columns)
                     conn.execute(f"INSERT INTO main.{table} ({names}) SELECT {names} FROM src.{table}")
+                reopen_recent_days(conn)
             if conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()[0]:
                 raise ValueError("备份写入未完成")
         if maintain(target) != original:

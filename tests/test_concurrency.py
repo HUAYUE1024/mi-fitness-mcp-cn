@@ -438,3 +438,39 @@ async def test_paired_fetch_error_drains_peer_before_sync_unlock(data_type, fast
         if started.is_set():
             await asyncio.wait_for(finished.wait(), 2)
         db.close()
+
+
+@pytest.mark.parametrize(("delay", "status"), [
+    ("86400", 429), ("86400", 503), ("1e308", 429), ("Fri, 31 Dec 9999 23:59:59 GMT", 429), ("5", 429),
+])
+async def test_retry_after_fails_fast_or_waits(monkeypatch, delay, status):
+    adapter = cloud.MiFitnessCloudAdapter(user_id="u", pass_token="fixture")
+    adapter._connected = True
+    adapter.request_retries = 2
+    calls, waits = [], []
+
+    async def handle(request):
+        calls.append(1)
+        if len(calls) == 1:
+            return httpx.Response(status, headers={"Retry-After": delay})
+        return httpx.Response(200, content=base64.b64encode(b'{"code":0,"result":{"ok":true}}'))
+
+    async def identity(_key, data):
+        return data
+
+    async def wait():
+        if adapter._cooldown_until:
+            waits.append(adapter._cooldown_until - cloud.time.monotonic())
+            adapter._cooldown_until = 0
+
+    monkeypatch.setattr(adapter, "_wait_for_cooldown", wait)
+    monkeypatch.setattr(cloud, "_rc4_crypt_async", identity)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as client:
+        adapter._client = client
+        request = adapter._request("https://hlth.io.mi.com", "/fixture", {})
+        if delay == "5":
+            assert await request == {"ok": True} and 4.9 <= waits[0] <= 6
+        else:
+            with pytest.raises(cloud.MiFitnessRateLimitError, match="retry no earlier than"):
+                await request
+            assert len(calls) == 1 and not waits and not adapter._cooldown_until

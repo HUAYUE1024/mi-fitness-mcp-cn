@@ -4,14 +4,16 @@ import contextlib
 import os
 import sqlite3
 import time
+from datetime import date, timedelta
 from pathlib import Path
 
+from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
 from mi_fitness_mcp.security import api_key_id
 
 from .schema import TABLES, Table
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 9  # 8: completed days, 9: non-replayable API key identifiers.
+SCHEMA_VERSION = 10  # Grace period for recent syncs and per-account Agent sync budget.
 
 
 def migrate_key_ids(conn: sqlite3.Connection) -> None:
@@ -19,6 +21,11 @@ def migrate_key_ids(conn: sqlite3.Connection) -> None:
     if legacy:
         conn.execute("PRAGMA secure_delete=ON")
         conn.executemany("UPDATE api_keys SET key=? WHERE key=?", ((api_key_id(k), k) for k, in legacy))
+
+
+def reopen_recent_days(conn: sqlite3.Connection) -> None:
+    cutoff = date.today() - timedelta(days=SYNC_LOOKBACK_DAYS)
+    conn.execute("UPDATE sync_days SET closed=0 WHERE day > ?", (cutoff.isoformat(),))
 
 
 class StorageMigrations:
@@ -74,10 +81,16 @@ class StorageMigrations:
                     closed INTEGER NOT NULL, PRIMARY KEY(user_id, data_type, day)
                 ) WITHOUT ROWID
             """)
+            reopen_recent_days(conn)
+            conn.execute("""CREATE TABLE IF NOT EXISTS agent_sync_limits (
+                user_id TEXT PRIMARY KEY, attempted_at INTEGER NOT NULL
+            ) WITHOUT ROWID""")
             migrate_key_ids(conn)
             self._migrate_legacy_cursor(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
+            if not fresh and conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
+                raise RuntimeError("数据库升级已提交，但 WAL 清理被占用；请关闭其他连接并完成检查点后重试")
         if fresh:
             # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
             for path in (

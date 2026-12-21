@@ -223,7 +223,8 @@ async def test_rate_limit_detection_and_retry_after_parsing():
     adapter = MiFitnessCloudAdapter(user_id="u", region="cn")
     adapter._record_cooldown(999)
     adapter._record_cooldown(1)
-    assert adapter._cooldown_until - time.monotonic() > 990
+    assert 299 < adapter._cooldown_until - time.monotonic() <= 300
+    assert all(_parse_retry_after(s) is None for s in ("-1", "NaN", "bad"))
     assert _parse_retry_after(None) is None
 
 

@@ -14,6 +14,7 @@ from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
+from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
 from mi_fitness_mcp.security import file_lock
 from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES
 
@@ -362,6 +363,18 @@ class Database(StorageMigrations, StorageQueries):
             ).fetchone()[0]
         return existing
 
+    def claim_recent_sync(self, user_id: str) -> bool:
+        """One attempt per account per hour, also across multiple stdio processes."""
+        with self._write_lock, self._get_connection() as conn:
+            claimed = conn.execute(
+                "INSERT INTO agent_sync_limits VALUES (?, ?) ON CONFLICT(user_id) DO UPDATE "
+                "SET attempted_at=excluded.attempted_at "
+                "WHERE agent_sync_limits.attempted_at <= excluded.attempted_at - 3600",
+                (user_id, int(time.time())),
+            ).rowcount
+            conn.commit()
+            return claimed == 1
+
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None
     ) -> None:
@@ -385,7 +398,7 @@ class Database(StorageMigrations, StorageQueries):
             conn.executemany(
                 "INSERT INTO sync_days VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET "
                 "closed = MAX(closed, excluded.closed)",
-                ((user_id, data_type, day.isoformat(), day < today) for day in days),
+                ((user_id, data_type, day.isoformat(), (today - day).days >= SYNC_LOOKBACK_DAYS) for day in days),
             )
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
@@ -406,7 +419,8 @@ class Database(StorageMigrations, StorageQueries):
     # ------------------------------------------------------------------- reads
 
     def synced_days(self, user_id: str, data_type: str, start: str, end: str) -> list[str]:
-        """Only a successful fetch after a day ended can prove a full day without events."""
+        """Absence requires a successful fetch after the upload grace period."""
+        end = min(end, (date.today() - timedelta(days=SYNC_LOOKBACK_DAYS)).isoformat())
         with self._get_connection() as conn:
             return [r[0] for r in conn.execute(
                 "SELECT day FROM sync_days WHERE user_id=? AND data_type=? "

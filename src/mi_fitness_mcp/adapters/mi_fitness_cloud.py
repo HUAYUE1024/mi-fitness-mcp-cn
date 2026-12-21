@@ -67,6 +67,7 @@ RATE_LIMIT_MARKERS = (
 )
 DEFAULT_MAX_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 30.0
+MAX_RETRY_AFTER_SECONDS = 300.0
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
 _RC4_DROP = bytes(1024)
 _RAW_PAGE_CACHE_BYTES = 16 * 1024 * 1024
@@ -116,7 +117,7 @@ def _parse_retry_after(header_value: str | None) -> float | None:
     raw = header_value.strip()
     try:
         seconds = float(raw)
-        return max(0.0, seconds) if math.isfinite(seconds) else None
+        return seconds if math.isfinite(seconds) and seconds >= 0 else None
     except ValueError:
         pass
     try:
@@ -124,7 +125,7 @@ def _parse_retry_after(header_value: str | None) -> float | None:
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=UTC)
         delta = (dt - datetime.now(UTC)).total_seconds()
-        return max(0.0, delta)
+        return delta if delta >= 0 else None
     except Exception:
         return None
 
@@ -492,7 +493,9 @@ class MiFitnessCloudAdapter(
             await asyncio.sleep(delay)
 
     def _record_cooldown(self, seconds: float) -> None:
-        self._cooldown_until = max(self._cooldown_until, time.monotonic() + seconds)
+        if not math.isfinite(seconds) or seconds < 0:
+            return
+        self._cooldown_until = max(self._cooldown_until, time.monotonic() + min(seconds, MAX_RETRY_AFTER_SECONDS))
 
     async def _wait_for_request_session(self, epoch: int) -> bool:
         """Wait for cooldown and pending refresh before signing a new request."""
@@ -573,7 +576,7 @@ class MiFitnessCloudAdapter(
                 if isinstance(exc, httpx.HTTPStatusError):
                     status = exc.response.status_code
                     authentication_error = status in (401, 403)
-                    if status == 429:
+                    if status == 429 or (status == 503 and "Retry-After" in exc.response.headers):
                         rate_limited = True
                         retryable = True
                         retry_after = _parse_retry_after(exc.response.headers.get("Retry-After"))
@@ -588,13 +591,23 @@ class MiFitnessCloudAdapter(
                             self._last_health_ok_monotonic = None
                         retryable = False
                 if rate_limited:
+                    if retry_after is not None and (not math.isfinite(retry_after) or retry_after < 0):
+                        retry_after = None
+                    if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
+                        try:
+                            resume = (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
+                        except OverflowError:
+                            resume = "beyond representable UTC dates"
+                        raise MiFitnessRateLimitError(
+                            f"Retry-After exceeds 300s; retry no earlier than {resume}"
+                        ) from None
                     base_wait = (
                         retry_after
                         if retry_after is not None
                         else min(MAX_RETRY_BACKOFF_SECONDS, 2.0 * (2**attempt))
                     )
                     # The local exponential cap must not shorten the server’s Retry-After.
-                    backoff = base_wait + random.uniform(0.1, 0.8)
+                    backoff = min(MAX_RETRY_AFTER_SECONDS, base_wait + random.uniform(0.1, 0.8))
                     self._record_cooldown(backoff)
                     logger.warning(
                         "Mi Fitness rate-limited on %s; backing off %.2fs (attempt %d/%d)",
