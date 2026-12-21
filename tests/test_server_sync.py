@@ -196,3 +196,53 @@ async def test_cancel_sync_stops_active_background_job(monkeypatch):
     assert cancelled["status"] == "ok" and cancelled["cancelled"] is True
     assert server.sync_tasks[accepted["sync_id"]]["status"] == "cancelled"
     assert server.sync_active is False
+
+
+@pytest.mark.parametrize("schema", [None, 9, 10, 11])
+async def test_read_only_agent_does_not_create_migrate_or_write(tmp_path, monkeypatch, schema):
+    import sqlite3
+    from contextlib import asynccontextmanager, closing
+
+    import mcp.server.stdio
+
+    from mi_fitness_mcp import auth, config, storage
+
+    path = tmp_path / "agent #1.db"
+    cfg = config.Config(mode="mi_fitness_cloud", database_path=path)
+    if schema is not None:
+        with closing(storage.Database(path)):
+            pass
+        with closing(sqlite3.connect(path)) as conn, conn:
+            conn.execute(f"PRAGMA user_version={schema}")
+            conn.execute("INSERT INTO secret_cleanup VALUES(1, X'01')")
+    before = path.read_bytes() if path.exists() else None
+
+    def local_account(*, local_only):
+        assert local_only
+        return cfg, "fixture", None
+
+    @asynccontextmanager
+    async def stdio_server():
+        assert len(await server.list_tools()) == 6
+        assert not server.db._connections
+        result, _ = await server._call_tool_payload("get_data_coverage", {})
+        if schema != 10:
+            assert result["error_code"] == "not_configured"
+            assert "doctor --offline" in result["error"]
+        else:
+            assert result["status"] == "ok"
+            with server.db._get_connection() as conn:
+                for handle in (conn, server.db._observer):
+                    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                        handle.execute("DELETE FROM secret_cleanup")
+                assert conn.execute("SELECT COUNT(*) FROM secret_cleanup").fetchone()[0] == 1
+        raise RuntimeError("fixture done")
+        yield
+
+    monkeypatch.setattr(auth, "load_default_account", local_account)
+    monkeypatch.setattr(mcp.server.stdio, "stdio_server", stdio_server)
+    for name in ("db", "config", "query_service", "adapter", "sync_service", "_lazy_credentials"):
+        monkeypatch.setattr(server, name, None)
+    with pytest.raises(RuntimeError, match="fixture done"):
+        await server.main(agent=True)
+    assert (path.read_bytes() if path.exists() else None) == before

@@ -70,10 +70,15 @@ class _ThreadConnection:
         weakref.finalize(self, _release_thread_connection, conn, connections, lock)
 
 
+class DatabaseNotReadyError(RuntimeError):
+    """The local read-only agent needs a database prepared by the matching release."""
+
+
 class Database(StorageMigrations, StorageQueries):
     """SQLite database manager (WAL mode, thread-local persistent connections)."""
 
-    def __init__(self, db_path: Path | str):
+    def __init__(self, db_path: Path | str, *, read_only: bool = False):
+        self._read_only = read_only
         self.db_path = Path(db_path).expanduser().absolute()
         self._local = threading.local()
         self._connections: set[sqlite3.Connection] = set()
@@ -91,6 +96,8 @@ class Database(StorageMigrations, StorageQueries):
         self._finalizer = weakref.finalize(
             self, _close_tracked_connections, self._connections, self._conn_lock
         )
+        if read_only:
+            return  # Tool discovery must not create, migrate or checkpoint a database.
         try:
             self._init_db()
         except BaseException:
@@ -101,6 +108,27 @@ class Database(StorageMigrations, StorageQueries):
         if self._closed:
             raise RuntimeError("Database is closed")
 
+    def _connect(self) -> sqlite3.Connection:
+        if not self._read_only:
+            return sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+        # Keep WAL visibility for later local syncs. immutable=1 would hide changes.
+        try:
+            conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=30, check_same_thread=False)
+        except sqlite3.OperationalError:
+            raise DatabaseNotReadyError("本地数据库不可用，请运行 doctor --offline 检查并先在本机完成同步。") from None
+        try:
+            conn.execute("PRAGMA trusted_schema=OFF")
+            conn.execute("PRAGMA query_only=ON")
+            version = conn.execute("PRAGMA user_version").fetchone()[0]
+            if version != SCHEMA_VERSION:
+                raise DatabaseNotReadyError(
+                    f"只读 Agent 需要 v{SCHEMA_VERSION} 数据库，当前为 v{version}。请运行 doctor --offline 检查版本。"
+                )
+            return conn
+        except BaseException:
+            conn.close()
+            raise
+
     def _open_thread_connection(self) -> sqlite3.Connection:
         with self._conn_lock:
             self._check_open()
@@ -108,7 +136,7 @@ class Database(StorageMigrations, StorageQueries):
             if owner is not None:
                 return owner.conn
             # check_same_thread=False allows shutdown after all active leases have finished.
-            conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+            conn = self._connect()
             try:
                 conn.row_factory = sqlite3.Row
                 conn.execute("PRAGMA synchronous=NORMAL")
@@ -218,7 +246,7 @@ class Database(StorageMigrations, StorageQueries):
         with self._observer_lock:
             self._check_open()
             if self._observer is None:
-                conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+                conn = self._connect()
                 with self._conn_lock:
                     if self._closed:
                         conn.close()

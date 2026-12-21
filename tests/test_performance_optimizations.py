@@ -119,9 +119,11 @@ def test_ttl_cache_env_switch_and_ttl_tiers(monkeypatch):
     assert cache.get(key)[0] is False
 
 
-def test_query_cache_invalidates_immediately_on_upsert(tmp_path):
+@pytest.mark.parametrize("read_only", [False, True])
+def test_query_cache_invalidates_immediately_on_upsert(tmp_path, read_only):
     db = Database(tmp_path / "coh.db")
-    svc = AnalyticsService(db, "u1")
+    reader = Database(db.db_path, read_only=True) if read_only else db
+    svc = AnalyticsService(reader, "u1")
     base = {"provider": "mi_fitness", "source_type": "cloud_session", "user_id": "u1"}
 
     db.upsert(
@@ -140,6 +142,8 @@ def test_query_cache_invalidates_immediately_on_upsert(tmp_path):
     )
     updated = svc.get_daily_summaries("2025-04-01", "2025-04-01")
     assert updated[0]["steps"] == 2500
+    if read_only:
+        reader.close()
     db.close()
 
 

@@ -168,7 +168,9 @@ class _NotConfiguredError(RuntimeError):
 
 
 def _classify_error(exc: BaseException) -> tuple[str, str, bool]:
-    if isinstance(exc, _NotConfiguredError):
+    from mi_fitness_mcp.storage import DatabaseNotReadyError
+
+    if isinstance(exc, (_NotConfiguredError, DatabaseNotReadyError)):
         return "not_configured", str(exc), False
     if isinstance(exc, KeyError):
         return "invalid_argument", f"Missing required parameter: {exc}", False
@@ -1251,7 +1253,10 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
                     _lazy_credentials = (user_id, pass_token)
             if user_id or not agent:
                 with reporting_time(config.timezone):
-                    db = Database(config.database_path)
+                    if agent and not allow_recent_sync:
+                        db = Database(config.database_path, read_only=True)
+                    else:
+                        db = Database(config.database_path)
                 query_service = AnalyticsService(db, user_id or "unknown")
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
         _query_pool = pool
