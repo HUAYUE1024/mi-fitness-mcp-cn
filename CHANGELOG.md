@@ -1,12 +1,63 @@
 # Changelog
 
-## 未发布 · 运动字段覆盖与实测静息心率
+## 本地合并版 1.0.1（未发布，区别于下方同号发行包）
+
+### 第一轮 · 运动字段覆盖与实测静息心率
 
 - 修复运动热量缺测被计作 0：全缺为 `null`，部分记录显示已知小计、逐次覆盖和说明。任一期热量缺项都不展示变化率。云端解析保留明确为 0 的热量、距离和运动步数。
 - 已同步空日的运动合计为 0，最新一笔不适用，不记缺测。最新一笔没有热量时不回退到更早一笔。运动统计在同一 SQLite 快照读取分日汇总与同步凭据，报告和趋势复用。
 - 静息心率不再用普通心率替代，默认日均替代日最低（可显式用 `min`）。报告按样本等权，周/月趋势按有效日等权；Web、CLI、REST 和 MCP 明示口径。空的静息趋势仍是查询成功。
-- MCP：`get_health_context` 分开标注主值、其他心率与运动热量证据。部分热量在短文本和结构化结果中均有提示。普通模式 `query_workouts` 增加结构化结果，热量、距离缺测不补零；筛选无匹配与无运动分开。保留 JSON 文本兼容和 5 工具只读边界。
-- 无新依赖、无数据库迁移，不修改历史数据或自动重同步；旧版落为 NULL 的真实零值无法离线还原。
+- MCP：`get_health_context` 分开标注主值、其他心率与运动热量证据。部分热量在短文本和结构化结果中均有提示。普通模式 `query_workouts` 增加结构化结果，热量、距离缺测不补零；筛选无匹配与无运动分开。保留 JSON 文本兼容；原始运动明细不进入 Agent 工具集。
+- 无新依赖，不改写历史运动与心率或自动重同步；旧版落为 NULL 的真实零值无法离线还原。下述访问、同步凭据和结构变化需单独注意。
+
+### A · 访问安全与数据正确性
+
+#### A1 · 进行中日期与变化率
+`services/analytics.py`、`services/query_service.py`：两期仅用已结束日判断可比性，均值是否含今天由 `includes_in_progress_day` 指示。合格变化恢复亮点；未来范围不比较。回归：`test_today_comparison_and_metric_specific_coverage`。
+
+#### A2 · 明确授权本机例外
+`api/_context.py`、`api/__init__.py`、`main.py`、`.env.example`：真实数据本机访问默认也需 Key。单人无代理环境且没有静态 Key 才可选 `MI_FITNESS_TRUST_LOOPBACK=1`。拒绝带代理标记的无头访问，CLI demo 保留直连。回归：`test_loopback_requires_opt_in_and_no_proxy_markers`。
+
+#### A3 · 二维码区域
+`api/_auth.py`、`tools/smoke_release.py`：合并 dc、链接参数与主机子域证据，识别 sgp、in；ak 无可靠区域映射。未知或冲突返回 409 并提示检查出口 IP 或使用密码登录。回归：`test_qr_ticket_dc_aliases_and_host`。
+
+#### A4 · 受控反代的管理入口
+`api/_context.py`、`docker-compose.yml`：容器默认通过 CLI 登录。只有已经隔离 HTTP 回源并由可信代理终止 TLS 时才开启 `MI_FITNESS_ADMIN_VIA_PROXY=1`，仍须正确的独立 Admin Key 和访问授权。回归：`test_issued_remote_key_and_proxy_admin_require_separate_opt_in`。
+
+#### A5 · 晚到数据
+`constants.py`、`services/sync_service.py`、`storage/{__init__,migrations,maintenance}.py`：增量从游标往前 3 天重取。D+3 起成功重查才确认 D 日为空，预留两个完整日给设备上传；更早日期的迟到记录仍需手动重查。升级或复制旧库时重开近期日期。回归：`test_late_workout_and_grace_period`。
+
+#### A6 · 有界等待
+`adapters/mi_fitness_cloud.py`：429 和带 Retry-After 的 503 最多等 300 秒；超限立即失败并给出恢复时间，非法、负数及非有限值按未提供处理。回归：`test_retry_after_fails_fast_or_waits`、`test_rate_limit_detection_and_retry_after_parsing`。
+
+#### A7 · 分指标可比性
+`services/analytics.py`、`services/query_service.py`、`mcp_queries.py`：步数、活动要求已结束日完整；睡眠、心率、血氧和压力每期需 7 个观测日，短期至少一半且不少于 3 天；体重比较两期末次读数。补齐日覆盖与来源，`change_pct_suppressed` 区分覆盖不足和零基线。回归：`test_today_comparison_and_metric_specific_coverage`。
+
+#### A8 · MCP 范围与参数
+`server.py`：Agent 趋势每次最多 31 日、104 周或 60 月，摘要不增加该上限；图表每期最多 31 日。可选 null 视为省略；普通模式忽略未知参数，Agent 严格校验。回归：`test_agent_bucket_caps_and_optional_null`。
+
+#### A9 · 认证与数据库升级
+`api/_auth.py`、`api/_context.py`、`storage/migrations.py`：每进程按实际对端 IP 和账号摘要限 15 分钟 5 次失败；成功清零，挑战不计入。签发 Key 可直接验证。停旧进程、备份库及凭据后离线升到 v10；保留原 Key、同步游标及健康记录，旧 Key 转摘要后截断 WAL。降级需恢复匹配备份。回归：`test_password_login_budget_per_worker`、`test_password_login_endpoint_guards_success_and_challenges`、`test_key_upgrade_truncates_wal_and_preserves_access`、A4 的远端用例。
+
+### B · Personal Agent
+
+#### B1 · 新鲜度
+`services/query_service.py`、`services/analytics.py`、`main.py`、`web_assets/static/js/views/report.js`：按本地日计算 `staleness_days`，允许隔夜同步；超过一天、未知或未来时标记 stale。跨日刷新缓存；CLI/网页简报均有带时区的生成时间。回归：`test_metric_staleness_and_baseline_deviations`、`test_agent_brief_limits_fields_and_has_no_identifiers`。
+
+#### B2 · 文本宿主
+`server.py`：保留完整结构化结果，默认短文本减少 JSON 重复但保留质量、截止日、覆盖、可用基线和变化率。旧宿主可设 `MI_FITNESS_MCP_TEXT=json`。回归：`test_compact_agent_evidence_and_guidance`、`test_agent_strict_range_selectors_and_legacy_text`。
+
+#### B3 · 自助选工具与纠错
+`server.py`、`mcp_queries.py`：初始化指令与双语描述提供日常问答、趋势、基线、覆盖与偏离的调用示例；日期顺序错误给出示例。回归：`test_mcp_v2_version_and_bilingual_agent_tools`、`test_compact_agent_evidence_and_guidance`。
+
+#### B4 · 偏离个人基线
+`constants.py`、`services/analytics.py`、`mcp_queries.py`、`server.py`：只读 `get_anomalies` 默认截至昨天 7 天；主睡眠、步数、实测静息心率按有效日等权，至少覆盖一半，之前 30 天至少 7 个观测日且均值非零。绝对偏离达到 20% 才列出；空列表结合 reason 解释，不作诊断。回归：`test_metric_staleness_and_baseline_deviations`。
+
+#### B5 · 晨报与网页多指标摘要
+`main.py`、`services/analytics.py`、`web_assets/static/js/views/report.js`：`brief --morning` 分开醒来日主睡眠与昨日步数、静息心率，分别对照 30 天。网页可预览并复制所选指标与等长上期或滚动 7 对 7，不自动发送。回归：`test_morning_brief_wake_date_and_missing_night`、`test_agent_brief_shares_only_checked_metrics_across_both_periods`。
+
+#### B6 · 安装与最小同步权限
+`server.py`、`main.py`、`storage/{__init__,migrations}.py`、`mcp-server-config.example.json`、`pyproject.toml`：完整模式 24 个工具，Agent 默认 6 个只读；仅显式 `--agent --allow-recent-sync` 增加 `sync_recent`，含当天 1–7 天，同库同账号每小时一次尝试。按需加载登录信息、校验身份，成功仅报新增天数和截止日。回归：`test_agent_config_example`、`test_sync_recent_opt_in_window_and_persistent_limit`、`test_sync_recent_redacts_upstream_failure`、`test_recent_sync_binds_original_account_and_drops_credentials`。
 
 ## 1.0.1（可信查询与个人 Agent，2026-12-20）
 

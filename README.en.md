@@ -26,9 +26,13 @@
 
 ---
 
-## Try in 10 Seconds (No Xiaomi Account Required)
+## 30-second demo (local 1.0.1 checkout)
 
-Launch the local web dashboard with synthetic demo health data — zero network calls, zero setup:
+Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
+
+**Same version, different build:** this combined local patch is not in the already published 1.0.1 package or image. Install this checkout with `uv tool install --force ".[all]"` and check for `--morning` in `brief --help`. [Changes and migration](CHANGELOG.md).
+
+To try the previously published build instead:
 
 **Option 1: One-line `uvx` (no `git clone`, no virtualenv)**
 
@@ -49,7 +53,7 @@ Open **http://127.0.0.1:8321** to explore overview cards, Chart.js trends, sleep
 
 ## What Can You Ask Your AI?
 
-Once connected to a local MCP client (23 tools in full mode; five in the optional agent profile):
+Once connected to a local MCP client (24 tools in full mode; six read-only tools in the default agent profile):
 
 - *"How am I doing today, and how did I sleep last night?"* → `get_health_overview`
 - *"Write my weekly health report and compare it with last week."* → `get_period_report`
@@ -76,14 +80,16 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 
 ## Quick Setup (Your Own Account)
 
-**[Upgrade to 1.0.1](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1)**: Stop old processes and back up the database, configuration and credential vault first. Run `uv tool upgrade mi-fitness-mcp` or `python -m pip install -U "mi-fitness-mcp[all]==1.0.1"` in the original environment. Check `mi-fitness-mcp --version` and configure the required keys before restarting the dashboard and MCP client. The first database open upgrades to schema v9 offline.
+Stop earlier processes, back up the database, configuration and vault, then install from this checkout. Set the keys below before restarting the dashboard. First use upgrades to schema v10 offline.
 
 ```bash
-uv tool install "mi-fitness-mcp[all]"   # or: pip install "mi-fitness-mcp[all]"
+uv tool install --force ".[all]"   # or: pip install -e ".[all]"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
-**Upgrade:** Set a separate random `MI_FITNESS_ADMIN_KEY` before starting the server and enter it in Access for QR, password login or key management, even on localhost. CLI login does not require it. Non-loopback binds (including Docker) require `MI_FITNESS_API_KEY`. Admin requests require direct loopback or HTTPS at the ASGI app, not HTTP behind a forwarding proxy.
+**Access change:** set a strong `MI_FITNESS_API_KEY` and enter it in Access. A valid issued key is also accepted via `X-API-Key`. Non-loopback binds (including Docker) require the static key at startup. Data, docs and OpenAPI are gated even on localhost. Only on a single-user machine **without a proxy** and no static key, `MI_FITNESS_TRUST_LOOPBACK=1` opts into headerless direct loopback (also the CLI demo default). Both peer and Host must be local, with no Forwarded, X-Forwarded-*, Via, X-Real-IP, CF-Connecting-IP or True-Client-IP. A headerless local proxy may look identical; never enable this exception behind one.
+
+For QR, password login and key management also set a distinct random `MI_FITNESS_ADMIN_KEY` and provide `X-Admin-Key`. Management requires direct loopback or HTTPS at the app by default. CLI login needs neither header. Web password failures are limited to five per 15 minutes per worker, socket peer and account digest. Forwarded IPs are ignored; 429 includes Retry-After. Success resets the counter; challenges do not count.
 
 After confirming the QR login, use the issued key in this browser, check the connection, and choose a date range (the previous seven days including today are prefilled). Sync only starts when you confirm. A successful sync opens the first chart with data; empty or incomplete results stay on the sync page. Demo mode never signs in or syncs with Xiaomi.
 
@@ -99,13 +105,21 @@ mi-fitness-mcp sync --start-date 2026-01-01 -v
 
 ## Personal agents: dot, Muse, Grok Bot and Gorkbot
 
-**1.0.1 source checkout:** `uv sync --locked --extra all --extra dev`. Stop older processes and back up the DB and vault before the offline schema v9 upgrade. Legacy keys retain their vault addresses but SQLite now stores a prefix and digest, not a bearer. A successful empty day advances sync without adding samples. No historical proof is inferred. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account; if the ticket region conflicts, try password login. SOCKS support is installed; invalid proxy settings fail closed.
+**1.0.1 source checkout:** `uv sync --locked --extra all --extra dev`. Stop old processes and back up the DB, configuration and vault before the offline schema v10 upgrade. Existing rows, cursors and keys survive; SQLite stores prefixes and digests rather than bearer keys. Upgrade truncates the WAL; close other readers first. Older backups may still contain plaintext. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account. Ticket dc and URL regions must agree with the chosen region (`sgp→sg`, `in→i2`); unknown, ambiguous (including `ak`) or conflicting regions get 409. Check the egress region or use password login. SOCKS support is included; invalid proxy configuration fails closed.
 
-For cloud agents, preview **Insights → 给 Agent** and copy only the selected aggregate, or run `mi-fitness-mcp brief --demo --days 7 --metrics steps sleep`. Remove `--demo` to read the default local account. Review the JSON before sharing. It contains dates, values, units and coverage, not account IDs or raw rows. Do not give agents login credentials or expose your local REST port as a remote MCP server.
+For cloud agents, use **Insights → 给 Agent** to preview one or more metrics. Choose current only, equal preceding period or rolling seven days vs the previous seven ending at the chosen date. Only the checked aggregates and evidence are copied. Or run `mi-fitness-mcp brief --demo --morning`: main sleep on the wake date (default today), yesterday’s steps and measured resting heart rate, each with its own prior 30-day baseline. Use `--end-date` to anchor the morning, not `--days` or `--start-date`. Remove `--demo` for the local account. Review before sharing; never supply credentials.
 
-Ask for specific `metrics` and use `start_date` or `days`, never both. For current-only data pass `compare="none"`; use `include_baseline=true` independently to compare with the 30/90 days before the start. Ongoing and future days are not missing or in the coverage denominator. Week/month labels are not the actual bounds; read each point's `start_date` and `end_date`. Agent daily series and charts are limited to 31 days per window. Prefer `structuredContent`; in agent mode text is a short summary unless `MI_FITNESS_MCP_TEXT=json`. Keep one stdio process alive.
+Both briefs include timezone-aware `generated_at`. `staleness_days` measures calendar days since the last in-range observation, not time since sync. Allowing for overnight upload, `stale=true` means older than yesterday, unknown or in the future. A historical query can be stale by design.
 
-For a client that can spawn local stdio processes, use the [agent example](mcp-server-config.example.json) with your installed Python's absolute path. Start in demo mode. `serve --agent` only exposes coverage, health context, period reports, personal insights and metric series, and checks the same allowlist on direct calls. This is a tool boundary, not an OS sandbox. These workflows are not certified native integrations.
+> Morning prompt for dot or Muse: Use only this mi-fitness.brief.v1. In three sentences, state dates, coverage, last observation and units. Summarize sleep, steps and measured resting heart rate. Mention only reported deviations; stale values are not today’s readings. Never fill gaps with zeros or diagnose.
+
+Select `metrics` and either `start_date` or `days`. Set `compare="none"` for current only; independently opt into `include_baseline=true` for the preceding 30/90 days. Optional nulls mean omitted. Unknown MCP arguments are rejected by Agent and ignored in full mode. Daily points and charts are limited to 31 days per Agent window, weekly/monthly points to 104/60 calendar buckets including partial buckets. Use `query_metric_series(detail="summary")` for longer spans. Read actual point bounds, not bucket labels. Prefer `structuredContent`. Compact text avoids duplicating JSON while retaining quality, data_through, coverage, available changes and baselines. Set `MI_FITNESS_MCP_TEXT=json` for older clients. Reuse a single stdio process.
+
+For Claude Desktop, Cursor or other local stdio hosts, merge the [mcpServers example](mcp-server-config.example.json) and make sure the installed command is on the host PATH. Test with demo first. Default `serve --agent` checks the same six-tool allowlist at discovery and invocation: coverage, health context, period reports, personal insights, metric series and `get_anomalies`. It does not load cloud tokens or expose raw records. This is a tool boundary, not an OS sandbox or a certified integration.
+
+`get_anomalies(days=7)` checks 1–31 days through yesterday by default, using equally weighted measured days of main sleep, steps (excluding today) and resting heart rate. Require at least half the requested days and seven observed days in the preceding 30. Flag ≥20% absolute deviation from a nonzero mean. An empty list may mean insufficient data; read `metrics.*.reason` and cite observed days. This is not a diagnosis or a background notification service.
+
+Only with explicit permission to contact Xiaomi and write local records, replace demo args with `["serve","--agent","--allow-recent-sync"]`. This adds `sync_recent` instead of exposing full sync. Refresh only when authorized, then query again. 1–7 days including today (default 3), optional `data_types` (default activity, sleep and heart rate); one attempt per DB/account/hour across processes including failures (`rate_limited`). Success data contains only distinct newly represented dates counted as `added_days` and the last in-window `data_through`. On failure request manual login or sync, never passwords. No changes to account settings; no demo sync.
 
 ## Full MCP mode for local clients
 
@@ -166,7 +180,8 @@ Weekly and monthly views can show totals or observed-day averages for steps, dis
 
 ### Trusted Sync
 
-- Daily step averages include explicitly recorded zeros, not missing days. A seven-day range with 0 and 6,000 recorded steps averages 3,000 steps/day (2 observed days, 5 missing). Days with only calories do not count toward step coverage.
+- Recorded 0 and 6,000 steps in a seven-day window average 3,000 (two observed, five missing); calories alone do not count. Ongoing days do not block comparison; `includes_in_progress_day` flags inclusion in the value. Steps/activity require nonempty complete closed days in each period. Sleep, HR, SpO₂ and stress require seven observed closed days per period, or at least half rounded up and at least three for windows under 14 days. Weight compares last observations. Future windows, missing coverage or zero prior values suppress change and highlights; see `change_pct_suppressed`.
+- Empty successful chunks advance the cursor. Incremental sync rechecks three days before its boundary to allow two full local days for late uploads. Day D must be successfully fetched on D+3 or later to prove zero workouts. Recent proof is reopened on upgrade; time alone does not close a day. Re-sync older late arrivals manually. Retry-After beyond 300 seconds fails promptly with a retry time instead of blocking the adapter.
 - Schema v7 adds nullable step provenance without rewriting historical rows or requiring a network connection. Legacy positive counts remain valid; a legacy zero is unknown until a sync provides explicit step evidence. Unknown steps are `null` in JSON and blank in CSV; real zeros are still `0`.
 - Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. The sync page shows any unattempted range and can continue from the failed chunk through the original end date. Retrying is idempotent. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified.
 - `get_health_overview`, `get_period_report`, and `query_metric_series` expose structured output alongside the original JSON text. Evidence for step averages/totals and the selected series includes units, range, and coverage. `data_through` is the last observed local date within the range, not a sync checkpoint; valid empty output is not an error.
@@ -181,10 +196,13 @@ On headless Linux servers without an OS keyring, set `MI_FITNESS_SECRET_KEY` or 
 Demo mode needs no real credentials. A single-user loopback install can omit the vault key if the OS keyring works. Shared, network-facing, and persistent Docker deployments should use a strong, stable key backed up separately from the credential volume. See [SECURITY.md](SECURITY.md) for the storage and recovery behavior.
 
 ```bash
+# Set distinct MI_FITNESS_SECRET_KEY and MI_FITNESS_API_KEY in .env first
+docker compose run --rm mi-fitness mi-fitness-mcp login --region cn
+docker compose run --rm mi-fitness mi-fitness-mcp sync
 docker compose up -d
 ```
 
-See [docker-compose.yml](docker-compose.yml) and [.env.example](.env.example).
+Compose maps a loopback port, but the app sees bridge HTTP. Prefer CLI login as above. **Only behind a trusted HTTPS terminator with an isolated upstream**, set a separate strong `MI_FITNESS_ADMIN_KEY`, `MI_FITNESS_ADMIN_VIA_PROXY=1`, `MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,fitness.example.org` and `MI_FITNESS_CORS_ORIGINS=https://fitness.example.org` using your real domain. Recreate the container, preserve Host and both key headers, never enable loopback trust. See [docker-compose.yml](docker-compose.yml) and [.env.example](.env.example).
 
 ---
 

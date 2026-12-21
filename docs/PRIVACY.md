@@ -59,7 +59,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 | 健康数据（8 类） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
 | 小米 passToken（setup 凭据） | 桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无 keyring 的 Linux/Docker 通过 `MI_FITNESS_SECRET_KEY(_FILE)` 存入本地 `secrets.enc` | OS 级加密或 AES-256-GCM（Scrypt 派生，`0600` 权限，永不明文落盘） |
 | API Key 对应的 passToken | 同上（桌面端系统 keyring，无头 Linux/Docker 走本地 AES-256-GCM 加密库；旧版 SQLite 明文启动时自动迁移并清空） | OS 级加密或 AES-256-GCM |
-| `api_keys.key`（16 位展示前缀和 SHA-256 摘要）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | 不保存可直接使用的访问密钥；旧备份及 WAL 仍可能保留旧值，受数据库文件权限保护（类 Unix 下新建库为 `0600`；不含小米 `passToken`） |
+| `api_keys.key`（16 位展示前缀和 SHA-256 摘要）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | v10 离线升级清理旧 Key，提交后执行 `wal_checkpoint(TRUNCATE)`；请先关闭其他连接。旧备份及其 WAL 不会被改写，泄露后应吊销重发。 |
 | 配置 | `<用户配置目录>/mi-fitness-mcp/config.json` | 不含凭据 |
 | 仓库内 | 无任何上述文件（`.gitignore` 排除 `.venv/ *.db .env config.json` 等） | — |
 
@@ -71,12 +71,18 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 |---|---|---|
 | 恶意网页跨站读取 | 你浏览器里开着的任意网页用 JS 请求 `http://127.0.0.1:8321` 并读取响应 | API 默认只允许同源浏览器请求（包括端口），校验 Origin / Sec-Fetch-Site；显式允许的跨域请求仍需有效 Key |
 | DNS 重绑定 | 攻击者域名解析到 127.0.0.1 绕过同源策略 | **Host 头白名单中间件**（统一 FastAPI 服务）：Host 非本机域名直接 403 |
-| 本机其他进程读取 | 同机运行的任何程序请求本地 API | 设置环境变量 `MI_FITNESS_API_KEY` 强制鉴权；管理端点即使在本机也必须设置 `MI_FITNESS_ADMIN_KEY` |
+| 本机其他进程或反代读取 | 同机反代可能与本机直连看起来一样 | 默认要求访问 Key。只有无静态 Key、可信单人直连环境可显式设 `MI_FITNESS_TRUST_LOOPBACK=1`（CLI demo 默认）；要求来源与 Host 都是回环、无代理头。反代禁止开启。 |
 | 凭据落盘明文 | SQLite 被复制/同步盘上传 | passToken 全部走系统 keyring；`api_keys` 表启动时自动迁移历史明文并清空 |
 | 日志泄密 | 终端/日志文件留下查询参数（日期等） | `api` 命令默认关闭 uvicorn 访问日志 |
-| 扫码端点滥用 | 他人把他的账号"登录"到你的服务器 | 扫码/Key 管理端点要求 `X-Admin-Key`（未设置则管理端点关闭；非本机还需 HTTPS） |
+| 扫码端点滥用 | 未授权的人在服务器上登录 | 扫码、密码和 Key 管理另需 `X-Admin-Key`，未设置则关闭；要求直连回环或 HTTPS。仅在可信 TLS 终止且回源隔离时才启用 `MI_FITNESS_ADMIN_VIA_PROXY=1`。未知或不匹配的二维码区域被拒。 |
+| 密码反复尝试 | 账号状态与凭据保护 | 每进程按连接 IP 与规范化账号的摘要在内存记失败时间，15 分钟 5 次，过期清理；成功清零，验证码和二次确认不计。代理头不决定来源 IP。 |
 
 环境变量开关（见 `.env.example`）：`MI_FITNESS_ALLOWED_HOSTS`（Host 白名单，非回环绑定时 CLI 自动设置）、`MI_FITNESS_CORS_ORIGINS`（显式放开跨域来源，不支持 `*`）。
+
+### Personal Agent 的授权范围
+
+- `serve --agent` 默认 6 个只读工具，不载入云端令牌。偏离提醒根据本地有效日及前 30 天基线计算，无推送。摘要包含时间、覆盖、最近记录日及过期标记；短文本仍含统计值。网页只在用户点击后把选中指标及可选的上期数据复制到剪贴板。发给第三方即分享这些信息。
+- `--agent --allow-recent-sync` 额外授权本地宿主调用 `sync_recent`。调用时才读取默认账号凭据并复核账号、数据库与区域，访问上列小米云接口，写入本地同步数据。含当天最多 7 天，SQLite 仅另存每个账号最后尝试时间以跨进程限频（每小时一次，失败也计入）。工具不返回令牌、账号或云端错误正文，不修改登录设置。该选项并非每次弹窗确认；只向可信客户端开放。
 
 ## 5. 如何自行验证
 
