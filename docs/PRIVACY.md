@@ -76,7 +76,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 | 本机其他进程或反代读取 | 同机反代可能与本机直连看起来一样 | 默认要求访问 Key。只有无静态 Key、可信单人直连环境可显式设 `MI_FITNESS_TRUST_LOOPBACK=1`（仅 `--demo` 或 `MI_FITNESS_DEMO=1` 默认开启，可设 0 关闭）；要求来源与 Host 都是回环、无代理头。反代禁止开启。 |
 | 凭据落盘明文 | SQLite 被复制/同步盘上传 | 新令牌使用系统 keyring 或本机加密凭据库；旧明文 Key 转为前缀及摘要；清空旧 passToken 时开启 `secure_delete`，提交后截断 WAL。被占用时请关掉其他连接再重启，v10 仍会重试。历史备份、底层存储快照不在清理范围内 |
 | 日志泄密 | 终端/日志文件留下查询参数（日期等） | `api` 命令默认关闭 uvicorn 访问日志 |
-| 扫码端点滥用 | 未授权的人在服务器上登录 | 扫码、密码和 Key 管理另需 `X-Admin-Key`，未设置则关闭；要求直连回环或 HTTPS。仅在可信 TLS 终止且回源隔离时才启用 `MI_FITNESS_ADMIN_VIA_PROXY=1`。HTTP 回源还需对端列入 `MI_FITNESS_ADMIN_PROXY_IPS`，代理覆盖单个 `X-Forwarded-Proto: https`，不可让客户端直连。未知或不匹配的二维码区域（包括 `dc=ak`）被拒。 |
+| 扫码端点滥用 | 未授权的人在服务器上登录 | 扫码、密码和 Key 管理另需 `X-Admin-Key`，未设置则关闭；要求直连回环或 HTTPS。仅在可信 TLS 终止且回源隔离时才启用 `MI_FITNESS_ADMIN_VIA_PROXY=1`。HTTP 回源还需对端列入 `MI_FITNESS_ADMIN_PROXY_IPS`，代理覆盖单个 `X-Forwarded-Proto: https`，不可让客户端直连。默认拒绝未知区域。单次勾选「代理兼容扫码」可显示无区域或只有单一未知标记（如 `dc=ak`）的二维码，随后必须验证运动健康会话和账号一致性才发放 Key。明确不匹配、冲突或不可信地址仍拒绝；不修改代理。 |
 | 密码反复尝试 | 账号状态与凭据保护 | 每进程按连接 IP 与规范化账号的摘要在内存记失败时间，15 分钟 5 次，过期清理；成功清零，验证码和二次确认不计。代理头不决定来源 IP。 |
 
 环境变量开关（见 `.env.example`）：`MI_FITNESS_ALLOWED_HOSTS`（Host 白名单，非回环绑定时 CLI 自动设置）、`MI_FITNESS_CORS_ORIGINS`（显式放开跨域来源，不支持 `*`）。

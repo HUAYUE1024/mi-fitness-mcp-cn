@@ -1771,3 +1771,69 @@ def test_login_continuation_scoped_single_use_and_expiring(client, monkeypatch):
     monkeypatch.setattr(auth_routes, "time", SimpleNamespace(monotonic=lambda: now + 301))
     assert client.post(path, json={**payload, "verification_id": again}).status_code == 409
     assert uses == [False, True, False] and not state.login_verifications
+
+
+@pytest.mark.parametrize("outcome", ["connected", "failed", "different_user", "no_token"])
+@pytest.mark.parametrize("query", ["?dc=ak", "?dc=other", ""])
+def test_qr_ak_requires_explicit_choice_and_verified_session(client, monkeypatch, outcome, query):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    monkeypatch.setattr(state, "default_context", None)
+    calls = []
+
+    def upstream(req):
+        if req.url.path == "/poll":
+            return httpx.Response(200, json={"code": 0, "userId": "fixture",
+                                              "passToken": "" if outcome == "no_token" else "initial"})
+        if req.url.path == "/image":
+            return httpx.Response(200, content=b"image")
+        return httpx.Response(200, json={"lp": f"https://account.xiaomi.com/poll{query}",
+                                         "qr": "https://account.xiaomi.com/image"})
+
+    async def connect(adapter):
+        calls.append(adapter.region)
+        assert adapter.pass_token == "initial"
+        adapter.pass_token = "renewed"
+        if outcome == "different_user":
+            adapter.user_id = "other"
+        return outcome != "failed"
+
+    monkeypatch.setattr(auth_routes, "build_async_http_client",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(upstream), **kw))
+    monkeypatch.setattr(api_context.MiFitnessCloudAdapter, "connect", connect)
+    monkeypatch.setattr(api_context.MiFitnessCloudAdapter, "_fetch_key", lambda *_: pytest.fail("health probe"))
+    url = "/api/auth/qr/start?region=cn"
+    assert client.post(url).status_code == 409
+    assert not state.qr_sessions
+    start = client.post(url + "&allow_unconfirmed_region=true")
+    assert start.status_code == 200 and start.json()["region_verified"] is False
+    assert client.get(start.json()["qr_image"]).content == b"image"
+    poll = "/api/auth/qr/poll?token=" + start.json()["qr_token"]
+    result = client.get(poll)
+    assert "initial" not in result.text and "renewed" not in result.text
+    assert calls == ([] if outcome == "no_token" else ["cn"])
+    if outcome == "connected":
+        assert result.status_code == 200 and result.json()["api_key"]
+        assert auth.load_mi_fitness_token() == ("fixture", "renewed")
+        assert client.get(poll).json()["api_key"] is None
+    else:
+        assert result.status_code in (400, 502)
+        assert auth.load_mi_fitness_token() == (None, None)
+        assert not state.default_context
+        assert client.get(poll).json().get("status") == "expired"
+    assert len(client.get("/api/auth/keys").json()["data"]) == int(outcome == "connected")
+
+
+@pytest.mark.parametrize("dc,host", [("ak", "sgp.account"), ("other", "cn.account"), ("sg", "account"), ("cn", "sgp.account")])
+def test_qr_compat_does_not_override_other_routing_errors(client, monkeypatch, dc, host):
+    monkeypatch.setattr(client.app.state, "demo", False)
+
+    def reply(req):
+        assert req.url.path.endswith("/loginUrl")
+        return httpx.Response(200, json={"dc": dc, "lp": f"https://{host}.xiaomi.com/poll",
+                                         "qr": "https://account.xiaomi.com/image"})
+
+    monkeypatch.setattr(auth_routes, "build_async_http_client",
+                        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(reply), **kw))
+    assert client.post("/api/auth/qr/start?region=cn&allow_unconfirmed_region=true").status_code == 409
+    assert not client.app.state.qr_sessions

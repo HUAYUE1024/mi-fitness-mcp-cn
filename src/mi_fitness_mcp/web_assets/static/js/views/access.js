@@ -184,18 +184,23 @@ export default {
     const runId = ++ui.qrRun;
     const regionSelector = trigger?.dataset?.qrRegion || '#qr-region';
     const region = root.querySelector?.(regionSelector)?.value || root.querySelector?.('#qr-region')?.value || 'cn';
-    const res = await post('/api/auth/qr/start', {}, { region });
+    const compat = root.querySelector?.('#qr-compat');
+    const params = compat?.checked ? { region, allow_unconfirmed_region: true } : { region };
+    const res = await post('/api/auth/qr/start', {}, params);
     if (runId !== ui.qrRun || !root.isConnected) return;
     if (res.status === 409) {
       setLoginNotice(root, { status: 'qr_region', message: res.error });
-      root.querySelector('#pw-user')?.focus();
+      if (compat && !compat.checked) compat.focus();
+      else root.querySelector('#pw-user')?.focus();
       return;
     }
     if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
+    setLoginNotice(root, null);
     const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
     let left = ttl;
     const m = modal(html`<h2 class="card-title" style="margin-bottom:4px">扫码登录</h2>
-      <p class="muted" id="qr-msg" style="margin-bottom:16px">手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
+      <p class="muted" id="qr-msg" style="margin-bottom:16px">${res.raw.region_verified === false
+        ? '票据区域未确认。请核对账号区域，扫码后还需验证运动健康服务会话。' : ''}手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
       <div style="display:grid;place-items:center;padding:14px;border-radius:12px;background:#fff;margin-bottom:14px"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
       <div style="display:flex;justify-content:space-between;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span><button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button></div>
       <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => { ui.qr = null; this.stopQr(); } });
@@ -296,7 +301,8 @@ export default {
             ${demo ? '' : html`<div class="qr-bar">${regionCompactPicker({ id: 'qr-region', value: activeRegion, label: '扫码区域', syncGroup: 'access' })}
               <button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>`}
           </div>
-          ${demo ? html`<p class="muted">演示模式不联网、不连接真实小米账号。</p>` : ''}
+          ${demo ? html`<p class="muted">演示模式不联网、不连接真实小米账号。</p>`
+            : html`<label class="muted"><input type="checkbox" id="qr-compat"> 代理兼容扫码（仅限票据区域无法确认时）</label>`}
           ${res.status === 403 || res.status === 401 ? empty('需要管理员权限', '请先在「此浏览器」设置访问 Key，以及服务要求的 Admin Key。', 'key')
             : !res.ok ? empty('无法读取 Key 列表', res.error, 'alert')
             : keys.length ? html`<div class="table-wrap"><table class="table"><thead><tr><th>标签</th><th>Key</th><th>账号</th><th>区域</th><th>最近使用</th><th></th></tr></thead>

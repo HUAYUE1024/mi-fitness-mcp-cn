@@ -984,6 +984,22 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.match(notice.innerHTML, /VPN/);
         assert.equal(focused, true);
         assert.equal(scheduled.length, 0);
+
+        const compat = {checked:true};
+        const original = regionRoot.querySelector;
+        regionRoot.querySelector = (s) => s === '#qr-compat' ? compat : original(s);
+        let requested = '';
+        globalThis.fetch = async (url) => {
+          if (url.startsWith('/api/auth/qr/start')) {
+            requested = url;
+            return new Response(JSON.stringify({qr_token:'test', region_verified:false, expires_in:120}));
+          }
+          return {ok:true, blob:async () => new Blob(['png'])};
+        };
+        await access.startQr(regionRoot);
+        assert.equal(requested, '/api/auth/qr/start?allow_unconfirmed_region=true&region=cn');
+        assert.match(modalEl.innerHTML, /票据区域未确认/);
+        access.stopQr();
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,

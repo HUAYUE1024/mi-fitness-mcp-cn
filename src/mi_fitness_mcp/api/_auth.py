@@ -132,7 +132,7 @@ def _mask(key: str) -> str:
 
 
 async def _issue_verified_key(
-    state: Any, user_id: str, pass_token: str, region: str, label: str | None
+    state: Any, user_id: str, pass_token: str, region: str, label: str | None, *, bind_user: bool = False
 ) -> tuple[str, str, str]:
     """Validate `(user_id, pass_token)` against Xiaomi Cloud, issue an API key, and warm a context."""
     cleaned_uid = user_id.strip()
@@ -154,6 +154,8 @@ async def _issue_verified_key(
             raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
         raw_uid = getattr(adapter, "user_id", None)
         raw_token = getattr(adapter, "pass_token", None)
+        if bind_user and (raw_uid != cleaned_uid or not isinstance(raw_token, str) or not raw_token.strip()):
+            raise HTTPException(502, "扫码账号与运动健康服务会话不一致，未保存登录")
         canonical_uid = raw_uid.strip() if isinstance(raw_uid, str) and raw_uid.strip() else cleaned_uid
         canonical_token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else cleaned_token
         key = await anyio.to_thread.run_sync(
@@ -461,10 +463,14 @@ async def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
         raise HTTPException(429, "扫码会话过多，请稍后再试")
 
 
-def _check_ticket_region(data: dict, urls: tuple[str, ...], region: str) -> None:
-    # "ak" indicates a non-CN route but does not identify a supported country reliably.
-    aliases = {"sgp": "sg", "in": "i2", "ak": "overseas_unknown"}
-    codes = [str(data["dc"])] if "dc" in data else []
+def _check_ticket_region(
+    data: dict, urls: tuple[str, ...], region: str, *, allow_unconfirmed_region: bool = False
+) -> bool:
+    # ak identifies a route, not a country. Never translate it into the requested region.
+    aliases = {"sgp": "sg", "in": "i2", "ak": "ak"}
+    if "dc" in data and not isinstance(data["dc"], str):
+        raise ValueError("invalid ticket dc")
+    codes = [data["dc"]] if "dc" in data else []
     for url in urls:
         parts = urlsplit(url)
         for name, values in parse_qs(parts.query, keep_blank_values=True).items():
@@ -474,7 +480,11 @@ def _check_ticket_region(data: dict, urls: tuple[str, ...], region: str) -> None
         codes.extend(label for label in labels if label in aliases or label in KNOWN_REGIONS)
     normalized = {aliases.get(c.strip().lower(), c.strip().lower()) for c in codes}
     if region in KNOWN_REGIONS and normalized == {region}:
-        return
+        return True
+    if region in KNOWN_REGIONS and len(normalized) <= 1 and normalized.isdisjoint(KNOWN_REGIONS):
+        if allow_unconfirmed_region:
+            return False
+        raise HTTPException(409, "无法确认票据区域，请检查代理 / VPN 出口，或选择「代理兼容扫码」或密码登录。")
     if len(normalized) > 1:
         reason = "小米扫码票据中的区域信息冲突"
     elif region in KNOWN_REGIONS and normalized and normalized.issubset(KNOWN_REGIONS):
@@ -485,7 +495,7 @@ def _check_ticket_region(data: dict, urls: tuple[str, ...], region: str) -> None
 
 
 @router.post("/api/auth/qr/start")
-async def qr_start(request: Request, region: str = "cn") -> dict:
+async def qr_start(request: Request, region: str = "cn", allow_unconfirmed_region: bool = False) -> dict:
     """生成小米扫码登录二维码（sid=xiaomiio，与米家/小米账号 App 扫码兼容）。"""
     state = request.app.state
     _require_real_login(state)
@@ -516,14 +526,16 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
         if login_url:
             login_url = xiaomi_https_url(login_url)
         qr_url = xiaomi_https_url(data["qr"])
-        _check_ticket_region(data, (login_url, poll_url, qr_url), region)
+        region_verified = _check_ticket_region(
+            data, (login_url, poll_url, qr_url), region, allow_unconfirmed_region=allow_unconfirmed_region
+        )
         qr_resp = await client.get(qr_url)
         qr_resp.raise_for_status()
         if not 0 < expires_in <= 3600 or not qr_resp.content:
             raise ValueError("invalid expiry")
         if len(state.qr_sessions) >= QR_MAX_SESSIONS:
             raise HTTPException(429, "扫码会话过多，请稍后再试")
-        session.update(lp=poll_url, region=region, created_at=time.time(),
+        session.update(lp=poll_url, region=region, region_verified=region_verified, created_at=time.time(),
                        expires_in=expires_in, status="waiting", png=qr_resp.content)
     except ProxyConfigurationError as exc:
         raise HTTPException(503, str(exc)) from None
@@ -539,6 +551,7 @@ async def qr_start(request: Request, region: str = "cn") -> dict:
     state.qr_sessions[token] = session
     return {
         "qr_token": token,
+        "region_verified": region_verified,
         "qr_image": f"/api/auth/qr/{token}.png",
         "login_url": login_url,
         "expires_in": expires_in,
@@ -562,6 +575,8 @@ async def qr_poll(token: str, request: Request) -> dict:
     sess = state.qr_sessions.get(token)
     if sess is None:
         raise HTTPException(status_code=404, detail="Unknown qr_token")
+    if sess["status"] == "expired":
+        return {"status": "expired"}
     if sess["status"] == "confirmed":
         # Key 只在确认那一次返回，之后再轮询不会重复泄露
         return {"status": "confirmed", "user_id": sess.get("user_id"), "api_key": None}
@@ -595,7 +610,12 @@ async def qr_poll(token: str, request: Request) -> dict:
         return {"status": "waiting"}
     raw_pass_token = body.get("passToken")
     pass_token = raw_pass_token.strip() if isinstance(raw_pass_token, str) else ""
+    verify_session = sess.get("region_verified") is False
     if not pass_token:
+        if verify_session:
+            sess["status"] = "expired"
+            await _close_qr(sess)
+            raise HTTPException(502, "扫码未获得完整登录结果，未保存登录")
         sess.update(status="confirmed", user_id=user_id)
         await _close_qr(sess)
         return {
@@ -607,13 +627,20 @@ async def qr_poll(token: str, request: Request) -> dict:
     sess["status"] = "issuing"
     try:
         with anyio.CancelScope(shield=True):
-            key = await anyio.to_thread.run_sync(
-                _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
-            )
+            if verify_session:
+                key, user_id, pass_token = await _issue_verified_key(
+                    state, user_id, pass_token, sess["region"], "qr-login", bind_user=True
+                )
+            else:
+                key = await anyio.to_thread.run_sync(
+                    _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
+                )
             sess.update(status="confirmed", user_id=user_id)
             await _close_qr(sess)
     except Exception:
-        sess["status"] = "waiting"
+        sess["status"] = "expired" if verify_session else "waiting"
+        if verify_session:
+            await _close_qr(sess)
         raise
     await _maybe_save_first_default_account(state, user_id, pass_token, sess["region"], source="扫码")
     return {"status": "confirmed", "api_key": key, "user_id": user_id}
