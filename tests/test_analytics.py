@@ -578,3 +578,49 @@ def test_partial_prior_never_produces_changes_or_highlights(svc):
     result = svc.get_health_context(end_date=last, days=30, include_baseline=False)
     assert all("change_pct" not in e for e in result["metrics"].values())
     assert not result["highlights"] and "baseline_period" not in result
+
+
+def test_latest_workout_does_not_require_a_session_on_a_synced_rest_day(tmp_path):
+    db = Database(tmp_path / "empty.db")
+    try:
+        svc = AnalyticsService(db, "u")
+        first, next_day = "2025-06-01", "2025-06-02"
+        db.upsert_with_cursor("workouts", [], "u", completed=(first, first))
+        for metric in ("workout_minutes", "workout_kcal"):
+            assert svc.get_metric_series(metric, first, first) == [{"date": first, "value": 0}]
+            for end, missing in ((first, 0), (next_day, 1)):
+                pts, ev = svc.get_metric_series_with_evidence(metric, first, end, aggregation="latest")
+                assert not pts and ev["data_through"] is None
+                cov = ev["coverage"]
+                assert cov["observed_days"] == 0 and cov["missing_days"] == missing
+                assert cov["synced_empty_days"] == cov["not_applicable_days"] == 1
+                assert cov["denominator_days"] == missing
+    finally:
+        db.close()
+
+
+def test_resting_average_identifies_sample_and_day_weights(tmp_path):
+    from mi_fitness_mcp.models import HeartRateSample
+
+    db = Database(tmp_path / "hr.db")
+    first, last = "2025-06-02", "2025-06-03"
+    try:
+        db.upsert("heart_rate", [
+            HeartRateSample(id=str(i), user_id="u", provider="mi_fitness", source_type="cloud_session",
+                            timestamp=f"{day}T0{i}:00:00+08:00", bpm=bpm, sample_type="resting")
+            for i, (day, bpm) in enumerate([(first, 58), (first, 60), (first, 62), (last, 100)])
+        ])
+        svc = AnalyticsService(db, "u")
+        rep = svc.get_period_report(first, last, metrics=["heart_rate"])
+        for metric in ("avg_heart_rate", "avg_resting_heart_rate"):
+            assert rep["metrics"][metric] == 70
+            ev = rep["evidence"][metric]
+            assert (ev["aggregation"], ev["weighting"], ev["sample_count"]) == ("mean_of_samples", "sample", 4)
+        for gran in ("week", "month"):
+            for agg in (None, "avg"):
+                pts, ev = svc.get_metric_series_with_evidence("resting_heart_rate", first, last, gran, agg)
+                assert pts[0]["value"] == 80 and pts[0]["observed_days"] == 2
+                assert (ev["aggregation"], ev["weighting"]) == ("mean_of_daily_means", "day")
+        assert svc.get_metric_series("resting_heart_rate", first, last, aggregation="min")[0]["value"] == 58
+    finally:
+        db.close()

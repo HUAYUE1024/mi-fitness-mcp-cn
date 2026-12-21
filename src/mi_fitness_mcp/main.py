@@ -327,11 +327,10 @@ def cmd_brief(args):
     metrics = {}
     for name, entry in context["metrics"].items():
         statistic = HEALTH_CONTEXT_METRICS[name][0]
-        if entry.get("source") == "all_samples_fallback":
-            statistic = "avg_heart_rate"
         metrics[statistic] = {
             "value": entry["value"],
-            **{k: entry[k] for k in ("aggregation", "source") if k in entry and name in ("sleep", "workouts")},
+            **{k: entry[k] for k in ("aggregation", "weighting", "source")
+               if k in entry and name in ("sleep", "workouts", "heart_rate")},
             **{k: v for k, v in context["evidence"][name]["coverage"].items()
                if k in ("in_progress_days", "future_days", "complete_days", "denominator_days")},
             **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality")},
@@ -370,16 +369,19 @@ def cmd_report(args):
         ("总距离", m["total_distance_km"], " km", "total_distance_km"),
         ("活动消耗", m["total_active_kcal"], " kcal", "total_active_kcal"),
         ("平均睡眠", m["avg_sleep_minutes"], " 分钟", "avg_sleep_minutes"),
-        ("平均心率", m["avg_heart_rate"], " bpm", "avg_heart_rate"),
-        ("平均静息心率", m["avg_resting_heart_rate"], " bpm", "avg_resting_heart_rate"),
+        ("平均心率（按样本）", m["avg_heart_rate"], " bpm", "avg_heart_rate"),
+        ("平均静息心率（按样本）", m["avg_resting_heart_rate"], " bpm", "avg_resting_heart_rate"),
         ("平均血氧", m["avg_spo2"], "%", "avg_spo2"),
         ("平均压力", m["avg_stress"], "", "avg_stress"),
         ("运动次数", m["workout_count"], " 次", "workout_count"),
         ("运动时长", m["workout_minutes"], " 分钟", "workout_minutes"),
+        ("运动消耗", m["workout_kcal"], " kcal", "workout_kcal"),
         ("体重变化", m["weight_kg_change"], " kg", None),
     ]
     for label, value, suffix, key in rows:
         print(f"{label:<10}{_fmt(value, suffix):>14}{_arrow(c.get(key)) if key else ''}")
+    if note := report["evidence"]["workout_kcal"].get("note"):
+        print(f"运动消耗：{note}。")
     if sleep.get("nights"):
         print(f"\n😴 平均 {sleep['avg_bedtime']} 入睡 / {sleep['avg_wake_time']} 起床，入睡时间波动 ±{sleep['bedtime_variability_minutes']} 分钟，{sleep['short_nights_under_6h']} 晚睡不足 6 小时")
 

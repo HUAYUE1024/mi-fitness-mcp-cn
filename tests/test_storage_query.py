@@ -91,19 +91,20 @@ def test_missing_days_local_prefix_and_static_resting_rule(tmp_path):
     assert db.distinct_dates("heart_rate", "u1", "9999-12-31", "9999-12-31") == ["9999-12-31"]
     assert db.aggregate("heart_rate", "u1", "9999-12-31", "9999-12-31", "bpm", group="day")[0]["min"] == 68
     qc = QueryService(db, "u1")
-    assert qc.get_metric_series("resting_heart_rate", first, last) == [
+    assert qc.get_metric_series("avg_heart_rate", first, last, aggregation="min") == [
         {"date": first, "value": 65}, {"date": last, "value": 74},
     ]
-    for aggregation in ("min", "latest"):
-        _, evidence = qc.get_metric_series_with_evidence(
+    for aggregation in (None, "min", "avg", "latest"):
+        points, evidence = qc.get_metric_series_with_evidence(
             "resting_heart_rate", first, last, aggregation=aggregation,
         )
-        assert evidence["source"] == "all_heart_rate_fallback"
+        assert points == [] and evidence["source"] == "none"
     db.upsert("heart_rate", [hr("r", "2024-02-29T09:00:00+08:00", 55, "resting")])
     values, evidence = qc.get_metric_series_with_evidence("resting_heart_rate", first, last)
     assert values == [{"date": first, "value": 55}]
     assert evidence["source"] == "resting"
     assert evidence["coverage"]["observed_days"] == 1
+    assert qc.get_metric_series("resting_heart_rate", last, last) == []
     db.close()
 
 
@@ -125,7 +126,7 @@ def test_series_reuses_only_matching_day_stats_and_respects_refresh(tmp_path, mo
         assert q.get_metric_series("max_heart_rate", day, day, "week")[0]["value"] == 91
         assert q.get_metric_series("avg_heart_rate", day, day, "month", "min")[0]["value"] == 65
         assert calls == [None]
-        assert q.get_metric_series("resting_heart_rate", day, day)[0]["value"] == 65
+        assert not q.get_metric_series("resting_heart_rate", day, day)
         assert calls == [None, {"sample_type": "resting"}]
         q.get_metric_series("avg_heart_rate", day, day, force_refresh=True)
         assert len(calls) == 3
@@ -260,7 +261,7 @@ def test_long_ranges_reuse_rollup_without_leaking_boundary_days(tmp_path, monkey
     span = ("2024-02-02", "2024-05-30")
     assert q.get_metric_series("max_heart_rate", *span) == [{"date": "2024-02-29", "value": 62}]
     assert calls == [("2024-02-01", "2024-05-31")]
-    assert q.get_metric_series_with_evidence("resting_heart_rate", *span)[1]["source"] == "all_heart_rate_fallback"
+    assert q.get_metric_series_with_evidence("resting_heart_rate", *span)[1]["source"] == "none"
     db.upsert("heart_rate", [hr("new", "2024-03-31T09:00:00", 55, "resting")])
     assert q.get_metric_series("resting_heart_rate", *span) == [{"date": "2024-03-31", "value": 55}]
     db.close()

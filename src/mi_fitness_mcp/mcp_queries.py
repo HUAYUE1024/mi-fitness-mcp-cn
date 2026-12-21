@@ -280,7 +280,9 @@ def register_query_tools(
 
     @tool(
         "query_metric_series",
-        "Metric time series with coverage evidence; use detail='summary' or granularity='month' to save tokens.",
+        "Trend with coverage. Resting HR never substitutes other samples; avg_heart_rate includes all. "
+        "Weekly/monthly HR means weight observed days equally. Check workout field_coverage before using totals. "
+        "Use detail='summary' or granularity='month' for long ranges.",
         {
             "metric": {
                 "type": "string",
@@ -297,7 +299,7 @@ def register_query_tools(
             "aggregation": {
                 "type": "string",
                 "enum": list(AGGREGATIONS),
-                "description": "Aggregation override",
+                "description": "Defaults to mean for resting HR. Workout sums include synced empty days; latest requires a session.",
             },
             **DETAIL,
             **FORCE_REFRESH,
@@ -320,6 +322,8 @@ def register_query_tools(
         )
         if detail == "summary":
             vals = [p["value"] for p in series if p.get("value") is not None]
+            if evidence.get("source") in ("field_missing", "partial_sync"):
+                vals = []  # Only verified rest days have points; these cannot establish a period total.
             summary = {
                 "points": len(series),
                 "min": min(vals) if vals else None,
@@ -329,11 +333,17 @@ def register_query_tools(
                 "first": series[0] if series else None,
                 "last": series[-1] if series else None,
             }
+            if SERIES_METRICS[metric][0] == "heart_rate":
+                summary["avg_weighting"] = "day" if granularity == "day" or "day_mean" in evidence else "bucket"
+                if "day_mean" in evidence:
+                    summary["avg"] = evidence["day_mean"]
             return _ok({"metric": metric, "summary": summary, "count": len(series), "evidence": {metric: evidence}})
         if detail == "compact":
             columns = ["date", "value"]
             if granularity != "day":
                 columns += ["start_date", "end_date", "observed_days"]
+            if series and "field_coverage" in series[0]:
+                columns.append("field_coverage")
             compact_rows = [[p[c] for c in columns] for p in series]
             return _ok({
                 "metric": metric,
@@ -481,7 +491,8 @@ def register_query_tools(
     @tool(
         "query_workouts",
         "Workouts filtered by activity type, duration, or distance. Compact returns type, start, "
-        "duration, distance and calories; explicit fields override the compact preset.",
+        "duration, distance and calories; explicit fields override the compact preset. "
+        "Summary count is matching rows, not proof of inactivity. Totals exclude missing fields; see evidence.",
         {
             **RANGE,
             "activity_types": {
@@ -510,30 +521,27 @@ def register_query_tools(
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="full")
         fields = _parse_fields(arguments.get("fields"), _WORKOUT_FIELDS)
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
-        workouts = _need_query().get_workouts(
-            arguments["start_date"],
-            arguments["end_date"],
+        start, end = arguments["start_date"], arguments["end_date"]
+        query = _need_query()
+        workouts = query.get_workouts(
+            start, end,
             activity_types,
             min_duration,
             min_distance_km,
             force_refresh=force,
         )
+        result = query.summarize_workouts(
+            start, end, workouts, filtered=bool(activity_types or min_duration or min_distance_km),
+            count_only=detail != "summary",
+        )
         if detail == "summary":
-            by_type: dict[str, int] = {}
-            for w in workouts:
-                key = w.get("activity_type") or "unknown"
-                by_type[key] = by_type.get(key, 0) + 1
-            return _ok({
-                "count": len(workouts),
-                "total_duration_minutes": sum(w.get("duration_minutes") or 0 for w in workouts),
-                "total_distance_km": round(sum(w.get("distance_m") or 0 for w in workouts) / 1000, 2),
-                "total_calories_kcal": round(sum(w.get("calories_kcal") or 0 for w in workouts), 1),
-                "by_type": by_type,
-            })
+            return _ok(result)
         if detail == "compact" and fields is None:
             fields = ["activity_type", "start_at", "duration_minutes", "distance_m", "calories_kcal"]
-        rows = [_compact_dict(w) for w in _project_rows(workouts, fields)]
-        return _ok({"workouts": rows, "count": len(rows)})
+        rows = _project_rows(workouts, fields)
+        if detail == "compact":
+            rows = [_compact_dict(w) for w in rows]
+        return _ok({**result, "workouts": rows})
 
     @tool(
         "query_spo2",
@@ -700,8 +708,8 @@ def register_query_tools(
     @tool(
         "get_health_context",
         "Start here for a check-in. Select only requested metrics. Includes coverage, last observed dates, "
-        "personal baseline and optional comparison. Steps are daily mean; heart rate prefers resting samples. "
-        "No recorded workout is not proof of inactivity.",
+        "personal baseline and optional comparison. Steps are daily mean; heart_rate.value is resting only, "
+        "avg_heart_rate is separate. Check evidence.workouts.fields.workout_kcal for missing calories.",
         {
             "start_date": {**DATE, "description": "Inclusive start; omit days if provided"},
             "end_date": {**DATE, "description": "Inclusive end (default today)"},
@@ -783,7 +791,8 @@ def register_query_tools(
 
     @tool(
         "get_period_report",
-        "Period report with matched-day evidence. A single chart scopes the report unless metrics are supplied.",
+        "Period report. HR means weight samples, unlike weekly/monthly trends. Missing workout calories are not zero; "
+        "check evidence.workout_kcal.field_coverage. A single chart scopes the report unless metrics are supplied.",
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,
             "metrics": {"type": "array", "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)}},
@@ -845,7 +854,7 @@ def register_query_tools(
 
     @tool(
         "get_heart_rate_summary",
-        "Heart rate analysis: daily resting/min/avg/max BPM and intensity zone counts.",
+        "Heart rate: daily resting minimum (resting samples only), all-sample min/avg/max and zone counts.",
         {**RANGE, **DETAIL, **FORCE_REFRESH},
         ("start_date", "end_date"),
     )
@@ -864,6 +873,8 @@ def register_query_tools(
             except ValueError:
                 continue
         ev = metric_evidence(start, end, "bpm", len(valid_days), valid_days[-1] if valid_days else None)
+        ev.update(source="all_samples", aggregation="mean_of_samples", weighting="sample",
+                  resting_bpm_aggregation="min_of_resting_samples")
         if detail == "summary":
             return _ok({
                 "overall": summary.get("overall"),

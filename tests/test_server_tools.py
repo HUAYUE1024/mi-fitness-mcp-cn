@@ -496,3 +496,23 @@ async def test_explicit_metrics_scope_insights_and_schema_matches_today(demo_ser
     reply = await server._on_call_tool(None, params)
     quality = reply.structured_content["data"]["evidence"]["sleep"]["quality"]
     assert quality == "in_progress" and quality in server._METRIC_EVIDENCE_SCHEMA["properties"]["quality"]["enum"]
+
+
+async def test_agent_hr_summary_weights_observed_days_not_weeks(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp.models import HeartRateSample
+
+    demo_server.upsert("heart_rate", [
+        HeartRateSample(id=f"r{i}", user_id=DEMO_USER_ID, provider="mi_fitness", source_type="cloud_session",
+                        bpm=bpm, sample_type="resting", timestamp=f"2000-05-{d:02}T08:00:00+08:00")
+        for i, (d, bpm) in enumerate([(6, 60), (7, 60), (8, 90)])
+    ])
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    args = {"metric": "resting_heart_rate", "detail": "summary", "granularity": "week",
+            "start_date": "2000-05-06", "end_date": "2000-05-08"}
+    reply = await server._on_call_tool(None, SimpleNamespace(name="query_metric_series", arguments=args))
+    summary = reply.structured_content["data"]["summary"]
+    assert summary["points"] == 2 and summary["avg"] == 70 and summary["avg_weighting"] == "day"
+    assert "按有效日等权" in reply.content[0].text

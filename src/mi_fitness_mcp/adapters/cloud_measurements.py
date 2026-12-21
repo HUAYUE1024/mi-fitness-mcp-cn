@@ -43,6 +43,13 @@ class MeasurementRecords:
                 duration_minutes = max(0, (int(end_ts) - int(start_ts)) // 60)
 
             workout_id = f"{item.get('sid', self.user_id)}_{item.get('key', 'workout')}_{item.get('time', start_ts)}"
+            # Zero is a reading, not a request to fall back to an alternate field.
+            calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
+            if calories is None:
+                calories = self._parse_non_negative_float(payload.get("total_cal"), field="total_cal")
+            steps = self._parse_non_negative_int(payload.get("steps"), field="steps")
+            if steps is None:
+                steps = self._parse_non_negative_int(payload.get("total_steps"), field="total_steps")
             yield Workout(
                 id=f"mi_fitness_workout_{workout_id}",
                 provider="mi_fitness",
@@ -61,15 +68,13 @@ class MeasurementRecords:
                 start_at=start_at,
                 end_at=end_at,
                 duration_minutes=duration_minutes,
-                distance_m=self._optional_float(payload.get("distance"), field="distance"),
-                calories_kcal=self._optional_float(payload.get("calories"), field="calories")
-                or self._optional_float(payload.get("total_cal"), field="total_cal"),
+                distance_m=self._parse_non_negative_float(payload.get("distance"), field="distance"),
+                calories_kcal=calories,
                 avg_heart_rate_bpm=self._optional_int(payload.get("avg_hrm"), field="avg_hrm"),
                 max_heart_rate_bpm=self._optional_int(payload.get("max_hrm"), field="max_hrm"),
                 avg_pace_sec_per_km=self._optional_float(payload.get("avg_pace"), field="avg_pace"),
                 max_pace_sec_per_km=self._optional_float(payload.get("max_pace"), field="max_pace"),
-                total_steps=self._optional_int(payload.get("steps"), field="steps")
-                or self._optional_int(payload.get("total_steps"), field="total_steps"),
+                total_steps=steps,
             )
 
     async def iter_body_measurements(

@@ -174,7 +174,7 @@ class StorageQueries:
         where: dict[str, Any] | None = None,
         daily_metric: str | None = None,
     ) -> list[dict[str, Any]]:
-        """Latest row in the range, or latest non-null metric per local day."""
+        """Latest row in range, or latest per day (non-null readings, but actual last workout)."""
         table = TABLES[data_type]
         col = table.time_col
         select = self._select_clause(table, columns)
@@ -184,7 +184,8 @@ class StorageQueries:
         if daily_metric is not None:
             if daily_metric not in table.field_names:
                 raise ValueError(f"{data_type} 没有字段 {daily_metric!r}")
-            where_sql += f" AND {daily_metric} IS NOT NULL"
+            if data_type != "workouts":
+                where_sql += f" AND {daily_metric} IS NOT NULL"
         sql = f"SELECT rowid, {select} FROM {table.name} WHERE {where_sql}"
 
         def candidates(conn: sqlite3.Connection) -> Iterator[sqlite3.Row]:
@@ -663,18 +664,19 @@ class StorageQueries:
 
     def period_workout_stats(
         self, user_id: str, start_date: str, end_date: str
-    ) -> tuple[int, int, float]:
-        """Single-scan count, total minutes, and total kcal for workouts in range."""
+    ) -> tuple[dict[str, dict[str, Any]], set[str]]:
+        """Read session and field counts together with sync proof from the same snapshot."""
         table = TABLES["workouts"]
         where_sql, params = self._range_filter(table, user_id, start_date, end_date, None)
         sql = (
-            f"SELECT COUNT(*) AS n, COALESCE(SUM(duration_minutes), 0) AS mins, "
-            f"COALESCE(SUM(calories_kcal), 0.0) AS kcal "
-            f"FROM {table.name} WHERE {where_sql}"
+            "SELECT substr(start_at, 1, 10) AS day, COUNT(*) AS sessions, "
+            "SUM(duration_minutes) AS duration_minutes, COUNT(calories_kcal) AS kcal_count, "
+            "SUM(calories_kcal) AS calories_kcal "
+            f"FROM {table.name} WHERE {where_sql} GROUP BY day ORDER BY day"
         )
-        with self._get_connection() as conn:
-            row = conn.execute(sql, params).fetchone()
-        return int(row["n"]), int(row["mins"]), float(row["kcal"])
+        with self._read_snapshot() as conn:
+            rows = {row["day"]: dict(row) for row in conn.execute(sql, params)}
+            return rows, set(self.synced_days(user_id, "workouts", start_date, end_date))
 
     def daily_activity_days(self, user_id: str, start_date: str, end_date: str) -> list[dict[str, Any]]:
         """Merge devices by maximum, retaining NULL for days without observed steps."""

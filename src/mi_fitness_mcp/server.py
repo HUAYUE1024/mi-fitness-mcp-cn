@@ -56,6 +56,7 @@ _STRUCTURED_TOOLS = frozenset({
     "get_period_report",
     "get_personal_insights",
     "query_metric_series",
+    "query_workouts",
     "get_sleep_summary",
     "get_heart_rate_summary",
     "get_personal_records",
@@ -72,6 +73,21 @@ _METRIC_EVIDENCE_SCHEMA = {
         "source": {"type": ["string", "null"]},
         "quality": {"type": "string", "enum": ["complete", "partial", "empty", "in_progress", "future"]},
         "sample_count": {"type": "integer", "minimum": 0},
+        "aggregation": {"type": "string"},
+        "fields": {"type": "object", "description": "Per-field evidence; a complete count does not prove calorie coverage."},
+        "note": {"type": "string"},
+        "weighting": {"enum": ["day", "sample"]},
+        "day_mean": {"type": ["number", "null"], "description": "Equal-day mean across the requested range."},
+        "field_coverage": {
+            "type": "object",
+            "required": ["total_records", "observed_records", "missing_records", "ratio"],
+            "properties": {
+                "total_records": {"type": "integer", "minimum": 0},
+                "observed_records": {"type": "integer", "minimum": 0},
+                "missing_records": {"type": "integer", "minimum": 0},
+                "ratio": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
+            },
+        },
         "coverage": {
             "type": "object",
             "required": ["days_in_range", "observed_days", "missing_days", "ratio"],
@@ -79,6 +95,9 @@ _METRIC_EVIDENCE_SCHEMA = {
                 "days_in_range": {"type": "integer", "minimum": 1},
                 "observed_days": {"type": "integer", "minimum": 0},
                 "missing_days": {"type": "integer", "minimum": 0},
+                "synced_days": {"type": "integer", "minimum": 0},
+                "synced_empty_days": {"type": "integer", "minimum": 0},
+                "not_applicable_days": {"type": "integer", "minimum": 0},
                 "ratio": {"type": "number", "minimum": 0, "maximum": 1},
             },
         },
@@ -216,11 +235,34 @@ async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
         if params.name == "get_health_context":
             for key, item in data["metrics"].items():
                 value = "未知" if item["value"] is None else f'{item["value"]} {item["unit"]}'
-                parts.append(f'{key}: {value}（覆盖 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
-        elif "count" in data:
-            parts.append(f'{data["count"]} 个点')
+                label = "静息心率（按样本）" if key == "heart_rate" else key
+                parts.append(f'{label}: {value}（覆盖 {item["observed_days"]} 天，缺 {item["missing_days"]} 天）')
+            if "workouts" in data["metrics"]:
+                kcal = data["metrics"]["workouts"]["workout_kcal"]
+                field = data["evidence"]["workouts"]["fields"]["workout_kcal"]
+                parts.append("运动热量未知" if kcal is None else f"运动热量 {kcal} kcal")
+                if field.get("note"):
+                    coverage = field["field_coverage"]
+                    parts.append(f'{field["note"]}（{coverage["observed_records"]}/{coverage["total_records"]} 次）')
+        elif params.name == "query_metric_series":
+            metric = data["metric"]
+            ev = data["evidence"][metric]
+            cov = ev["coverage"]
+            parts.append(f'{metric}: {data["count"]} 个点，缺 {cov["missing_days"]} 天')
+            if ev.get("weighting"):
+                by_day = data.get("summary", {}).get("avg_weighting") == "day" or ev["weighting"] == "day"
+                parts.append("按有效日等权" if by_day else "按样本平均")
+            if cov.get("not_applicable_days"):
+                parts.append(f'{cov["not_applicable_days"]} 天已同步无运动')
+            if ev.get("note"):
+                parts.append(ev["note"])
         else:
             parts.append("结果见 structuredContent")
+            if params.name == "get_period_report":
+                if "avg_resting_heart_rate" in data["metrics"]:
+                    parts.append("心率按样本平均")
+                if note := data["evidence"].get("workout_kcal", {}).get("note"):
+                    parts.append(note)
         text = f'{payload["data_mode"]} {span} · {"；".join(parts)}。'
     content = [TextContent(type="text", text=text)]
     is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
@@ -236,7 +278,9 @@ app = Server(
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
         "set compare='none' and include_baseline=false. Use structuredContent. Agent daily series/charts: 31 days max. "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
-        "and data_through. Missing is not zero. Never ask for login secrets. Do not diagnose from these data."
+        "and data_through. Missing is not zero. Check field_coverage before quoting workout totals. "
+        "Do not substitute all HR for resting HR or mix sample- and day-weighted means. "
+        "Never ask for login secrets. Do not diagnose from these data."
     ),
     on_list_tools=_on_list_tools,
     on_call_tool=_on_call_tool,

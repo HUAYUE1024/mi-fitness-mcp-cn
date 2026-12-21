@@ -142,6 +142,7 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
     extra_structured = {
         "get_personal_insights": {"end_date": window["end_date"]},
         "get_health_context": {"days": 7, "end_date": window["end_date"], "detail": "compact"},
+        "query_workouts": {**window, "detail": "summary"},
         "get_sleep_summary": window,
         "get_heart_rate_summary": window,
         "get_personal_records": {"step_goal": 8000},
@@ -207,6 +208,19 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
             if name == "get_period_report":
                 assert set(response.structured_content["data"]["metrics"]) == {"avg_sleep_minutes"}
             assert response.structured_content["data_mode"] == "demo"
+        bundle = await client.call_tool("get_health_context", {
+            **window, "metrics": ["workouts", "heart_rate"], "compare": "none",
+        })
+        evidence = bundle.structured_content["data"]["evidence"]
+        assert not bundle.is_error and "按样本" in bundle.content[0].text
+        assert "field_coverage" in evidence["workouts"]["fields"]["workout_kcal"]
+        assert evidence["heart_rate"]["weighting"] == "sample"
+        trend = await client.call_tool("query_metric_series", {
+            **window, "metric": "resting_heart_rate", "granularity": "week",
+        })
+        assert trend.structured_content["data"]["evidence"]["resting_heart_rate"]["weighting"] == "day"
+        assert not trend.is_error and "按有效日等权" in trend.content[0].text
+        assert (await client.call_tool("query_workouts", window)).is_error
         assert (await client.call_tool("sync_data", {})).is_error
     print("PASS agent stdio: 5 read-only tools, structured results + short text, direct sync blocked; CLI brief", flush=True)
 

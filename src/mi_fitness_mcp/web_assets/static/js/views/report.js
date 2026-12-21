@@ -14,7 +14,8 @@ const ROWS = [
   ['total_steps', '总步数', '步'], ['avg_daily_steps', '日均步数', '步'],
   ['total_distance_km', '总距离', 'km', 2], ['total_active_kcal', '活动消耗', 'kcal'],
   ['workout_count', '运动次数', '次'], ['workout_minutes', '运动时长', '分钟'],
-  ['avg_heart_rate', '平均心率', 'bpm', 1], ['avg_resting_heart_rate', '平均静息心率', 'bpm', 1],
+  ['workout_kcal', '运动消耗', 'kcal', 2],
+  ['avg_heart_rate', '平均心率（按样本）', 'bpm', 1], ['avg_resting_heart_rate', '平均静息心率（按样本）', 'bpm', 1],
   ['avg_spo2', '平均血氧', '%', 1], ['avg_stress', '平均压力', '分', 1],
   ['avg_sleep_minutes', '平均睡眠', '分钟'],
 ];
@@ -55,6 +56,9 @@ function summary(r) {
       <p>本期 / 上期：活动 ${c.current.activity_days} / ${c.previous.activity_days} 天，步数 ${c.current.steps_days} / ${c.previous.steps_days} 天，
       主睡眠 ${c.current.sleep_days} / ${c.previous.sleep_days} 天，心率 ${num(c.current.heart_rate_samples)} / ${num(c.previous.heart_rate_samples)} 条，
       血氧 ${num(c.current.spo2_samples)} / ${num(c.previous.spo2_samples)} 条，压力 ${num(c.current.stress_samples)} / ${num(c.previous.stress_samples)} 条。</p>
+      ${[['本期', c.current, r.metrics], ['上期', c.previous, r.previous_metrics]].map(([period, stats, metrics]) =>
+        stats.workout_kcal_records < metrics.workout_count
+          ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
       <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。只有两个周期数据都完整才显示变化率。</p>
     </div>` : ''}
   </section>`;
@@ -159,7 +163,7 @@ function previewBrief(r, metric) {
       value: metricValue(r.metrics, key), unit: metric === 'workout_minutes' ? 'min' : ev.unit,
       observed_days, missing_days, data_through: ev.data_through,
       in_progress_days, future_days, complete_days, denominator_days,
-      source: ev.source, aggregation: ev.aggregation,
+      source: ev.source, aggregation: ev.aggregation, weighting: ev.weighting,
       quality: ev.quality ?? (future_days === r.period.days ? 'future' : in_progress_days && !missing_days
         ? 'in_progress' : !observed_days ? 'empty' : missing_days || future_days ? 'partial' : 'complete'),
     } },

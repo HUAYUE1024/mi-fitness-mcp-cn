@@ -146,10 +146,12 @@ export default {
     const data = res.ok && Array.isArray(res.data) ? res.data : [];
     const evidence = res.ok && res.raw?.evidence?.[metric];
     const coverage = evidence?.coverage;
-    const fallback = evidence?.source === 'all_heart_rate_fallback';
-    const label = fallback ? '最低心率（非静息）' : aggregation === 'avg' ? `日均${name}` : name;
+    const label = aggregation === 'avg' ? `日均${name}` : name;
     const vals = data.map((d) => d.value);
-    const digits = ['weight_kg', 'bmi', 'body_fat_pct'].includes(metric) ? 1 : 0;
+    const byDay = evidence?.weighting === 'day';
+    const avg = evidence?.day_mean ?? mean(vals);
+    const digits = metric === 'workout_kcal' ? 2 :
+      ['weight_kg', 'bmi', 'body_fat_pct', 'resting_heart_rate', 'avg_heart_rate'].includes(metric) ? 1 : 0;
     const fmt = (v) => `${num(v, digits)}${unit ? ` ${unit}` : ''}`;
 
     destroyChartsIn(root);
@@ -187,11 +189,13 @@ export default {
             ${seg([['sum', '合计'], ['avg', '有效日均']], aggregation, 'data-aggregate', '统计方式')}</div>` : ''}
         </div>
         ${coverage ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>有效 ${coverage.observed_days} / ${coverage.days_in_range} 天 · 缺 ${coverage.missing_days} 天${evidence.data_through ? ` · 最后记录 ${evidence.data_through}` : ''}</span></div>` : ''}
-        ${fallback ? html`<p class="muted trend-note">区间内没有静息心率记录，图表和覆盖率使用普通心率的最低值。</p>` : ''}
+        ${metric === 'resting_heart_rate' && evidence?.source === 'none' ? html`<p class="muted trend-note">没有静息心率记录。如需查看全部样本，请选择「平均心率」。</p>` : ''}
+        ${evidence?.weighting && data.length ? html`<p class="muted trend-note">每日按样本平均，汇总时各有效日等权。区间报告按样本等权。</p>` : ''}
+        ${evidence?.note ? html`<p class="muted trend-note">${evidence.note}（${evidence.field_coverage.observed_records} / ${evidence.field_coverage.total_records} 次）。</p>` : ''}
         ${aggregation === 'avg' ? html`<p class="muted trend-note">日均按有记录的天数计算，含 0，不补缺测。</p>` : ''}
         ${data.length ? html`
           <div class="grid g-4 trend-stats">
-            ${[[gran === 'day' ? '平均' : '各周期平均', fmt(mean(vals))], ['最高', fmt(vals.reduce((a, b) => Math.max(a, b)))], ['最低', fmt(vals.reduce((a, b) => Math.min(a, b)))], ['数据点', String(data.length)]].map(([k, v]) => html`
+            ${[[byDay ? '有效日均' : gran === 'day' ? '平均' : '各周期平均', fmt(avg)], ['最高', fmt(vals.reduce((a, b) => Math.max(a, b)))], ['最低', fmt(vals.reduce((a, b) => Math.min(a, b)))], ['数据点', String(data.length)]].map(([k, v]) => html`
               <div class="trend-kpi"><div class="eyebrow">${k}</div><div class="num">${v}</div></div>`)}
           </div>
           <div id="chart"></div>`
@@ -200,7 +204,7 @@ export default {
       ${data.length ? html`<section class="card">
         <div class="card-head"><div><h2>明细</h2><p>${label}，最近 ${Math.min(60, data.length)} 条</p></div></div>
         <div class="table-wrap"><table class="table"><thead><tr><th>日期</th><th class="r">${label}</th></tr></thead>
-          <tbody>${data.slice(-60).reverse().map((d) => html`<tr><td class="num">${d.date}${gran === 'day' ? html` <span class="weekday-tag">周${weekdayShort(d.date)}</span>` : ''}</td><td class="r num">${fmt(d.value)}</td></tr>`)}</tbody></table></div>
+          <tbody>${data.slice(-60).reverse().map((d) => html`<tr><td class="num">${d.date}${gran === 'day' ? html` <span class="weekday-tag">周${weekdayShort(d.date)}</span>` : ''}</td><td class="r num">${fmt(d.value)}${d.field_coverage?.missing_records ? html` <small>仅 ${d.field_coverage.observed_records}/${d.field_coverage.total_records} 次</small>` : ''}</td></tr>`)}</tbody></table></div>
       </section>` : ''}
     `);
     const el = root.querySelector('#chart');

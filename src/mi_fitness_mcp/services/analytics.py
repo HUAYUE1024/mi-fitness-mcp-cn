@@ -18,9 +18,12 @@ from mi_fitness_mcp.services.query_service import (
     _date,
     _day,
     _pct_change,
+    _quality_label,
     _round,
     main_sleep_by_day,
     metric_evidence,
+    workout_evidence,
+    workout_total,
 )
 from mi_fitness_mcp.storage import validate_date
 from mi_fitness_mcp.storage.queries import timestamp_key
@@ -31,16 +34,6 @@ DEFAULT_CONTEXT_METRICS = ("sleep", "steps", "heart_rate", "stress", "spo2")
 ALL_TIME = ("1970-01-01", "2100-01-01")
 _CHART_GROUP = {"steps": "steps", "sleep_minutes": "sleep", "avg_heart_rate": "heart_rate",
                 "workout_minutes": "workouts"}
-
-
-def _quality_label(coverage: dict) -> str:
-    if coverage.get("future_days") == coverage["days_in_range"]:
-        return "future"
-    if coverage.get("in_progress_days") and not coverage["missing_days"]:
-        return "in_progress"
-    if not coverage["observed_days"]:
-        return "empty"
-    return "complete" if coverage["observed_days"] == coverage["days_in_range"] else "partial"
 
 
 def _rich_evidence(
@@ -206,8 +199,10 @@ class AnalyticsService(QueryService):
                 for key, value in current["metrics"].items():
                     if key.endswith("_change") or value is None:
                         continue
-                    comparable = all(_quality_label(window["evidence"][key]["coverage"]) == "complete"
-                                     for window in (current, previous))
+                    comparable = all(
+                        (ev.get("quality") or _quality_label(ev["coverage"])) == "complete"
+                        for ev in (current["evidence"][key], previous["evidence"][key])
+                    )
                     change = _pct_change(value, previous["metrics"][key]) if comparable else None
                     if change is not None:
                         result["change_pct"][key] = change
@@ -326,6 +321,7 @@ class AnalyticsService(QueryService):
                 source = ("resting" if count else "none") if i else "all_samples"
                 put("avg_" + key, self.db.sample_mean(sum(r[i] for r in heart), count), "bpm", days,
                     source=source, sample_count=count)
+                evidence["avg_" + key].update(aggregation="mean_of_samples", weighting="sample")
         for key, unit in (("spo2", "%"), ("stress", "score")):
             if key not in wanted:
                 continue
@@ -336,17 +332,20 @@ class AnalyticsService(QueryService):
             if key == "spo2":
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
-            count, minutes, kcal = self.db.period_workout_stats(uid, start, end)
-            synced = set(self.db.synced_days(uid, "workouts", start, end))
-            recorded = self._valid_days_in_range("workouts", start, end) if count else []
-            days = synced.union(recorded)
-            complete = len(synced) == (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
-            source = "device_recorded" if count else "synced_empty" if complete else (
-                "partial_sync" if synced else "no_sync_evidence"
-            )
-            for name, value, unit in (("count", count, "sessions"), ("minutes", minutes, "min"), ("kcal", round(kcal), "kcal")):
-                put("workout_" + name, value if count or complete else None, unit, days, source=source)
-            cov.update(workout_synced_days=len(synced), workout_recorded_days=len(recorded))
+            rows, synced = self._workout_days(start, end, force_refresh=force_refresh)
+            recorded = set(rows)
+            count = sum(r["sessions"] for r in rows.values())
+            kcal_count = sum(r["kcal_count"] for r in rows.values())
+            cov.update(workout_synced_days=len(synced), workout_recorded_days=len(recorded),
+                       workout_kcal_records=kcal_count)
+            for key, column, unit in (("workout_count", "sessions", "sessions"),
+                                      ("workout_minutes", "duration_minutes", "min"),
+                                      ("workout_kcal", "calories_kcal", "kcal")):
+                observed = {d: row[column] for d, row in rows.items() if row[column] is not None}
+                measured = kcal_count if key == "workout_kcal" else count
+                ev = workout_evidence(start, end, unit, synced, recorded, set(observed), total=count, measured=measured)
+                evidence[key] = ev
+                values[key] = workout_total(observed.values(), ev)
         if "weight" in wanted:
             weights = self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
             weights.sort(key=lambda r: timestamp_key(r["timestamp"]))
@@ -628,10 +627,11 @@ class AnalyticsService(QueryService):
 
         def _compute() -> list[dict[str, Any]]:
             report = []
+            primary = {"daily_activity": "steps", "sleep": "sleep_minutes", "heart_rate": "resting_heart_rate"}
             for data_type in wanted:
                 present = set()
-                if primary_only and data_type in ("daily_activity", "sleep"):
-                    metric = "steps" if data_type == "daily_activity" else "sleep_minutes"
+                if primary_only and data_type in primary:
+                    metric = primary[data_type]
                     points = self.get_metric_series(metric, start_date, end_date, force_refresh=force_refresh)
                     dates = (p["date"] for p in points)
                 else:
@@ -745,14 +745,6 @@ class AnalyticsService(QueryService):
                     gap_types.append(data_type)
                 ev = rep_evidence[rep_key]
                 val = rep_metrics.get(rep_key)
-                if (
-                    name == "heart_rate"
-                    and val is None
-                    and rep_metrics.get("avg_heart_rate") is not None
-                ):
-                    rep_key = "avg_heart_rate"
-                    val = rep_metrics["avg_heart_rate"]
-                    ev = {**rep_evidence["avg_heart_rate"], "source": "all_samples_fallback"}
                 evidence[name] = ev
                 entry: dict[str, Any] = {
                     "value": val,
@@ -761,12 +753,11 @@ class AnalyticsService(QueryService):
                     "missing_days": ev["coverage"]["missing_days"],
                     "coverage": round(ev["coverage"]["ratio"], 3),
                     "data_through": ev["data_through"],
-                    "quality": _quality_label(ev["coverage"]),
+                    "quality": ev.get("quality") or _quality_label(ev["coverage"]),
                 }
-                if "aggregation" in ev:
-                    entry["aggregation"] = ev["aggregation"]
-                if "source" in ev:
-                    entry["source"] = ev["source"]
+                for field in ("aggregation", "weighting", "source"):
+                    if field in ev:
+                        entry[field] = ev[field]
                 if compare == "previous_period":
                     entry["previous_value"] = rep_prev.get(rep_key)
                     if rep_key in rep_change:
@@ -788,11 +779,16 @@ class AnalyticsService(QueryService):
                 if name == "steps":
                     entry["total_steps"] = rep_metrics.get("total_steps")
                 elif name == "heart_rate":
+                    entry["statistic"] = rep_key
+                    evidence[name] = {**ev, "fields": {"avg_heart_rate": rep_evidence["avg_heart_rate"]}}
                     entry["avg_heart_rate"] = rep_metrics.get("avg_heart_rate")
                     entry["avg_resting_heart_rate"] = rep_metrics.get("avg_resting_heart_rate")
                 elif name == "spo2":
                     entry["min_spo2"] = rep_metrics.get("min_spo2")
                 elif name == "workouts":
+                    entry["statistic"] = rep_key
+                    entry["workout_kcal_quality"] = rep_evidence["workout_kcal"]["quality"]
+                    evidence[name] = {**ev, "fields": {k: rep_evidence[k] for k in ("workout_minutes", "workout_kcal")}}
                     entry["workout_minutes"] = rep_metrics.get("workout_minutes")
                     entry["workout_kcal"] = rep_metrics.get("workout_kcal")
                     wm_base = baseline.get("workout_minutes", {}).get("mean")

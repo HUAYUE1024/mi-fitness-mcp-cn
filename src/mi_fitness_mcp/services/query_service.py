@@ -3,7 +3,7 @@
 import base64
 import calendar
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
@@ -122,6 +122,66 @@ def metric_evidence(
             "coverage": coverage}
 
 
+def _quality_label(coverage: dict) -> str:
+    if coverage.get("future_days") == coverage["days_in_range"]:
+        return "future"
+    if coverage.get("in_progress_days") and not coverage["missing_days"]:
+        return "in_progress"
+    if not coverage["observed_days"]:
+        return "empty"
+    eligible = coverage["days_in_range"] - coverage.get("not_applicable_days", 0)
+    return "complete" if coverage["observed_days"] == eligible else "partial"
+
+
+def field_coverage(total: int, observed: int) -> dict:
+    return {"total_records": total, "observed_records": observed, "missing_records": total - observed,
+            "ratio": observed / total if total else None}
+
+
+def workout_evidence(
+    start: str, end: str, unit: str, synced: set[str] | None, recorded: set[str], observed: set[str],
+    *, total: int, measured: int, additive: bool = True,
+) -> dict:
+    """Closed days without a session prove a zero total, never a latest/min/max reading."""
+    empty = synced - recorded if synced is not None else set()
+    days = observed | empty if additive else observed
+    ev = metric_evidence(start, end, unit, len(days), max(days, default=None))
+    cov = ev["coverage"]
+    if synced is not None:
+        cov.update(synced_days=len(synced), synced_empty_days=len(empty))
+    if not additive and empty:
+        denominator = cov.get("denominator_days", cov["days_in_range"]) - len(empty)
+        missing = cov["missing_days"] - len(empty)
+        cov.update(not_applicable_days=len(empty), denominator_days=denominator, missing_days=missing,
+                   ratio=(denominator - missing) / denominator if denominator else 0.0)
+    ev["quality"] = _quality_label(cov)
+    ev["field_coverage"] = field_coverage(total, measured)
+    if not total and synced is None:
+        ev["source"] = "no_matching_records"
+    elif not total:
+        ev["source"] = "synced_empty" if len(synced) == cov["days_in_range"] else (
+            "partial_sync" if synced else "no_sync_evidence"
+        )
+    elif not measured:
+        ev.update(source="field_missing", quality="empty", data_through=None)
+    elif measured < total:
+        ev.update(source="device_recorded", quality="partial")
+    else:
+        ev["source"] = "device_recorded"
+    if measured < total:
+        name = "热量" if unit.startswith("kcal") else "距离"
+        ev["note"] = f"仅统计有{name}记录的运动" if measured else f"运动未记录{name}"
+    return ev
+
+
+def workout_total(values: Iterable[float], evidence: dict) -> float | None:
+    """An empty sum is zero only with proof of no sessions, never for missing fields."""
+    if not evidence["field_coverage"]["observed_records"]:
+        return 0 if evidence["source"] == "synced_empty" else None
+    total = sum(values)
+    return round(total / 1000, 3) if evidence["unit"] == "km" else round(total, 2)
+
+
 def main_sleep_by_day(sessions: list[dict]) -> dict[str, int]:
     """Mean main-session minutes per wake date. Callers request non-naps only."""
     nights: dict[str, list[int]] = {}
@@ -193,6 +253,13 @@ def decode_cursor(
     if expected_scope is not None and "s" in obj and obj["s"] != expected_scope:
         raise ValueError("Pagination cursor does not match the current query range or filters")
     return obj["t"], obj["r"]
+
+
+def _bucket(day: str, granularity: str) -> str:
+    if granularity == "week":
+        dt = date.fromisoformat(day)
+        return (dt - timedelta(days=dt.weekday())).isoformat()
+    return day[:7] + "-01" if granularity == "month" else day
 
 
 def _combine(values: list[float], how: str) -> float:
@@ -360,6 +427,13 @@ class QueryService:
             force_refresh=force_refresh,
         )
 
+    def _workout_days(self, start: str, end: str, *, force_refresh: bool) -> tuple[dict, set[str]]:
+        return self._cached(
+            "workout_days", {"s": start, "e": end}, end,
+            lambda: self.db.period_workout_stats(self.user_id, start, end),
+            force_refresh=force_refresh,
+        )
+
     def get_workouts(
         self,
         start_date: str,
@@ -407,6 +481,35 @@ class QueryService:
             _compute,
             force_refresh=force_refresh,
         )
+
+    def summarize_workouts(
+        self, start: str, end: str, workouts: list[dict], *, filtered: bool, count_only: bool,
+    ) -> dict:
+        # No match for a filter does not prove an empty workout day.
+        synced = None if filtered else set(self.db.synced_days(self.user_id, "workouts", start, end))
+        days = {w["start_at"][:10] for w in workouts}
+        n = len(workouts)
+
+        def evidence(unit: str, known: list[dict]) -> dict:
+            observed = {w["start_at"][:10] for w in known}
+            return workout_evidence(start, end, unit, synced, days, observed, total=n, measured=len(known))
+
+        fields = {"count": evidence("sessions", workouts)}
+        result = {"count": n, "evidence": fields, "count_scope": "matching_records"}
+        if count_only:
+            return result
+        by_type: dict[str, int] = {}
+        for w in workouts:
+            key = w["activity_type"] or "unknown"
+            by_type[key] = by_type.get(key, 0) + 1
+        result["by_type"] = by_type
+        for key, column, unit in (("total_duration_minutes", "duration_minutes", "min"),
+                                  ("total_distance_km", "distance_m", "km"),
+                                  ("total_calories_kcal", "calories_kcal", "kcal")):
+            known = [w for w in workouts if w[column] is not None]
+            fields[key] = evidence(unit, known)
+            result[key] = workout_total((w[column] for w in known), fields[key])
+        return result
 
     def get_body_measurements(
         self,
@@ -710,55 +813,58 @@ class QueryService:
         def _compute() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             data_type, column, natural = SERIES_METRICS[metric]
             is_resting = metric == "resting_heart_rate"
-            if granularity == "day":
-                daily_how = aggregation or natural
-            elif (
-                data_type != "daily_activity"
-                and natural != "sum"
-                and aggregation in ("min", "max", "latest")
+            how = aggregation or natural
+            daily_how = natural
+            if (
+                granularity == "day"
+                or (data_type == "workouts" and how == "latest")
+                or (data_type != "daily_activity" and natural != "sum" and how in ("min", "max", "latest"))
             ):
-                daily_how = aggregation
-            else:
-                daily_how = natural
-            daily = self._daily_values(
-                data_type,
-                column,
-                daily_how,
-                start_date,
-                end_date,
-                is_resting=is_resting,
-                force_refresh=force_refresh,
-            )
-            fallback = is_resting and not daily
-            if fallback:
-                # Preserve the range-wide compatibility rule, but don't present
-                # all-sample statistics as device-recorded resting heart rate.
-                daily = self._daily_values(
-                    data_type, column, daily_how, start_date, end_date, force_refresh=force_refresh,
-                )
+                daily_how = how
             unit = METRIC_UNITS[metric]
-            if (natural == "sum" or metric == "sleep_minutes") and granularity != "day" and aggregation == "avg":
+            if (natural == "sum" or metric == "sleep_minutes") and granularity != "day" and how == "avg":
                 unit += "/day"
-            evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
+
+            fields = {}
+            if data_type == "workouts":
+                daily, evidence, fields = self._workout_series(
+                    column, start_date, end_date, daily_how, granularity, unit, force_refresh=force_refresh,
+                )
+                evidence.update(aggregation=how, daily_aggregation=daily_how)
+            else:
+                daily = self._daily_values(
+                    data_type, column, daily_how, start_date, end_date,
+                    is_resting=is_resting, force_refresh=force_refresh,
+                )
+                evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
             if metric == "sleep_minutes":
                 evidence["aggregation"] = "mean_main_sleep_by_wake_date"
-            if is_resting:
-                source = "all_heart_rate_fallback" if fallback else "resting"
-                evidence["source"] = source if daily else None
+            if data_type == "heart_rate":
+                evidence.update(source=("resting" if is_resting else "all_samples") if daily else "none",
+                                daily_aggregation=daily_how, aggregation=how, quality=_quality_label(evidence["coverage"]))
+                if how == "avg":
+                    # Compute once before rounding or bucketing; partial weeks must not weigh like full weeks.
+                    evidence["day_mean"] = _combine([v for _, v in daily], "avg") if daily else None
+                    if granularity == "day":
+                        evidence.update(aggregation="mean_of_samples", weighting="sample")
+                    else:
+                        method = "mean_of_daily_means" if daily_how == "avg" else "mean_of_daily_maxima"
+                        evidence.update(aggregation=method, weighting="day")
+
             if granularity == "day":
-                return [{"date": d, "value": _round(v, 2)} for d, v in daily], evidence
+                points = [{"date": d, "value": _round(v, 2)} for d, v in daily]
+                if fields:
+                    for p in points:
+                        p["field_coverage"] = field_coverage(*fields.get(p["date"], (0, 0)))
+                return points, evidence
 
             buckets: dict[str, list[float]] = {}
             for day, value in daily:
-                if granularity == "week":
-                    dt = date.fromisoformat(day)
-                    key = (dt - timedelta(days=dt.weekday())).isoformat()
-                else:
-                    key = day[:7] + "-01"
-                buckets.setdefault(key, []).append(value)
-            how = aggregation or natural
+                buckets.setdefault(_bucket(day, granularity), []).append(value)
             points = []
             for key, values in sorted(buckets.items()):
+                if key in fields and not fields[key][1]:
+                    continue  # Empty synced days must not manufacture a zero for missing sessions.
                 day = date.fromisoformat(key)
                 if granularity == "week":
                     stop = date.fromordinal(min(day.toordinal() + 6, date.max.toordinal()))
@@ -768,6 +874,8 @@ class QueryService:
                     "date": key, "start_date": max(key, start_date), "end_date": min(stop.isoformat(), end_date),
                     "observed_days": len(values), "value": _round(_combine(values, how), 2),
                 })
+                if fields:
+                    points[-1]["field_coverage"] = field_coverage(*fields.get(key, (0, 0)))
             return points, evidence
 
         return self._cached(
@@ -777,6 +885,32 @@ class QueryService:
             _compute,
             force_refresh=force_refresh,
         )
+
+    def _workout_series(
+        self, column: str, start: str, end: str, how: str, granularity: str, unit: str, *, force_refresh: bool,
+    ) -> tuple[list[tuple[str, float]], dict, dict]:
+        rows, synced = self._workout_days(start, end, force_refresh=force_refresh)
+        if how == "sum":
+            values = dict.fromkeys(synced - rows.keys(), 0)
+            values.update((d, r[column]) for d, r in rows.items() if r[column] is not None)
+        else:
+            values = dict(self._daily_values("workouts", column, how, start, end, force_refresh=force_refresh))
+        total = sum(r["sessions"] for r in rows.values())
+        measured = sum(r["kcal_count"] for r in rows.values()) if column == "calories_kcal" else total
+        ev = workout_evidence(start, end, unit, synced, set(rows), values.keys() & rows.keys(),
+                              total=total, measured=measured, additive=how == "sum")
+        fields = {}
+        if measured < total:
+            # Include same-day omissions even when the subtotal and day coverage are both positive.
+            for day, row in rows.items():
+                counts = fields.setdefault(_bucket(day, granularity), [0, 0])
+                counts[0] += row["sessions"]
+                counts[1] += row["kcal_count"]
+            if how == "latest":
+                # A missing last session must not promote an earlier day's value to "latest".
+                last = {_bucket(day, granularity): day for day in rows}
+                values = {d: v for d, v in values.items() if last.get(_bucket(d, granularity)) in values}
+        return sorted(values.items()), ev, fields
 
     def _daily_values(
         self,
@@ -802,11 +936,6 @@ class QueryService:
                 start_date, end_date, include_naps=False, include_stages=False, force_refresh=force_refresh,
             )
             return sorted(main_sleep_by_day(sessions).items())
-        if data_type == "workouts" and how != "latest":
-            rows = self._daily_stats(data_type, column, start_date, end_date, force_refresh=force_refresh)
-            values = dict.fromkeys(self.db.synced_days(self.user_id, data_type, start_date, end_date), 0)
-            values.update((r["bucket"], r[how]) for r in rows)
-            return sorted(values.items())
         if how == "latest":
             where = {"sample_type": "resting"} if is_resting else None
             params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}
@@ -819,10 +948,11 @@ class QueryService:
                 ),
                 force_refresh=force_refresh,
             )
-            return [(r[time_col][:10], r[column]) for r in rows]
+            return [(r[time_col][:10], r[column]) for r in rows if r[column] is not None]
 
         return [
-            (r["bucket"], r[how]) for r in self._daily_stats(
+            (r["bucket"], r["sum"] / r["count"] if data_type == "heart_rate" and how == "avg" else r[how])
+            for r in self._daily_stats(
                 data_type, column, start_date, end_date, is_resting=is_resting, force_refresh=force_refresh,
             )
         ]

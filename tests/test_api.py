@@ -274,7 +274,7 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
                 assert rest["evidence"] == data["evidence"]
 
 
-async def test_resting_series_labels_all_sample_fallback_for_rest_and_mcp(client, monkeypatch):
+async def test_resting_series_never_substitutes_passive_samples_for_rest_and_mcp(client, monkeypatch):
     from mi_fitness_mcp import server
     from mi_fitness_mcp.models import HeartRateSample
     from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -288,8 +288,15 @@ async def test_resting_series_labels_all_sample_fallback_for_rest_and_mcp(client
     monkeypatch.setattr(server, "query_service", AnalyticsService(db, DEMO_USER_ID))
     args = {"metric": "resting_heart_rate", "start_date": day, "end_date": day}
     rest = client.get("/api/metric-series", params=args).json()
-    assert rest["data"] == [{"date": day, "value": 75}]
-    assert rest["evidence"]["resting_heart_rate"]["source"] == "all_heart_rate_fallback"
+    assert rest["data"] == []
+    assert rest["evidence"]["resting_heart_rate"]["source"] == "none"
+    avg = client.get("/api/metric-series", params={**args, "metric": "avg_heart_rate"}).json()
+    assert avg["data"] == [{"date": day, "value": 75}]
+    ctx = server.query_service.get_health_context(metrics=["heart_rate"], start_date=day, end_date=day, compare="none")
+    assert ctx["metrics"]["heart_rate"]["value"] is None
+    assert ctx["metrics"]["heart_rate"]["avg_heart_rate"] == 75
+    assert ctx["evidence"]["heart_rate"]["fields"]["avg_heart_rate"]["coverage"]["observed_days"] == 1
+    assert ctx["gaps"][0]["missing_days"] == 1
     result = await server._on_call_tool(None, SimpleNamespace(name="query_metric_series", arguments=args))
     assert not result.is_error and result.structured_content == json.loads(result.content[0].text)
     assert result.structured_content["data"]["evidence"] == rest["evidence"]
@@ -1452,3 +1459,75 @@ def test_stored_api_key_is_not_a_bearer_and_revocation_still_works(client):
     assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 200
     assert client.delete("/api/auth/keys/" + key[:16]).status_code == 200
     assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 401
+
+
+async def test_workout_field_coverage_rest_mcp_and_agent(client, monkeypatch):
+    from mi_fitness_mcp import server
+    from mi_fitness_mcp.models import Workout
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    db = client.app.state.db
+    svc = AnalyticsService(db, DEMO_USER_ID)
+    monkeypatch.setattr(server, "query_service", svc)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    prior, day, after = "2000-05-01", "2000-05-02", "2000-05-03"
+    window = {"start_date": day, "end_date": day}
+
+    def session(d, h, kcal):
+        uid = f"{d}-{h}"
+        return Workout(id=uid, workout_id=uid, provider="mi_fitness", source_type="cloud_session",
+                       user_id=DEMO_USER_ID, activity_type="run", duration_minutes=60, calories_kcal=kcal,
+                       start_at=f"{d}T{h}:00:00+08:00", end_at=f"{d}T{h+1}:00:00+08:00")
+
+    async def tool(name, **args):
+        res = await server._on_call_tool(None, SimpleNamespace(name=name, arguments={**window, **args}))
+        assert not res.is_error and res.structured_content["status"] == "ok"
+        if not server.agent_mode:
+            assert res.structured_content == json.loads(res.content[0].text)
+        return res.structured_content["data"], res.content[0].text
+
+    db.upsert_with_cursor("workouts", [session(prior, 10, 50), session(day, 14, None)],
+                          DEMO_USER_ID, completed=(prior, after))
+    rest = client.get("/api/report", params={**window, "metrics": "workouts"}).json()["data"]
+    assert rest["metrics"] == {"workout_count": 1, "workout_minutes": 60, "workout_kcal": None}
+    ev = rest["evidence"]["workout_kcal"]
+    assert ev["source"] == "field_missing" and ev["quality"] == "empty" and ev["data_through"] is None
+    assert ev["coverage"]["observed_days"] == 0 and ev["field_coverage"]["missing_records"] == 1
+    assert not svc.get_metric_series("workout_kcal", day, day)
+    assert not svc.get_metric_series("workout_kcal", day, after, "week")
+    assert svc.get_period_report(day, after)["metrics"]["workout_kcal"] is None
+    summary, _ = await tool("query_workouts", detail="summary")
+    assert summary["total_calories_kcal"] is summary["total_distance_km"] is None
+    assert summary["evidence"]["total_calories_kcal"] == ev
+
+    db.upsert("workouts", [session(day, 12, 0)])
+    assert svc.get_metric_series("workout_kcal", day, day)[0]["value"] == 0
+    assert not svc.get_metric_series("workout_kcal", day, day, aggregation="latest")
+    assert not svc.get_metric_series("workout_kcal", prior, day, "week", "latest")
+    no_matches, _ = await tool("query_workouts", detail="summary", activity_types=["swim"])
+    assert no_matches["count"] == 0 and no_matches["total_calories_kcal"] is None
+    assert no_matches["evidence"]["count"]["source"] == "no_matching_records"
+    assert "synced_empty_days" not in no_matches["evidence"]["count"]["coverage"]
+    raw, _ = await tool("query_workouts", fields=["calories_kcal"])
+    assert {w["calories_kcal"] for w in raw["workouts"]} == {None, 0}
+    db.upsert("workouts", [session(day, 10, 25.5)])
+    report, _ = await tool("get_period_report", metrics=["workouts"])
+    assert report["metrics"]["workout_kcal"] == 25.5
+    assert "workout_kcal" not in report["change_pct"] and "workout_count" in report["change_pct"]
+    field = report["evidence"]["workout_kcal"]
+    assert field["quality"] == "partial" and field["field_coverage"]["observed_records"] == 2
+    assert field["field_coverage"]["total_records"] == 3
+    compact, _ = await tool("query_metric_series", metric="workout_kcal", granularity="week", detail="compact")
+    assert compact["series"][0][compact["columns"].index("field_coverage")] == field["field_coverage"]
+    assert compact["evidence"]["workout_kcal"]["quality"] == "partial"
+    summary, _ = await tool("query_workouts", detail="summary")
+    assert summary["total_calories_kcal"] == 25.5 and summary["total_duration_minutes"] == 180
+    monkeypatch.setattr(server, "agent_mode", True)
+    ctx, text = await tool("get_health_context", metrics=["workouts"], compare="none")
+    assert ctx["metrics"]["workouts"]["workout_kcal"] == 25.5
+    assert ctx["evidence"]["workouts"]["fields"]["workout_kcal"] == field
+    assert "仅统计有热量记录的运动" in text and "25.5 kcal" in text
+    db.upsert("workouts", [session(after, 11, 10)])
+    next_report = svc.get_period_report(after, after, metrics=["workouts"])
+    assert next_report["metrics"]["workout_kcal"] == 10
+    assert "workout_kcal" not in next_report["change_pct"]  # Previous period was only a subtotal.

@@ -107,9 +107,8 @@ export default {
     }
     const { overview: o, report, series, evidence, personal } = res.data;
     primeTrendCache(start, end, series, evidence);
-    const fallback = evidence?.resting_heart_rate?.source === 'all_heart_rate_fallback';
     const t = o.today, night = o.sleep_last_night;
-    const options = [['steps', '步数'], ['resting_heart_rate', '心率'], ['stress', '压力']];
+    const options = [['steps', '步数'], ['resting_heart_rate', '静息心率'], ['stress', '压力']];
     const sid = ++svgSeq;
     const hazeId = `haze-${sid}`, ridgeId = `ridge-${sid}`;
 
@@ -146,25 +145,24 @@ export default {
         </section>
       </div>
       <div class="grid g-4 vitals">
-        ${metricTile('resting_heart_rate', num(o.resting_heart_rate), `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm`, fallback ? [] : series.resting_heart_rate)}
+        ${metricTile('resting_heart_rate', num(o.resting_heart_rate), `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm`, series.resting_heart_rate)}
         ${metricTile('sleep_minutes', night?.time_asleep_minutes != null ? num(night.time_asleep_minutes / 60, 1) : '—',
           night ? `${hm(night.start_at)} 入睡 · ${hm(night.end_at)} 醒来` : '当晚无记录', series.sleep_minutes)}
         ${metricTile('spo2', num(o.latest_spo2), `近 7 天最新 · 区间最低 ${num(report.metrics.min_spo2)}%`, series.spo2)}
         ${metricTile('stress', num(o.latest_stress), `近 7 天最新 · 区间均值 ${num(report.metrics.avg_stress)}`, series.stress)}
       </div>
       <div class="grid g-2">${sleepBreakdown(night)}${baseline(personal, o)}</div>
-      ${fallback ? html`<p class="muted">没有静息记录，心率趋势显示全部样本的每日最低心率，不作为静息读数。</p>` : ''}
+      ${evidence?.resting_heart_rate?.source === 'none' ? html`<p class="muted">没有静息心率记录。全部样本的平均心率可在「趋势」单独查看。</p>` : ''}
     `);
 
     const draw = (key) => {
       const data = series[key], isSteps = key === 'steps';
-      const [name, , color, unit] = METRICS[key];
-      const label = key === 'resting_heart_rate' && fallback ? '每日最低心率' : name;
+      const [label, , color, unit] = METRICS[key];
       const coverage = evidence?.[key]?.coverage;
       const avg = isSteps ? report.metrics.avg_daily_steps : mean(data.map((p) => p.value));
       root.querySelector('#c-summary').innerHTML = String(html`
         <a href="#trends" data-trend="${key}" aria-label="查看${label}详细趋势">
-          <b>${num(avg, isSteps ? 0 : 1)}</b> ${isSteps ? '步 / 日' : `${label}均值 ${unit}`} ${icon('next')}
+          <b>${num(avg, isSteps ? 0 : 1)}</b> ${isSteps ? '步 / 日' : `${label}${key === 'resting_heart_rate' ? '（按日等权）' : '均值'} ${unit}`} ${icon('next')}
         </a>
         <small>有效 ${num(coverage?.observed_days)} 天 · 缺 ${num(coverage?.missing_days)} 天</small>`);
       const el = root.querySelector('#c-steps');

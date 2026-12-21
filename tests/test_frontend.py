@@ -428,6 +428,13 @@ def test_report_draws_isolated_zero_and_does_not_bridge_missing_days(tmp_path):
         assert.doesNotMatch(board, /NaN|Infinity|undefined/);
         report.daily.steps.current.fill(null);
         assert.match(String(reportBoard(report)), /暂无每日步数记录/);
+        report.metrics = { workout_count: 2, workout_kcal: 0 };
+        report.previous_metrics = { workout_count: 1, workout_kcal: null };
+        report.coverage = { current: { workout_kcal_records: 1 }, previous: { workout_kcal_records: 0 } };
+        const table = String(reportBoard(report));
+        assert.match(table, /本期运动消耗：仅统计有热量记录的运动（1 \/ 2 次）/);
+        assert.match(table, /上期运动消耗：运动未记录热量/);
+        assert.match(table, /平均静息心率（按样本）/);
     """)
 
 
@@ -447,7 +454,26 @@ def test_activity_ring_and_spark_preserve_unknowns_and_measurements(tmp_path):
     """)
 
 
-def test_trends_coverage_aggregation_and_resting_proxy(tmp_path):
+def test_raw_workouts_render_zero_but_not_missing_calories(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { default: data } = await import('./js/views/data.js');
+        const { state } = await import('./js/state.js');
+        state.range = { start: '2026-04-06', end: '2026-04-07' };
+        const row = { activity_type: 'run', duration_minutes: 60 };
+        globalThis.fetch = async () => ({ status: 200, text: async () =>
+          JSON.stringify({data: [{...row, calories_kcal: 0}, {...row, calories_kcal: null}]}) });
+        const root = {isConnected: true, contains: () => true, addEventListener(_, fn) {
+          fn({target: {closest: s => s === '[data-seg]' ? {dataset:{seg:'workouts'}} : null}});
+        }};
+        data.init(root);
+        await new Promise(setImmediate);
+        assert.equal((root.innerHTML.match(/>0(?:\.00)? kcal</g) || []).length, 1);
+        assert.doesNotMatch(root.innerHTML, /null kcal/);
+    """)
+
+
+def test_trends_coverage_aggregation_and_measured_resting_only(tmp_path):
     _run_module_test(tmp_path, r"""
         import assert from 'node:assert/strict';
         const { default: trends } = await import('./js/views/trends.js');
@@ -464,18 +490,18 @@ def test_trends_coverage_aggregation_and_resting_proxy(tmp_path):
           const params = new URL(url, 'http://localhost').searchParams;
           const metric = params.get('metric');
           calls.push(params);
-          const fallback = metric === 'resting_heart_rate';
+          const resting = metric === 'resting_heart_rate';
           const evidence = {
             coverage: { observed_days: 2, days_in_range: 7, missing_days: 5 },
-            data_through: '2026-04-07', source: fallback ? 'all_heart_rate_fallback' : undefined,
+            data_through: '2026-04-07', source: resting ? 'none' : undefined,
           };
           const value = params.get('aggregation') === 'avg' ? 3000 : 6000;
           const data = url.startsWith('/api/dashboard')
             ? { overview: { date: state.range.end, today: { steps: 7999 }, last_7_days: {} },
                 report: { metrics: {} },
                 series: { steps: [], resting_heart_rate: [], sleep_minutes: [], spo2: [], stress: [] },
-                evidence: { resting_heart_rate: { source: 'all_heart_rate_fallback' } } }
-            : [{ date: state.range.start, value }];
+                evidence: { resting_heart_rate: { source: 'none' } } }
+            : resting ? [] : [{ date: state.range.start, value }];
           return { status: 200, text: async () => JSON.stringify({ data, evidence: { [metric]: evidence } }) };
         };
         trends.init(root);
@@ -497,12 +523,14 @@ def test_trends_coverage_aggregation_and_resting_proxy(tmp_path):
         trends.init(root);
         await trends.load(root);
         assert.match(root.innerHTML, /没有静息心率记录/);
-        assert.match(root.innerHTML, /最低心率（非静息）/);
+        assert.match(root.innerHTML, /请选择「平均心率」/);
+        assert.doesNotMatch(root.innerHTML, /最低心率/);
         const before = calls.length;
         await overview.load(root);
         assert.equal(calls.length, before + 1);
         assert.equal(calls.at(-1).get('compact'), 'true');
-        assert.match(root.innerHTML, /每日最低心率/);
+        assert.match(root.innerHTML, /没有静息心率记录/);
+        assert.doesNotMatch(root.innerHTML, /每日最低心率/);
         assert.match(root.innerHTML, /还差 1 步/);
     """)
 

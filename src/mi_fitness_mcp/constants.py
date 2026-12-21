@@ -45,7 +45,7 @@ SERIES_METRICS: dict[str, tuple[str, str, str]] = {
     "sleep_minutes": ("sleep", "time_asleep_minutes", "avg"),
     "workout_minutes": ("workouts", "duration_minutes", "sum"),
     "workout_kcal": ("workouts", "calories_kcal", "sum"),
-    "resting_heart_rate": ("heart_rate", "bpm", "min"),
+    "resting_heart_rate": ("heart_rate", "bpm", "avg"),
     "avg_heart_rate": ("heart_rate", "bpm", "avg"),
     "max_heart_rate": ("heart_rate", "bpm", "max"),
     "spo2": ("spo2", "spo2_pct", "avg"),

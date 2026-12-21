@@ -158,7 +158,11 @@ Long, overlapping heart rate, SpO₂ and stress queries can reuse monthly statis
 
 Weekly and monthly views can show totals or observed-day averages for steps, distance, active calories, sleep minutes, workout minutes and workout calories. Each bucket excludes missing days. The chart-level average weights displayed buckets equally. Daily charts leave gaps; ranges longer than 3,660 days collapse each gap into a single marker.
 
-`/api/metric-series` keeps its `data` array and adds MCP-style `evidence.<metric>` with day coverage, unit and last observed date. For resting HR, `source` is `resting`, `all_heart_rate_fallback` if the entire range lacks resting samples, or `null` if empty. Fallback values and coverage use all HR samples (daily minimum by default); the overview reading and period report never substitute them for resting HR.
+`/api/metric-series` keeps its `data` array and adds MCP-style `evidence.<metric>` with day coverage, unit and last observed date. Resting HR uses only measured resting samples. With none, the series is empty (`source=none`), never substituted from `avg_heart_rate` (all samples). A daily resting trend now defaults to the mean; request `aggregation=min` for the measured minimum. The separate heart-rate summary keeps `resting_bpm` as the daily resting minimum.
+
+- **Weighting:** for 60, 60, 60 on day one and 100 on day two, reports and health context give 70 bpm (`weighting=sample`); weekly/monthly resting trends give 80 (`weighting=day`). `day_mean` and MCP trend summaries use unrounded daily values, not equally weighted weeks.
+- **Workout energy:** one hour with no calorie reading is one session, 60 minutes and `null` kcal. Recorded zeros count. Partial sums include only measured sessions and cannot drive percentage comparisons. Read `evidence.workout_kcal.field_coverage` or `evidence.workouts.fields.workout_kcal.field_coverage` in health context: observed/total **records**, distinct from day coverage. Historical nulls are not backfilled.
+- **No event vs unknown:** a verified empty day has a zero total but no latest session. `synced_empty_days` and `not_applicable_days` distinguish this from missing days. Full-profile `query_workouts` returns structured results alongside JSON text; `count` is matching rows only, not evidence of inactivity. The five-tool agent profile still excludes raw workouts.
 
 ### Trusted Sync
 

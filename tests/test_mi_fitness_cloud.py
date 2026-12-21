@@ -232,6 +232,17 @@ async def test_sleep_and_workouts_parse_primary_and_fallback_fields_separately(m
     assert (sleep_item.sleep_score, sleep_item.duration_minutes) == (88, 120)
     assert (workout.calories_kcal, workout.total_steps, workout.duration_minutes) == (42.5, 123, 10)
 
+    async def zeros(*_):
+        return [{"time": base, "value": {"duration": 60, "calories": "0", "total_cal": 80,
+                                          "steps": 0, "total_steps": 42, "distance": 0}},
+                {"time": base + 90, "value": {"duration": 60, "calories": None}},
+                {"time": base + 180, "value": {"duration": 60, "total_cal": 0}}]
+
+    monkeypatch.setattr(adapter, "_fetch_sport_records_by_time", zeros)
+    first, missing, last = await _collect(adapter.iter_workouts("2026-04-01", "2026-04-02"))
+    assert first.calories_kcal == first.total_steps == first.distance_m == last.calories_kcal == 0
+    assert missing.calories_kcal is missing.total_steps is missing.distance_m is None
+
 
 @pytest.mark.asyncio
 async def test_fetch_key_rejects_repeated_pagination_cursor(monkeypatch):

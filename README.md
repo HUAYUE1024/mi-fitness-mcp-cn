@@ -180,7 +180,7 @@ mi-fitness-mcp brief --days 7 --metrics steps sleep
 mi-fitness-mcp brief --days 14 --end-date 2026-11-30 --metrics workouts heart_rate
 ```
 
-`--days` 支持 1–365。可选指标：`steps` 日均步数、`sleep` 平均主睡眠、`workouts` 记录的运动次数、`heart_rate` 平均静息心率（没有静息样本时明确改为 `avg_heart_rate`）、`stress` 平均压力、`spo2` 平均血氧、`weight` 期末体重。`source=demo` 是合成数据。`quality=empty` 时值为 `null`，不是 0。日期和汇总值仍属于个人信息，复制前请确认分享范围。
+`--days` 支持 1–365。可选指标：`steps` 日均步数、`sleep` 平均主睡眠、`workouts` 记录的运动次数、`heart_rate` 平均静息心率（仅实测、按样本等权，无静息样本为 `null`）、`stress` 平均压力、`spo2` 平均血氧、`weight` 期末体重。`source=demo` 是合成数据。`quality=empty` 时值为 `null`，不是 0。日期和汇总值仍属于个人信息，复制前请确认分享范围。
 
 **可直接粘贴给 Agent 的提示词**（把摘要放在提示词后面）：
 
@@ -271,11 +271,19 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 
 总览页用一次 `GET /api/dashboard?start_date=2026-04-06&end_date=2026-04-12&compact=true` 取回结束日快照、五条日趋势和覆盖证据。精简模式只计算首页使用的日均步数、最低血氧、平均压力和个人步数基线。省略 `compact` 仍返回完整区间报告和个人洞察。鉴权与独立接口相同；同步期间如需比较同一批次的数据，请等同步结束后刷新。
 
-连续调整长区间时，心率、血氧和压力查询可复用按月统计。平均值按样本数加权，不是各月平均值的平均。缓存仅在当前进程中生效，写入、清缓存或过期后需重算；关闭缓存或缺少时间索引时不拆月。无需升级数据库。
+连续调整长区间时，心率、血氧和压力查询可复用按月统计。区间报告的平均值按样本数加权，不是各月平均值的平均。缓存仅在当前进程中生效，写入、清缓存或过期后需重算；关闭缓存或缺少时间索引时不拆月。无需升级数据库。
 
 在「趋势」选择按周或按月，步数、距离、活动消耗、睡眠时长、运动时长和运动消耗可切换「合计 / 有效日均」。日均只除以该周期有值的日期数；上方「各周期平均」对图中各点等权，不是全区间日均。按日主图留出缺测位置，超过 3,660 天的视图将连续缺口压缩为一个标记。
 
-`GET /api/metric-series?metric=steps&granularity=week&aggregation=avg&start_date=2026-04-06&end_date=2026-04-12` 仍返回 `data` 数组；新增 `evidence.steps`，其中覆盖率按天计，不是按图中的周数计。静息心率趋势的 `evidence.resting_heart_rate.source` 为 `resting` 时仅用静息记录；整个区间都没有静息样本时保留全样本回退（`all_heart_rate_fallback`，默认取每日最低值），覆盖率也对应这些替代样本；无心率则为 `null`。总览静息读数和报告不使用替代值。
+`GET /api/metric-series?metric=steps&granularity=week&aggregation=avg&start_date=2026-04-06&end_date=2026-04-12` 仍返回 `data` 数组；新增 `evidence.steps`，其中覆盖率按天计，不是按图中的周数计。静息心率只用实测的 `sample_type=resting`，无静息样本时返回空序列（`source=none`）。查询全部心率样本请用 `avg_heart_rate`。缩放日期范围不会改变同一天的数据来源。
+
+### 运动热量与心率：Agent 应如何读数
+
+- **先看字段，再说总量。** 一次 60 分钟运动没有热量读数：`workout_count=1`、`workout_minutes=60`、`workout_kcal=null`。有读数的 0 千卡保留。只记录了部分热量时，显示已知小计，标记 `quality=partial`，不计算该字段的跨期变化率。即便一天内只有一笔缺热量，也不能把整天的热量当完整。旧库已经丢失的零值无法从空值还原，不做批量回填。
+- **证据路径。** 区间报告看 `evidence.workout_kcal`，`get_health_context` 看 `evidence.workouts.fields.workout_kcal`。其中 `coverage` 按天计，`field_coverage` 按次计（`observed_records / total_records`），无运动时字段比例为 `null`。例如 3 次仅 2 次上报、合计 350 千卡，应写“有热量记录的 2/3 次运动共 350 千卡”。全缺为 `source=field_missing`。趋势的部分小计还提供每个点的字段覆盖。
+- **没有运动 vs 没有数据。** 已确认无运动的日期，合计为 0，`aggregation=latest` 无点，`synced_empty_days` 与 `not_applicable_days` 分别说明已同步空日和不适用天数，不记缺失。最新一笔缺热量时不拿上一笔充数。普通 MCP 的 `query_workouts(detail="summary")` 也返回结构化证据；`count` 仅表示筛选命中的记录数。筛选无匹配不证明当天没有其他运动。
+- **70 和 80 的区别。** 周一静息 60、60、60，周二 100。区间报告和 `get_health_context` 按样本平均为 70 bpm（`weighting=sample`）。静息趋势默认先求日均，再按有效日等权，周/月为 80 bpm（`weighting=day`）。趋势的 `day_mean` 与 MCP 摘要均值在分桶前计算，残周不加权为整周。旧版的实测日最低值可显式指定 `aggregation=min`；`get_heart_rate_summary` 的 `resting_bpm` 仍为当日实测静息最低值。
+- **一次只查需要的组。** 例如 `get_health_context({"metrics":["workouts","heart_rate"],"start_date":"2026-04-06","end_date":"2026-04-07","compare":"none","detail":"summary"})`。心率主值始终为静息，全部样本均值在 `metrics.heart_rate.avg_heart_rate` 中单列。只读 Agent 仍为 5 个工具，不开放原始运动明细。
 
 ### 可信同步：步数口径、升级与重试
 
