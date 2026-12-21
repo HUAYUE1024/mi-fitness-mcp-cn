@@ -41,6 +41,7 @@ dependencies = [
     "cryptography>=42.0.0",
     "platformdirs>=4.0.0",
     "keyring>=25.0.0",
+    "tzdata>=2024.1",
 ]
 
 [project.urls]
@@ -75,6 +76,9 @@ mi-fitness-mcp = "mi_fitness_mcp.main:main"
 
 [tool.hatch.version]
 path = "src/mi_fitness_mcp/__init__.py"
+
+[tool.hatch.build.hooks.custom]
+path = "hatch_build.py"
 
 [tool.hatch.build.targets.wheel]
 core-metadata-version = "2.4"

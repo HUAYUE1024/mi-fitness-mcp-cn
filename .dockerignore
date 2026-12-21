@@ -1,6 +1,7 @@
 # Strict allowlist: only files needed to build the wheel enter the Docker build context.
 *
 !pyproject.toml
+!hatch_build.py
 !README.md
 !LICENSE
 !src/

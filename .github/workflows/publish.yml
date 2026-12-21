@@ -120,6 +120,7 @@ jobs:
         with:
           context: .
           platforms: linux/amd64,linux/arm64
+          build-args: MI_FITNESS_BUILD_COMMIT=${{ github.sha }}
           push: true
           sbom: true
           provenance: mode=max

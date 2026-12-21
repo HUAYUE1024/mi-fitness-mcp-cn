@@ -31,7 +31,7 @@ jobs:
           python -m pip install "ruff>=0.4.0"
       - name: Ruff check
         run: |
-          python -m ruff check src tests tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
+          python -m ruff check src tests hatch_build.py tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
 
   test:
     runs-on: ubuntu-latest

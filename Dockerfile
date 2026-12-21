@@ -13,7 +13,8 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     && python -m pip --python /opt/venv/bin/python install -r /tmp/requirements.txt \
     && rm -f /tmp/requirements.txt
 
-COPY README.md LICENSE ./
+COPY README.md LICENSE hatch_build.py ./
+ARG MI_FITNESS_BUILD_COMMIT
 COPY src ./src
 
 RUN python -m build --wheel --no-isolation --outdir /wheels \
