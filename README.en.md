@@ -26,13 +26,20 @@
 
 ---
 
-## 30-second demo (local 1.0.1 checkout)
+## 30-second demo (v1.0.2)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
-**Same version, different build:** this combined local patch is not in the already published 1.0.1 package or image. Install this checkout with `uv tool install --force ".[all]"` and check for `--morning` in `brief --help`. [Changes and migration](CHANGELOG.md).
+**Upgrading from 1.0.1 to SQLite schema v10:**
 
-To try the previously published build instead:
+1. Stop all readers and writers. Keep a consistent full database snapshot including any uncheckpointed WAL, configuration and credential vault. Preserve Docker's `/data` and the matching master key. A health-only `database backup` excludes access keys and is not a downgrade snapshot.
+2. Install `uv tool install --force "mi-fitness-mcp[all]==1.0.2"`. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating. Released 1.0.1 used v9; builds from `082ea32` may already have v10.
+3. Configure access keys and start one instance. The first normal database open upgrades v9 offline, preserving records, cursors and issued keys. It reopens recent sync evidence and adds an Agent sync budget. Existing v10 is not upgraded again. If checkpointing is busy after commit, close other connections and complete the checkpoint; do not delete the WAL.
+4. Confirm both versions are 10 via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
+
+**Calendar:** set `MI_FITNESS_TIMEZONE` to an IANA name, then restart. Otherwise reports use `config.json` → `timezone`, default UTC. Compose defaults to Asia/Shanghai; demo ignores local config. This changes date boundaries, coverage and freshness, not stored device dates or daily totals.
+
+To run without a checkout:
 
 **Option 1: One-line `uvx` (no `git clone`, no virtualenv)**
 
@@ -80,10 +87,10 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 
 ## Quick Setup (Your Own Account)
 
-Stop earlier processes, back up the database, configuration and vault, then install from this checkout. Set the keys below before restarting the dashboard. First use upgrades to schema v10 offline.
+Stop earlier processes, back up the database, configuration and vault, then install the package. Set the keys below before restarting the dashboard. First use upgrades to schema v10 offline.
 
 ```bash
-uv tool install --force ".[all]"   # or: pip install -e ".[all]"
+uv tool install --force "mi-fitness-mcp[all]==1.0.2"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -105,7 +112,7 @@ mi-fitness-mcp sync --start-date 2026-01-01 -v
 
 ## Personal agents: dot, Muse, Grok Bot and Gorkbot
 
-**1.0.1 source checkout:** `uv sync --locked --extra all --extra dev`. Stop old processes and back up the DB, configuration and vault before the offline schema v10 upgrade. Existing rows, cursors and keys survive; SQLite stores prefixes and digests rather than bearer keys. Upgrade truncates the WAL; close other readers first. Older backups may still contain plaintext. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account. Ticket dc and URL regions must agree with the chosen region (`sgp→sg`, `in→i2`); unknown, ambiguous (including `ak`) or conflicting regions get 409. Check the egress region or use password login. SOCKS support is included; invalid proxy configuration fails closed.
+**1.0.2 source checkout:** `uv sync --locked --extra all --extra dev`. Stop old processes and back up the DB, configuration and vault before the offline schema v10 upgrade. Existing rows, cursors and keys survive; SQLite stores prefixes and digests rather than bearer keys. Upgrade truncates the WAL; close other readers first. Older backups may still contain plaintext. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account. Ticket dc and URL regions must agree with the chosen region (`sgp→sg`, `in→i2`); unknown, ambiguous (including `ak`) or conflicting regions get 409. Check the egress region or use password login. SOCKS support is included; invalid proxy configuration fails closed.
 
 For cloud agents, use **Insights → 给 Agent** to preview one or more metrics. Choose current only, equal preceding period or rolling seven days vs the previous seven ending at the chosen date. Only the checked aggregates and evidence are copied. Or run `mi-fitness-mcp brief --demo --morning`: main sleep on the wake date (default today), yesterday’s steps and measured resting heart rate, each with its own prior 30-day baseline. Use `--end-date` to anchor the morning, not `--days` or `--start-date`. Remove `--demo` for the local account. Review before sharing; never supply credentials.
 
@@ -113,11 +120,13 @@ Both briefs include timezone-aware `generated_at`. `staleness_days` measures cal
 
 > Morning prompt for dot or Muse: Use only this mi-fitness.brief.v1. In three sentences, state dates, coverage, last observation and units. Summarize sleep, steps and measured resting heart rate. Mention only reported deviations; stale values are not today’s readings. Never fill gaps with zeros or diagnose.
 
+Display values include today. For a seven-day report ending today, changes and highlights use the first six closed days of each original seven-day window. Check `comparison` for the exact dates and values, or `comparison_value` and `comparison_previous_value` for each context metric. Today alone and windows with future days have no percentage change. Daily deltas wait for day close. For Agent reports spanning over 31 days, omit `chart_metric` or use `query_metric_series(granularity="week")`; `get_period_report` does not accept a granularity.
+
 Select `metrics` and either `start_date` or `days`. Set `compare="none"` for current only; independently opt into `include_baseline=true` for the preceding 30/90 days. Optional nulls mean omitted. Unknown MCP arguments are rejected by Agent and ignored in full mode. Daily points and charts are limited to 31 days per Agent window, weekly/monthly points to 104/60 calendar buckets including partial buckets. Use `query_metric_series(detail="summary")` for longer spans. Read actual point bounds, not bucket labels. Prefer `structuredContent`. Compact text avoids duplicating JSON while retaining quality, data_through, coverage, available changes and baselines. Set `MI_FITNESS_MCP_TEXT=json` for older clients. Reuse a single stdio process.
 
 For Claude Desktop, Cursor or other local stdio hosts, merge the [mcpServers example](mcp-server-config.example.json) and make sure the installed command is on the host PATH. Test with demo first. Default `serve --agent` checks the same six-tool allowlist at discovery and invocation: coverage, health context, period reports, personal insights, metric series and `get_anomalies`. It does not load cloud tokens or expose raw records. This is a tool boundary, not an OS sandbox or a certified integration.
 
-`get_anomalies(days=7)` checks 1–31 days through yesterday by default, using equally weighted measured days of main sleep, steps (excluding today) and resting heart rate. Require at least half the requested days and seven observed days in the preceding 30. Flag ≥20% absolute deviation from a nonzero mean. An empty list may mean insufficient data; read `metrics.*.reason` and cite observed days. This is not a diagnosis or a background notification service.
+`get_anomalies(days=7)` checks 1–31 days through yesterday by default, using equally weighted measured days of main sleep, steps and resting heart rate. When explicitly ending today, only completed main sleep is eligible for today. Require at least half the requested days and seven observed days in the preceding 30. Flag ≥20% absolute deviation from a nonzero mean. An empty list may mean insufficient data; read `metrics.*.reason` and cite observed days. This is not a diagnosis or a background notification service.
 
 Only with explicit permission to contact Xiaomi and write local records, replace demo args with `["serve","--agent","--allow-recent-sync"]`. This adds `sync_recent` instead of exposing full sync. Refresh only when authorized, then query again. 1–7 days including today (default 3), optional `data_types` (default activity, sleep and heart rate); one attempt per DB/account/hour across processes including failures (`rate_limited`). Success data contains only distinct newly represented dates counted as `added_days` and the last in-window `data_through`. On failure request manual login or sync, never passwords. No changes to account settings; no demo sync.
 
@@ -148,7 +157,7 @@ Both the web dashboard (powered by locally vendored `Chart.js`, zero external CD
 - REST API: `http://127.0.0.1:8321/api/overview`, `/api/report`, `/api/export`, `/api/sync`, etc.
 - Interactive OpenAPI docs: `http://127.0.0.1:8321/docs`
 
-### Dashboard and personal baselines (source checkout)
+### Dashboard and personal baselines
 
 The activity ring uses the selected end date and an 8,000-step goal. A missing reading is not 0%. Latest seven-day readings need not be from that day. Change charts locally, open metric cards for details, or apply a custom date pair. The floating navigation moves to the bottom on mobile. The dashboard respects reduced motion and supports light and dark modes.
 
@@ -162,13 +171,13 @@ mi-fitness-mcp database backup --source health.db --output backup.db
 mi-fitness-mcp database restore --source backup.db --output restored.db
 ```
 
-Offline v7 only. Checks SQLite integrity and reports possible duplicate groups (same account and exact sleep/workout interval); never deletes rows. Both copy operations create a verified new database with **all accounts’** health data and cursors, without API keys or credentials. Protect this unencrypted file. Non-Windows targets require hard links. Check the restored file, stop services, then manually switch the database path; keep the original for rollback.
+Reads schema v7–v10 offline; new copies use v10. Checks SQLite integrity and reports possible duplicate groups (same account and exact sleep/workout interval); never deletes rows. Both copy operations create a verified new database with **all accounts’** health data and cursors, without API keys or credentials. Protect this unencrypted file. Non-Windows targets require hard links. Check the restored file, stop services, then manually switch the database path; keep the original for rollback.
 
-### Trends (source checkout)
+### Trends
 
 `GET /api/dashboard?start_date=2026-04-06&end_date=2026-04-12&compact=true` returns the end-date overview, five daily series and their evidence in one authenticated request. The dashboard requests just the observed-day step average, minimum SpO₂, average stress and personal step baseline. Omit `compact` for the full report and personal insights. This is not a transaction across all reads; refresh after an active sync completes.
 
-Long, overlapping heart rate, SpO₂ and stress queries can reuse monthly statistics. Means are weighted by sample count. This process-local cache is invalidated by writes, manual clears or expiry. Disabling caching or missing the time index skips partitioning. No database upgrade is required.
+Long, overlapping heart rate, SpO₂ and stress queries can reuse monthly statistics. Means are weighted by sample count. This process-local cache is invalidated by writes, manual clears or expiry. Disabling caching or missing the time index skips partitioning. The cache itself needs no additional migration.
 
 Weekly and monthly views can show totals or observed-day averages for steps, distance, active calories, sleep minutes, workout minutes and workout calories. Each bucket excludes missing days. The chart-level average weights displayed buckets equally. Daily charts leave gaps; ranges longer than 3,660 days collapse each gap into a single marker.
 
@@ -176,7 +185,7 @@ Weekly and monthly views can show totals or observed-day averages for steps, dis
 
 - **Weighting:** for 60, 60, 60 on day one and 100 on day two, reports and health context give 70 bpm (`weighting=sample`); weekly/monthly resting trends give 80 (`weighting=day`). `day_mean` and MCP trend summaries use unrounded daily values, not equally weighted weeks.
 - **Workout energy:** one hour with no calorie reading is one session, 60 minutes and `null` kcal. Recorded zeros count. Partial sums include only measured sessions and cannot drive percentage comparisons. Read `evidence.workout_kcal.field_coverage` or `evidence.workouts.fields.workout_kcal.field_coverage` in health context: observed/total **records**, distinct from day coverage. Historical nulls are not backfilled.
-- **No event vs unknown:** a verified empty day has a zero total but no latest session. `synced_empty_days` and `not_applicable_days` distinguish this from missing days. Full-profile `query_workouts` returns structured results alongside JSON text; `count` is matching rows only, not evidence of inactivity. The five-tool agent profile still excludes raw workouts.
+- **No event vs unknown:** a verified empty day has a zero total but no latest session. `synced_empty_days` and `not_applicable_days` distinguish this from missing days. Full-profile `query_workouts` returns structured results alongside JSON text; `count` is matching rows only, not evidence of inactivity. The six-tool read-only Agent profile still excludes raw workouts.
 
 ### Trusted Sync
 
