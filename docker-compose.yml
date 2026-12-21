@@ -18,8 +18,9 @@ services:
     volumes:
       - mi_fitness_data:/data
     environment:
-      # Local timezone (used for daily sync boundaries, overview, streaks & cache TTL):
+      # Keep the reporting calendar independent from the container OS clock.
       TZ: "${TZ:-Asia/Shanghai}"
+      MI_FITNESS_TIMEZONE: "${MI_FITNESS_TIMEZONE:-Asia/Shanghai}"
 
       # Uncomment for instant demo mode without a Xiaomi account:
       # MI_FITNESS_DEMO: "1"

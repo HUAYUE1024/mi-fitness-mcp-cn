@@ -841,6 +841,8 @@ def register_query_tools(
         )
         if detail != "full":
             keys = ["period", "metrics", "change_pct", "change_pct_suppressed", "evidence"]
+            if "comparison" in report:
+                keys.append("comparison")
             if detail == "compact" or chart:
                 keys.append("previous_period")
             if detail == "compact" and "sleep" in report:

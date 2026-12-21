@@ -471,7 +471,9 @@ def test_demo_generates_today_resting_hr_and_survives_large_day_span(tmp_path):
 
     db = Database(tmp_path / "demo_today.db")
     generate_demo_data(db, days=5, seed=42)
-    today = date.today().isoformat()
+    from mi_fitness_mcp.reporting import local_today_str
+
+    today = local_today_str()
     today_worn = db.count("daily_activity", DEMO_USER_ID, today, today)
     assert db.count("heart_rate", DEMO_USER_ID, today, today, where={"sample_type": "resting"}) == today_worn
 
@@ -631,6 +633,7 @@ def test_today_comparison_and_metric_specific_coverage(tmp_path, monkeypatch):
     from mi_fitness_mcp.services import query_service
 
     monkeypatch.setattr(query_service, "local_today_str", lambda: LAST)
+    monkeypatch.setattr("mi_fitness_mcp.services.analytics.local_today_str", lambda: LAST)
     db = Database(tmp_path / "comparison.db")
     svc = AnalyticsService(db, "u")
     base = {"user_id": "u", "provider": "mi_fitness", "source_type": "cloud_session"}
@@ -702,5 +705,84 @@ def test_metric_staleness_and_baseline_deviations(tmp_path, monkeypatch):
         assert out["evidence"]["sleep"]["baseline"]["end_date"] < out["period"]["start_date"]
         db.upsert("sleep", nights(range(3), 480))
         assert check()["anomalies"] == [] and check()["metrics"]["sleep"]["reason"] is None
+    finally:
+        db.close()
+
+
+
+def test_closed_comparison_keeps_today_for_display_not_deltas(tmp_path, monkeypatch):
+    from datetime import UTC, datetime
+
+    from mi_fitness_mcp import reporting
+    from mi_fitness_mcp.models import HeartRateSample
+
+    db = Database(tmp_path / "closed.db")
+    svc = AnalyticsService(db, "u")
+    dates = [(END - timedelta(days=i)).isoformat() for i in range(39)]
+    now = datetime(2025, 6, 30, 12, tzinfo=UTC)
+    monkeypatch.setattr(reporting, "_now", lambda zone: now)
+
+    def row(i, value):
+        return DailyActivity(id=dates[i], date=dates[i], user_id="u", provider="mi_fitness",
+                             source_type="cloud_session", steps=value, active_kcal=value, distance_m=value)
+
+    def report():
+        return svc.get_period_report(dates[1], LAST, chart_metric="all")
+
+    try:
+        db.upsert("daily_activity", [row(i, 100) for i in range(1, 39)])
+        # A missing observation today must not turn sums into a 1-day vs 2-day comparison.
+        assert report()["change_pct"]["total_steps"] == 0
+        db.upsert("daily_activity", [row(0, 1)])
+        r = report()
+        assert r["metrics"]["total_steps"] == 101 and r["metrics"]["avg_daily_steps"] == 50
+        assert r["daily"]["steps"]["current"] == [100, 1]
+        assert r["evidence"]["avg_daily_steps"]["includes_in_progress_day"]
+        for key in ("total_steps", "avg_daily_steps", "total_active_kcal", "total_distance_km"):
+            assert r["change_pct"][key] == 0
+        comp = r["comparison"]
+        assert comp["period"] == {"start_date": dates[1], "end_date": dates[1], "days": 1}
+        assert comp["previous_period"] == {"start_date": dates[3], "end_date": dates[3], "days": 1}
+        ctx = svc.get_health_context(days=2, metrics=["steps"])
+        item = ctx["metrics"]["steps"]
+        assert (item["value"], item["comparison_value"], item["comparison_previous_value"]) == (50, 100, 100)
+        assert item["change_pct"] == item["baseline_delta"] == 0 and ctx["highlights"] == []
+        just_base = svc.get_health_context(days=2, metrics=["steps"], compare="none", include_baseline=True)
+        assert just_base["metrics"]["steps"]["baseline_delta"] == 0
+        assert "previous_period" not in just_base["comparison"]
+        today = svc.get_health_context(days=1, metrics=["steps"])
+        assert today["metrics"]["steps"]["change_pct_suppressed"] == "no_closed_days"
+        assert "baseline_delta" not in today["metrics"]["steps"]
+        assert svc.get_personal_insights(LAST)["baseline"]["steps"]["delta"] is None
+        assert svc.get_personal_insights(LAST, steps_only=True)["baseline"]["steps"]["value"] == 1
+        db.upsert("heart_rate", [
+            HeartRateSample(id=d, user_id="u", provider="mi_fitness", source_type="cloud_session",
+                            timestamp=d + "T08:00:00Z", bpm=120 if i == 0 else 60, sample_type="resting")
+            for i, d in enumerate(dates)
+        ])
+        for days in (1, 2):
+            check = svc.get_anomalies(days=days, end_date=LAST, metrics=["steps", "heart_rate"])
+            assert check["anomalies"] == []
+            for item in check["metrics"].values():
+                assert item["reason"] == ("day_not_closed" if days == 1 else None)
+                assert item["deviation_pct"] == (None if days == 1 else 0)
+            hr = check["evidence"]["heart_rate"]
+            assert hr["day_mean"] == (None if days == 1 else 60)
+            assert hr["data_through"] == (None if days == 1 else dates[1])
+        future = svc.get_health_context(days=3, end_date="2025-07-01", metrics=["steps"])
+        assert "baseline_delta" not in future["metrics"]["steps"] and not future["highlights"]
+
+        # A real change should survive, ignoring the unmatched last day of both periods.
+        db.upsert("daily_activity", [row(2, 0), row(1, 120)])
+        ctx = svc.get_health_context(days=2, metrics=["steps"])
+        alert, = ctx["highlights"]
+        assert (alert["current"], alert["previous"], alert["change_pct"]) == (120, 100, 20)
+        assert ctx["metrics"]["steps"]["previous_value"] == 50
+        db.upsert("daily_activity", [row(3, 0)])
+        assert report()["change_pct_suppressed"]["avg_daily_steps"] == "zero_baseline"
+
+        now += timedelta(days=1)
+        assert "comparison" not in report()
+        assert svc.get_personal_insights(LAST)["baseline"]["steps"]["delta"] is not None
     finally:
         db.close()

@@ -2,6 +2,7 @@ import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
 import { get } from './lib/api.js';
+import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
 
@@ -104,6 +105,12 @@ async function paintStatus() {
   const previousMode = state.status?.mode;
   state.status = res.data;
   const s = res.data || {};
+  if (s.timezone) {
+    setReportingZone(s.timezone);
+    if (state.range.preset !== 'custom' && state.range.end !== todayStr()) {
+      setRange({ preset: state.range.preset }, { notify: !!current });
+    }
+  }
   const box = $('#source');
   if (!box) return;
   const demo = s.mode === 'demo', ok = s.connected;
@@ -205,9 +212,5 @@ function bind() {
 
 renderShell();
 bind();
-if (STATUS_DEPENDENT.has(routeId())) {
-  void paintStatus().then(route);
-} else {
-  void paintStatus();
-  void route();
-}
+// Resolve the server calendar before issuing the first relative-range request.
+void paintStatus().then(route);

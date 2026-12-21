@@ -15,6 +15,7 @@ from pydantic import ValidationError
 from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
+from mi_fitness_mcp.reporting import local_today_str
 from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import DEFAULT_GAP_TYPES, AnalyticsService
@@ -138,7 +139,7 @@ class SyncService:
         self, data_type: str, start_date: str | None, end_date: str | None, force_full: bool
     ) -> tuple[datetime, datetime]:
         try:
-            end_dt = datetime.strptime(end_date or datetime.now().strftime("%Y-%m-%d"), "%Y-%m-%d")
+            end_dt = datetime.strptime(end_date or local_today_str(), "%Y-%m-%d")
             start_dt = datetime.strptime(start_date, "%Y-%m-%d") if start_date else None
         except ValueError as exc:
             raise ValueError("Dates must use YYYY-MM-DD format") from exc

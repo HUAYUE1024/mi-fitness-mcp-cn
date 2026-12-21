@@ -13,6 +13,7 @@ from fastapi.responses import Response, StreamingResponse
 
 from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
 from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
+from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv
@@ -80,7 +81,7 @@ async def _cached_json(
     cache_obj = _response_cache(request)
 
     def _build_bytes() -> bytes:
-        return _json_bytes(compute(qs))
+        return _json_bytes({**compute(qs), "timezone": timezone_name()})
 
     async def _produce() -> bytes:
         return await anyio.to_thread.run_sync(_build_bytes)

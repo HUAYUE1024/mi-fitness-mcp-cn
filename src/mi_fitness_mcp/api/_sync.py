@@ -12,6 +12,7 @@ from pydantic import BaseModel
 
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.demo import DEMO_USER_ID
+from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.services.sync_service import (
     ProgressCallback,
     SyncInProgressError,
@@ -30,15 +31,16 @@ router = APIRouter()
 async def get_status(request: Request, deep: bool = True) -> dict:
     """连接状态。deep=true 时真实请求小米云做健康检查。"""
     state = request.app.state
+    calendar = {"timezone": timezone_name(), "today": local_today_str()}
     if state.demo:
-        return {"mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
+        return {**calendar, "mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
                 "message": "演示模式：合成数据，未连接小米云", "sync_in_progress": False}
     header = request.headers.get("x-api-key")
     if state.default_context is None and (
         not header or contexts._secret_equals(header, os.environ.get("MI_FITNESS_API_KEY"))
     ):
         return {
-            "mode": "not_configured",
+            **calendar, "mode": "not_configured",
             "connected": False,
             "message": "Server not configured.",
             "sync_in_progress": False,
@@ -48,7 +50,7 @@ async def get_status(request: Request, deep: bool = True) -> dict:
     adapter = ctx.adapter
     if adapter is None:
         return {
-            "mode": "not_configured",
+            **calendar, "mode": "not_configured",
             "connected": False,
             "message": "Server not configured.",
             "sync_in_progress": False,
@@ -68,7 +70,7 @@ async def get_status(request: Request, deep: bool = True) -> dict:
         except Exception:
             connected = False
     return {
-        "mode": "mi_fitness_cloud",
+        **calendar, "mode": "mi_fitness_cloud",
         "region": ctx.region,
         "user_id": ctx.user_id,
         "connected": connected,

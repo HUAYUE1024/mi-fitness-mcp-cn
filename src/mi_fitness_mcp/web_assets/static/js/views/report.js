@@ -44,13 +44,18 @@ function metricValue(metrics, key) {
 function summary(r) {
   const c = r.coverage;
   return html`<section class="card report-table" aria-label="指标对照">
-    <div class="card-head"><div><h2>指标对照</h2><p>上期 ${span(r.previous_period)}</p></div></div>
+    <div class="card-head"><div><h2>指标对照</h2><p>上期 ${span(r.previous_period)}</p>
+      ${r.comparison ? html`<p>变化仅比较已结束日：${span(r.comparison.period)} vs ${span(r.comparison.previous_period)}</p>` : ''}
+    </div></div>
     <table>
-      <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">变化</th></tr></thead>
+      <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">${r.comparison ? '已结束日变化' : '变化'}</th></tr></thead>
       <tbody>${ROWS.map(([key, label, unit, digits]) => {
         const now = metricValue(r.metrics, key), prev = metricValue(r.previous_metrics, key);
+        const change = now == null || prev == null ? null : r.change_pct[key];
         return html`<tr><th scope="row">${label} <small>${unit}</small></th><td>${num(now, digits)}</td>
-          <td>${num(prev, digits)}</td><td>${percent(now == null || prev == null ? null : r.change_pct[key])}</td></tr>`;
+          <td>${num(prev, digits)}</td><td>${percent(change)}
+            ${r.comparison && change != null ? html`<br><small>${num(r.comparison.metrics[key], digits)} vs ${num(r.comparison.previous_metrics[key], digits)}</small>` : ''}
+          </td></tr>`;
       })}</tbody>
     </table>
     ${c ? html`<div class="report-notes">
@@ -60,7 +65,7 @@ function summary(r) {
       ${[['本期', c.current, r.metrics], ['上期', c.previous, r.previous_metrics]].map(([period, stats, metrics]) =>
         stats.workout_kcal_records < metrics.workout_count
           ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
-      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。变化率按指标检查有效日，今天有记录时均值包含今天；当日不计入完整日门槛。</p>
+      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}平均心率按样本计算，睡眠按醒来日主睡眠均值计算，不含小睡。展示值可含今天；变化率只用双方等长、已结束的日期。</p>
     </div>` : ''}
   </section>`;
 }
@@ -98,7 +103,9 @@ function plot(r, metric, compare) {
   const change = metricValue(r.metrics, key) != null && prior != null ? r.change_pct[key] : null;
   return html`<div class="plot-head">
     <div><h3>${label}</h3>${change != null ? html`<b>${percent(change)}</b>` : ''}
-      ${metric === 'steps' && r.coverage?.steps_comparable === false ? html`<span>覆盖不足，未计算变化率</span>` : ''}
+      ${r.comparison && change != null ? html`<span>已结束 ${r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
+      ${r.change_pct_suppressed?.[key] === 'no_closed_days' ? html`<span>当天尚未结束，暂不比较</span>` : ''}
+      ${r.change_pct_suppressed?.[key] === 'insufficient_coverage' ? html`<span>覆盖不足，未计算变化率</span>` : ''}
       <span>上期${metric === 'steps' ? '日均' : ''} ${value(metric, prior)} ${prior == null ? '' : unit}</span></div>
     <div class="report-key"><span>本期</span><button type="button" data-prior aria-pressed="${compare}" aria-label="显示上期曲线">上期</button></div>
   </div>
@@ -163,12 +170,20 @@ export function agentBrief(r, keys, compare) {
   const brief = {
     schema: 'mi-fitness.brief.v1', generated_at: new Date().toISOString(),
     source: state.status?.mode === 'demo' ? 'demo' : state.status?.mode ? 'local' : 'unknown',
-    period: r.period, metrics: extract(r.metrics, r.evidence),
+    timezone: state.status?.timezone, period: r.period, metrics: extract(r.metrics, r.evidence),
   };
   if (compare) {
     brief.previous_period = r.previous_period;
     brief.previous_metrics = extract(r.previous_metrics, r.previous_evidence);
+    if (r.comparison) {
+      const { basis, period, previous_period } = r.comparison;
+      brief.comparison = { basis, period, previous_period };
+    }
     for (const key of keys) {
+      if (r.comparison) {
+        brief.metrics[key].comparison_value = r.comparison.metrics[key];
+        brief.metrics[key].comparison_previous_value = r.comparison.previous_metrics[key];
+      }
       brief.metrics[key].change_pct = r.change_pct[key];
       brief.metrics[key].change_pct_suppressed = r.change_pct_suppressed?.[key];
     }

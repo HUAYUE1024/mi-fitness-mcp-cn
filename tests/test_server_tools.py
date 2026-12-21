@@ -650,3 +650,29 @@ async def test_recent_sync_binds_original_account_and_drops_credentials(demo_ser
     assert not await server._recent_cloud_sync(*args)
     close.assert_awaited_once()
     assert server._lazy_credentials is server.adapter is server.sync_service is None
+
+
+
+async def test_report_chart_schema_limit_and_recovery(demo_server, monkeypatch):
+    async def description():
+        spec = next(t for t in await server.list_tools() if t.name == "get_period_report")
+        field = spec.input_schema["properties"]["chart_metric"]
+        desc = field["anyOf"][0]["description"]
+        if server.agent_mode:
+            assert field["description"] == desc
+        return desc
+
+    args = {"start_date": "2025-01-01", "end_date": "2025-02-01", "chart_metric": "steps"}
+    assert "366" in await description()
+    assert (await call("get_period_report", args))["status"] == "ok"
+    monkeypatch.setattr(server, "agent_mode", True)
+    message = await description()
+    assert "31" in message and "366" not in message and "query_metric_series" in message
+    for detail in ("summary", "compact", "full"):
+        error = await call("get_period_report", {**args, "detail": detail})
+        assert error["error_code"] == "invalid_argument" and "query_metric_series" in error["error"]
+        assert "省略 chart_metric" in error["error"]
+    assert (await call("get_period_report", {**args, "end_date": "2025-01-31"}))["status"] == "ok"
+    assert (await call("get_period_report", {**args, "chart_metric": None}))["status"] == "ok"
+    monkeypatch.setattr(server, "agent_mode", False)
+    assert "366" in await description()

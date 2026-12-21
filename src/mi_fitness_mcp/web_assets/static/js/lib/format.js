@@ -9,7 +9,14 @@ export const parseDay = (s) => {
   const [y, m, d] = s.slice(0, 10).split('-').map(Number);
   return new Date(y, m - 1, d);
 };
-export const todayStr = () => ymd(new Date());
+let reportingZone = 'UTC';
+export function setReportingZone(zone) {
+  reportingZone = zone || 'UTC';
+}
+export function todayStr(now = new Date()) {
+  // Format a calendar date, not a UTC instant converted by the browser's own zone.
+  return new Intl.DateTimeFormat('sv-SE', { timeZone: reportingZone }).format(now);
+}
 export const addDays = (s, n) => {
   const d = parseDay(s);
   d.setDate(d.getDate() + n);

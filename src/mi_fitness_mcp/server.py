@@ -13,6 +13,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext, suppress
+from contextvars import copy_context
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from inspect import iscoroutinefunction
@@ -41,12 +42,14 @@ from mi_fitness_mcp.mcp_queries import (
     _strict_str,
     register_query_tools,
 )
+from mi_fitness_mcp.reporting import local_now, reporting_time, timezone_name
 
 if TYPE_CHECKING:
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
 logger = logging.getLogger(__name__)
 
+AGENT_DAY_LIMIT = 31
 _AGENT_TOOLS = frozenset({
     "get_health_context", "get_period_report", "get_data_coverage", "query_metric_series", "get_personal_insights",
     "get_anomalies", "sync_recent",
@@ -237,9 +240,14 @@ def _agent_text(name: str, payload: dict) -> str:
     if name == "sync_recent":
         return f'{payload["data_mode"]} 新增 {data["added_days"]} 天；data_through={data["data_through"] or "未知"}'
     evidence = data.get("evidence", {})
+    comparison = data.get("comparison")
     period = data.get("period") or next(iter(evidence.values()), {})
     span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
     parts = []
+    if comparison:
+        windows = [comparison[k] for k in ("period", "previous_period") if k in comparison]
+        dates = " vs ".join(f'{w["start_date"]}–{w["end_date"]}' for w in windows)
+        parts.append(f"展示值含进行中日期；变化只比较已结束日 {dates}")
     for key, ev in evidence.items():
         cov = ev["coverage"]
         item = data.get("metrics", {}).get(key)
@@ -259,6 +267,8 @@ def _agent_text(name: str, payload: dict) -> str:
             desc = label
         desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
                  f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
+        if comparison and name == "get_period_report":
+            desc += f' 已结束日={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
         if ev["stale"]:
             desc += " 数据非最新"
         if cov.get("not_applicable_days"):
@@ -269,7 +279,8 @@ def _agent_text(name: str, payload: dict) -> str:
         if name == "get_personal_insights" and item.get("value") is not None:
             desc += f' 当日={item["value"]}'
         if isinstance(item, dict):
-            for field in ("change_pct", "change_pct_suppressed", "baseline_mean", "baseline_delta", "baseline_days",
+            for field in ("comparison_value", "comparison_previous_value", "change_pct", "change_pct_suppressed",
+                          "baseline_mean", "baseline_delta", "baseline_days", "delta_suppressed", "baseline_delta_suppressed",
                           "workout_minutes_baseline_mean", "deviation_pct", "reason"):
                 if item.get(field) is not None:
                     desc += f" {field}={item[field]}"
@@ -313,7 +324,9 @@ app = Server(
         "stale=true 必须说明数据截至日期或未知，不得当作今天。仅当用户授权且工具可用时调用 sync_recent 再查询；"
         "失败请用户手动登录或同步，绝不索要密码。"
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
-        "set compare='none' and include_baseline=false. Use structuredContent. Agent: 31 days, 104 weeks or 60 months; otherwise summary. "
+        "set compare='none' and include_baseline=false. Use structuredContent. Changes use matched closed days, "
+        "not in-progress display values. Agent: get_period_report charts ≤31 days; omit chart_metric or use "
+        "query_metric_series (31 days, 104 weeks, 60 months or detail=summary). "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
         "and data_through. Missing is not zero. Check field_coverage before quoting workout totals. "
         "Do not substitute all HR for resting HR or mix sample- and day-weighted means. "
@@ -472,10 +485,19 @@ class ToolSpec:
     handler: Callable[[dict], dict | Awaitable[dict]]
 
     def tool(self, name: str) -> Tool:
-        properties = {
-            k: value if k in self.required else {"anyOf": [value, {"type": "null"}]}
-            for k, value in self.properties.items()
-        }
+        properties = {}
+        for k, value in self.properties.items():
+            if agent_mode and name == "get_period_report" and k == "chart_metric":
+                description = (
+                    f"Optional daily comparison (1–{AGENT_DAY_LIMIT} days). For longer ranges omit chart_metric "
+                    "or use query_metric_series with granularity 'week' or 'month'. Null points are missing, not zero."
+                )
+                # Some hosts only show the property description, not the anyOf branches.
+                properties[k] = {"description": description, "anyOf": [
+                    {**value, "description": description}, {"type": "null"},
+                ]}
+                continue
+            properties[k] = value if k in self.required else {"anyOf": [value, {"type": "null"}]}
         schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": not agent_mode}
         if self.required:
             schema["required"] = list(self.required)
@@ -544,6 +566,11 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
 async def _call_tool_payload(
     name: str, arguments: dict[str, Any] | None
 ) -> tuple[dict[str, Any], str]:
+    with reporting_time(getattr(config, "timezone", "UTC")):
+        return await _invoke_tool(name, arguments)
+
+
+async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
     t0 = time.perf_counter()
     # Enforce the same allowlist on direct calls, before any cache lookup.
     spec = TOOLS.get(name) if _enabled(name) else None
@@ -579,8 +606,13 @@ async def _call_tool_payload(
             if not isinstance(start, str) or not isinstance(end, str):
                 raise ValueError("start_date and end_date are required; e.g. 2026-04-01 to 2026-04-07")
             granularity = args.get("granularity", "day")
-            if granularity == "day" and (last - first).days >= 31:
-                raise ValueError("agent daily series limit: 31 days per period; use week, month or summary")
+            if granularity == "day" and (last - first).days >= AGENT_DAY_LIMIT:
+                if name == "get_period_report":
+                    raise ValueError(
+                        f"chart_metric 最多 {AGENT_DAY_LIMIT} 天。请省略 chart_metric 获取无图报告，"
+                        "或改用 query_metric_series，指定 granularity='week' 或 'month' 获取趋势。"
+                    )
+                raise ValueError(f"agent daily series limit: {AGENT_DAY_LIMIT} days; use week, month or detail=summary")
             if granularity == "week" and (last - first).days + first.weekday() >= 104 * 7:
                 raise ValueError("agent weekly series limit: 104 weeks; use month or summary")
             if granularity == "month" and (last.year - first.year) * 12 + last.month - first.month >= 60:
@@ -624,7 +656,7 @@ async def _call_tool_payload(
 
                 if _query_pool is None:
                     return read()
-                fut = asyncio.get_running_loop().run_in_executor(_query_pool, read)
+                fut = asyncio.get_running_loop().run_in_executor(_query_pool, copy_context().run, read)
                 if timeout is not None:
                     return await asyncio.wait_for(fut, timeout=timeout)
                 return await fut
@@ -665,8 +697,8 @@ def _ok(data: dict[str, Any]) -> dict[str, Any]:
         "status": "ok",
         "source": "cache",
         "data_mode": "demo" if demo_mode else "local",
-        "generated_at": datetime.now(UTC).isoformat(),
-        "timezone": config.timezone if config else "UTC",
+        "generated_at": local_now().isoformat(),
+        "timezone": timezone_name(),
         "data": data,
     }
 
@@ -1009,19 +1041,19 @@ _DEFAULT_RUN_SYNC_DATA = _run_sync_data
 @tool("get_profile", "Get account user ID and configured timezone.")
 async def _handle_get_profile(_: dict | None = None) -> dict:
     if demo_mode:
-        return _ok({"profile": {"user_id": "demo", "timezone": "Asia/Shanghai", "devices": []}})
+        return _ok({"profile": {"user_id": "demo", "timezone": timezone_name(), "devices": []}})
     _ensure_cloud_services()
     if not adapter or not adapter.is_connected():
         return _error("Not connected to data source", code="not_connected", retryable=True)
     return {
         "status": "ok",
         "source": config.mode if config else "unknown",
-        "generated_at": datetime.now(UTC).isoformat(),
-        "timezone": config.timezone if config else "UTC",
+        "generated_at": local_now().isoformat(),
+        "timezone": timezone_name(),
         "data": {
             "profile": {
                 "user_id": adapter.get_user_id() or "unknown",
-                "timezone": config.timezone if config else "UTC",
+                "timezone": timezone_name(),
                 "devices": [],
             }
         },
@@ -1106,7 +1138,7 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
     global agent_mode, recent_sync_enabled
     from mcp.server.stdio import stdio_server
 
-    from mi_fitness_mcp.config import load_config
+    from mi_fitness_mcp.config import Config
 
     if allow_recent_sync and not agent:
         raise ValueError("--allow-recent-sync 只能配合 --agent 使用")
@@ -1118,11 +1150,9 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
     pool = None
     try:
         if demo:
-            try:
-                config = load_config(initialize=False)
-            except TypeError:
-                config = load_config()
-            configure_demo()
+            config = Config()
+            with reporting_time(config.timezone):
+                configure_demo()
         else:
             from mi_fitness_mcp.auth import load_default_account
             from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -1135,7 +1165,8 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
                 if user_id and pass_token:
                     _lazy_credentials = (user_id, pass_token)
             if user_id or not agent:
-                db = Database(config.database_path)
+                with reporting_time(config.timezone):
+                    db = Database(config.database_path)
                 query_service = AnalyticsService(db, user_id or "unknown")
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
         _query_pool = pool

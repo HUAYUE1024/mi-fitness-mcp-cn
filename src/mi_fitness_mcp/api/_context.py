@@ -18,8 +18,9 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.auth import load_default_account
 from mi_fitness_mcp.cache import TTLCache
-from mi_fitness_mcp.config import load_config
+from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
+from mi_fitness_mcp.reporting import reporting_time
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
     delete_api_key_secret,
@@ -148,11 +149,12 @@ def _migrate_key_secrets(db: Database) -> None:
 async def lifespan(app: FastAPI):
     demo = os.environ.get("MI_FITNESS_DEMO") == "1"
     if demo:
-        config = load_config()
+        config = Config()
         user_id = pass_token = None
     else:
         config, user_id, pass_token = await anyio.to_thread.run_sync(load_default_account)
-    db = demo_database() if demo else Database(config.database_path)
+    with reporting_time(config.timezone):
+        db = demo_database() if demo else Database(config.database_path)
     _migrate_key_secrets(db)
 
     default_context = None
@@ -165,6 +167,8 @@ async def lifespan(app: FastAPI):
 
     app.state.config = config
     app.state.db = db
+    with db._get_connection() as conn:
+        app.state.schema_version = conn.execute("PRAGMA user_version").fetchone()[0]
     app.state.demo = demo
     app.state.default_context = default_context
     app.state.default_credentials = default_credentials

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
+from mi_fitness_mcp.reporting import local_now
 from mi_fitness_mcp.security import file_lock
 from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES
 
@@ -391,7 +392,7 @@ class Database(StorageMigrations, StorageQueries):
     ) -> None:
         if completed:
             start, end = map(date.fromisoformat, completed)
-            today = date.today()
+            today = local_now().date()
             if start > today:
                 return
             days = (start + timedelta(days=i) for i in range((min(today, end) - start).days + 1))
@@ -420,7 +421,7 @@ class Database(StorageMigrations, StorageQueries):
 
     def synced_days(self, user_id: str, data_type: str, start: str, end: str) -> list[str]:
         """Absence requires a successful fetch after the upload grace period."""
-        end = min(end, (date.today() - timedelta(days=SYNC_LOOKBACK_DAYS)).isoformat())
+        end = min(end, (local_now().date() - timedelta(days=SYNC_LOOKBACK_DAYS)).isoformat())
         with self._get_connection() as conn:
             return [r[0] for r in conn.execute(
                 "SELECT day FROM sync_days WHERE user_id=? AND data_type=? "

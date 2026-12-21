@@ -202,6 +202,7 @@ class AnalyticsService(QueryService):
             raise ValueError("invalid metrics or chart_metric not selected")
         wanted = tuple(dict.fromkeys(metrics))
         prior = _previous_period(start_date, length) if compare else None
+        today = local_today_str()
 
         def _compute() -> dict[str, Any]:
             options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh}
@@ -217,12 +218,33 @@ class AnalyticsService(QueryService):
                     result["previous_evidence"] = previous["evidence"]
                 result.update(previous_period=prior, previous_metrics=previous["metrics"],
                               change_pct_suppressed=suppressed)
-                for key, value in current["metrics"].items():
+                # Compare the same positions in both original windows. Never divide a
+                # partial day by a full day, even if today's observation is missing.
+                left, right = current, previous
+                blocked = None
+                if end_date > today:
+                    blocked = "future_days"
+                elif end_date == today and length == 1:
+                    blocked = "no_closed_days"
+                elif end_date == today:
+                    closed = {"start_date": start_date, "end_date": (end - timedelta(days=1)).isoformat()}
+                    matched = {**prior, "end_date": (start - timedelta(days=2)).isoformat()}
+                    left = self._period_metrics(**closed, **options, summary=False)
+                    right = self._period_metrics(**matched, **options, summary=False)
+                    result["comparison"] = {
+                        "basis": "closed_days", "period": {**closed, "days": length - 1},
+                        "previous_period": {**matched, "days": length - 1},
+                        "metrics": left["metrics"], "previous_metrics": right["metrics"],
+                        "coverage": {"current": left["coverage"], "previous": right["coverage"]},
+                    }
+                for key, value in left["metrics"].items():
                     if key.endswith("_change"):
                         continue
-                    old = previous["metrics"][key]
-                    if value is None or old is None or not all(
-                        _comparable(key, window["evidence"][key]) for window in (current, previous)
+                    old = right["metrics"][key]
+                    if blocked:
+                        suppressed[key] = blocked
+                    elif value is None or old is None or not all(
+                        _comparable(key, w["evidence"][key]) for w in (left, right)
                     ):
                         suppressed[key] = "insufficient_coverage"
                     elif not old:
@@ -230,9 +252,9 @@ class AnalyticsService(QueryService):
                     else:
                         result["change_pct"][key] = _pct_change(value, old)
                 for name, key in (("steps", "total_steps"), ("activity", "total_distance_km")):
-                    if key in current["metrics"]:
-                        cov[name + "_comparable"] = all(
-                            _comparable(key, w["evidence"][key]) for w in (current, previous)
+                    if key in left["metrics"]:
+                        cov[name + "_comparable"] = not blocked and all(
+                            _comparable(key, w["evidence"][key]) for w in (left, right)
                         )
             return result
 
@@ -395,7 +417,7 @@ class AnalyticsService(QueryService):
         self, as_of: str | None = None, *, force_refresh: bool = False
     ) -> dict[str, Any]:
         """某天（默认今天）的健康快照：当日数据 + 近 7 天对比 + 最近一次体重。"""
-        day = validate_date(as_of or _day(datetime.now()), "as_of")
+        day = validate_date(as_of or local_today_str(), "as_of")
         try:
             day_dt = _date(day)
             week_start = _day(day_dt - timedelta(days=6))
@@ -499,14 +521,19 @@ class AnalyticsService(QueryService):
         for name in wanted:
             metric = ANOMALY_SERIES[name]
             points, ev = self.get_metric_series_with_evidence(metric, start, last, force_refresh=force_refresh)
-            values = [p["value"] for p in points if name != "steps" or p["date"] < today.isoformat()]
-            if len(values) != len(points):
-                ev = metric_evidence(start, last, ev["unit"], len(values), points[-2]["date"] if values else None)
+            # A completed main sleep belongs to its wake date; steps and HR are still accumulating.
+            ongoing = name != "sleep" and end == today
+            if ongoing and points and points[-1]["date"] == last:
+                points = points[:-1]
+                ev = metric_evidence(start, last, ev["unit"], len(points), points[-1]["date"] if points else None)
+            values = [p["value"] for p in points]
             value = _round(statistics.fmean(values)) if values else None
             prior = baseline["baseline"][metric]["mean"]
             history = baseline["evidence"][metric]
             reason = None
-            if len(values) < (days + 1) // 2:
+            if ongoing and days == 1:
+                reason = "day_not_closed"
+            elif len(values) < (days + 1) // 2:
                 reason = "insufficient_observations"
             elif prior is None:
                 reason = "insufficient_baseline"
@@ -519,7 +546,8 @@ class AnalyticsService(QueryService):
                     "deviation_pct": pct, "reason": reason}
             results[name] = item
             if name == "heart_rate":
-                ev = {**ev, "aggregation": "mean_of_daily_means"}
+                ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
+                      "source": "resting" if values else "none", "day_mean": value}
             evidence[name] = {**ev, "weighting": "day", "baseline": history}
             if pct is not None and abs(pct) >= 20:
                 deviations.append(item)
@@ -542,6 +570,7 @@ class AnalyticsService(QueryService):
             raise ValueError("date is out of supported bounds")
         first = (day - timedelta(days=window)).isoformat()
         last = (day - timedelta(days=1)).isoformat()
+        closed = end_date < local_today_str()
 
         def compute() -> dict[str, Any]:
             baseline, evidence, history = {}, {}, {}
@@ -560,8 +589,10 @@ class AnalyticsService(QueryService):
                 mean = statistics.fmean(values.values()) if len(values) >= minimum else None
                 baseline[metric] = {
                     "value": current, "mean": _round(mean),
-                    "delta": _round(current - mean) if current is not None and mean is not None else None,
+                    "delta": _round(current - mean) if closed and current is not None and mean is not None else None,
                 }
+                if not closed:
+                    baseline[metric]["delta_suppressed"] = "day_not_closed"
 
             if steps_only:
                 return {"baseline": baseline, "evidence": evidence}
@@ -807,7 +838,19 @@ class AnalyticsService(QueryService):
             )
             rep_metrics, rep_evidence = report["metrics"], report["evidence"]
             rep_change = report["change_pct"]
-            rep_prev = report.get("previous_metrics", {})
+            comparison = report.get("comparison")
+            # A baseline-only request must not fetch the previous period.
+            if not comparison and include_baseline and compare == "none" and start < anchor == local_today_str():
+                closed = {"start_date": start, "end_date": (end_dt - timedelta(days=1)).isoformat()}
+                comparison = {
+                    "basis": "closed_days", "period": {**closed, "days": days - 1},
+                    "metrics": self._period_metrics(
+                        **closed, wanted=wanted, activity=False, force_refresh=force_refresh, summary=False,
+                    )["metrics"],
+                }
+            compared = comparison or report
+            rep_prev = compared.get("previous_metrics", {})
+            day_not_closed = not comparison and anchor >= local_today_str()
             insights = None
             selected = tuple(BASELINE_SERIES[name] for name in wanted if name in BASELINE_SERIES)
             if include_baseline and selected and date.fromisoformat(start).toordinal() > baseline_window:
@@ -839,8 +882,13 @@ class AnalyticsService(QueryService):
                 for field in ("aggregation", "weighting", "source"):
                     if field in ev:
                         entry[field] = ev[field]
+                comparison_value = None if day_not_closed else compared["metrics"].get(rep_key)
+                if comparison:
+                    entry["comparison_value"] = comparison_value
                 if compare == "previous_period":
-                    entry["previous_value"] = rep_prev.get(rep_key)
+                    entry["previous_value"] = report["previous_metrics"].get(rep_key)
+                    if comparison:
+                        entry["comparison_previous_value"] = rep_prev.get(rep_key)
                     if rep_key in report.get("change_pct_suppressed", {}):
                         entry["change_pct_suppressed"] = report["change_pct_suppressed"][rep_key]
                     if rep_key in rep_change:
@@ -850,15 +898,17 @@ class AnalyticsService(QueryService):
                                 "metric": name,
                                 "kind": "period_change",
                                 "change_pct": rep_change[rep_key],
-                                "current": val,
+                                "current": comparison_value,
                                 "previous": rep_prev.get(rep_key),
                             })
                 if base_key and base_key in baseline:
                     b_mean = baseline[base_key].get("mean")
                     if b_mean is not None:
                         entry["baseline_mean"] = b_mean
-                        if val is not None:
-                            entry["baseline_delta"] = _round(val - b_mean)
+                        if comparison_value is not None:
+                            entry["baseline_delta"] = _round(comparison_value - b_mean)
+                        elif day_not_closed:
+                            entry["baseline_delta_suppressed"] = "day_not_closed"
                 if name == "steps":
                     entry["total_steps"] = rep_metrics.get("total_steps")
                 elif name == "heart_rate":
@@ -888,6 +938,8 @@ class AnalyticsService(QueryService):
                 "highlights": highlights,
                 "evidence": evidence,
             }
+            if comparison:
+                result["comparison"] = {k: comparison[k] for k in ("basis", "period", "previous_period") if k in comparison}
             if "previous_period" in report:
                 result["previous_period"] = report["previous_period"]
                 result["change_pct_suppressed"] = report["change_pct_suppressed"]

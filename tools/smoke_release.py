@@ -7,7 +7,7 @@ import socket
 import subprocess
 import sys
 import time
-from datetime import date, timedelta
+from datetime import UTC, datetime, timedelta
 from importlib.metadata import version
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -17,6 +17,7 @@ from mcp.client import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 import mi_fitness_mcp
+from mi_fitness_mcp.storage import SCHEMA_VERSION
 
 # Check the actual demo paths before the installed CLI can open any files.
 _DEMO_MAIN = """
@@ -58,12 +59,17 @@ def smoke_cli_entrypoints(home: Path, env: dict[str, str], installed: str) -> No
         env=env, cwd=home, capture_output=True, text=True, check=True, timeout=15,
     )
     assert installed in cli_res.stdout, cli_res.stdout
+    doctor = subprocess.run(
+        [sys.executable, "-I", "-c", _DEMO_MAIN, "doctor", "--offline"],
+        env=env, cwd=home, capture_output=True, encoding="utf-8", check=True, timeout=15,
+    )
+    assert mi_fitness_mcp.build_commit() in doctor.stdout and f"目标数据库版本：v{SCHEMA_VERSION}" in doctor.stdout
     brief = subprocess.run(
         [sys.executable, "-I", "-c", _DEMO_MAIN, "brief", "--demo", "--metrics", "steps"],
         env=env, cwd=home, capture_output=True, text=True, check=True, timeout=15,
     )
     assert set(json.loads(brief.stdout)["metrics"]) == {"avg_daily_steps"}
-    print("PASS CLI entrypoints: python -m mi_fitness_mcp & console script --version", flush=True)
+    print("PASS CLI: module, console script, doctor --offline, brief --demo", flush=True)
 
 
 def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str, str]) -> None:
@@ -99,7 +105,10 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
             vendor_js = client.get("/static/vendor/chart.umd.min.js", headers={"Accept-Encoding": "gzip"}).raise_for_status()
             assert vendor_js.headers.get("Content-Encoding") == "gzip"
             assert vendor_js.headers.get("Cache-Control") == "public, max-age=86400, immutable"
-            assert client.get("/api/info").raise_for_status().json()["version"] == installed
+            info = client.get("/api/info").raise_for_status().json()
+            assert info["version"] == installed and info["timezone"] == "UTC"
+            assert info["schema_version"] == info["target_schema_version"] == SCHEMA_VERSION
+            assert info["build_commit"] == mi_fitness_mcp.build_commit()
             assert client.get("/api/status").raise_for_status().json()["mode"] == "demo"
             overview = client.get("/api/overview", params={"date": window["end_date"]}).raise_for_status().json()
             assert overview["data"]["last_7_days"]["days_with_data"] > 0
@@ -200,6 +209,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         await client.initialize()
         tools = (await client.list_tools()).tools
         assert len(tools) == 6 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
+        report_tool = next(t for t in tools if t.name == "get_period_report")
+        hint = report_tool.input_schema["properties"]["chart_metric"]["description"]
+        assert "31" in hint and "366" not in hint and "query_metric_series" in hint
         for name, args in (
             ("get_data_coverage", {"include_fields": True}),
             ("get_anomalies", {"days": 7, "metrics": ["sleep"]}),
@@ -280,7 +292,9 @@ def main() -> None:
     )
     installed = version("mi-fitness-mcp")
     assert installed == mi_fitness_mcp.__version__
-    end = date.today()
+    if os.environ.get("GITHUB_SHA"):
+        assert mi_fitness_mcp.build_commit() == os.environ["GITHUB_SHA"]
+    end = datetime.now(UTC).date()
     window = {"start_date": (end - timedelta(days=6)).isoformat(), "end_date": end.isoformat()}
     with TemporaryDirectory(prefix="mi-fitness-wheel-", ignore_cleanup_errors=True) as tmp:
         home = Path(tmp).resolve()

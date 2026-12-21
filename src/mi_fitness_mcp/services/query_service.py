@@ -24,6 +24,7 @@ from mi_fitness_mcp.constants import (
     OPTIONAL_BODY_FIELDS,
     SERIES_METRICS,
 )
+from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
 
@@ -314,7 +315,7 @@ class QueryService:
         if token_fn is None:
             return "0"
         write_seq, data_ver = token_fn()
-        return f"{write_seq}.{data_ver}.{local_today_str()}"
+        return f"{write_seq}.{data_ver}.{timezone_name()}.{local_today_str()}"
 
     def _cached(
         self,

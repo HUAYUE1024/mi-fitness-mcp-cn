@@ -26,8 +26,9 @@ from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
 
-from mi_fitness_mcp import __version__
+from mi_fitness_mcp import __version__, build_commit
 from mi_fitness_mcp.constants import DATA_TYPES
+from mi_fitness_mcp.reporting import reporting_time, timezone_name
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
     cors_origins_from_env,
@@ -35,6 +36,7 @@ from mi_fitness_mcp.security import (
     host_allowed,
 )
 from mi_fitness_mcp.services.query_service import SERIES_METRICS
+from mi_fitness_mcp.storage import SCHEMA_VERSION
 
 from . import _auth, _queries, _sync
 from ._context import _gate, _wants_html, lifespan
@@ -164,7 +166,9 @@ class LocalSecurityMiddleware:
                 headers.append((b"cache-control", b"public, max-age=0, must-revalidate"))
             await send({**message, "headers": headers})
 
-        await self.app(scope, receive, send_with_headers)
+        config = getattr(app.state, "config", None)
+        with reporting_time(getattr(config, "timezone", "UTC")):
+            await self.app(scope, receive, send_with_headers)
 
 
 HostAllowlistMiddleware = LocalSecurityMiddleware
@@ -214,6 +218,10 @@ def _service_info() -> dict[str, Any]:
     return {
         "service": "mi-fitness-api",
         "version": __version__,
+        "build_commit": build_commit(),
+        "schema_version": getattr(app.state, "schema_version", None),
+        "target_schema_version": SCHEMA_VERSION,
+        "timezone": timezone_name(),
         "docs": "/docs",
         "dashboard": "/",
         "data_types": list(DATA_TYPES),

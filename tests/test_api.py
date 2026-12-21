@@ -51,7 +51,6 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.setattr(config_module, "get_config_path", lambda: tmp_path / "config.json")
     monkeypatch.setattr(api_context, "demo_database", lambda: Database(db_path))
-    monkeypatch.setattr(api_context, "load_config", Config)
     defaults = {}
     monkeypatch.setattr(auth, "load_secret", lambda key, **_: defaults.get(key))
     monkeypatch.setattr(auth, "store_secrets", lambda items: defaults.update(items) or True)
@@ -223,7 +222,6 @@ async def test_seven_day_steps_evidence_agrees_across_cloud_storage_rest_and_mcp
         writer.close()
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
-    monkeypatch.setattr(api_context, "load_config", Config)
     monkeypatch.setattr(api_context, "demo_database", lambda: Database(path))
     with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as http:
         overview = http.get("/api/overview", params={"date": end}).json()["data"]
@@ -1588,3 +1586,86 @@ def test_qr_ticket_dc_aliases_and_host(client, monkeypatch, dc, region, host, ex
     monkeypatch.setattr(auth_routes, "build_async_http_client",
                         lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(fake), **kw))
     assert client.post("/api/auth/qr/start", params={"region": region}).status_code == expected
+
+
+
+async def test_report_calendar_consistent_across_rest_mcp_pool_and_midnight(client, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from datetime import UTC, timedelta
+
+    from mi_fitness_mcp import build_commit, reporting, server
+    from mi_fitness_mcp.models import DailyActivity
+
+    # Same instant either side of midnight in different calendars. No system clock changes.
+    instant = datetime(2025, 6, 30, 0, 30, tzinfo=UTC)
+
+    class Frozen(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            assert tz is not None
+            return instant.astimezone(tz)
+
+    monkeypatch.setattr(reporting, "datetime", Frozen)
+    monkeypatch.delenv("MI_FITNESS_TIMEZONE", raising=False)
+    state = client.app.state
+    qs = state.default_context.query_service
+    monkeypatch.setattr(server, "config", state.config)
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "query_service", qs)
+    monkeypatch.setattr(server, "demo_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    day = "2025-06-30"
+    yesterday = "2025-06-29"
+    q = {"start_date": yesterday, "end_date": day, "chart_metric": "steps"}
+    qs.db.upsert("daily_activity", [
+        DailyActivity(id=f"fixture-{i}", date=(instant.date()-timedelta(days=i)).isoformat(),
+                      provider="mi_fitness", source_type="cloud_session", user_id=qs.user_id, steps=1 if i==0 else 100,
+                      distance_m=1, active_kcal=1) for i in range(39)
+    ])
+
+    async def tool(name, **args):
+        out = await server._on_call_tool(None, SimpleNamespace(name=name, arguments=args))
+        assert not out.is_error, out.content[0].text
+        return out.structured_content, out.content[0].text
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        monkeypatch.setattr(server, "_query_pool", pool)
+        info = client.get("/api/info").json()
+        assert info["schema_version"] == info["target_schema_version"] == 10
+        assert info["build_commit"] == build_commit()
+        for os_zone in ("UTC", "America/Los_Angeles"):
+            monkeypatch.setenv("TZ", os_zone)
+            r = client.get("/api/report", params=q).json()
+            mcp, text = await tool("get_period_report", **q)
+            assert r["data"] == mcp["data"] and r["timezone"] == mcp["timezone"] == "UTC"
+            assert "已结束日" in text and "-50.0" not in text
+            assert r["data"]["change_pct"]["total_steps"] == 0
+            assert client.get("/api/overview").json()["data"]["date"] == day
+            assert client.get("/api/status?deep=false").json()["today"] == day
+            ctx, text = await tool("get_health_context", days=2, metrics=["steps"])
+            assert ctx["data"]["period"]["end_date"] == day and not ctx["data"]["highlights"]
+            assert "comparison_value=100" in text and "change_pct=0" in text
+            summary, _ = await tool("get_period_report", detail="summary", **q)
+            assert summary["data"]["comparison"] == r["data"]["comparison"]
+        dash = client.get("/api/dashboard", params={"start_date": yesterday, "end_date": day, "compact": True})
+        assert dash.json()["data"]["personal"]["baseline"]["steps"]["delta"] is None
+
+        async def check(zone, expected_day, age):
+            state.config.timezone = zone
+            body, _ = await tool("get_health_context", days=1, metrics=["steps"])
+            assert body["timezone"] == zone and body["generated_at"][:10] == expected_day
+            assert body["data"]["period"]["end_date"] == expected_day
+            http = client.get("/api/overview").json()
+            assert http["timezone"] == zone and http["data"]["date"] == expected_day
+            past, _ = await tool("get_health_context", days=1, metrics=["steps"], end_date=yesterday)
+            item = past["data"]["metrics"]["steps"]
+            assert (item["staleness_days"], item["stale"]) == (age, age > 1)
+            assert item["quality"] == ("in_progress" if not age else "complete")
+
+        await check("UTC", day, 1)
+        await check("Asia/Shanghai", day, 1)
+        await check("America/Los_Angeles", yesterday, 0)
+        instant += timedelta(hours=7)
+        await check("America/Los_Angeles", day, 1)
+        instant += timedelta(days=1)
+        await check("America/Los_Angeles", "2025-07-01", 2)

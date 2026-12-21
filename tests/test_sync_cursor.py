@@ -426,7 +426,9 @@ async def test_sync_many_rejects_empty_selection_before_connection(db, monkeypat
 @pytest.mark.asyncio
 async def test_incremental_sync_after_same_day_record_does_not_crash(db):
     """回归：游标落在今天时，旧实现 start=游标时刻 > end=今天 00:00，抛 start_date > end_date。"""
-    today = datetime.now().date()
+    from mi_fitness_mcp.reporting import local_now
+
+    today = local_now().date()
     now = datetime(today.year, today.month, today.day, 13, 45, tzinfo=TZ)
     stub = CloudStub([sample(now)])
     service = SyncService(stub, db)
@@ -443,7 +445,9 @@ async def test_incremental_sync_after_same_day_record_does_not_crash(db):
 
 @pytest.mark.asyncio
 async def test_incremental_sync_rechecks_three_days_before_cursor(db):
-    today = datetime.now().date()
+    from mi_fitness_mcp.reporting import local_now
+
+    today = local_now().date()
     now = datetime(today.year, today.month, today.day, 12, 0, tzinfo=TZ)
     day = now - timedelta(days=3)
     stub = CloudStub([sample(day)])
@@ -640,17 +644,12 @@ async def test_late_workout_and_grace_period(db, monkeypatch):
     day = "2025-01-01"
     current = date.fromisoformat(day)
 
-    class Clock(date):
-        @classmethod
-        def today(cls):
-            return current
-
     class Late(CloudStub):
         async def iter_workouts(self, start, end):
             if self.samples and start <= day <= end:
                 yield self.samples[0]
 
-    monkeypatch.setattr(storage, "date", Clock)
+    monkeypatch.setattr(storage, "local_now", lambda: datetime.combine(current, datetime.min.time()))
     cloud = Late([])
     svc = SyncService(cloud, db)
     query = AnalyticsService(db, "u1")

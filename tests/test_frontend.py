@@ -427,6 +427,16 @@ def test_report_draws_isolated_zero_and_does_not_bridge_missing_days(tmp_path):
         assert.equal((board.match(/class="current-line"/g) || []).length, 2);
         assert.match(board, /M0 200.00h0/);
         assert.doesNotMatch(board, /NaN|Infinity|undefined/);
+        const partial = String(reportBoard({
+          ...report, previous_metrics: { avg_daily_steps: 100 }, change_pct: { avg_daily_steps: 0 },
+          comparison: {
+            period: { start_date: '2024-03-01', end_date: '2024-03-02', days: 2 },
+            previous_period: { start_date: '2024-02-27', end_date: '2024-02-28', days: 2 },
+            metrics: { avg_daily_steps: 100 }, previous_metrics: { avg_daily_steps: 100 },
+          },
+        }));
+        assert.match(partial, /已结束日变化/);
+        assert.match(partial, /100 vs 100/);
         report.daily.steps.current.fill(null);
         assert.match(String(reportBoard(report)), /暂无每日步数记录/);
         report.metrics = { workout_count: 2, workout_kcal: 0 };
@@ -1532,6 +1542,12 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         import assert from 'node:assert/strict';
         globalThis.localStorage = { getItem: () => '' };
         const { agentBrief } = await import('./js/views/report.js');
+        const { setReportingZone, todayStr } = await import('./js/lib/format.js');
+        const instant = new Date('2025-06-30T00:30:00Z');
+        setReportingZone('America/Los_Angeles');
+        assert.equal(todayStr(instant), '2025-06-29');
+        setReportingZone('UTC');
+        assert.equal(todayStr(instant), '2025-06-30');
         const ev = { coverage: { observed_days: 1 }, stale: true, data_through: '2024-03-01' };
         const evidence = { avg_sleep_minutes: ev, avg_daily_steps: ev, weight_kg_end: ev };
         const report = {
@@ -1551,4 +1567,17 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         assert.equal(brief.previous_metrics.avg_sleep_minutes.stale, true);
         assert.equal(brief.previous_metrics.avg_sleep_minutes.value, 420);
         assert.ok(!('previous_metrics' in agentBrief(report, keys, false)));
+        report.comparison = {
+          basis: 'closed_days', period: { days: 6 }, previous_period: { days: 6 },
+          metrics: { avg_daily_steps: 100, weight_kg_end: 51 },
+          previous_metrics: { avg_daily_steps: 100, weight_kg_end: 52 },
+        };
+        report.change_pct.avg_daily_steps = 0;
+        const closed = agentBrief(report, keys, true);
+        assert.equal(closed.comparison.period.days, 6);
+        assert.equal(closed.metrics.avg_daily_steps.comparison_value, 100);
+        assert.equal(closed.metrics.avg_daily_steps.comparison_previous_value, 100);
+        assert.equal(closed.metrics.avg_daily_steps.change_pct, 0);
+        assert.ok(!JSON.stringify(closed).includes('weight_kg_end'));
+        assert.ok(!('comparison' in agentBrief(report, keys, false)));
     """)

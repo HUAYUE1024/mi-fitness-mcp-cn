@@ -59,7 +59,7 @@ def brief_demo(tmp_path, monkeypatch):
 
 def test_agent_brief_limits_fields_and_has_no_identifiers(capsys, brief_demo):
     brief = json.loads(run(capsys, "brief", "--demo", "--days", "14", "--metrics", "steps"))
-    assert set(brief) == {"schema", "source", "period", "metrics", "generated_at"}
+    assert set(brief) == {"schema", "source", "period", "metrics", "generated_at", "timezone"}
     assert datetime.fromisoformat(brief["generated_at"]).utcoffset() is not None
     assert brief["source"] == "demo" and brief["period"]["days"] == 14
     assert set(brief["metrics"]) == {"avg_daily_steps"}
@@ -193,28 +193,27 @@ def test_dashboard_prints_bracketed_ipv6_url(capsys, monkeypatch):
     assert "http://[::1]:8321/" in capsys.readouterr().out
 
 
-def test_doctor_expands_database_home_path(tmp_path, monkeypatch):
+def test_doctor_expands_database_home_path(tmp_path, monkeypatch, capsys):
+    import sqlite3
+    from contextlib import closing
     from pathlib import Path
 
-    from mi_fitness_mcp import config
+    from mi_fitness_mcp import build_commit, config
+    from mi_fitness_mcp.storage import SCHEMA_VERSION
 
     db_path = tmp_path / "fixture.db"
-    db_path.touch()
-    opened = []
-
-    def database(path):
-        opened.append(path)
-        return SimpleNamespace(close=lambda: None)
-
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("PRAGMA user_version = 9")
+    before = db_path.read_bytes()
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
-    monkeypatch.setattr(config, "get_config_path", lambda: db_path)
-    monkeypatch.setattr(
-        "mi_fitness_mcp.auth.load_default_account", lambda: (config.Config(database_path=Path("~/fixture.db")), None, None),
-    )
-    monkeypatch.setattr("mi_fitness_mcp.storage.Database", database)
-    cli_module.cmd_doctor(SimpleNamespace())
-    assert opened == [db_path]
+    monkeypatch.setattr(config, "get_config_path", lambda: tmp_path / "config.json")
+    config.save_config(config.Config(database_path=Path("~/fixture.db")))
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_default_account", lambda: pytest.fail("credentials read"))
+    out = run(capsys, "doctor", "--offline")
+    assert str(db_path) in out and f"构建提交：{build_commit()}" in out
+    assert "当前数据库版本：v9" in out and f"目标数据库版本：v{SCHEMA_VERSION}" in out
+    assert db_path.read_bytes() == before
 
 
 def test_parser_covers_every_command_and_version():
@@ -312,3 +311,15 @@ def test_morning_brief_wake_date_and_missing_night(capsys, brief_demo):
     assert missing["morning"]["anomalies"] == []
     for entry in missing["metrics"].values():
         assert entry["value"] is None and entry["quality"] == "empty" and entry["stale"]
+
+
+def test_brief_calendar_and_invalid_zone(capsys, monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_TIMEZONE", "America/Los_Angeles")
+    brief = json.loads(run(capsys, "brief", "--demo", "--days", "1", "--metrics", "steps"))
+    assert brief["timezone"] == "America/Los_Angeles"
+    assert brief["generated_at"][:10] == brief["period"]["end_date"]
+    assert brief["metrics"]["avg_daily_steps"]["in_progress_days"] == 1
+    monkeypatch.setenv("MI_FITNESS_TIMEZONE", "Invalid/Zone")
+    with pytest.raises(SystemExit) as exc:
+        run(capsys, "brief", "--demo")
+    assert exc.value.code == 1 and "IANA" in capsys.readouterr().out

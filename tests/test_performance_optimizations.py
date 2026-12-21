@@ -211,7 +211,7 @@ async def test_health_check_ttl_cache_and_force_refresh(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_rate_limit_detection_and_retry_after_parsing():
+async def test_rate_limit_detection_and_retry_after_parsing(monkeypatch):
     assert _is_rate_limit_error(429, "denied")
     assert _is_rate_limit_error(0, "Too many requests, try again later")
     assert not _is_rate_limit_error(0, "invalid param")
@@ -221,9 +221,10 @@ async def test_rate_limit_detection_and_retry_after_parsing():
     assert _parse_retry_after("999") == 999.0
     assert _parse_retry_after("inf") is None
     adapter = MiFitnessCloudAdapter(user_id="u", region="cn")
+    monkeypatch.setattr(time, "monotonic", lambda: 2041.671)
     adapter._record_cooldown(999)
     adapter._record_cooldown(1)
-    assert 299 < adapter._cooldown_until - time.monotonic() <= 300
+    assert adapter._cooldown_until == time.monotonic() + 300
     assert all(_parse_retry_after(s) is None for s in ("-1", "NaN", "bad"))
     assert _parse_retry_after(None) is None
 

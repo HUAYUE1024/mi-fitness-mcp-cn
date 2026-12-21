@@ -10,17 +10,24 @@ from pathlib import Path
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.constants import DATA_TYPES, HEALTH_CONTEXT_METRICS
+from mi_fitness_mcp.reporting import (
+    bind_reporting_time,
+    local_now,
+    local_today_str,
+    reporting_time,
+    timezone_name,
+)
 
 PROGRAM_NAME = "mi-fitness-mcp"
 LOOPBACK = ("127.0.0.1", "localhost", "::1")
 
 
 def _today() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
+    return local_today_str()
 
 
 def _days_ago(days: int) -> str:
-    return (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    return (local_now().date() - timedelta(days=days)).isoformat()
 
 
 def _print_json(data) -> None:
@@ -51,6 +58,7 @@ def _open_service(args):
     config, user_id, _ = load_default_account(local_only=True)
     if not user_id:
         _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 看看演示数据")
+    bind_reporting_time(config.timezone)
     return AnalyticsService(Database(config.database_path), user_id), f"账号 {user_id}"
 
 
@@ -160,26 +168,55 @@ def cmd_setup(args):
 
 
 def cmd_doctor(args):
+    import asyncio
+    import sqlite3
+
+    from mi_fitness_mcp import build_commit
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import load_default_account
-    from mi_fitness_mcp.config import get_config_path
+    from mi_fitness_mcp.config import get_config_path, load_config
     from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
-    from mi_fitness_mcp.storage import Database
+    from mi_fitness_mcp.storage import SCHEMA_VERSION
 
+    offline = getattr(args, "offline", False)
     print(f"{PROGRAM_NAME} {__version__} - 诊断\n{'=' * 50}\n")
-    try:
-        import asyncio
-        asyncio.run(build_async_http_client().aclose())
-        print("✅ HTTP 客户端与代理配置可加载（未测试网络连通性）")
-    except ProxyConfigurationError as exc:
-        _fail(str(exc))
+    print(f"构建提交：{build_commit()}  目标数据库版本：v{SCHEMA_VERSION}")
+    if not offline:
+        try:
+            asyncio.run(build_async_http_client().aclose())
+            print("✅ HTTP 客户端与代理配置可加载（未测试网络连通性）")
+        except ProxyConfigurationError as exc:
+            _fail(str(exc))
     config_path = get_config_path()
     print(f"配置文件： {config_path}")
     if not config_path.exists():
+        if offline:
+            print("数据库版本：未知（未配置）")
+            return
         _fail("未找到配置文件", f"请运行： {PROGRAM_NAME} setup")
     try:
-        config, user_id, pass_token = load_default_account()
-        print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}）")
+        if offline:
+            config = load_config(initialize=False)
+        else:
+            config, user_id, pass_token = load_default_account()
+        with reporting_time(config.timezone):
+            print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}，报表时区 {timezone_name()}）")
+        db_path = config.database_path.expanduser()
+        print(f"\n数据库： {db_path}")
+        if db_path.exists():
+            # Inspect before opening Database: its constructor migrates the file.
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                actual = conn.execute("PRAGMA user_version").fetchone()[0]
+            print(f"当前数据库版本：v{actual}")
+            if actual < SCHEMA_VERSION:
+                print("请先停止旧进程并备份，正常打开时将离线升级；本次诊断不执行迁移。")
+            elif actual > SCHEMA_VERSION:
+                print("数据库比当前程序更新，请使用匹配版本。")
+        else:
+            print("ℹ️  数据库尚未创建")
+        if offline:
+            return
         if user_id and pass_token:
             print("✅ 已找到 Mi Fitness 凭据")
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
@@ -189,14 +226,6 @@ def cmd_doctor(args):
                 print(f"   可同步的数据类型： {', '.join(data_types)}")
         else:
             print(f"❌ 未找到 Mi Fitness 凭据，请运行： {PROGRAM_NAME} setup")
-        db_path = config.database_path.expanduser()
-        print(f"\n数据库： {db_path}")
-        if db_path.exists():
-            db = Database(db_path)
-            db.close()
-            print("✅ 数据库可用")
-        else:
-            print("ℹ️  数据库将在首次同步时创建")
     except Exception as e:
         _fail(f"诊断失败： {e}")
 
@@ -211,6 +240,7 @@ async def cmd_sync_async(args):
 
     print(f"{PROGRAM_NAME} - 同步\n{'=' * 50}\n")
     config, user_id, pass_token = await asyncio.to_thread(load_default_account)
+    bind_reporting_time(config.timezone)
     if config.mode == "not_configured":
         _fail("服务尚未配置", f"请运行： {PROGRAM_NAME} setup")
     if not user_id or not pass_token:
@@ -320,7 +350,7 @@ def cmd_brief(args):
     """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
     service, _ = _open_service(args)
     header = {"schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
-              "generated_at": datetime.now().astimezone().isoformat(timespec="seconds")}
+              "generated_at": local_now().isoformat(timespec="seconds"), "timezone": timezone_name()}
     if args.morning:
         from mi_fitness_mcp.storage import validate_date
 
@@ -389,12 +419,22 @@ def cmd_report(args):
     m, c, sleep = report["metrics"], report["change_pct"], report["sleep"]
     p = report["period"]
     print(f"📊 {p['start_date']} ~ {p['end_date']}（{p['days']} 天，{source}）\n   对比上一期 {report['previous_period']['start_date']} ~ {report['previous_period']['end_date']}\n{'=' * 50}")
+    comparison = report.get("comparison")
+    if comparison:
+        left, right = comparison["period"], comparison["previous_period"]
+        print(f"展示区间包含今天。变化仅比较已结束日：{left['start_date']} ~ {left['end_date']} "
+              f"vs {right['start_date']} ~ {right['end_date']}")
     coverage = report["coverage"]
     current, previous = coverage["current"], coverage["previous"]
     print(f"活动记录：本期 {current['activity_days']}/{p['days']} 天，上期 {previous['activity_days']}/{p['days']} 天")
     print(f"步数记录：本期有效 {current['steps_days']} 天、缺失 {current['steps_missing_days']} 天，上期有效 {previous['steps_days']} 天")
-    if not coverage["activity_comparable"]:
-        print("活动记录未覆盖两个完整周期，不显示活动指标的变化百分比。")
+    reason = report["change_pct_suppressed"].get("avg_daily_steps")
+    if reason == "no_closed_days":
+        print("当天尚未结束，暂不比较。")
+    elif reason == "future_days":
+        print("区间包含未来日期，暂不比较。")
+    elif not coverage["activity_comparable"]:
+        print("活动记录未覆盖可比较日期，不显示活动指标的变化百分比。")
     rows = [
         ("总步数", m["total_steps"], "", "total_steps"),
         ("日均步数", m["avg_daily_steps"], "", "avg_daily_steps"),
@@ -411,7 +451,10 @@ def cmd_report(args):
         ("体重变化", m["weight_kg_change"], " kg", None),
     ]
     for label, value, suffix, key in rows:
-        print(f"{label:<10}{_fmt(value, suffix):>14}{_arrow(c.get(key)) if key else ''}")
+        change = _arrow(c.get(key))
+        if comparison and change:
+            change += f"  已结束日 {comparison['metrics'][key]} vs {comparison['previous_metrics'][key]}"
+        print(f"{label:<10}{_fmt(value, suffix):>14}{change}")
     if note := report["evidence"]["workout_kcal"].get("note"):
         print(f"运动消耗：{note}。")
     if sleep.get("nights"):
@@ -621,7 +664,9 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--region", help="云端区域（cn/de/i2/ru/sg/us）")
     setup.set_defaults(func=cmd_setup)
 
-    sub.add_parser("doctor", help="检查配置并诊断问题").set_defaults(func=cmd_doctor)
+    doctor = sub.add_parser("doctor", help="检查构建、数据库版本、配置和连接")
+    doctor.add_argument("--offline", action="store_true", help="仅本地诊断，不读取账号凭据或检查云连接")
+    doctor.set_defaults(func=cmd_doctor)
 
     sync = sub.add_parser("sync", help="从小米云同步数据到本地")
     sync.add_argument("--type", choices=list(DATA_TYPES), help="只同步某一类数据")
@@ -715,7 +760,11 @@ def main(argv: list[str] | None = None) -> None:
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(encoding="utf-8")
     try:
-        args.func(args)
+        if args.func in (cmd_status, cmd_overview, cmd_brief, cmd_report, cmd_records, cmd_gaps, cmd_export):
+            with reporting_time():
+                args.func(args)
+        else:
+            args.func(args)
     except KeyboardInterrupt:
         sys.exit(130)
     except ValueError as exc:

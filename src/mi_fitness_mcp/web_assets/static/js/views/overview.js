@@ -58,7 +58,9 @@ function baseline(personal, o) {
     <div class="card-head"><h2>个人基线</h2><a href="#insights">更多洞察 ${icon('next')}</a></div>
     ${b?.delta != null ? html`<p class="base-delta"><strong>${b.delta > 0 ? '+' : ''}${num(b.delta)}</strong> 步</p>
       <p>对比此前 30 天的日均 ${num(b.mean)} 步，有效 ${days} 天</p>`
-      : html`<p>${b?.value == null ? '当天没有步数记录' : `此前 30 天有 ${days} 天记录，至少需要 7 天才能比较`}</p>`}
+      : b?.delta_suppressed === 'day_not_closed'
+        ? html`<p>当天尚未结束，暂不比较。此前 30 天日均 ${num(b.mean)} 步，有效 ${days} 天。</p>`
+        : html`<p>${b?.value == null ? '当天没有步数记录' : `此前 30 天有 ${days} 天记录，至少需要 7 天才能比较`}</p>`}
     <small>近 7 天日均 ${num(o.last_7_days.avg_steps)} 步 · 有效 ${num(o.last_7_days.days_with_data)} 天，缺 ${num(o.last_7_days.missing_days)} 天</small>
     ${o.latest_weight?.weight_kg != null ? html`<small>最近体重 ${num(o.latest_weight.weight_kg, 1)} kg · ${o.latest_weight.timestamp.slice(0, 10)}</small>` : ''}
   </section>`;

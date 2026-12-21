@@ -28,8 +28,9 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from datetime import datetime
 from typing import Any, TypeVar
+
+from mi_fitness_mcp.reporting import local_today_str as local_today_str
 
 T = TypeVar("T")
 
@@ -75,10 +76,6 @@ def health_check_cache_ttl() -> float:
 
 def default_max_entries() -> int:
     return _env_int("MI_FITNESS_CACHE_MAX_ENTRIES", 512)
-
-
-def local_today_str() -> str:
-    return datetime.now().strftime("%Y-%m-%d")
 
 
 def ttl_for_date_range(end_date: str | None, *, today: str | None = None) -> float:
