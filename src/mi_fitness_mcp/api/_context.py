@@ -257,7 +257,8 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     if x_api_key is None:
         if env_key:
             raise HTTPException(status_code=401, detail="Missing X-API-Key header")
-        if os.environ.get("MI_FITNESS_TRUST_LOOPBACK") == "1" and _direct_local(request):
+        default_trust = "1" if getattr(request.app.state, "demo", False) else "0"
+        if os.getenv("MI_FITNESS_TRUST_LOOPBACK", default_trust) == "1" and _direct_local(request):
             return
         raise HTTPException(403, "请配置 MI_FITNESS_API_KEY 或提供已签发的 X-API-Key")
     if _secret_equals(x_api_key, env_key):

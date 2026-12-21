@@ -1543,7 +1543,20 @@ async def test_workout_field_coverage_rest_mcp_and_agent(client, monkeypatch):
     assert "workout_kcal" not in next_report["change_pct"]  # Previous period was only a subtotal.
 
 
+def test_env_demo_loopback_is_scoped_to_demo_and_respects_explicit_override(client, monkeypatch):
+    monkeypatch.delenv("MI_FITNESS_TRUST_LOOPBACK")
+    assert client.app.state.demo
+    assert client.get("/api/status?deep=false").json()["mode"] == "demo"
+    assert client.get("/api/info", headers={"Via": "proxy"}).status_code == 403
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "0")
+    assert client.get("/api/status").status_code == 403
+    monkeypatch.delenv("MI_FITNESS_TRUST_LOOPBACK")
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "required")
+    assert client.get("/api/info").status_code == 401
+
+
 def test_loopback_requires_opt_in_and_no_proxy_markers(client, monkeypatch):
+    monkeypatch.setattr(client.app.state, "demo", False)
     monkeypatch.delenv("MI_FITNESS_TRUST_LOOPBACK")
     assert client.get("/api/info").status_code == client.post("/api/sync").status_code == 403
     monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")

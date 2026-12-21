@@ -45,9 +45,9 @@ def run_server(
 
     from .main import _ensure_allowed_hosts_for_bind
 
-    _ensure_allowed_hosts_for_bind(host)
     if demo:
         os.environ["MI_FITNESS_DEMO"] = "1"
+    _ensure_allowed_hosts_for_bind(host)
     uvicorn.run("mi_fitness_mcp.api:app", host=host, port=port, access_log=False, proxy_headers=False)
 
 
