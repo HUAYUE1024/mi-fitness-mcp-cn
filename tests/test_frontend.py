@@ -1646,3 +1646,25 @@ def test_auth_response_diagnostics_exclude_tokens_and_credentials(tmp_path):
         assert.equal(events.length, 2);
         assert.doesNotMatch(JSON.stringify([log.last, events]), /secret-/);
     """)
+
+
+def test_saved_date_range_rejects_broken_or_obsolete_presets(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const {todayStr, addDays} = await import('./js/lib/format.js');
+        const end = todayStr();
+        const fallback = {start: addDays(end, -29), end, preset: '30'};
+        let id = 0;
+        async function restore(saved) {
+          globalThis.localStorage = {getItem: () => JSON.stringify(saved)};
+          return (await import('./js/state.js?' + ++id)).state.range;
+        }
+        for (const saved of [
+          {preset: 'obsolete'}, {preset: 'custom', start: '2024-01-01'},
+          {start: '2023-02-29', end: '2023-03-02'}, {start: '2024-01-03', end: '2024-01-02'},
+          {start: ['2024-01-01'], end: '2024-01-02'},
+        ]) assert.deepEqual(await restore(saved), fallback);
+        const leap = {start:'2024-02-29', end:'2024-03-01'};
+        assert.deepEqual(await restore(leap), {...leap, preset:'custom'});
+        assert.deepEqual(await restore({preset:'7'}), {start:addDays(end, -6), end, preset:'7'});
+    """)
