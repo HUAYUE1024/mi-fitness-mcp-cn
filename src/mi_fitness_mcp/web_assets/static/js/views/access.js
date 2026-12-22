@@ -45,7 +45,7 @@ function completeDirectLogin(root, { userId, region }, view) {
     error: null,
   };
   const currentKey = getKey();
-  if (ui.session?.unlocked && currentKey.startsWith('mif_sk_')) {
+  if (ui.session?.unlocked && currentKey) {
     setKey('');
   } else {
     notifyAuthChanged();
@@ -214,6 +214,12 @@ export default {
       this.load(root);
     });
     root.addEventListener('submit', (e) => {
+      if (globalThis.isSecureContext === false && e.target.id !== 'browser-api-key') {
+        e.preventDefault();
+        e.target.reset();
+        toast('登录与管理凭据需要本机直连或 HTTPS', 'error');
+        return;
+      }
       if (e.target.id === 'dashboard-unlock-form') {
         e.preventDefault();
         const form = e.target;
@@ -275,11 +281,6 @@ export default {
       }
       if (e.target.id === 'password-login-form') {
         e.preventDefault();
-        if (globalThis.isSecureContext === false) {
-          e.target.reset();
-          toast('密码登录需要本机直连或 HTTPS', 'error');
-          return;
-        }
         const form = e.target;
         const f = new FormData(form);
         const payload = {
@@ -552,7 +553,9 @@ export default {
       <div class="grid g-main">
         <section class="card">
           <div class="card-head">
-            <div><h2>${demo ? '演示模式' : '登录小米账号'}</h2><p>${demo ? '演示模式不联网、不连接真实小米账号。' : '支持 passToken 直接登录、扫码或账号密码登录；验证后直接进入登录状态，仪表盘、CLI 与 MCP 共享同一账号。'}</p></div>
+            <div><h2>${demo ? '演示模式' : '登录小米账号'}</h2><p>${demo ? '演示模式不联网、不连接真实小米账号。' : unlocked
+              ? '扫码、密码或 passToken 登录会替换本机默认账号。已运行的 MCP 需重启后才会切换。'
+              : '扫码或密码登录可签发账号专用 Key，不会替换已有的本机默认账号。'}</p></div>
             ${demo ? '' : html`<div class="qr-bar">${regionCompactPicker({ id: 'qr-region', value: activeRegion, label: '扫码区域', syncGroup: 'access' })}
               <button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>`}
           </div>
@@ -573,7 +576,7 @@ export default {
 
             <hr class="login-divider">
             <div class="login-section-head">
-              <div><h3>passToken 直接登录</h3><p>已有 userId 与 passToken 时直接验证并进入登录状态，无需签发或复制 API Key</p></div>
+              <div><h3>passToken 直接登录</h3><p>验证成功会替换本机默认账号，不额外签发 Key。请重启已运行的 MCP。</p></div>
             </div>
             <form id="token-login-form" autocomplete="off">
               <div class="form-row" style="margin-bottom:14px">

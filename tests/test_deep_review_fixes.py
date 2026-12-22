@@ -474,6 +474,23 @@ def test_local_dashboard_session_unlock_and_direct_token_login(tmp_path, monkeyp
             assert st0.status_code == 200 and st0.json()["mode"] == "not_configured"
             assert client.get("/api/auth/keys").status_code == 200
 
+            # An account-scoped API key would still select that account after a default switch.
+            with monkeypatch.context() as mp:
+                mp.setenv("MI_FITNESS_API_KEY", "static")
+                mp.setenv("MI_FITNESS_ADMIN_KEY", "admin")
+                mp.setattr(api_module.app.state.db, "api_key_row", lambda key: {"revoked": False})
+                client.cookies.clear()
+                conflict = client.post(
+                    "/api/auth/token-login", headers={"X-API-Key": "scoped", "X-Admin-Key": "admin"},
+                    json={"user_id": "12345", "pass_token": "good-pass-token", "region": "cn"},
+                )
+                assert conflict.status_code == 409 and not saved_accounts
+                headers = {"X-API-Key": "scoped", "X-Admin-Key": "admin"}
+                login = {"username": "local", "password": "test", "issue_key": False}
+                assert client.post("/api/auth/login", headers=headers, json=login).status_code == 409
+                assert client.post("/api/auth/qr/start?issue_key=false", headers=headers).status_code == 409
+            assert client.post("/api/auth/session/unlock", json={"token": tok}).status_code == 200
+
             # Invalid passToken fails cleanly without altering account.
             bad_login = client.post("/api/auth/token-login", json={"user_id": "12345", "pass_token": "bad", "region": "cn"})
             assert bad_login.status_code == 400 and not saved_accounts
@@ -615,6 +632,26 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
         assert.equal(unlocked, true);
         assert.ok(events.includes('auth-changed'));
         assert.doesNotMatch(root.innerHTML, /id="dashboard-unlock-form"/);
+
+        // A browser must not send a long-lived credential over remote HTTP.
+        globalThis.isSecureContext = false;
+        location.hash = '#unlock=' + launch;
+        const count = calls.length;
+        await unlockFromFragment();
+        assert.equal(location.hash, '');
+        assert.equal(calls.length, count);
+        for (const id of ['token-login-form', 'password-login-form', 'dashboard-unlock-form', 'key-form']) {
+          let reset = false;
+          const before = calls.length;
+          listeners.get('submit')({
+            target: { id, _fields: {}, reset() { reset = true; }, querySelector: () => null },
+            preventDefault() {},
+          });
+          assert.equal(calls.length, before);
+          assert.ok(reset);
+        }
+        globalThis.isSecureContext = true;
+        assert.match(root.innerHTML, /替换本机默认账号/);
 
         // Direct passToken login submits to /api/auth/token-login and enters logged-in state immediately.
         const ptInput = { value: 'secret-pass-token' };

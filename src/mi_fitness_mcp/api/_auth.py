@@ -179,6 +179,12 @@ def _require_real_login(state: Any) -> None:
         raise HTTPException(status_code=400, detail="演示模式不连接小米云，不支持发放、密码或扫码登录创建真实 Key")
 
 
+def _require_default_access(request: Request) -> None:
+    # An issued key keeps selecting its own account. Only a local session can drop it after login.
+    if getattr(request.state, "_api_key_row", None) is not None and not contexts._has_valid_dashboard_session(request):
+        raise HTTPException(409, "当前 Key 绑定了指定账号，请改用静态访问密钥或解锁本机仪表盘后再切换默认账号")
+
+
 def _create_key_record(
     db: Database, user_id: str, pass_token: str, region: str, label: str | None
 ) -> str:
@@ -372,6 +378,7 @@ async def token_login(body: TokenLoginRequest, request: Request) -> dict:
     """用小米 userId 与 passToken 验证并直接进入登录状态（保存为本机默认账号，不额外签发 API Key）。"""
     state = request.app.state
     _require_real_login(state)
+    _require_default_access(request)
     adapter, canonical_uid, canonical_token, region = await _verify_xiaomi_adapter(
         state, body.user_id, body.pass_token, body.region, bind_user=True
     )
@@ -408,6 +415,8 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
     """用小米账号密码登录换取 passToken 并签发 API Key（密码不落盘、不记录日志）。"""
     state = request.app.state
     _require_real_login(state)
+    if not body.issue_key:
+        _require_default_access(request)
     region = _normalize_region(body.region)
     # Reserve before awaiting so concurrent failures cannot bypass the budget.
     now = time.monotonic()
@@ -712,6 +721,8 @@ async def qr_start(
     """生成小米扫码登录二维码（sid=xiaomiio，与米家/小米账号 App 扫码兼容）。"""
     state = request.app.state
     _require_real_login(state)
+    if not issue_key:
+        _require_default_access(request)
     region = _normalize_region(region)
     await _prune_qr_sessions(state.qr_sessions)
     params = {
@@ -800,6 +811,8 @@ async def qr_poll(token: str, request: Request) -> dict:
     sess = state.qr_sessions.get(token)
     if sess is None:
         raise HTTPException(status_code=404, detail="Unknown qr_token")
+    if not sess.get("issue_key", True):
+        _require_default_access(request)
     if sess["status"] == "expired":
         return {"status": "expired"}
     if sess["status"] == "confirmed":

@@ -197,7 +197,7 @@ export async function unlockFromFragment() {
   if (!location.hash.startsWith('#unlock=')) return;
   const token = location.hash.slice('#unlock='.length);
   history.replaceState(null, '', location.pathname);
-  if (!/^mif_ses_[A-Za-z0-9_-]{32}$/.test(token)) return;
+  if (globalThis.isSecureContext === false || !/^mif_ses_[A-Za-z0-9_-]{32}$/.test(token)) return;
   const res = await post('/api/auth/session/unlock', { token });
   if (!res.ok) location.hash = '#access';
 }
