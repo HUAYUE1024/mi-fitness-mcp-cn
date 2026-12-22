@@ -677,7 +677,8 @@ class AnalyticsService(QueryService):
             raise ValueError("date is out of supported bounds")
         first = (day - timedelta(days=window)).isoformat()
         last = (day - timedelta(days=1)).isoformat()
-        closed = end_date < local_today_str()
+        today = local_today_str()
+        closed = end_date < today
 
         def compute() -> dict[str, Any]:
             baseline, evidence, history = {}, {}, {}
@@ -690,7 +691,13 @@ class AnalyticsService(QueryService):
                 values = {p["date"]: p["value"] for p in points}
                 current = values.pop(end_date, None)
                 history[metric] = values
-                evidence[metric] = metric_evidence(first, last, meta["unit"], len(values), max(values, default=None))
+                if metric == "workout_minutes":
+                    _, hist_meta = self.get_metric_series_with_evidence(
+                        metric, first, last, force_refresh=force_refresh,
+                    )
+                    evidence[metric] = hist_meta
+                else:
+                    evidence[metric] = metric_evidence(first, last, meta["unit"], len(values), max(values, default=None))
                 if metric == "sleep_minutes":
                     evidence[metric]["aggregation"] = REPORT_CHARTS[metric]
                 mean = statistics.fmean(values.values()) if len(values) >= minimum else None
@@ -699,7 +706,7 @@ class AnalyticsService(QueryService):
                     "delta": _round(current - mean) if closed and current is not None and mean is not None else None,
                 }
                 if not closed:
-                    baseline[metric]["delta_suppressed"] = "day_not_closed"
+                    baseline[metric]["delta_suppressed"] = "future_days" if end_date > today else "day_not_closed"
 
             if steps_only:
                 return {"baseline": baseline, "evidence": evidence}
@@ -859,7 +866,14 @@ class AnalyticsService(QueryService):
                     dates = (p["date"] for p in points)
                 else:
                     dates = self.db.distinct_dates(data_type, self.user_id, start_date, end_date)
+                failed_days = (
+                    set(self.db.failed_sync_days(self.user_id, data_type, start_date, end_date))
+                    if hasattr(self.db, "failed_sync_days")
+                    else set()
+                )
                 for day in dates:
+                    if day in failed_days:
+                        continue
                     try:
                         parsed = date.fromisoformat(day)
                     except (TypeError, ValueError):

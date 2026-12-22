@@ -267,7 +267,14 @@ def _agent_text(name: str, payload: dict) -> str:
     """Keep evidence legible even when the host ignores structuredContent."""
     data = payload["data"]
     if name == "sync_recent":
-        return f'{payload["data_mode"]} 新增 {data["added_days"]} 天；data_through={data["data_through"] or "未知"}'
+        w = data.get("window_data_through") or "无记录"
+        h = data.get("local_data_through") or "未知"
+        return (
+            f'cloud_sync 新增 {data["added_days"]} 天；'
+            f'本次范围最新={w}；历史最新={h}；'
+            f'synced_at={data.get("synced_at", "")}；'
+            f'cloud_verified={data.get("cloud_verified", False)}'
+        )
     evidence = data.get("evidence", {})
     comparison = data.get("comparison")
     period = data.get("period") or next(iter(evidence.values()), {})
@@ -966,20 +973,27 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
     args = arguments or {}
     if demo_mode:
         return {
+            "status": "ok",
             "mode": "demo",
             "connected": False,
+            "local_db_readable": db is not None,
+            "local_synced_types": list(DATA_TYPES),
             "available_data_types": list(DATA_TYPES),
-            "sync_health": "unknown",
+            "sync_health": "demo",
             "message": "演示模式：数据为合成数据，未连接小米云。",
             "connection_state": "demo",
             "sync_in_progress": False,
         }
     if not config or config.mode == "not_configured":
         return {
+            "status": "ok",
             "mode": "not_configured",
             "connected": False,
+            "local_db_readable": False,
+            "local_synced_types": [],
+            "local_data_through": None,
             "available_data_types": [],
-            "sync_health": "unknown",
+            "sync_health": "not_configured",
             "message": "Server not configured.",
         }
 
@@ -997,27 +1011,47 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
                     coro, timeout=config.health_check_timeout_seconds
                 )
             except Exception as exc:
-                logger.warning("Connection health check failed: %s", exc)
+                logger.warning("Connection health check failed: %s", type(exc).__name__)
     last_sync, synced_types = None, []
-    if db and adapter:
-        uid = adapter.get_user_id() or "unknown"
+    local_data_through: str | None = None
+    adapter_uid_fn = getattr(adapter, "get_user_id", None) if adapter is not None else None
+    local_uid = (
+        (adapter_uid_fn() if callable(adapter_uid_fn) else None)
+        or (query_service.user_id if query_service is not None else None)
+    )
+    local_readable = bool(db is not None and local_uid)
+    if db is not None and local_uid:
         if hasattr(db, "get_all_sync_states"):
-            states = db.get_all_sync_states(uid)
+            states = db.get_all_sync_states(local_uid)
         else:
             states = {
-                dt: st for dt in DATA_TYPES if (st := db.get_sync_state(uid, dt)) is not None
+                dt: st for dt in DATA_TYPES if (st := db.get_sync_state(local_uid, dt)) is not None
             }
         for data_type in DATA_TYPES:
             state = states.get(data_type)
             if state and state.get("last_sync_at"):
                 synced_types.append(data_type)
                 when = datetime.fromisoformat(state["last_sync_at"])
+                if when.tzinfo is None:
+                    when = when.replace(tzinfo=UTC)
                 last_sync = when if last_sync is None or when > last_sync else last_sync
+        if hasattr(db, "get_data_coverage"):
+            with suppress(Exception):
+                cov = db.get_data_coverage(local_uid)
+                dates = [c["last_date"] for c in cov if c.get("last_date")]
+                local_data_through = max(dates) if dates else None
+    cloud_types = adapter.get_available_data_types() if connected and adapter is not None else []
+    sync_health = "syncing" if syncing else ("ready" if connected else ("local_only" if local_readable else "unknown"))
     result: dict[str, Any] = {
+        "status": "ok",
         "mode": config.mode,
         "connected": connected,
-        "available_data_types": adapter.get_available_data_types() if connected else synced_types,
-        "sync_health": "unknown",
+        "local_db_readable": local_readable,
+        "local_synced_types": synced_types,
+        "local_data_through": local_data_through,
+        "cloud_data_types": cloud_types,
+        "available_data_types": cloud_types if connected else synced_types,
+        "sync_health": sync_health,
         "connection_state": "connected" if connected else "disconnected",
         "region": config.region,
         "sync_in_progress": syncing,
@@ -1300,20 +1334,15 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
     if demo_mode:
         return _ok({"profile": {"user_id": "demo", "timezone": timezone_name(), "devices": []}})
     _ensure_cloud_services()
-    if not adapter or not adapter.is_connected():
+    uid = (
+        (adapter.get_user_id() if adapter is not None else None)
+        or (query_service.user_id if query_service is not None else None)
+    )
+    if not uid:
         return _error("Not connected to data source", code="not_connected", retryable=True)
     return {
-        "status": "ok",
-        "source": config.mode if config else "unknown",
-        "generated_at": local_now().isoformat(),
-        "timezone": timezone_name(),
-        "data": {
-            "profile": {
-                "user_id": adapter.get_user_id() or "unknown",
-                "timezone": timezone_name(),
-                "devices": [],
-            }
-        },
+        **_ok({"profile": {"user_id": uid, "timezone": timezone_name(), "devices": []}}),
+        "source": "local",
     }
 
 
@@ -1395,8 +1424,31 @@ async def _handle_sync_recent(arguments: dict) -> dict:
         return {**_error("同步进行中", code="sync_in_progress", retryable=True), "retry_after_seconds": 60}
     except Exception:
         return {**failure, "retry_after_seconds": 60}  # Never expose upstream errors or credentials.
-    return _ok({"added_days": len({day for _, day in after - before}),
-                "data_through": max((day for _, day in after), default=None)})
+    synced_at = datetime.now(UTC).isoformat(timespec="seconds")
+    window_through = max((day for _, day in after), default=None)
+    local_through = window_through
+    if hasattr(query.db, "get_data_coverage"):
+        with suppress(Exception):
+            cov = await asyncio.to_thread(
+                query.db.get_data_coverage, query.user_id, types, window=("0001-01-01", end)
+            )
+            wanted_dates = [c["last_date"] for c in cov if c.get("data_type") in types and c.get("last_date")]
+            if wanted_dates:
+                local_through = max(wanted_dates)
+    return {
+        **_ok(
+            {
+                "added_days": len({day for _, day in after - before}),
+                "data_through": window_through,
+                "window": {"start_date": start, "end_date": end},
+                "window_data_through": window_through,
+                "local_data_through": local_through,
+                "synced_at": synced_at,
+                "cloud_verified": True,
+            }
+        ),
+        "source": "cloud_sync",
+    }
 
 
 register_query_tools(tool, _need_query, _ok, _default_sample_limit)
@@ -1427,6 +1479,8 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
     agent_mode = agent
     recent_sync_enabled = allow_recent_sync
     demo_mode = False
+    for noisy in ("httpx", "httpcore"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     db = adapter = sync_service = query_service = None
     _lazy_credentials = None
     pool = None
@@ -1437,11 +1491,13 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
                 configure_demo()
         else:
             from mi_fitness_mcp.auth import load_default_account
+            from mi_fitness_mcp.security import clear_vault_cache
             from mi_fitness_mcp.services.analytics import AnalyticsService
             from mi_fitness_mcp.storage import Database
 
             if agent:
                 config, user_id, _ = await asyncio.to_thread(load_default_account, local_only=True)
+                clear_vault_cache()
                 pass_token = ""
             else:
                 config, user_id, pass_token = await asyncio.to_thread(load_default_account)

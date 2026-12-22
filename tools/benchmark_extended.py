@@ -424,8 +424,12 @@ def _mcp(path: Path, runs: int, iterations: int):
             starts.append((time.perf_counter() - t0) * 1000)
             if run != runs - 1:
                 continue
+            from mi_fitness_mcp.server import _enabled
+
             schema = json.dumps(listed["tools"], ensure_ascii=False, separators=(",", ":"))
-            assert sorted(tool["name"] for tool in listed["tools"]) == sorted(TOOLS)
+            assert sorted(tool["name"] for tool in listed["tools"]) == sorted(
+                name for name in TOOLS if _enabled(name)
+            )
             out = {
                 "initialize_ms": _dist(inits), "ready_ms": _dist(starts),
                 "schema_bytes": len(schema.encode()), "schema_wire_bytes": wire_bytes,

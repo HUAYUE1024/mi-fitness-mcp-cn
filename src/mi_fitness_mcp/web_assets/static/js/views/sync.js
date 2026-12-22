@@ -1,7 +1,7 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { clearCache, get, getKey, post } from '../lib/api.js';
-import { addDays, num, todayStr } from '../lib/format.js';
+import { addDays, num, setReportingZone, todayStr } from '../lib/format.js';
 import { empty, on, toast, busy } from '../lib/ui.js';
 import { regionBadge } from '../lib/regions.js';
 import { setRange, state } from '../state.js';
@@ -175,8 +175,11 @@ export default {
       ${j.results ? html`<div class="rows">${j.results.map((r) => {
         const failed = r.chunks?.find((chunk) => ['error', 'incomplete'].includes(chunk.status));
         const pending = r.unprocessed_range;
+        const diag = r.diagnostics;
+        const emptyOk = r.status === 'ok' && !r.added && !r.updated && !r.skipped;
         return html`<div><span class="k">${NAMES[r.data_type] || r.data_type}</span><span class="v">
-          ${r.status === 'ok' ? html`新增 ${num(r.added)}，更新 ${num(r.updated)}，未变 ${num(r.skipped)}` : html`<span class="down">${r.error || r.status}</span>`}
+          ${r.status === 'ok' ? html`新增 ${num(r.added)}，更新 ${num(r.updated)}，未变 ${num(r.skipped)}${emptyOk ? '（本次范围无可用记录，不代表测量值为 0）' : ''}` : html`<span class="down">${r.error || r.status}</span>`}
+          ${diag?.skipped_records ? html`<br><small>上游返回 ${num(diag.upstream_records)} 条，解析 ${num(diag.parsed_records)} 条，跳过 ${num(diag.skipped_records)} 条（未推进游标）</small>` : ''}
           ${pending ? html`<br><small>未处理 ${pending.start_date} 至 ${pending.end_date}</small>` : ''}
           ${failed ? html`<br><small>失败 ${failed.start_date} 至 ${failed.end_date}</small> <button type="button" class="btn btn-sm" data-retry="${r.data_type}" data-start="${failed.start_date}" data-end="${pending?.end_date ?? failed.end_date}">${pending ? '继续同步剩余部分' : '只重试此段'}</button>` : ''}
         </span></div>`;
@@ -197,6 +200,7 @@ export default {
     const [st, cov] = await Promise.all([get('/api/status', { deep: false }), get('/api/coverage')]);
     if (!root.isConnected || seq !== ui.seq || key !== getKey()) return;
     const s = st.data || {}, c = cov.ok ? cov.data : [];
+    if (s.timezone) setReportingZone(s.timezone);
     const demo = s.mode === 'demo';
     const needsSetup = !demo && (st.status === 401 || st.status === 403 || s.mode === 'not_configured');
     const cmap = Object.fromEntries(c.map((x) => [x.data_type, x]));

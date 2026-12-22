@@ -1,6 +1,7 @@
 """Transactional SQLite schema creation and upgrades."""
 
 import contextlib
+import logging
 import os
 import sqlite3
 import time
@@ -13,11 +14,21 @@ from mi_fitness_mcp.security import api_key_id
 
 from .schema import TABLES, Table
 
+logger = logging.getLogger(__name__)
+
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 10  # Grace period for recent syncs and per-account Agent sync budget.
+SCHEMA_VERSION = 11  # Persistent sync_failures table for gap-safe cursor continuity and atomic partial writes.
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
+SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
+    user_id TEXT NOT NULL,
+    data_type TEXT NOT NULL,
+    day TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    failed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (user_id, data_type, day)
+) WITHOUT ROWID"""
 
 
 def _checked_version(conn: sqlite3.Connection) -> int:
@@ -88,6 +99,26 @@ def reopen_recent_days(conn: sqlite3.Connection) -> None:
 
 
 class StorageMigrations:
+    def _finish_cleanup_if_allowed(self, conn: sqlite3.Connection) -> None:
+        try:
+            finish_secret_cleanup(conn)
+        except RuntimeError as exc:
+            if getattr(self, "_defer_wal_cleanup", False) and "WAL" in str(exc):
+                logger.warning("%s（已延迟至后续启动重试）", exc)
+                return
+            raise
+
+    def _harden_db_permissions(self) -> None:
+        # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
+        for path in (
+            self.db_path,
+            Path(f"{self.db_path}-wal"),
+            Path(f"{self.db_path}-shm"),
+        ):
+            with contextlib.suppress(OSError):
+                if path.exists():
+                    os.chmod(path, 0o600)
+
     def _init_db(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         fresh = not self.db_path.exists()
@@ -97,14 +128,17 @@ class StorageMigrations:
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
             if _checked_version(conn) == SCHEMA_VERSION:
-                finish_secret_cleanup(conn)
+                self._finish_cleanup_if_allowed(conn)
+                self._harden_db_permissions()
                 return
             if conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
                 self._enable_wal(conn)
             # DDL, row copy, cursor migration and schema version are one commit.
-            if begin_write(conn) == SCHEMA_VERSION:
+            current_version = begin_write(conn)
+            if current_version == SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
-                finish_secret_cleanup(conn)
+                self._finish_cleanup_if_allowed(conn)
+                self._harden_db_permissions()
                 return
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
@@ -145,23 +179,16 @@ class StorageMigrations:
             conn.execute("""CREATE TABLE IF NOT EXISTS agent_sync_limits (
                 user_id TEXT PRIMARY KEY, attempted_at INTEGER NOT NULL
             ) WITHOUT ROWID""")
+            conn.execute(SYNC_FAILURES_DDL)
             conn.execute(_CLEANUP_TABLE)
-            if not fresh:
+            if not fresh and current_version < 10 and conn.execute("SELECT 1 FROM api_keys LIMIT 1").fetchone():
                 mark_secret_cleanup(conn)
             migrate_key_ids(conn)
             self._migrate_legacy_cursor(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
-            finish_secret_cleanup(conn)
-        if fresh:
-            # 健康数据属于敏感文件：主库与 WAL/SHM 均限制为仅当前用户可读写（Windows 上忽略即可）
-            for path in (
-                self.db_path,
-                Path(f"{self.db_path}-wal"),
-                Path(f"{self.db_path}-shm"),
-            ):
-                with contextlib.suppress(OSError):
-                    os.chmod(path, 0o600)
+            self._finish_cleanup_if_allowed(conn)
+        self._harden_db_permissions()
 
     @staticmethod
     def _ensure_index(conn: sqlite3.Connection, index_name: str, ddl: str) -> None:

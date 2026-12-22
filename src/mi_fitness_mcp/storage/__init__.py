@@ -21,7 +21,7 @@ from mi_fitness_mcp.storage.schema import COMMON_COLUMNS, TABLES
 
 from .migrations import LEGACY_TABLE_SUFFIX as LEGACY_TABLE_SUFFIX
 from .migrations import SCHEMA_VERSION as SCHEMA_VERSION
-from .migrations import StorageMigrations, begin_write
+from .migrations import SYNC_FAILURES_DDL, StorageMigrations, begin_write
 from .queries import StorageQueries
 from .queries import validate_date as validate_date
 from .sleep import write_sleep_sessions
@@ -77,8 +77,9 @@ class DatabaseNotReadyError(RuntimeError):
 class Database(StorageMigrations, StorageQueries):
     """SQLite database manager (WAL mode, thread-local persistent connections)."""
 
-    def __init__(self, db_path: Path | str, *, read_only: bool = False):
+    def __init__(self, db_path: Path | str, *, read_only: bool = False, defer_wal_cleanup: bool = False):
         self._read_only = read_only
+        self._defer_wal_cleanup = defer_wal_cleanup
         self.db_path = Path(db_path).expanduser().absolute()
         self._local = threading.local()
         self._connections: set[sqlite3.Connection] = set()
@@ -280,7 +281,7 @@ class Database(StorageMigrations, StorageQueries):
                     self._connections.add(conn)
             version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
             if self._last_data_version is not None and version != self._last_data_version:
-                # Re-verify schema version when another process commits so v10 never reads v11+.
+                # Re-verify schema version when another process commits so older binaries never read newer schemas.
                 schema_ver = int(self._observer.execute("PRAGMA user_version").fetchone()[0])
                 if self._read_only and schema_ver != SCHEMA_VERSION:
                     raise DatabaseNotReadyError(
@@ -311,9 +312,11 @@ class Database(StorageMigrations, StorageQueries):
         records: Iterable[BaseModel],
         user_id: str,
         last_record_ts: datetime | str | None = None,
-        *, completed: tuple[str, str] | None = None,
+        *,
+        completed: tuple[str, str] | None = None,
+        clear_failures: tuple[str, str] | None = None,
     ) -> dict[str, int]:
-        """Commit a synchronized chunk and its cursor in one transaction."""
+        """Commit a synchronized chunk and its cursor/failure cleanup in one transaction."""
         def account_records() -> Iterator[BaseModel]:
             for record in records:
                 if record.user_id != user_id:
@@ -321,16 +324,47 @@ class Database(StorageMigrations, StorageQueries):
                 yield record
 
         cursor = (user_id, last_record_ts, completed) if last_record_ts is not None or completed else None
-        return self._upsert(data_type, account_records(), cursor)
+        clear = (user_id, clear_failures[0], clear_failures[1]) if clear_failures is not None else None
+        return self._upsert(data_type, account_records(), cursor, clear_failures=clear)
+
+    def upsert_with_failure(
+        self,
+        data_type: str,
+        records: Iterable[BaseModel],
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        reason: str,
+    ) -> dict[str, int]:
+        """Atomically persist valid partial chunk rows and failed-day markers in one transaction."""
+        def account_records() -> Iterator[BaseModel]:
+            for record in records:
+                if record.user_id != user_id:
+                    raise ValueError("Synchronized rows must belong to the failure marker's account")
+                yield record
+
+        return self._upsert(
+            data_type,
+            account_records(),
+            sync_failure=(user_id, start_date, end_date, reason),
+        )
 
     def _upsert(
         self,
         data_type: str,
         records: Iterable[BaseModel],
         sync_cursor: tuple[str, datetime | str | None, tuple[str, str] | None] | None = None,
+        *,
+        sync_failure: tuple[str, str, str, str] | None = None,
+        clear_failures: tuple[str, str, str] | None = None,
     ) -> dict[str, int]:
         if data_type == "sleep":
-            return self._upsert_sleep(cast("Iterable[SleepSession]", records), sync_cursor)
+            return self._upsert_sleep(
+                cast("Iterable[SleepSession]", records),
+                sync_cursor,
+                sync_failure=sync_failure,
+                clear_failures=clear_failures,
+            )
         table = TABLES[data_type]
         unique: dict[tuple[str, str], BaseModel] = {}
         total = 0
@@ -345,7 +379,7 @@ class Database(StorageMigrations, StorageQueries):
                 single_user = False
             unique[(uid, record.id)] = record
         stats = {"added": 0, "updated": 0, "skipped": total - len(unique)}
-        if not unique and sync_cursor is None:
+        if not unique and sync_cursor is None and sync_failure is None and clear_failures is None:
             return stats
 
         sql = table.upsert_sql
@@ -380,8 +414,16 @@ class Database(StorageMigrations, StorageQueries):
             if sync_cursor is not None:
                 user_id, last_record_ts, completed = sync_cursor
                 self._write_sync_cursor(conn, user_id, data_type, last_record_ts, completed)
+            cleared = 0
+            if clear_failures is not None:
+                uid, start_d, end_d = clear_failures
+                cleared = self._delete_sync_failures(conn, uid, data_type, start_d, end_d)
+            failed_written = 0
+            if sync_failure is not None:
+                uid, start_d, end_d, reason = sync_failure
+                failed_written = self._write_sync_failure(conn, uid, data_type, start_d, end_d, reason)
             conn.commit()
-            if stats["added"] or stats["updated"] or sync_cursor is not None:
+            if stats["added"] or stats["updated"] or sync_cursor is not None or cleared or failed_written:
                 self._write_seq += 1
         return stats
 
@@ -389,9 +431,12 @@ class Database(StorageMigrations, StorageQueries):
         self,
         records: Iterable[SleepSession],
         sync_cursor: tuple[str, datetime | str | None, tuple[str, str] | None] | None,
+        *,
+        sync_failure: tuple[str, str, str, str] | None = None,
+        clear_failures: tuple[str, str, str] | None = None,
     ) -> dict[str, int]:
         batch = list(records)
-        if not batch and sync_cursor is None:
+        if not batch and sync_cursor is None and sync_failure is None and clear_failures is None:
             return {"added": 0, "updated": 0, "skipped": 0}
         with self._write_connection() as conn:
             before = conn.total_changes
@@ -399,6 +444,12 @@ class Database(StorageMigrations, StorageQueries):
             if sync_cursor is not None:
                 user_id, last_record_ts, completed = sync_cursor
                 self._write_sync_cursor(conn, user_id, "sleep", last_record_ts, completed)
+            if clear_failures is not None:
+                uid, start_d, end_d = clear_failures
+                self._delete_sync_failures(conn, uid, "sleep", start_d, end_d)
+            if sync_failure is not None:
+                uid, start_d, end_d, reason = sync_failure
+                self._write_sync_failure(conn, uid, "sleep", start_d, end_d, reason)
             conn.commit()
             if conn.total_changes != before:
                 self._write_seq += 1
@@ -465,11 +516,108 @@ class Database(StorageMigrations, StorageQueries):
             conn.commit()
             self._write_seq += 1
 
+    _SYNC_FAILURES_DDL = SYNC_FAILURES_DDL
+
+    @staticmethod
+    def _has_sync_failures_table(conn: sqlite3.Connection) -> bool:
+        return (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_failures'"
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _write_sync_failure(
+        conn: sqlite3.Connection,
+        user_id: str,
+        data_type: str,
+        start_date: str,
+        end_date: str,
+        reason: str,
+    ) -> int:
+        start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        if start > end:
+            return 0
+        days = [
+            (user_id, data_type, (start + timedelta(days=i)).isoformat(), str(reason)[:64])
+            for i in range((end - start).days + 1)
+        ]
+        before = conn.total_changes
+        conn.executemany(
+            "INSERT INTO sync_failures (user_id, data_type, day, reason, failed_at) "
+            "VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP) "
+            "ON CONFLICT(user_id, data_type, day) DO UPDATE SET "
+            "reason = excluded.reason, failed_at = CURRENT_TIMESTAMP",
+            days,
+        )
+        return conn.total_changes - before
+
+    @staticmethod
+    def _delete_sync_failures(
+        conn: sqlite3.Connection,
+        user_id: str,
+        data_type: str,
+        start_date: str,
+        end_date: str,
+    ) -> int:
+        if not Database._has_sync_failures_table(conn):
+            return 0
+        return conn.execute(
+            "DELETE FROM sync_failures WHERE user_id = ? AND data_type = ? AND day BETWEEN ? AND ?",
+            (user_id, data_type, start_date, end_date),
+        ).rowcount
+
+    def record_sync_failure(
+        self, user_id: str, data_type: str, start_date: str, end_date: str, reason: str
+    ) -> None:
+        """Persist failed/incomplete chunk days so cursors never skip them and gap repair retries them."""
+        start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+        if start > end:
+            return
+        with self._write_connection() as conn:
+            changed = self._write_sync_failure(conn, user_id, data_type, start_date, end_date, reason)
+            conn.commit()
+            if changed:
+                self._write_seq += 1
+
+    def clear_sync_failures(self, user_id: str, data_type: str, start_date: str, end_date: str) -> None:
+        """Clear pending failure markers once a chunk or gap-repair range succeeds cleanly."""
+        with self._write_connection() as conn:
+            changed = self._delete_sync_failures(conn, user_id, data_type, start_date, end_date)
+            conn.commit()
+            if changed:
+                self._write_seq += 1
+
+    def failed_sync_days(self, user_id: str, data_type: str, start_date: str, end_date: str) -> list[str]:
+        with self._get_connection() as conn:
+            if not self._has_sync_failures_table(conn):
+                return []
+            return [
+                r[0]
+                for r in conn.execute(
+                    "SELECT day FROM sync_failures WHERE user_id = ? AND data_type = ? "
+                    "AND day BETWEEN ? AND ? ORDER BY day",
+                    (user_id, data_type, start_date, end_date),
+                )
+            ]
+
+    def earliest_failed_sync_day(self, user_id: str, data_type: str) -> str | None:
+        with self._get_connection() as conn:
+            if not self._has_sync_failures_table(conn):
+                return None
+            row = conn.execute(
+                "SELECT MIN(day) FROM sync_failures WHERE user_id = ? AND data_type = ?",
+                (user_id, data_type),
+            ).fetchone()
+            return row[0] if row and row[0] else None
+
     @staticmethod
     def _write_sync_cursor(
         conn: sqlite3.Connection, user_id: str, data_type: str, last_record_ts: datetime | str | None,
         completed: tuple[str, str] | None = None,
     ) -> None:
+        has_failures = Database._has_sync_failures_table(conn)
         if completed:
             start, end = map(date.fromisoformat, completed)
             today = local_now().date()
@@ -480,9 +628,23 @@ class Database(StorageMigrations, StorageQueries):
                     "closed = MAX(closed, excluded.closed)",
                     ((user_id, data_type, day.isoformat(), (today - day).days >= SYNC_LOOKBACK_DAYS) for day in days),
                 )
+            if has_failures:
+                conn.execute(
+                    "DELETE FROM sync_failures WHERE user_id = ? AND data_type = ? AND day BETWEEN ? AND ?",
+                    (user_id, data_type, completed[0], completed[1]),
+                )
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
         )
+        if has_failures and ts is not None:
+            row = conn.execute(
+                "SELECT MIN(day) FROM sync_failures WHERE user_id = ? AND data_type = ?",
+                (user_id, data_type),
+            ).fetchone()
+            earliest_failed = row[0] if row else None
+            if earliest_failed is not None and ts[:10] >= earliest_failed:
+                # Never advance the continuous cursor past an earlier unresolved failure gap.
+                ts = None
         conn.execute(
             """
             INSERT INTO sync_cursor (user_id, data_type, last_sync_at, last_record_timestamp)
@@ -510,11 +672,17 @@ class Database(StorageMigrations, StorageQueries):
 
     _CURSORS = """SELECT c.*, (SELECT MAX(day) FROM sync_days d WHERE
         d.user_id=c.user_id AND d.data_type=c.data_type) AS completed_through FROM sync_cursor c"""
+    _CURSORS_WITH_FAILURES = """SELECT c.*, (SELECT MAX(d.day) FROM sync_days d WHERE
+        d.user_id=c.user_id AND d.data_type=c.data_type AND d.day < COALESCE(
+            (SELECT MIN(f.day) FROM sync_failures f WHERE f.user_id=c.user_id AND f.data_type=c.data_type),
+            '9999-12-32'
+        )) AS completed_through FROM sync_cursor c"""
 
     def get_sync_state(self, user_id: str, data_type: str) -> dict[str, Any] | None:
         with self._get_connection() as conn:
+            query = self._CURSORS_WITH_FAILURES if self._has_sync_failures_table(conn) else self._CURSORS
             row = conn.execute(
-                self._CURSORS + " WHERE user_id = ? AND data_type = ?",
+                query + " WHERE user_id = ? AND data_type = ?",
                 (user_id, data_type),
             ).fetchone()
         if row is None:
@@ -526,8 +694,9 @@ class Database(StorageMigrations, StorageQueries):
     def get_all_sync_states(self, user_id: str) -> dict[str, dict[str, Any]]:
         """Batch fetch all sync cursors for one user in a single SQL round-trip."""
         with self._get_connection() as conn:
+            query = self._CURSORS_WITH_FAILURES if self._has_sync_failures_table(conn) else self._CURSORS
             rows = conn.execute(
-                self._CURSORS + " WHERE user_id = ?",
+                query + " WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
         states: dict[str, dict[str, Any]] = {}

@@ -222,6 +222,14 @@ def _read_vault(passphrase: bytes) -> dict[str, str]:
     return dict(result)
 
 
+def clear_vault_cache() -> None:
+    """Drop in-memory decrypted vault snapshot and derived KDF keys (used by read-only agents)."""
+    global _VAULT_SNAPSHOT
+    with _VAULT_LOCK:
+        _VAULT_SNAPSHOT = None
+        _DERIVED_KEY_CACHE.clear()
+
+
 class FileLockBusyError(OSError):
     """A nonblocking lock request conflicted with an existing holder."""
 

@@ -287,7 +287,7 @@ def decode_cursor(
         or obj["r"] > MAX_SQLITE_LIMIT
     ):
         raise ValueError("Invalid pagination cursor")
-    if expected_scope is not None and "s" in obj and obj["s"] != expected_scope:
+    if expected_scope is not None and (not isinstance(obj.get("s"), str) or obj["s"] != expected_scope):
         raise ValueError("Pagination cursor does not match the current query range or filters")
     return obj["t"], obj["r"]
 
@@ -371,7 +371,7 @@ class QueryService:
     def _cache_version(self) -> str:
         token_fn = getattr(self.db, "cache_token", None)
         if token_fn is None:
-            return "0"
+            return f"0.{timezone_name()}.{local_today_str()}"
         write_seq, data_ver = token_fn()
         return f"{write_seq}.{data_ver}.{timezone_name()}.{local_today_str()}"
 
@@ -549,28 +549,31 @@ class QueryService:
     def summarize_workouts(
         self, start: str, end: str, workouts: list[dict], *, filtered: bool, count_only: bool,
     ) -> dict:
+        # Exclude future-dated workouts from summary aggregations and evidence.
+        through = min(end, local_today_str())
+        visible = [] if start > through else [w for w in workouts if w["start_at"][:10] <= through]
         # No match for a filter does not prove an empty workout day.
-        synced = None if filtered else set(self.db.synced_days(self.user_id, "workouts", start, end))
-        days = {w["start_at"][:10] for w in workouts}
-        n = len(workouts)
+        synced = None if filtered or start > through else set(self.db.synced_days(self.user_id, "workouts", start, through))
+        days = {w["start_at"][:10] for w in visible}
+        n = len(visible)
 
         def evidence(unit: str, known: list[dict]) -> dict:
             observed = {w["start_at"][:10] for w in known}
             return workout_evidence(start, end, unit, synced, days, observed, total=n, measured=len(known))
 
-        fields = {"count": evidence("sessions", workouts)}
+        fields = {"count": evidence("sessions", visible)}
         result = {"count": n, "evidence": fields, "count_scope": "matching_records"}
         if count_only:
             return result
         by_type: dict[str, int] = {}
-        for w in workouts:
+        for w in visible:
             key = w["activity_type"] or "unknown"
             by_type[key] = by_type.get(key, 0) + 1
         result["by_type"] = by_type
         for key, column, unit in (("total_duration_minutes", "duration_minutes", "min"),
                                   ("total_distance_km", "distance_m", "km"),
                                   ("total_calories_kcal", "calories_kcal", "kcal")):
-            known = [w for w in workouts if w[column] is not None]
+            known = [w for w in visible if w[column] is not None]
             fields[key] = evidence(unit, known)
             result[key] = workout_total((w[column] for w in known), fields[key])
         return result
@@ -1101,8 +1104,15 @@ class QueryService:
     ) -> dict[str, Any]:
         """逐日静息/平均/最高心率，以及整段时间在各心率区间的分钟占比。"""
         _validate_range(start_date, end_date)
+        through = min(end_date, local_today_str())
+        if start_date > through:
+            return {
+                "days": [],
+                "overall": self.db.heart_rate_overall([]),
+                "zone_samples": {name: 0 for name, _, _ in HEART_RATE_ZONES},
+            }
         parts = self._range_parts(
-            "heart_rate_summary", start_date, end_date,
+            "heart_rate_summary", start_date, through,
             lambda a, b: self.db.heart_rate_summary_data(self.user_id, a, b, HEART_RATE_ZONES),
             data_type="heart_rate", force_refresh=force_refresh,
         )

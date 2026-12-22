@@ -26,13 +26,19 @@
 
 ---
 
-**[v1.0.3](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.3) · SQLite v10.** [Changes and migration](CHANGELOG.md)
+**[v1.0.4](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4) · SQLite v11.** [Changes and migration](CHANGELOG.md)
 
-Upgrading from 1.0.2 keeps schema v10. Back up first, update the Python environment or container that actually runs the service, then restart Web and the MCP host. Refreshing data alone cannot reload a running Agent.
+Upgrading from 1.0.3 (SQLite v10) upgrades the schema atomically to **v11** (adding persistent `sync_failures` for gap-safe cursor continuity and atomic partial writes). Health records, cursors and issued keys are preserved. **To roll back to v1.0.3, stop services and restore the pre-upgrade full backup snapshot** — v1.0.3 refuses to open or write v11 databases.
 
-Sleep duration and stage coverage are separate. Unknown stages are not light sleep. Reports prefer better staged sessions when two main sleeps on the same wake date overlap by more than half of both intervals. Details stay available. Check `stage_nights` and `overlap_excluded`; stage shares only describe staged minutes, including awake time. To repair legacy estimates, rerun `mi-fitness-mcp sync --type sleep --start-date 2026-04-01 --end-date 2026-04-30` with the dates you need.
+To diagnose missing sleep records without mutating the database or leaking secrets:
 
-## 30-second demo (v1.0.3)
+```bash
+mi-fitness-mcp doctor --diagnose sleep --days 14 --json
+```
+
+(Add `--offline` to inspect only the local database without touching the credential store.)
+
+## 30-second demo (v1.0.4)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -113,8 +119,11 @@ Alternatively, choose password login on your own local dashboard, or use the CLI
 ```bash
 mi-fitness-mcp login --region cn        # Choose the region used by your account
 mi-fitness-mcp doctor                   # Verify connectivity
+mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Unreleased main: read-only privacy-safe sleep diagnostic
 mi-fitness-mcp sync --start-date 2026-01-01 -v
 ```
+
+**Unreleased `main` additions (not in v1.0.3):** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, and `stored_but_filtered` (nap-only or UTC timezone skew).
 
 ---
 
@@ -196,7 +205,7 @@ mi-fitness-mcp database backup --source health.db --output backup.db
 mi-fitness-mcp database restore --source backup.db --output restored.db
 ```
 
-Reads schema v7–v10 offline; new copies use v10. Checks SQLite integrity and reports possible duplicate groups (same account and exact sleep/workout interval); never deletes rows. Both copy operations create a verified new database with **all accounts’** health data and cursors, without API keys or credentials. Protect this unencrypted file. Non-Windows targets require hard links. Check the restored file, stop services, then manually switch the database path; keep the original for rollback.
+Reads schema v7–v11 offline; new copies use the current target schema (`v11` on `main`, including `sync_failures`; `v10` on released `v1.0.3`). Checks SQLite integrity and reports possible duplicate groups (same account and exact sleep/workout interval); never deletes rows. Both copy operations create a verified new database with **all accounts’** health data and cursors, without API keys or credentials. Protect this unencrypted file. Non-Windows targets require hard links. Check the restored file, stop services, then manually switch the database path; keep the original for rollback. **Downgrading from v11 back to v1.0.3 (v10) requires restoring the pre-upgrade full backup snapshot**, as v1.0.3 refuses to open or write v11 databases.
 
 ### Trends
 

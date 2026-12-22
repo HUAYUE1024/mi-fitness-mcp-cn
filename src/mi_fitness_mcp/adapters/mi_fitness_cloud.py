@@ -36,7 +36,12 @@ from mi_fitness_mcp.security import (
 
 from .cloud_activity import ActivityRecords
 from .cloud_measurements import MeasurementRecords
-from .cloud_records import _READONLY_FETCH_CTX, RecordDecoding, raw_page_weight
+from .cloud_records import (
+    _READONLY_FETCH_CTX,
+    RecordDecoding,
+    active_sync_diagnostics,
+    raw_page_weight,
+)
 from .cloud_samples import SampleRecords
 from .cloud_sleep import SleepRecords
 
@@ -695,33 +700,44 @@ class MiFitnessCloudAdapter(
         items: list[dict] = []
         seen: set[str] = set()
         cursor: str | None = None
-        for page in range(1, self.max_pages + 1):
-            params = payload if cursor is None else {**payload, "next_key": cursor}
-            result = await self._request(base_url, path, params)
-            batch = result.get(field) if isinstance(result, dict) else None
-            if not isinstance(batch, list) or any(
-                not isinstance(row, dict) or "time" not in row or "value" not in row for row in batch
-            ):
-                raise IncompletePageError(f"Page {page} has no valid {field} array")
-            has_more = result.get("has_more")
-            if type(has_more) not in (int, bool) or has_more not in (0, 1):
-                raise IncompletePageError(f"Page {page} has no valid has_more marker")
-            items.extend(batch)
-            if not has_more:
-                return items
-            token = result.get("next_key")
-            if not ((isinstance(token, str) and token.strip()) or type(token) is int):
-                raise IncompletePageError(f"Page {page} indicates more data but has no next cursor")
-            cursor = str(token)
-            if cursor in seen:
-                raise IncompletePageError(f"Pagination cursor loop detected on page {page}")
-            seen.add(cursor)
-        raise IncompletePageError("Pagination exceeded the configured page limit before a terminal page")
+        diag = active_sync_diagnostics()
+        try:
+            for page in range(1, self.max_pages + 1):
+                params = payload if cursor is None else {**payload, "next_key": cursor}
+                result = await self._request(base_url, path, params)
+                batch = result.get(field) if isinstance(result, dict) else None
+                if not isinstance(batch, list) or any(
+                    not isinstance(row, dict) or "time" not in row or "value" not in row for row in batch
+                ):
+                    raise IncompletePageError(f"Page {page} has no valid {field} array")
+                has_more = result.get("has_more")
+                if type(has_more) not in (int, bool) or has_more not in (0, 1):
+                    raise IncompletePageError(f"Page {page} has no valid has_more marker")
+                if diag is not None:
+                    diag.record_page(len(batch))
+                items.extend(batch)
+                if not has_more:
+                    return items
+                token = result.get("next_key")
+                if not ((isinstance(token, str) and token.strip()) or type(token) is int):
+                    raise IncompletePageError(f"Page {page} indicates more data but has no next cursor")
+                cursor = str(token)
+                if cursor in seen:
+                    raise IncompletePageError(f"Pagination cursor loop detected on page {page}")
+                seen.add(cursor)
+            raise IncompletePageError("Pagination exceeded the configured page limit before a terminal page")
+        except IncompletePageError:
+            if diag is not None:
+                diag.record_skip("pagination_incomplete", fatal=True)
+            raise
 
     async def _fetch_key(
         self, key: str, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
         region_name = region or self.region
+        diag = active_sync_diagnostics()
+        if diag is not None:
+            diag.record_fetch_window(start_date, end_date, str(self._request_timezone(region_name)))
         cache_key = make_cache_key(
             "cloud",
             self.user_id or "unknown",
@@ -794,6 +810,9 @@ class MiFitnessCloudAdapter(
         self, start_date: str, end_date: str, region: str | None = None
     ) -> list[dict]:
         region_name = region or self.region
+        diag = active_sync_diagnostics()
+        if diag is not None:
+            diag.record_fetch_window(start_date, end_date, str(self._request_timezone(region_name)))
         cache_key = make_cache_key(
             "cloud",
             self.user_id or "unknown",

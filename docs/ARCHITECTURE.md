@@ -35,10 +35,11 @@ src/mi_fitness_mcp/
 │   ├── sync_service.py  # Bounded-concurrency chunked sync with atomic cursor progression
 │   ├── query_service.py # Column-projected readers & metric time series
 │   ├── analytics.py     # Period reports, sleep regularity, HR zones, personal records, gap detection
+│   ├── diagnostics.py   # Read-only, privacy-safe metric & Issue #9 sleep sync diagnostics
 │   └── export.py        # Shared streaming CSV/JSON serializers (CLI + REST)
 ├── storage/
 │   ├── schema.py        # Declarative 8-table specs, covering indexes, compiled row encoders
-│   ├── migrations.py    # Atomic schema creation and upgrades through v7
+│   ├── migrations.py    # Atomic schema creation and upgrades through v11 (includes persistent sync_failures)
 │   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries
 │   └── __init__.py      # Thread-local WAL SQLite and atomic chunk writes
 └── web_assets/
@@ -49,17 +50,18 @@ src/mi_fitness_mcp/
         └── css/         # Design tokens, responsive layout, component & chart styles
 ```
 
-## MCP Tools Reference (23 Tools)
+## MCP Tools Reference (24 Full Tools + Optional `sync_recent`)
 
-All 23 tools expose English descriptions and JSON schemas for universal MCP directory compatibility; LLMs respond naturally in the user's language. All 9 analytics tools return both MCP `structuredContent` and compatible JSON text with per-metric `evidence`; every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
+Full mode exposes **24 tools** (and `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool, 25 registered in total; 13 tools return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
 
 | Category | Tool Name | Purpose |
 |---|---|---|
-| Connection & Sync | `get_connection_status` | Check cloud connectivity, region, last sync time, active sync flag |
+| Connection & Sync | `get_connection_status` | Check cloud connectivity, local snapshot readability/`data_through`, region, last sync time (UTC), active sync flag |
 | | `sync_data` | Incremental, ranged, `gaps_only`, or `preview_only` cloud sync into local SQLite (foreground or `background=true`) |
-| | `get_sync_status` | Poll background sync job progress and chunk status |
+| | `sync_recent` | Opt-in bounded 1–7 day sync for `--agent --allow-recent-sync` (1/hour per account on success, 60s failure cooldown) |
+| | `get_sync_status` | Poll background sync job progress, chunk status, and privacy-safe diagnostics |
 | | `cancel_sync` | Request cancellation of an active background sync job |
-| | `get_profile` | Account ID and configured timezone |
+| | `get_profile` | Account ID and configured timezone (local-readable without live cloud session) |
 | Raw Data | `get_daily_summary` | Daily steps, distance, active calories (supports `detail` / `fields`) |
 | | `query_metric_series` | Time series across 14 metrics (`day`/`week`/`month`, `detail`=`summary`/`compact`/`full`) |
 | | `query_heart_rate` | Keyset cursor-paginated raw heart rate samples (`cursor`, `truncated`/`has_more`/`total_available`) |
@@ -69,11 +71,12 @@ All 23 tools expose English descriptions and JSON schemas for universal MCP dire
 | | `query_spo2` | Keyset cursor-paginated raw SpO2 samples |
 | | `query_stress` | Keyset cursor-paginated raw stress samples |
 | | `query_abnormal_heart_beat` | Keyset cursor-paginated abnormal heart beat events |
-| | `get_data_coverage` | First/last dates, populated day counts, record totals |
+| | `get_data_coverage` | First/last dates, populated day counts, record totals, and running build commit |
 | Analytics | `get_health_context` | One-call multi-metric health bundle (period stats, previous-period deltas, personal baseline, coverage & gaps) |
 | | `get_health_overview` | Single-day snapshot + last night's sleep + 7-day baseline |
 | | `get_period_report` | Weekly/monthly report with previous-period `%` deltas & per-metric structured `evidence` |
 | | `get_personal_insights` | Prior 30/90-day baseline, current deviations and descriptive paired-day correlations |
+| | `get_anomalies` | Recent 1–31 day deviation detection against disjoint 30-day personal baseline |
 | | `get_sleep_summary` | Average sleep, bedtime/wake time, regularity, stage shares, `<6h` nights + `evidence` |
 | | `get_heart_rate_summary` | Daily resting/min/avg/max BPM + intensity zone distribution + `evidence` |
 | | `get_personal_records` | All-time highs/lows & step-goal streaks + `evidence` |

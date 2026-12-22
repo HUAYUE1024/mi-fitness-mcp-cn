@@ -6,7 +6,8 @@ import contextvars
 import json
 import math
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 from functools import cache
 from sys import getsizeof
 from typing import Any
@@ -18,6 +19,125 @@ _JSON_DECODE = json.JSONDecoder().decode
 _READONLY_FETCH_CTX: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "mi_fitness_readonly_fetch", default=False
 )
+
+_ALLOWED_DIAGNOSTIC_REASONS = frozenset({
+    "upstream_empty",
+    "empty_value",
+    "sentinel_value",
+    "out_of_range",
+    "missing_timestamp",
+    "invalid_timestamp",
+    "invalid_order",
+    "invalid_field",
+    "invalid_json",
+    "pagination_incomplete",
+    "stored_but_filtered",
+})
+
+
+@dataclass
+class SyncDiagnostics:
+    """Privacy-safe per-chunk sync counters (never stores payloads, secrets, or user IDs)."""
+
+    data_type: str
+    requested_start: str
+    requested_end: str
+    reporting_timezone: str = "UTC"
+    fetch_start: str | None = None
+    fetch_end: str | None = None
+    request_timezone: str | None = None
+    pages_fetched: int = 0
+    upstream_records: int = 0
+    parsed_records: int = 0
+    skipped_records: int = 0
+    filtered_records: int = 0
+    reason_counts: dict[str, int] = field(default_factory=dict)
+
+    def record_fetch_window(self, start_date: str, end_date: str, request_tz: str | None) -> None:
+        if self.fetch_start is None or start_date < self.fetch_start:
+            self.fetch_start = start_date
+        if self.fetch_end is None or end_date > self.fetch_end:
+            self.fetch_end = end_date
+        if request_tz:
+            self.request_timezone = request_tz
+
+    def record_page(self, count: int) -> None:
+        self.pages_fetched += 1
+        self.upstream_records += max(0, int(count))
+
+    def record_upstream_fallback(self, count: int) -> None:
+        if self.pages_fetched == 0:
+            self.upstream_records += max(0, int(count))
+
+    def record_parsed(self, count: int = 1) -> None:
+        self.parsed_records += max(0, int(count))
+
+    def record_skip(self, reason: str, *, fatal: bool = True) -> None:
+        if reason not in _ALLOWED_DIAGNOSTIC_REASONS:
+            raise ValueError(f"Unknown diagnostic reason: {reason}")
+        self.reason_counts[reason] = self.reason_counts.get(reason, 0) + 1
+        if fatal:
+            self.skipped_records += 1
+        elif reason != "upstream_empty":
+            self.filtered_records += 1
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "data_type": self.data_type,
+            "requested_range": {"start_date": self.requested_start, "end_date": self.requested_end},
+            "fetch_range": (
+                {"start_date": self.fetch_start, "end_date": self.fetch_end}
+                if self.fetch_start and self.fetch_end
+                else None
+            ),
+            "reporting_timezone": self.reporting_timezone,
+            "request_timezone": self.request_timezone,
+            "pages_fetched": self.pages_fetched,
+            "upstream_records": self.upstream_records,
+            "parsed_records": self.parsed_records,
+            "skipped_records": self.skipped_records,
+            "filtered_records": self.filtered_records,
+            "reason_counts": dict(sorted(self.reason_counts.items())),
+        }
+
+
+_SYNC_DIAG_CTX: contextvars.ContextVar[SyncDiagnostics | None] = contextvars.ContextVar(
+    "mi_fitness_sync_diagnostics", default=None
+)
+
+
+def active_sync_diagnostics() -> SyncDiagnostics | None:
+    return _SYNC_DIAG_CTX.get()
+
+
+@contextlib.contextmanager
+def collect_sync_diagnostics(
+    data_type: str,
+    requested_start: str,
+    requested_end: str,
+    *,
+    reporting_timezone: str = "UTC",
+) -> Iterator[SyncDiagnostics]:
+    diag = SyncDiagnostics(
+        data_type=data_type,
+        requested_start=requested_start,
+        requested_end=requested_end,
+        reporting_timezone=reporting_timezone,
+    )
+    token = _SYNC_DIAG_CTX.set(diag)
+    try:
+        yield diag
+    finally:
+        _SYNC_DIAG_CTX.reset(token)
+
+
+def _padded_date_window(
+    start_date: str, end_date: str, *, before_days: int = 1, after_days: int = 1
+) -> tuple[str, str]:
+    first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
+    fetch_start = (first - timedelta(days=min(before_days, (first - date.min).days))).isoformat()
+    fetch_end = (last + timedelta(days=min(after_days, (date.max - last).days))).isoformat()
+    return fetch_start, fetch_end
 
 @contextlib.contextmanager
 def _readonly_fetch() -> Iterator[None]:
@@ -121,13 +241,17 @@ class RecordDecoding:
             raise InvalidRecordError("invalid_value_type", field="value", expected="object", received=raw)
         return raw
 
-    def _timestamp_to_datetime(self, timestamp: Any, zone_offset: Any = 0) -> datetime:
+    @staticmethod
+    def _validate_zone_offset(zone_offset: Any) -> timezone:
         if isinstance(zone_offset, bool):
             raise InvalidRecordError("invalid_timestamp", field="zone_offset", expected="offset in seconds", received=zone_offset)
         try:
-            tz = _tz_for_offset(int(zone_offset or 0))
+            return _tz_for_offset(int(zone_offset or 0))
         except (TypeError, ValueError, OverflowError):
             raise InvalidRecordError("invalid_timestamp", field="zone_offset", expected="offset in seconds", received=zone_offset) from None
+
+    def _timestamp_to_datetime(self, timestamp: Any, zone_offset: Any = 0) -> datetime:
+        tz = self._validate_zone_offset(zone_offset)
         if isinstance(timestamp, bool):
             raise InvalidRecordError("invalid_timestamp", field="time", expected="Unix timestamp", received=timestamp)
         try:
@@ -135,12 +259,26 @@ class RecordDecoding:
         except (TypeError, ValueError, OverflowError, OSError):
             raise InvalidRecordError("invalid_timestamp", field="time", expected="Unix timestamp", received=timestamp) from None
 
-    def _optional_timestamp_datetime(self, timestamp: int | None, zone_offset: Any) -> datetime | None:
-        if timestamp is None:
+    def _item_day_if_known(self, item: dict[str, Any]) -> str | None:
+        raw_time = self._optional_int(item.get("time"), strict=False)
+        if raw_time is None:
             return None
         try:
-            return self._timestamp_to_datetime(timestamp, zone_offset)
-        except InvalidRecordError:
+            tz = self._validate_zone_offset(item.get("zone_offset", 0))
+            return datetime.fromtimestamp(int(raw_time), tz=tz).date().isoformat()
+        except (InvalidRecordError, TypeError, ValueError, OverflowError, OSError):
+            return None
+
+    def _optional_timestamp_datetime(self, timestamp: int | None, zone_offset: Any) -> datetime | None:
+        # Corrupt zone_offset is always a record error, never a silent timestamp skip.
+        tz = self._validate_zone_offset(zone_offset)
+        if timestamp is None:
+            return None
+        if isinstance(timestamp, bool):
+            return None
+        try:
+            return datetime.fromtimestamp(int(timestamp), tz=tz)
+        except (TypeError, ValueError, OverflowError, OSError):
             return None
 
     def _optional_float(self, value: Any, *, field: str = "value", max_value: float | None = None) -> float | None:

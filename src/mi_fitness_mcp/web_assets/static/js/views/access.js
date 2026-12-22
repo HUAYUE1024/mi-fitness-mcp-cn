@@ -74,7 +74,7 @@ function mcpWorkbenchMarkup() {
     ? '演示模式：使用本地合成数据，不读取真实账号或数据库。'
     : ui.mcpAgent
       ? (ui.mcpSync ? '只读个人 Agent + 显式授权的近期 1-7 天同步（每小时最多 1 次）。' : '推荐：6 个只读本地工具，不加载云端凭据，直接只读打开本地 SQLite。')
-      : '完整 24 工具模式：包含全部查询、导出与云端同步工具。';
+      : '完整 24 工具模式：包含全部查询、分析与云端同步工具。';
   return html`<section class="card" id="mcp-workbench">
     <div class="card-head">
       <div><h2>一键接入 AI 客户端</h2><p>按客户端生成标准 MCP 配置，不含任何账号密码或密钥</p></div>

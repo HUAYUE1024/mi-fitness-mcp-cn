@@ -25,7 +25,7 @@ from mi_fitness_mcp.api import _sync as sync_routes
 from mi_fitness_mcp.config import Config
 from mi_fitness_mcp.demo import DEMO_USER_ID, generate_demo_data
 from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
-from mi_fitness_mcp.storage import Database
+from mi_fitness_mcp.storage import SCHEMA_VERSION, Database
 
 
 def test_context_overflow_warns_without_evicting_active_syncs(caplog):
@@ -1685,7 +1685,7 @@ async def test_report_calendar_consistent_across_rest_mcp_pool_and_midnight(clie
     with ThreadPoolExecutor(max_workers=1) as pool:
         monkeypatch.setattr(server, "_query_pool", pool)
         info = client.get("/api/info").json()
-        assert info["schema_version"] == info["target_schema_version"] == 10
+        assert info["schema_version"] == info["target_schema_version"] == SCHEMA_VERSION
         assert info["build_commit"] == build_commit()
         for os_zone in ("UTC", "America/Los_Angeles"):
             monkeypatch.setenv("TZ", os_zone)

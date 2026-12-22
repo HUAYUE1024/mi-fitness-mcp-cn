@@ -11,7 +11,7 @@ from mi_fitness_mcp.models import (
     SleepStage,
 )
 
-from .cloud_records import _readonly_fetch
+from .cloud_records import _padded_date_window, _readonly_fetch, active_sync_diagnostics
 
 logger = logging.getLogger(__name__)
 
@@ -45,27 +45,106 @@ class SleepRecords:
             return
             yield
 
+        diag = active_sync_diagnostics()
+        # Pad the cloud query window to cover overnight bedtimes (day-1) and late uploads (day+2).
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date, before_days=1, after_days=2)
+        if diag is not None:
+            diag.record_fetch_window(fetch_start, fetch_end, str(self._request_timezone()))
         with _readonly_fetch():
-            records = await self._fetch_key("sleep", start_date, end_date)
+            records = await self._fetch_key("sleep", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         for item in records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
+            if not payload:
+                if diag is not None:
+                    diag.record_skip("empty_value", fatal=False)
+                continue
             zone_offset = item.get("zone_offset", 0)
+            try:
+                self._validate_zone_offset(zone_offset)
+            except InvalidRecordError:
+                if item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
+
+            # Determine wake date BEFORE failing on start/order/field errors so out-of-range
+            # padded records (day-1 / day+1 / day+2 / future) never poison [start_date, end_date].
+            has_end_key = (
+                any(payload.get(k) not in (None, "") for k in ("wake_up_time", "device_wake_up_time", "out_bed_timestamp"))
+                or item.get("time") not in (None, "")
+            )
+            try:
+                sleep_end = (
+                    self._optional_int(payload.get("wake_up_time"), field="wake_up_time")
+                    or self._optional_int(payload.get("device_wake_up_time"), field="device_wake_up_time")
+                    or self._optional_int(payload.get("out_bed_timestamp"), field="out_bed_timestamp")
+                    or self._optional_int(item.get("time"), strict=False)
+                )
+            except InvalidRecordError:
+                if item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
+
+            end_at = None
+            if sleep_end:
+                try:
+                    end_at = self._timestamp_to_datetime(sleep_end, zone_offset)
+                except InvalidRecordError:
+                    end_at = None
+
+            effective_day = end_at.date().isoformat() if end_at is not None else item_day
+            if effective_day is not None and not (start_date <= effective_day <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
+
+            has_start_key = any(payload.get(k) not in (None, "") for k in ("bedtime", "device_bedtime", "bed_timestamp"))
             sleep_start = (
                 self._optional_int(payload.get("bedtime"), field="bedtime")
                 or self._optional_int(payload.get("device_bedtime"), field="device_bedtime")
                 or self._optional_int(payload.get("bed_timestamp"), field="bed_timestamp")
             )
-            sleep_end = (
-                self._optional_int(payload.get("wake_up_time"), field="wake_up_time")
-                or self._optional_int(payload.get("device_wake_up_time"), field="device_wake_up_time")
-                or self._optional_int(payload.get("out_bed_timestamp"), field="out_bed_timestamp")
-                or self._optional_int(item.get("time"), strict=False)
-            )
-            if not sleep_start or not sleep_end or sleep_end <= sleep_start:
+            if not sleep_start or not sleep_end:
+                if diag is not None:
+                    reason = (
+                        "invalid_timestamp"
+                        if (not sleep_start and has_start_key) or (not sleep_end and has_end_key)
+                        else "missing_timestamp"
+                    )
+                    diag.record_skip(reason, fatal=True)
+                continue
+            if sleep_end <= sleep_start:
+                if diag is not None:
+                    diag.record_skip("invalid_order", fatal=True)
                 continue
 
-            start_at = self._timestamp_to_datetime(sleep_start, zone_offset)
-            end_at = self._timestamp_to_datetime(sleep_end, zone_offset)
+            try:
+                start_at = self._timestamp_to_datetime(sleep_start, zone_offset)
+                if end_at is None:
+                    end_at = self._timestamp_to_datetime(sleep_end, zone_offset)
+            except InvalidRecordError:
+                if diag is not None:
+                    diag.record_skip("invalid_timestamp", fatal=True)
+                continue
+
+            wake_day = end_at.date().isoformat()
+            if not (start_date <= wake_day <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
             span_minutes = max(0, (sleep_end - sleep_start) // 60)
             reported_awake = self._parse_non_negative_int(payload.get("awake_duration"), field="awake_duration")
             if reported_awake is None:
@@ -154,7 +233,17 @@ class SleepRecords:
                     and stage_asleep_sum == 0
                 )
 
+            raw_score = self._parse_non_negative_int(payload.get("score"), field="score")
+            if raw_score is None or raw_score > 100:
+                raw_score = self._parse_non_negative_int(payload.get("sleep_score"), field="sleep_score")
+            sleep_score = raw_score if raw_score is not None and raw_score <= 100 else None
+
+            collected_at = self._optional_timestamp_datetime(
+                self._optional_int(item.get("time"), strict=False), zone_offset
+            ) or end_at
             sleep_id = f"{item.get('sid', self.user_id)}_{item.get('time', int(sleep_end))}"
+            if diag is not None:
+                diag.record_parsed()
             yield SleepSession(
                 id=f"mi_fitness_sleep_{sleep_id}",
                 provider="mi_fitness",
@@ -162,15 +251,14 @@ class SleepRecords:
                 source_record_id=str(item.get("time", "")) or None,
                 user_id=self.user_id or "unknown",
                 timezone=item.get("zone_name") or "UTC",
-                collected_at=self._record_datetime(item),
+                collected_at=collected_at,
                 sleep_id=sleep_id,
                 start_at=start_at,
                 end_at=end_at,
                 duration_minutes=duration_minutes,
                 time_asleep_minutes=asleep_minutes,
                 time_awake_minutes=awake_minutes,
-                sleep_score=self._optional_int(payload.get("score"), field="score", max_value=100)
-                or self._optional_int(payload.get("sleep_score"), field="sleep_score", max_value=100),
+                sleep_score=sleep_score,
                 is_nap=is_nap,
                 stages=stages,
                 unclassified_stages=unclassified,
