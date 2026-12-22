@@ -34,7 +34,7 @@ Built on `v1.0.4` (sync reliability, read-only diagnostics, and SQLite v11 — *
 - **Main sleep** (`sleep_last_night`, `avg_asleep_minutes`, `sleep_minutes`): legacy main-sleep semantics kept strictly intact for backward compatibility.
 - **Naps / short sleep & unknown classification** (`nap_sleep_minutes`, `unknown_sleep_minutes`): records where upstream omits `is_nap` with empty segments and zeroed stage totals are preserved as `is_nap=null` (`sleep_type="unknown"`) instead of being guessed as naps solely from duration `< 180 min`. Historical rows are never bulk-rewritten.
 
-Partial overlaps use verifiable asleep-interval union when contiguous stages exist on both records, or a conservative non-overlapping span deduction flagged with `overlap_uncertain=true` otherwise. Without real-device payload verification, parity with the Xiaomi Mi Fitness App is not claimed.
+All-day totals retain each distinct tail. With complete stages, net sleep is the union of reported sleep intervals; awake time is the rest of the deduplicated span. Conflicting minutes (`stage_conflict_minutes`) have no assigned stage. `stage_coverage_ratio` measures attributable minutes over that span; stage shares use only attributable minutes. Without complete stages, `min(reported sleep, remaining span)` is a conservative estimate, not a guaranteed lower bound. Both conflicts and estimates set `overlap_uncertain=true`. Without real-device payload verification, parity with the Xiaomi Mi Fitness App is not claimed.
 
 Upgrading from `v1.0.3` (v10) still upgrades atomically to **v11**; rolling back to `v1.0.3` requires restoring the pre-upgrade full backup snapshot.
 

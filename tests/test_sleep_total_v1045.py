@@ -25,6 +25,7 @@ from mi_fitness_mcp.models import SleepSession, SleepStage
 from mi_fitness_mcp.reporting import reporting_time
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.diagnostics import diagnose_data_type
+from mi_fitness_mcp.services.sleep_metrics import aggregate_sleep_days, summarize_sleep_days
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database
 
 CST = timezone(timedelta(hours=8))
@@ -241,6 +242,84 @@ def test_multi_device_duplicate_sleep_counts_once_and_keeps_better_quality(tmp_p
 # ------------------------------------------------------------------ 4. Partial overlap (with stages vs without stages)
 
 
+def _segments():
+    return [
+        _sess("a", "2024-03-01T01:00:00+08:00", "2024-03-01T03:00:00+08:00",
+              awake=30, stages=[("light", 60), ("awake", 30), ("deep", 30)]).model_dump(mode="json"),
+        _sess("b", "2024-03-01T02:00:00+08:00", "2024-03-01T04:00:00+08:00",
+              awake=30, is_nap=True, stages=[("light", 30), ("awake", 30), ("rem", 60)]).model_dump(mode="json"),
+    ]
+
+
+def test_conflicting_wake_intervals_conserve_time_and_do_not_invent_stages():
+    sessions = _segments()
+    day, = aggregate_sleep_days(sessions, include_stages=True)
+    assert day["total_sleep_minutes"] == 180  # device-reported asleep union, not stage consensus
+    assert day["total_awake_minutes"] == 0
+    assert day["total_duration_minutes"] == 180
+    assert day["overlap_uncertain"] and day["stage_conflict_minutes"] == 60
+    assert day["stage_minutes"] == {"light": 60, "rem": 60}
+    assert day["stage_coverage_ratio"] == 0.667
+    for row in day["sessions"]:
+        assert row["contributed_duration_minutes"] == row["contributed_asleep_minutes"] + row["contributed_awake_minutes"]
+    assert day["sessions"][0]["stages"] == sessions[0]["stages"]  # raw timeline is not rewritten
+    assert aggregate_sleep_days(sessions[::-1], include_stages=True) == [day]
+    summary = summarize_sleep_days(sessions, include_daily=True)
+    assert summary["total_stage_share_pct"] == {"light": 50, "rem": 50}
+    assert summary["stage_coverage_ratio"] == day["stage_coverage_ratio"]
+    assert summary["daily_breakdown"][0]["stage_conflict_minutes"] == 60
+
+
+@pytest.mark.parametrize("staged", [True, False])
+def test_high_overlap_keeps_distinct_tail_and_counts_shared_minutes_once(staged):
+    rows = [
+        _sess(str(i), f"2024-03-01T01:{offset}:00+08:00", f"2024-03-01T03:{offset}:00+08:00",
+              stages=[("light", 120)] if staged else []).model_dump(mode="json")
+        for i, offset in enumerate(("00", "20"))
+    ]
+    day, = aggregate_sleep_days(rows)
+    assert day["total_sleep_minutes"] == day["total_duration_minutes"] == 140
+    assert day["total_awake_minutes"] == day["overlap_excluded"] == 0
+    assert day["kept_session_count"] == 2
+    assert day["stage_minutes"] == ({"light": 140} if staged else {})
+    assert day["overlap_uncertain"] is not staged
+
+
+def test_partial_unknown_overlap_is_an_estimate_not_a_guaranteed_minimum():
+    a, b = _segments()
+    b["stages"] = []
+    day, = aggregate_sleep_days([a, b])
+    assert day["total_sleep_minutes"] == 150
+    assert day["total_awake_minutes"] == 30
+    assert day["total_duration_minutes"] == 180
+    assert day["stage_coverage_ratio"] == 0.667
+    assert day["overlap_uncertain"] and "估计" in day["overlap_note"]
+    assert day["stage_minutes"] == {"light": 60, "awake": 30, "deep": 30}
+
+
+def test_fully_conflicting_stages_have_no_verified_stage_coverage():
+    a, _ = _segments()
+    b = {**a, "sleep_id": "other", "stages": [{"stage": "rem", "minutes": 120}],
+         "time_awake_minutes": 0, "time_asleep_minutes": 120}
+    day, = aggregate_sleep_days([a, b])
+    assert day["total_sleep_minutes"] == day["total_duration_minutes"] == 120
+    assert day["overlap_uncertain"] and day["stage_conflict_minutes"] == 120
+    assert day["stage_minutes"] == {} and day["stage_coverage_ratio"] == 0
+    assert day["stage_session_count"] == 0
+    assert summarize_sleep_days([a, b])["total_stage_share_pct"] == {}
+
+
+def test_duplicate_on_another_wake_date_does_not_create_a_zero_minute_day():
+    a, _ = _segments()
+    duplicate = {**a, "sleep_id": "pst", "stages": [],
+                 "start_at": "2024-02-29T09:00:00-08:00", "end_at": "2024-02-29T11:00:00-08:00"}
+    summary = summarize_sleep_days([a, duplicate], include_daily=True)
+    assert summary["total_overlap_excluded"] == summary["total_sleep_days"] == 1
+    assert summary["daily_total"] == [{"date": "2024-03-01", "value": 90}]
+    assert summary["avg_total_sleep_minutes"] == 90
+    assert summary["stage_coverage_ratio"] == 1
+
+
 def test_partial_overlap_with_stages_uses_verified_asleep_interval_union(tmp_path):
     """Main 23:00-03:00 (240m) + short 02:00-04:00 (120m): overlapping hour has awake/asleep stages."""
     with closing(Database(tmp_path / "case4a.db")) as db:
@@ -268,7 +347,10 @@ def test_partial_overlap_with_stages_uses_verified_asleep_interval_union(tmp_pat
         # Union of verified asleep intervals: [23:00,02:00)=180 + [02:30,04:00)=90 -> 270 min!
         assert sd["total_sleep_minutes"] == 270
         assert sd["dedup_method"] == "stage_interval_union"
-        assert sd["overlap_uncertain"] is False
+        # The devices agree on sleep vs awake but disagree on REM vs light for 30 minutes.
+        assert sd["overlap_uncertain"] is True
+        assert sd["stage_conflict_minutes"] == 30
+        assert sd["stage_minutes"] == {"light": 240, "awake": 30}
         assert sd["total_sleep_minutes"] < 210 + 90
 
 

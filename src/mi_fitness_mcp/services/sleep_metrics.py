@@ -7,6 +7,7 @@ Web, and diagnostics. Never guesses naps solely from short duration or missing s
 from __future__ import annotations
 
 import statistics
+from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any, Literal
 
@@ -28,7 +29,6 @@ SLEEP_SCOPE_NOTE = (
 )
 
 _CLASS_RANK = {"main": 2, "nap": 1, "unknown": 0}
-_ZERO = timedelta(0)
 _MINUTE = timedelta(minutes=1)
 
 
@@ -40,89 +40,79 @@ def classify_sleep_session(session: dict[str, Any]) -> SleepType:
     return "nap" if bool(raw) else "main"
 
 
-def _subtract_intervals(
-    target: list[tuple[timedelta, timedelta]],
-    covered: list[tuple[timedelta, timedelta]],
-) -> list[tuple[timedelta, timedelta]]:
-    """Return portions of target intervals not covered by any interval in covered."""
-    if not target or not covered:
-        return list(target)
-    merged = _merge_intervals(covered)
-    remaining: list[tuple[timedelta, timedelta]] = []
-    for a, b in target:
-        cur = a
-        for ca, cb in merged:
-            if cb <= cur:
-                continue
-            if ca >= b:
-                break
-            if ca > cur:
-                remaining.append((cur, min(ca, b)))
-            cur = max(cur, cb)
-            if cur >= b:
-                break
-        if cur < b:
-            remaining.append((cur, b))
-    return remaining
+_UNCERTAIN_NOTE = (
+    "分期冲突时净睡按设备报告的睡眠并集统计，冲突分钟不归入任何分期；"
+    "分期不完整时，剩余净睡最多计入未重叠跨度，这是估计值，不是保证成立的下界。"
+)
 
 
-def _merge_intervals(intervals: list[tuple[timedelta, timedelta]]) -> list[tuple[timedelta, timedelta]]:
-    if not intervals:
-        return []
-    ordered = sorted(intervals)
-    merged = [ordered[0]]
-    for start, end in ordered[1:]:
-        prev_start, prev_end = merged[-1]
-        if start <= prev_end:
-            if end > prev_end:
-                merged[-1] = (prev_start, end)
+def _resolve_overlap(ordered: list[dict[str, Any]]) -> None:
+    """Assign each interval once, in source-priority order within the same reporting state."""
+    # A missing/rounded stage sequence cannot locate the awake part of a clipped session.
+    events: dict[timedelta, dict[int, str | None]] = defaultdict(dict)
+    for rank, item in enumerate(ordered):
+        start, end = item["bed"][1], item["wake"][1]
+        totals = item["stage_totals"]
+        exact = (
+            totals.total() * _MINUTE == end - start
+            and totals["awake"] == item["awake"]
+            and totals.total() - totals["awake"] == item["asleep"]
+        )
+        item["has_stages"] = exact
+        totals.clear()
+        item["contributed_asleep_minutes"] = item["contributed_duration_minutes"] = 0
+        if exact:
+            cursor = start
+            for name, minutes in item["raw_stages"]:
+                events[cursor][rank] = name
+                cursor += minutes * _MINUTE
         else:
-            merged.append((start, end))
-    return merged
+            events[start][rank] = ""  # Unstaged, not a sleep or awake vote.
+        events[end][rank] = None
 
+    # Round successive boundaries from one origin, not each duration separately.
+    active: dict[int, str] = {}
+    origin = min(events)
+    previous = 0
+    for instant in sorted(events):
+        boundary = (instant - origin + _MINUTE / 2) // _MINUTE
+        minutes = boundary - previous
+        if minutes and active:
+            known = {i: name for i, name in active.items() if name}
+            asleep = [i for i, name in known.items() if name != "awake"]
+            # Net time is the union of reported sleep. Stage attribution requires agreement.
+            owner = ordered[min(asleep or known or active)]
+            owner["contributed_duration_minutes"] += minutes
+            if asleep:
+                owner["contributed_asleep_minutes"] += minutes
+            if len(set(known.values())) > 1:
+                owner["stage_conflict_minutes"] += minutes
+                owner["overlap_uncertain"] = True
+            elif known:
+                owner["stage_totals"][next(iter(known.values()))] += minutes
+        for rank, name in events[instant].items():
+            if name is None:
+                active.pop(rank)
+            else:
+                active[rank] = name
+        previous = boundary
 
-def _total_minutes(intervals: list[tuple[timedelta, timedelta]]) -> int:
-    if not intervals:
-        return 0
-    total = sum((end - start for start, end in intervals), _ZERO)
-    return max(0, round(total / _MINUTE))
-
-
-def _verifiable_asleep_intervals(
-    start_td: timedelta, span_minutes: int, stages: list[tuple[str, int]]
-) -> list[tuple[timedelta, timedelta]] | None:
-    """Reconstruct exact asleep intervals from a contiguous, span-matched stage sequence."""
-    if not _stage_detail(stages, span_minutes):
-        return None
-    cursor = start_td
-    asleep: list[tuple[timedelta, timedelta]] = []
-    for name, mins in stages:
-        if mins <= 0:
-            continue
-        nxt = cursor + timedelta(minutes=mins)
-        if name != "awake":
-            asleep.append((cursor, nxt))
-        cursor = nxt
-    return _merge_intervals(asleep)
-
-
-def _round_stage_minutes(stages: list[dict[str, Any]] | None) -> dict[str, int]:
-    totals: dict[str, int] = {}
-    for seg in stages or []:
-        if not isinstance(seg, dict):
-            continue
-        st = seg.get("stage")
-        mins = seg.get("minutes")
-        if st in ("deep", "light", "rem", "awake") and type(mins) is int and mins > 0:
-            totals[st] = totals.get(st, 0) + mins
-    return totals
-
-
-def _is_duplicate_overlap(a: timedelta, b: timedelta, start: timedelta, end: timedelta) -> bool:
-    overlap = min(end, b) - max(start, a)
-    if overlap <= _ZERO:
-        return False
-    return 2 * overlap > max(end - start, b - a) or 5 * overlap >= 4 * min(end - start, b - a)
+    for item in ordered:
+        duration = item["contributed_duration_minutes"]
+        if not duration:
+            item["excluded_as_duplicate"] = True
+            item["dedup_method"] = "duplicate_removed"
+        elif duration != item["duration"] or duration < item["span"] or item["stage_conflict_minutes"]:
+            item["overlap_adjusted"] = True
+            if item["has_stages"]:
+                item["dedup_method"] = "stage_interval_union"
+            else:
+                item["dedup_method"] = "conservative_non_overlapping_span"
+                item["overlap_uncertain"] = True
+        if not item["has_stages"]:
+            # A cap, not a lower bound: some of the recorded sleep may be in the overlap.
+            item["contributed_asleep_minutes"] = min(item["asleep"], duration)
+        item["contributed_awake_minutes"] = duration - item["contributed_asleep_minutes"]
 
 
 def empty_sleep_day(day: str) -> dict[str, Any]:
@@ -153,6 +143,8 @@ def empty_sleep_day(day: str) -> dict[str, Any]:
         "stage_session_count": 0,
         "stage_coverage_ratio": None,
         "stage_minutes": {},
+        "stage_conflict_minutes": 0,
+        "overlap_note": None,
         "sessions": [],
     }
 
@@ -177,6 +169,10 @@ def _resolve_all_sessions(
         dur_val = row.get("duration_minutes")
         duration = max(0, int(dur_val)) if isinstance(dur_val, (int, float)) and not isinstance(dur_val, bool) else asleep + awake
 
+        totals: Counter[str] = Counter()
+        if detail:
+            for name, minutes in raw_stages:
+                totals[name] += minutes
         entry: dict[str, Any] = {
             "row": row,
             "idx": idx,
@@ -192,11 +188,8 @@ def _resolve_all_sessions(
             "duration": duration,
             "has_score": row.get("sleep_score") is not None,
             "sleep_id": str(row.get("sleep_id") or ""),
-            "asleep_intervals": (
-                _verifiable_asleep_intervals(bed[1], span, raw_stages)
-                if bed is not None and detail
-                else None
-            ),
+            "stage_totals": totals,
+            "stage_conflict_minutes": 0,
             "excluded_as_duplicate": False,
             "overlap_adjusted": False,
             "contributed_asleep_minutes": asleep,
@@ -234,62 +227,8 @@ def _resolve_all_sessions(
         )
 
     for group in groups:
-        if len(group) == 1:
-            continue
-        ordered = sorted(group, key=_priority, reverse=True)
-        kept: list[dict[str, Any]] = []
-        for cand in ordered:
-            c_start, c_end = cand["bed"][1], cand["wake"][1]
-            # 1) Check duplicate / >=80% containment against higher-priority kept sessions.
-            is_dup = any(
-                _is_duplicate_overlap(k["bed"][1], k["wake"][1], c_start, c_end)
-                for k in kept
-            )
-            if is_dup:
-                cand["excluded_as_duplicate"] = True
-                cand["contributed_asleep_minutes"] = 0
-                cand["contributed_duration_minutes"] = 0
-                cand["contributed_awake_minutes"] = 0
-                cand["dedup_method"] = "duplicate_removed"
-                continue
-
-            # 2) Check partial overlap against already-kept sessions in this cluster.
-            overlapping = [
-                k for k in kept
-                if min(c_end, k["wake"][1]) > max(c_start, k["bed"][1])
-            ]
-            if not overlapping:
-                kept.append(cand)
-                continue
-
-            cand["overlap_adjusted"] = True
-            cand_span_intervals = [(c_start, c_end)]
-            kept_spans = [(k["bed"][1], k["wake"][1]) for k in overlapping]
-            non_overlap_spans = _subtract_intervals(cand_span_intervals, kept_spans)
-            non_overlap_span_min = _total_minutes(non_overlap_spans)
-
-            # Use verifiable asleep-interval union ONLY when cand AND every overlapping kept session have valid contiguous stages.
-            if cand["asleep_intervals"] is not None and all(k["asleep_intervals"] is not None for k in overlapping):
-                covered_asleep = [
-                    iv for k in overlapping for iv in (k["asleep_intervals"] or [])
-                ]
-                new_asleep_ivs = _subtract_intervals(cand["asleep_intervals"], covered_asleep)
-                new_asleep_min = _total_minutes(new_asleep_ivs)
-                cand["contributed_asleep_minutes"] = new_asleep_min
-                cand["contributed_duration_minutes"] = non_overlap_span_min
-                cand["contributed_awake_minutes"] = max(0, non_overlap_span_min - new_asleep_min)
-                cand["dedup_method"] = "stage_interval_union"
-                cand["overlap_uncertain"] = False
-            else:
-                # Conservative rule: never double-count the overlapping wall-clock interval
-                # and explicitly flag uncertainty because exact awake/asleep split is unknown.
-                adj_asleep = min(cand["asleep"], non_overlap_span_min)
-                cand["contributed_asleep_minutes"] = adj_asleep
-                cand["contributed_duration_minutes"] = non_overlap_span_min
-                cand["contributed_awake_minutes"] = max(0, non_overlap_span_min - adj_asleep)
-                cand["dedup_method"] = "conservative_non_overlapping_span"
-                cand["overlap_uncertain"] = True
-            kept.append(cand)
+        if len(group) > 1:
+            _resolve_overlap(sorted(group, key=_priority, reverse=True))
 
     resolved: list[dict[str, Any]] = []
     for item in (*parsed, *unparseable):
@@ -316,7 +255,8 @@ def _resolve_all_sessions(
             "overlap_adjusted": item["overlap_adjusted"],
             "dedup_method": item["dedup_method"],
             "overlap_uncertain": item["overlap_uncertain"],
-            "_stage_totals": _round_stage_minutes(row.get("stages")) if item["has_stages"] else {},
+            "stage_conflict_minutes": item["stage_conflict_minutes"],
+            "_stage_totals": item["stage_totals"],
         }
         if include_stages and row.get("stages"):
             timeline_item["stages"] = row["stages"]
@@ -415,6 +355,7 @@ def aggregate_sleep_days(
         total_asleep = sum(it["contributed_asleep_minutes"] for it in kept)
         total_dur = sum(it["contributed_duration_minutes"] for it in kept)
         total_awake = sum(it["contributed_awake_minutes"] for it in kept)
+        conflicts = sum(it["stage_conflict_minutes"] for it in kept)
 
         days_out.append(
             {
@@ -441,7 +382,9 @@ def aggregate_sleep_days(
                 "dedup_method": dedup_method,
                 "classification_status": cls_status,
                 "stage_session_count": stage_session_count,
-                "stage_coverage_ratio": round(stage_session_count / len(kept), 3) if kept else None,
+                "stage_coverage_ratio": round(sum(stage_minutes.values()) / total_dur, 3) if total_dur else None,
+                "stage_conflict_minutes": conflicts,
+                "overlap_note": _UNCERTAIN_NOTE if overlap_uncertain else None,
                 "stage_minutes": stage_minutes,
                 "sessions": public_items,
             }
@@ -474,8 +417,11 @@ def summarize_sleep_days(
         else {"nights": 0, **({"daily": []} if include_daily else {})}
     )
 
-    total_days = len(days)
-    total_vals = [d["total_sleep_minutes"] for d in days]
+    # A record fully covered by a better one on a different wake date is not a zero-minute day.
+    observed = [d for d in days if d["has_sleep"]]
+    total_days = len(observed)
+    total_vals = [d["total_sleep_minutes"] for d in observed]
+    total_duration = sum(d["total_duration_minutes"] for d in observed)
     nap_days = [d for d in days if d["nap_count"] > 0]
     unk_days = [d for d in days if d["unknown_count"] > 0]
     kept_sessions = sum(d["kept_session_count"] for d in days)
@@ -525,7 +471,9 @@ def summarize_sleep_days(
         "overlap_uncertain_days": sum(1 for d in days if d["overlap_uncertain"]),
         "total_stage_days": sum(1 for d in days if d["stage_session_count"] > 0),
         "stage_session_count": stage_sessions,
-        "stage_coverage_ratio": round(stage_sessions / kept_sessions, 3) if kept_sessions else None,
+        "stage_coverage_ratio": round(total_staged / total_duration, 3) if total_duration else None,
+        "stage_conflict_minutes": sum(d["stage_conflict_minutes"] for d in days),
+        "overlap_note": _UNCERTAIN_NOTE if any(d["overlap_uncertain"] for d in days) else None,
         "total_stage_share_pct": (
             {k: round(v / total_staged * 100, 1) for k, v in total_stage_minutes.items()}
             if total_staged
@@ -533,7 +481,7 @@ def summarize_sleep_days(
         ),
     }
     if include_daily:
-        result["daily_total"] = [{"date": d["date"], "value": d["total_sleep_minutes"]} for d in days]
+        result["daily_total"] = [{"date": d["date"], "value": d["total_sleep_minutes"]} for d in observed]
         result["daily_breakdown"] = [
             {
                 k: d[k]
@@ -558,6 +506,9 @@ def summarize_sleep_days(
                     "classification_status",
                     "stage_session_count",
                     "stage_coverage_ratio",
+                    "stage_conflict_minutes",
+                    "stage_minutes",
+                    "overlap_note",
                 )
             }
             | ({"sessions": d["sessions"]} if include_timeline else {})

@@ -93,18 +93,17 @@ export default {
     const futureFiltered = Boolean(sum.ok && Array.isArray(s.daily) && !s.daily.length && !hasTotalDaily && allRows.length);
     const sel = allRows.find((n) => n.sleep_id === ui.selected) || nights.at(-1) || allRows.at(-1);
     ui.selected = sel.sleep_id;
-    const share = (s.total_stage_share_pct && Object.keys(s.total_stage_share_pct).length)
-      ? s.total_stage_share_pct
-      : (s.stage_share_pct || {});
+    // Empty means no attributable all-day stages, not a request for main-sleep data.
+    const share = s.total_stage_share_pct ?? s.stage_share_pct ?? {};
     const shareOrder = ['deep', 'rem', 'light', 'awake'].filter((k) => share[k] != null);
     const avgDisplay = s.avg_total_sleep_minutes ?? s.avg_asleep_minutes;
     const avgFoot = sum.ok
       ? (s.nights ? `主睡眠均值 ${duration(s.avg_asleep_minutes)} · 评分 ${num(s.avg_score)}` : '无主睡眠，仅统计短睡眠/未知')
       : '汇总暂不可用';
-    const stageCovText = s.stage_nights != null && s.nights
-      ? `分期覆盖 ${s.stage_nights} / ${s.nights} 晚${s.stage_session_count != null && s.kept_session_count ? `（全部片段 ${s.stage_session_count} / ${s.kept_session_count}）` : ''}`
-      : s.stage_session_count != null && s.kept_session_count
-        ? `分期覆盖 ${s.stage_session_count} / ${s.kept_session_count} 段`
+    const stageCovText = s.stage_coverage_ratio != null
+      ? `分期覆盖 ${num(100 * s.stage_coverage_ratio, 1)}% 的去重时长${s.stage_conflict_minutes ? ` · 冲突 ${num(s.stage_conflict_minutes)} 分钟未归类` : ''}`
+      : s.stage_nights != null && s.nights
+        ? `分期覆盖 ${s.stage_nights} / ${s.nights} 晚`
         : '仅统计有分期的记录';
     const overlapCount = s.total_overlap_excluded ?? s.overlap_excluded ?? 0;
 
