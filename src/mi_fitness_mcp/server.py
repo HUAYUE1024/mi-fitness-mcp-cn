@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import math
 import os
 import threading
 import time
@@ -20,7 +21,18 @@ from inspect import iscoroutinefunction
 from typing import TYPE_CHECKING, Any
 
 from mcp.server import Server
-from mcp.types import CallToolResult, ListToolsResult, TextContent, Tool, ToolAnnotations
+from mcp.types import (
+    CallToolResult,
+    GetPromptResult,
+    ListPromptsResult,
+    ListToolsResult,
+    Prompt,
+    PromptArgument,
+    PromptMessage,
+    TextContent,
+    Tool,
+    ToolAnnotations,
+)
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.cache import (
@@ -149,6 +161,8 @@ def _query_timeout_seconds() -> float | None:
         return _DEFAULT_QUERY_TIMEOUT_SECONDS
     try:
         val = float(raw.strip())
+        if not math.isfinite(val):
+            return _DEFAULT_QUERY_TIMEOUT_SECONDS
         return val if val > 0 else None
     except ValueError:
         return _DEFAULT_QUERY_TIMEOUT_SECONDS
@@ -399,6 +413,71 @@ async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
     return CallToolResult(content=content, is_error=is_error)
 
 
+_PROMPTS: tuple[tuple[str, str, list[PromptArgument], Callable[[dict[str, str]], str]], ...] = (
+    (
+        "morning_brief",
+        "晨间健康简报：结合昨晚主睡眠、昨日步数与静息心率对照个人 30 天基线，给出温和的非医学建议。",
+        [PromptArgument(name="date", description="目标日期 (YYYY-MM-DD，默认今天)", required=False)],
+        lambda a: (
+            f"请调用 get_health_context(days=7, end_date={json.dumps(a['date']) if a.get('date') else 'null'}, "
+            "metrics=['sleep','steps','heart_rate'], compare='previous_period', include_baseline=true, detail='compact') "
+            "和 get_anomalies(days=7)，用简洁中文输出晨间健康简报：昨晚主睡眠时长/分期覆盖、昨日步数与静息心率相对 30 天个人基线的变化、"
+            "数据新鲜度与缺测提示（缺测不等于零，不作医学诊断）。"
+        ),
+    ),
+    (
+        "weekly_review",
+        "周度健康复盘：对比近 7 天与上一周的活动、睡眠、心率、压力、血氧趋势与显著偏离。",
+        [PromptArgument(name="end_date", description="结束日期 (YYYY-MM-DD，默认昨天)", required=False)],
+        lambda a: (
+            f"请调用 get_health_context(days=7, end_date={json.dumps(a['end_date']) if a.get('end_date') else 'null'}, "
+            "metrics=['sleep','steps','heart_rate','stress','spo2','workouts'], compare='previous_period', include_baseline=true) "
+            "和 get_anomalies(days=7)，汇总本周亮点、退步项、数据覆盖率和下周可执行建议（明确标注日期、单位、有效天数，不作医学诊断）。"
+        ),
+    ),
+    (
+        "sleep_audit",
+        "睡眠深度排查：分析近 14–30 天睡眠时长、入睡/起床规律性、分期覆盖与与压力/运动的关联。",
+        [PromptArgument(name="days", description="天数（默认 30）", required=False)],
+        lambda a: (
+            f"请调用 get_health_context(days={a.get('days') or 30}, metrics=['sleep','stress','workouts'], "
+            "compare='previous_period', include_baseline=true) 与 get_personal_insights(window=30)，"
+            "重点分析主睡眠时长变化、低于 6 小时的夜晚、stage_nights 分期覆盖情况及睡眠-压力关联，区分未分类睡眠与缺测。"
+        ),
+    ),
+    (
+        "training_load_check",
+        "训练负荷与恢复评估：检查近期运动量、步数、静息心率与睡眠恢复信号。",
+        [PromptArgument(name="days", description="天数（默认 14）", required=False)],
+        lambda a: (
+            f"请调用 get_health_context(days={a.get('days') or 14}, metrics=['workouts','steps','heart_rate','sleep'], "
+            "compare='previous_period', include_baseline=true) 与 get_anomalies(days=7, metrics=['steps','sleep','heart_rate'])，"
+            "说明运动统计覆盖证据（区分未同步、宽限期与已确认无运动）、静息心率趋势和恢复状态。"
+        ),
+    ),
+)
+_PROMPTS_BY_NAME = {name: (desc, args, builder) for name, desc, args, builder in _PROMPTS}
+
+
+async def _on_list_prompts(_ctx: Any, _params: Any) -> ListPromptsResult:
+    return ListPromptsResult(
+        prompts=[Prompt(name=n, description=d, arguments=a) for n, d, a, _ in _PROMPTS]
+    )
+
+
+async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
+    entry = _PROMPTS_BY_NAME.get(params.name)
+    if entry is None:
+        raise ValueError(f"Unknown prompt: {params.name}")
+    desc, _, builder = entry
+    raw_args = params.arguments if isinstance(params.arguments, dict) else {}
+    text = builder({str(k): str(v) for k, v in raw_args.items() if v is not None})
+    return GetPromptResult(
+        description=desc,
+        messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))],
+    )
+
+
 app = Server(
     "mi-fitness-mcp",
     version=__version__,
@@ -421,6 +500,8 @@ app = Server(
     ),
     on_list_tools=_on_list_tools,
     on_call_tool=_on_call_tool,
+    on_list_prompts=_on_list_prompts,
+    on_get_prompt=_on_get_prompt,
 )
 
 config = None
@@ -434,6 +515,7 @@ recent_sync_enabled = False
 _lazy_credentials: tuple[str, str] | None = None
 sync_tasks: dict[str, dict[str, Any]] = {}
 sync_active = False
+_active_sync_id: str | None = None
 MAX_SYNC_TASKS = 100
 DEFAULT_SAMPLE_LIMIT = 500
 _mcp_response_cache = TTLCache(
@@ -469,7 +551,7 @@ _CACHEABLE_TOOLS = frozenset(
 
 def _ensure_cloud_services() -> None:
     """Materialize cloud adapter and SyncService lazily on first cloud/sync tool call."""
-    global adapter, sync_service, _lazy_credentials
+    global adapter, sync_service
     if demo_mode or (adapter is not None and sync_service is not None):
         return
     if config is None or db is None or _lazy_credentials is None:
@@ -584,7 +666,16 @@ class ToolSpec:
                     {**value, "description": description}, {"type": "null"},
                 ]}
                 continue
-            properties[k] = value if k in self.required else {"anyOf": [value, {"type": "null"}]}
+            if k in self.required:
+                properties[k] = value
+            else:
+                opt_prop: dict[str, Any] = {"anyOf": [value, {"type": "null"}]}
+                if isinstance(value, dict):
+                    if "description" in value:
+                        opt_prop["description"] = value["description"]
+                    if "default" in value:
+                        opt_prop["default"] = value["default"]
+                properties[k] = opt_prop
         schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": not agent_mode}
         if self.required:
             schema["required"] = list(self.required)
@@ -603,11 +694,18 @@ class ToolSpec:
                                         "data_through": {"type": ["string", "null"]}},
                          "additionalProperties": False},
             }}
+        is_mutating = name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache"}
+        is_open_world = name in {"sync_data", "sync_recent", "get_connection_status"}
+        annotations = ToolAnnotations(
+            readOnlyHint=not is_mutating,
+            destructiveHint=False,
+            idempotentHint=name not in {"sync_data", "sync_recent"},
+            openWorldHint=is_open_world,
+        )
         return Tool(
             name=name, description=self.description, input_schema=schema,
             output_schema=output,
-            annotations=ToolAnnotations(readOnlyHint=name != "sync_recent", destructiveHint=False, openWorldHint=name == "sync_recent")
-            if name in _AGENT_TOOLS else None,
+            annotations=annotations,
         )
 
 
@@ -638,7 +736,7 @@ async def list_tools() -> list[Tool]:
 
 
 def _serialize(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, default=str, ensure_ascii=False, separators=(",", ":"))
+    return json.dumps(payload, default=str, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
 
 
 def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
@@ -654,8 +752,13 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
 async def _call_tool_payload(
     name: str, arguments: dict[str, Any] | None
 ) -> tuple[dict[str, Any], str]:
-    with reporting_time(getattr(config, "timezone", "UTC")):
-        return await _invoke_tool(name, arguments)
+    try:
+        tz_ctx = reporting_time(getattr(config, "timezone", "UTC"))
+        with tz_ctx:
+            return await _invoke_tool(name, arguments)
+    except ValueError as exc:
+        payload = _error(str(exc), code="invalid_argument", retryable=False)
+        return payload, _serialize(payload)
 
 
 async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
@@ -679,6 +782,9 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
         if agent_mode and args.keys() - spec.properties.keys():
             raise ValueError(f"unknown argument; use only: {', '.join(spec.properties)}")
         args = {k: v for k, v in args.items() if k in spec.properties and (v is not None or k in spec.required)}
+        missing_req = [k for k in spec.required if k not in args or args[k] is None]
+        if missing_req:
+            raise ValueError(f"Missing required parameter: {missing_req[0]}")
         start, end = args.get("start_date"), args.get("end_date")
         if isinstance(start, str) and isinstance(end, str):
             try:
@@ -719,7 +825,7 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 cache_params["_today"] = local_today_str()
             cache_key = make_cache_key(
                 "mcp_json",
-                f"{id(query_service)}:{getattr(query_service, 'user_id', 'unknown')}",
+                f"{getattr(query_service, '_instance_id', id(query_service))}:{getattr(query_service, 'user_id', 'unknown')}",
                 f"{qs_ver}.{clear_epoch}",
                 name,
                 cache_params,
@@ -880,7 +986,7 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
 
 
 async def _background_sync(sync_id: str, arguments: dict) -> None:
-    global sync_active
+    global sync_active, _active_sync_id
     try:
         progress: dict[str, Any] = {}
         sync_tasks[sync_id].update(
@@ -912,7 +1018,9 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
             "retryable": False,
         }
     finally:
-        sync_active = False
+        if _active_sync_id == sync_id:
+            sync_active = False
+            _active_sync_id = None
 
 
 @tool(
@@ -947,7 +1055,7 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
     },
 )
 async def _handle_sync_data(arguments: dict) -> dict:
-    global sync_active
+    global sync_active, _active_sync_id
     from mi_fitness_mcp.storage import validate_date
 
     preview_only = _strict_bool(arguments.get("preview_only"), "preview_only", default=False)
@@ -971,8 +1079,12 @@ async def _handle_sync_data(arguments: dict) -> dict:
         raise ValueError("start_date must not be after end_date")
 
     data_types = _optional_str_list(arguments.get("data_types"), "data_types")
-    if data_types is not None and not data_types:
-        raise ValueError("data_types must not be empty")
+    if data_types is not None:
+        if not data_types:
+            raise ValueError("data_types must not be empty")
+        unknown = sorted(set(data_types) - set(DATA_TYPES))
+        if unknown:
+            raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
     if gaps_only:
         from mi_fitness_mcp.services.sync_service import validate_gap_request
 
@@ -997,12 +1109,13 @@ async def _handle_sync_data(arguments: dict) -> dict:
 
     if sync_active:  # 检查与占位之间没有 await，前台/后台预占是原子的
         return _error("Another synchronization is in progress", code="sync_in_progress", retryable=True)
+    sync_id = str(uuid.uuid4())
     sync_active = True
+    _active_sync_id = sync_id
 
     if background:
         try:
             _prune_sync_tasks()
-            sync_id = str(uuid.uuid4())
             sync_tasks[sync_id] = {
                 "sync_id": sync_id,
                 "status": "queued",
@@ -1011,24 +1124,31 @@ async def _handle_sync_data(arguments: dict) -> dict:
             task = asyncio.create_task(
                 _background_sync(sync_id, {**arguments, "background": False})
             )
-            sync_tasks[sync_id]["task"] = task
+            if not task.done():
+                sync_tasks[sync_id]["task"] = task
 
             def _on_sync_done(done_task: asyncio.Task[None], *, _sid: str = sync_id) -> None:
-                global sync_active
+                global sync_active, _active_sync_id
                 entry = sync_tasks.get(_sid)
                 if done_task.cancelled() and (entry is None or entry.get("status") in {"queued", "running"}):
                     sync_tasks[_sid] = {"sync_id": _sid, "status": "cancelled"}
-                sync_active = False
+                if _active_sync_id == _sid:
+                    sync_active = False
+                    _active_sync_id = None
 
             task.add_done_callback(_on_sync_done)
             return {"status": "accepted", "sync_id": sync_id}
         except Exception:
-            sync_active = False
+            if _active_sync_id == sync_id:
+                sync_active = False
+                _active_sync_id = None
             raise
     try:
         return await _run_sync_data(arguments)
     finally:
-        sync_active = False
+        if _active_sync_id == sync_id:
+            sync_active = False
+            _active_sync_id = None
 
 
 def _handle_get_sync_status(arguments: dict) -> dict:
@@ -1163,7 +1283,8 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
         client = adapter
         adapter = sync_service = _lazy_credentials = None
         if client is not None:
-            await client.close()
+            with suppress(Exception):
+                await asyncio.shield(client.close())
 
 
 @tool(
@@ -1189,8 +1310,17 @@ async def _handle_sync_recent(arguments: dict) -> dict:
     start = (date.fromisoformat(end) - timedelta(days=days - 1)).isoformat()
 
     def recorded():
-        return {(kind, d) for kind in types for d in query.db.distinct_dates(kind, query.user_id, start, end)
-                if start <= d <= end and len(d) == 10 and date.fromisoformat(d).isoformat() == d}
+        found: set[tuple[str, str]] = set()
+        for kind in types:
+            for d in query.db.distinct_dates(kind, query.user_id, start, end):
+                if len(d) != 10 or not (start <= d <= end):
+                    continue
+                try:
+                    if date.fromisoformat(d).isoformat() == d:
+                        found.add((kind, d))
+                except ValueError:
+                    continue
+        return found
 
     from mi_fitness_mcp.security import FileLockBusyError
 
@@ -1207,7 +1337,8 @@ async def _handle_sync_recent(arguments: dict) -> dict:
             try:
                 success = await _recent_cloud_sync(query, types, start, end)
             finally:
-                await asyncio.to_thread(query.db.finish_recent_sync, query.user_id, success)
+                with suppress(Exception):
+                    await asyncio.shield(asyncio.to_thread(query.db.finish_recent_sync, query.user_id, success))
             if not success:
                 return {**failure, "retry_after_seconds": 60}
             after = await asyncio.to_thread(recorded)
@@ -1262,10 +1393,9 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
 
             if agent:
                 config, user_id, _ = await asyncio.to_thread(load_default_account, local_only=True)
+                pass_token = ""
             else:
                 config, user_id, pass_token = await asyncio.to_thread(load_default_account)
-                if user_id and pass_token:
-                    _lazy_credentials = (user_id, pass_token)
             if user_id or not agent:
                 with reporting_time(config.timezone):
                     if agent and not allow_recent_sync:
@@ -1273,6 +1403,8 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
                     else:
                         db = Database(config.database_path)
                 query_service = AnalyticsService(db, user_id or "unknown")
+            if not agent and config.mode == "mi_fitness_cloud" and user_id and pass_token:
+                _lazy_credentials = (user_id, pass_token)
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
         _query_pool = pool
         async with stdio_server() as (read_stream, write_stream):

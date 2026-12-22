@@ -130,6 +130,7 @@ async def login_with_password(
     """
     cleaned_user, raw_password = _validate_inputs(username, password)
     pw_hash = hashlib.md5(raw_password.encode("utf-8")).hexdigest().upper()
+    del raw_password, password
     device_id = await asyncio.to_thread(_login_device_id)
 
     client_timeout = httpx.Timeout(

@@ -31,7 +31,7 @@ class SleepRecords:
         name = self._SLEEP_STAGES.get(code)
         if name is not None:
             return name
-        if code not in self._UNVERIFIED_SLEEP_STAGE_WARNED:
+        if code not in self._UNVERIFIED_SLEEP_STAGE_WARNED and len(self._UNVERIFIED_SLEEP_STAGE_WARNED) < 64:
             self._UNVERIFIED_SLEEP_STAGE_WARNED.add(code)
             logger.warning("Observed an unverified Mi Fitness sleep stage; omitting the stage breakdown")
         return None
@@ -61,7 +61,7 @@ class SleepRecords:
                 or self._optional_int(payload.get("out_bed_timestamp"), field="out_bed_timestamp")
                 or self._optional_int(item.get("time"), strict=False)
             )
-            if not sleep_start or not sleep_end:
+            if not sleep_start or not sleep_end or sleep_end <= sleep_start:
                 continue
 
             start_at = self._timestamp_to_datetime(sleep_start, zone_offset)

@@ -59,7 +59,7 @@ function baseline(personal, o) {
     ${b?.delta != null ? html`<p class="base-delta"><strong>${b.delta > 0 ? '+' : ''}${num(b.delta)}</strong> 步</p>
       <p>对比此前 30 天的日均 ${num(b.mean)} 步，有效 ${days} 天</p>`
       : b?.delta_suppressed === 'day_not_closed'
-        ? html`<p>当天尚未结束，暂不比较。此前 30 天日均 ${num(b.mean)} 步，有效 ${days} 天。</p>`
+        ? html`<p>${b.mean != null ? `当天尚未结束，暂不比较。此前 30 天日均 ${num(b.mean)} 步，有效 ${days} 天。` : `当天尚未结束，暂不比较；此前 30 天有 ${days} 天记录，至少需要 7 天基线。`}</p>`
         : html`<p>${b?.value == null ? '当天没有步数记录' : `此前 30 天有 ${days} 天记录，至少需要 7 天才能比较`}</p>`}
     <small>近 7 天日均 ${num(o.last_7_days.avg_steps)} 步 · 有效 ${num(o.last_7_days.days_with_data)} 天，缺 ${num(o.last_7_days.missing_days)} 天</small>
     ${o.latest_weight?.weight_kg != null ? html`<small>最近体重 ${num(o.latest_weight.weight_kg, 1)} kg · ${o.latest_weight.timestamp.slice(0, 10)}</small>` : ''}
@@ -171,7 +171,7 @@ export default {
       chart(el, data, {
         type: isSteps ? 'bar' : 'area', color, height: 170, label, dailyRange: { start, end },
         ref: isSteps ? GOAL : undefined, refLabel: isSteps ? `目标 ${num(GOAL)}` : '', sunrise: isSteps,
-        fmt: (v) => `${num(v)} ${unit}`,
+        fmt: (v) => `${num(v, isSteps ? 0 : 1)}${unit ? ` ${unit}` : ''}`,
       });
       if (!data.length) el.innerHTML = String(empty(`这段时间没有${label}记录`, '换一个日期范围，或先同步数据', METRICS[key][1]));
     };

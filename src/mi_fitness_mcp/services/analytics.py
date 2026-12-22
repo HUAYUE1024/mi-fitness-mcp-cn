@@ -24,6 +24,7 @@ from mi_fitness_mcp.services.query_service import (
     _pct_change,
     _quality_label,
     _round,
+    aggregate_sleep_stages,
     main_sleep_by_day,
     metric_evidence,
     workout_cutoff,
@@ -146,6 +147,13 @@ def _circular_mean_minutes(values: list[int]) -> float:
     return (math.atan2(sin_sum, cos_sum) * 1440.0 / two_pi) % 1440.0
 
 
+def _has_positive_stages(session: dict[str, Any]) -> bool:
+    return any(
+        isinstance(stage, dict) and stage.get("stage") and (stage.get("minutes") or 0) > 0
+        for stage in (session.get("stages") or [])
+    )
+
+
 class AnalyticsService(QueryService):
     """QueryService plus derived insights. Same constructor, same data scope."""
 
@@ -169,12 +177,23 @@ class AnalyticsService(QueryService):
                         stage_minutes.get(stage["stage"], 0) + int(stage["minutes"])
                     )
         staged = sum(stage_minutes.values())
-        bed_mins = [_minutes_of_day(s["start_at"]) for s in sessions]
-        wake_mins = [_minutes_of_day(s["end_at"]) for s in sessions]
-        avg_bed = _circular_mean_minutes(bed_mins)
-        avg_wake = _circular_mean_minutes(wake_mins)
-        bed_offsets = [((m - avg_bed + 720.0) % 1440.0) - 720.0 for m in bed_mins]
-        scores = [s["sleep_score"] for s in sessions if s.get("sleep_score")]
+        bed_mins: list[int] = []
+        wake_mins: list[int] = []
+        for s in sessions:
+            try:
+                b, w = _minutes_of_day(s["start_at"]), _minutes_of_day(s["end_at"])
+            except (TypeError, ValueError):
+                continue
+            bed_mins.append(b)
+            wake_mins.append(w)
+        avg_bed = _circular_mean_minutes(bed_mins) if bed_mins else None
+        avg_wake = _circular_mean_minutes(wake_mins) if wake_mins else None
+        bed_offsets = (
+            [((m - avg_bed + 720.0) % 1440.0) - 720.0 for m in bed_mins]
+            if avg_bed is not None
+            else []
+        )
+        scores = [s["sleep_score"] for s in sessions if s.get("sleep_score") is not None]
         nightly = main_sleep_by_day(sessions)
         return {
             "nights": len(nightly),
@@ -182,14 +201,14 @@ class AnalyticsService(QueryService):
             "stage_nights": len(stage_days),
             "overlap_excluded": original_count - len(sessions),
             "aggregation": REPORT_CHARTS["sleep_minutes"],
-            "avg_asleep_minutes": round(statistics.fmean(nightly.values())),
+            "avg_asleep_minutes": round(statistics.fmean(nightly.values())) if nightly else None,
             "avg_duration_minutes": round(
                 statistics.fmean(main_sleep_by_day(sessions, "duration_minutes").values())
-            ),
+            ) if nightly else None,
             "avg_score": _round(statistics.fmean(scores)) if scores else None,
-            "avg_bedtime": _clock(avg_bed),
-            "avg_wake_time": _clock(avg_wake),
-            "bedtime_variability_minutes": round(statistics.pstdev(bed_offsets)),
+            "avg_bedtime": _clock(avg_bed) if avg_bed is not None else None,
+            "avg_wake_time": _clock(avg_wake) if avg_wake is not None else None,
+            "bedtime_variability_minutes": round(statistics.pstdev(bed_offsets)) if bed_offsets else None,
             "stage_share_pct": (
                 {n: round(m / staged * 100, 1) for n, m in stage_minutes.items()} if staged else {}
             ),
@@ -411,9 +430,11 @@ class AnalyticsService(QueryService):
             if activity:
                 dates = {r["date"] for r in rows}
                 cov["activity_days"] = len(dates)
-                put("total_distance_km", round(sum(d["distance_m"] for d in rows) / 1000, 2) if rows else None,
+                dist_rows = [d["distance_m"] for d in rows if d.get("distance_m") is not None]
+                kcal_rows = [d["active_kcal"] for d in rows if d.get("active_kcal") is not None]
+                put("total_distance_km", round(sum(dist_rows) / 1000, 2) if dist_rows else None,
                     "km", dates)
-                put("total_active_kcal", round(sum(d["active_kcal"] for d in rows)) if rows else None, "kcal", dates)
+                put("total_active_kcal", round(sum(kcal_rows)) if kcal_rows else None, "kcal", dates)
         if "sleep" in wanted:
             sessions = self.get_sleep_sessions(start, end, include_naps=False, force_refresh=force_refresh)
             selected = select_main_sleep(sessions)
@@ -424,7 +445,7 @@ class AnalyticsService(QueryService):
             evidence["avg_sleep_minutes"].update(
                 aggregation=REPORT_CHARTS["sleep_minutes"],
                 overlap_excluded=len(sessions) - len(selected),
-                stage_nights=len({s["end_at"][:10] for s in selected if s.get("stages")}),
+                stage_nights=len({s["end_at"][:10] for s in selected if _has_positive_stages(s)}),
             )
             if summary:
                 result["sleep"] = self._summarize_sleep_sessions(sessions)
@@ -457,6 +478,7 @@ class AnalyticsService(QueryService):
             if key == "stress":
                 evidence["avg_stress"].update(aggregation="mean_of_daily_means", weighting="day")
             if key == "spo2":
+                evidence["avg_spo2"].update(aggregation="mean_of_samples", weighting="sample")
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
             rows, synced = self._workout_days(start, end, force_refresh=force_refresh)
@@ -512,9 +534,11 @@ class AnalyticsService(QueryService):
             steps = _step_stats(week_days, week_start, day)
 
             sessions = self.get_sleep_sessions(
-                sleep_start, day, False, compact_stages=True, force_refresh=force_refresh,
+                sleep_start, day, False, compact_stages=False, force_refresh=force_refresh,
             )
             night = next((s for s in reversed(select_main_sleep(sessions)) if s["end_at"][:10] == day), None)
+            if night is not None and night.get("stages"):
+                night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
 
             def latest(data_type: str, column: str, where: dict | None = None) -> Any:
                 rows = self.db.query_latest(
@@ -590,8 +614,8 @@ class AnalyticsService(QueryService):
         for name in wanted:
             metric = ANOMALY_SERIES[name]
             points, ev = self.get_metric_series_with_evidence(metric, start, last, force_refresh=force_refresh)
-            # A completed main sleep belongs to its wake date; steps and HR are still accumulating.
-            ongoing = name != "sleep" and end == today
+            # A completed main sleep or weigh-in belongs to its recorded day; daily streams still accumulate.
+            ongoing = name not in ("sleep", "weight") and end == today
             if ongoing and points and points[-1]["date"] == last:
                 points = points[:-1]
                 ev = metric_evidence(start, last, ev["unit"], len(points), points[-1]["date"] if points else None)
@@ -606,7 +630,7 @@ class AnalyticsService(QueryService):
                 reason = "insufficient_observations"
             elif prior is None:
                 reason = "insufficient_baseline"
-            elif prior == 0:
+            elif prior == 0 and "percent" in DEVIATION_RULES[name]:
                 reason = "zero_baseline"
             pct = _pct_change(value, prior) if reason is None else None
             level, count = _deviation_level(name, values, prior) if reason is None else (None, 0)
@@ -724,11 +748,15 @@ class AnalyticsService(QueryService):
             last_met_day: str | None = None
             most_steps_day: dict[str, Any] | None = None
             for day, steps in daily_steps:
+                try:
+                    day_dt = _date(day)
+                except ValueError:
+                    continue
                 if steps > 0 and (most_steps_day is None or steps > most_steps_day["steps"]):
                     most_steps_day = {"date": day, "steps": steps}
                 if steps >= step_goal:
                     consecutive = (
-                        last_met_day is not None and (_date(day) - _date(last_met_day)).days == 1
+                        last_met_day is not None and (day_dt - _date(last_met_day)).days == 1
                     )
                     run = run + 1 if consecutive else 1
                     longest_streak = max(longest_streak, run)
@@ -762,6 +790,7 @@ class AnalyticsService(QueryService):
                     "sleep",
                     uid,
                     "sleep_score",
+                    where={"is_nap": 0},
                     columns=("start_at", "sleep_score", "time_asleep_minutes"),
                 ),
                 "lowest_resting_heart_rate": self.db.top(

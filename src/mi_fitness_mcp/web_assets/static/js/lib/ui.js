@@ -3,12 +3,17 @@ import { icon } from './icons.js';
 
 let box;
 export function toast(message, kind = 'info', title = '') {
+  if (typeof document === 'undefined' || !document.body || !document.createElement) return;
   box ||= Object.assign(document.body.appendChild(document.createElement('div')), { className: 'toasts' });
   box.setAttribute('role', 'status');
   box.setAttribute('aria-live', 'polite');
   const el = document.createElement('div');
   el.className = 'toast';
   el.dataset.kind = kind;
+  if (kind === 'error') {
+    el.setAttribute?.('role', 'alert');
+    el.setAttribute?.('aria-live', 'assertive');
+  }
   mount(el, html`${title ? html`<b>${title}</b>` : ''}${message}`);
   box.append(el);
   setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 300); }, kind === 'error' ? 6000 : 3200);

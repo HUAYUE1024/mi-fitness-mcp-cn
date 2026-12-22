@@ -11,8 +11,14 @@ from hatchling.builders.hooks.plugin.interface import BuildHookInterface
 
 class RevisionHook(BuildHookInterface):
     def initialize(self, version, build_data):
+        if version == "editable":
+            return
         package = Path(self.root) / "src" / "mi_fitness_mcp"
-        if version == "editable" or (package / "_revision.txt").is_file():
+        prefix = "src/" if self.target_name == "sdist" else ""
+        existing = package / "_revision.txt"
+        if existing.is_file():
+            # Preserve stamped sdist revision even when .gitignore ignores _revision.txt.
+            build_data["force_include"][str(existing)] = prefix + "mi_fitness_mcp/_revision.txt"
             return
         revision = os.getenv("MI_FITNESS_BUILD_COMMIT")
         if revision:
@@ -23,7 +29,6 @@ class RevisionHook(BuildHookInterface):
         self.temp = tempfile.TemporaryDirectory()
         stamp = Path(self.temp.name) / "_revision.txt"
         stamp.write_text(revision + "\n", encoding="ascii")
-        prefix = "src/" if self.target_name == "sdist" else ""
         build_data["force_include"][str(stamp)] = prefix + "mi_fitness_mcp/_revision.txt"
 
     def finalize(self, version, build_data, artifact_path):

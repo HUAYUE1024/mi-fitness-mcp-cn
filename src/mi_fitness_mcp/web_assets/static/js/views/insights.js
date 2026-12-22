@@ -1,7 +1,7 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
 import { get, getKey } from '../lib/api.js';
-import { num, sportName, daysBetween, shortDate } from '../lib/format.js';
+import { num, sportName, daysBetween, shortDate, suppressionHint } from '../lib/format.js';
 import { busy, confirmDialog, empty, on, seg } from '../lib/ui.js';
 import { state } from '../state.js';
 import { startSync } from './sync.js';
@@ -14,16 +14,21 @@ const MEASURES = { steps: ['步数', '步'], sleep_minutes: ['睡眠', '分钟']
 
 function comparisons(res) {
   const d = res.data;
-  if (!res.ok) return empty('个人基线暂不可用', res.error, 'alert');
+  if (!res.ok) {
+    return html`<div class="card-head"><div><h2>个人基线</h2><p>对比此前 30 或 90 天均值</p></div>
+      ${seg([['30', '此前 30 天'], ['90', '此前 90 天']], String(ui.window), 'data-window', '个人基线窗口')}</div>
+      ${empty('个人基线暂不可用', res.error, 'alert')}`;
+  }
   const evidence = d.evidence.steps;
   return html`<div class="card-head"><div><h2>个人基线</h2><p>${d.date} 对比 ${evidence.start_date} 至 ${evidence.end_date}</p></div>
     ${seg([['30', '此前 30 天'], ['90', '此前 90 天']], String(d.window), 'data-window', '个人基线窗口')}</div>
     <div class="compare"><span class="h">指标</span><span class="h">当日</span><span class="h">基线均值</span><span class="h">差值</span></div>
     ${Object.entries(d.baseline).map(([k, m]) => {
       const [name, unit] = MEASURES[k];
+      const suppressed = m.delta == null ? suppressionHint(m.delta_suppressed) : '';
       return html`<div class="compare"><span>${name}（${unit}）</span><b class="num">${num(m.value)}</b>
         <span class="num">${num(m.mean, 1)}<br><small class="faint">${d.evidence[k].coverage.observed_days} 天</small></span>
-        <b class="num">${m.delta > 0 ? '+' : ''}${num(m.delta, 1)}</b></div>`;
+        <span class="num"><b>${m.delta != null ? `${m.delta > 0 ? '+' : ''}${num(m.delta, 1)}` : '—'}</b>${suppressed ? html`<br><small class="faint">${suppressed}</small>` : ''}</span></div>`;
     })}
     <div class="card-head"><div><h2>共同变化</h2><p>均值至少需 ${d.min_days} 天，相关系数至少需 ${d.min_pairs} 对数据，仅供描述。r 接近 1 为同向，接近 -1 为反向。</p></div></div>
     <dl class="rows">${d.associations.map((a) => html`<div><dt>${MEASURES[a.left][0]}与${a.lag_days ? '次日' : '同日'}${MEASURES[a.right][0]}</dt>
@@ -99,7 +104,7 @@ export default {
     if (!root.isConnected || seq !== ui.seq) return;
     const r = rep.data, k = rec.data, g = Array.isArray(gaps.data) ? gaps.data : [], h = hr.data;
     const missing = g.filter((item) => item.missing_days);
-    const canSync = state.status?.mode !== 'demo';
+    const canSync = Boolean(state.status?.mode && state.status.mode !== 'demo' && state.status.mode !== 'not_configured');
     const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
     root.innerHTML = String(html`

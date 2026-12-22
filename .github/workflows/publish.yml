@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: publish-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   test:
     uses: ./.github/workflows/ci.yml
@@ -70,6 +74,13 @@ jobs:
           "$smoke_python" -m pip install "${wheels[0]}[all]"
           cd "$RUNNER_TEMP"
           "$smoke_python" -I "$GITHUB_WORKSPACE/tools/smoke_release.py"
+
+          sdist_wheels=("$RUNNER_TEMP/sdist-wheel"/*.whl)
+          test "${#sdist_wheels[@]}" -eq 1
+          sdist_smoke="$RUNNER_TEMP/mi-fitness-sdist-smoke/bin/python"
+          python -m venv "$RUNNER_TEMP/mi-fitness-sdist-smoke"
+          "$sdist_smoke" -m pip install "${sdist_wheels[0]}[all]"
+          "$sdist_smoke" -I "$GITHUB_WORKSPACE/tools/smoke_release.py"
       - uses: actions/upload-artifact@v7
         with:
           name: dist
@@ -114,7 +125,7 @@ jobs:
           images: ghcr.io/${{ github.repository }}
           tags: |
             type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ !github.event.release.prerelease }}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
       - uses: docker/build-push-action@v7
         with:

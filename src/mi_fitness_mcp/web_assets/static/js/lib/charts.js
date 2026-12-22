@@ -62,6 +62,10 @@ function withAlpha(color, alpha) {
     }
   }
   if (c.startsWith('rgb(')) return c.replace('rgb(', 'rgba(').replace(')', `, ${alpha})`);
+  if (c.startsWith('rgba(')) return c.replace(/,\s*[\d.]+\)$/, `, ${alpha})`);
+  if (c.startsWith('color(') && c.endsWith(')')) {
+    return c.includes('/') ? c.replace(/\/\s*[\d.]+\)$/, `/ ${alpha})`) : c.slice(0, -1) + ` / ${alpha})`;
+  }
   return c;
 }
 
@@ -467,10 +471,18 @@ export function stack(parts, total) {
 }
 
 /** Sleep hypnogram powered by Chart.js floating horizontal bars (awake / REM / light / deep). */
-export function hypnogram(el, stages, colors) {
+export function hypnogram(el, stages, colors, startIso = null) {
   const lanes = ['awake', 'rem', 'light', 'deep'];
   const labels = { awake: '清醒', rem: 'REM', light: '浅睡', deep: '深睡' };
   const total = stages.reduce((a, s) => a + s.minutes, 0) || 1;
+  const startBaseMin = typeof startIso === 'string' && startIso.length >= 16
+    ? (Number(startIso.slice(11, 13)) * 60 + Number(startIso.slice(14, 16)))
+    : null;
+  const clockAt = (offsetMin) => {
+    if (startBaseMin == null || Number.isNaN(startBaseMin)) return '';
+    const m = ((Math.round(startBaseMin + offsetMin) % 1440) + 1440) % 1440;
+    return `${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  };
   pruneDisconnectedCharts();
   cleanupEl(el);
 
@@ -501,7 +513,7 @@ export function hypnogram(el, stages, colors) {
       };
     });
 
-    el.innerHTML = '<div class="chart chart-canvas" style="height:132px"><canvas role="img" aria-label="睡眠分期"></canvas></div>';
+    el.innerHTML = '<div class="chart chart-canvas" style="height:146px"><canvas role="img" aria-label="睡眠分期"></canvas></div>';
     const canvas = el.querySelector('canvas');
     const ctx = canvas.getContext('2d');
 
@@ -540,7 +552,10 @@ export function hypnogram(el, stages, colors) {
             callbacks: {
               title: (items) => {
                 const raw = items[0]?.raw;
-                return raw ? `${raw.y}` : '';
+                if (!raw) return '';
+                const from = clockAt(raw.x[0]);
+                const to = clockAt(raw.x[1]);
+                return from && to ? `${raw.y} · ${from} - ${to}` : `${raw.y}`;
               },
               label: (item) => {
                 const raw = item.raw;
@@ -555,7 +570,13 @@ export function hypnogram(el, stages, colors) {
             max: total,
             border: { display: false },
             grid: { display: false },
-            ticks: { display: false },
+            ticks: {
+              display: startBaseMin != null && !Number.isNaN(startBaseMin),
+              maxTicksLimit: 5,
+              color: pal.text3,
+              font: { family: pal.font, size: 11, weight: '500' },
+              callback: (v) => clockAt(Number(v)),
+            },
           },
           y: {
             border: { display: false },

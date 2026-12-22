@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -78,8 +79,10 @@ def load_config(*, initialize: bool = True) -> Config:
         if not config_path.exists():
             return config
 
-    with open(config_path, encoding="utf-8") as f:
+    with open(config_path, encoding="utf-8-sig") as f:
         data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError("配置文件内容必须是 JSON 对象")
 
     if "database_path" in data and isinstance(data["database_path"], str):
         data["database_path"] = Path(data["database_path"])
@@ -107,7 +110,14 @@ def save_config(config: Config) -> None:
             json.dump(data, f, indent=2)
             f.flush()
             os.fsync(f.fileno())
-        os.replace(temporary, config_path)
+        for attempt in range(5):
+            try:
+                os.replace(temporary, config_path)
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)

@@ -90,6 +90,10 @@ export default {
         setMenuOpen(root, false, { focusTrigger: true });
         return;
       }
+      if (e.key === 'Tab') {
+        setMenuOpen(root, false);
+        return;
+      }
       const opts = [...(root.querySelectorAll?.('[data-metric-opt]') || [])];
       const idx = opts.indexOf(opt);
       if (idx === -1 || !opts.length) return;
@@ -162,16 +166,16 @@ export default {
             <span class="label" id="metric-label">指标</span>
             <div class="metric-select" data-open="false">
               <button type="button" id="metric" class="metric-trigger" role="combobox"
-                aria-labelledby="metric-label" aria-haspopup="listbox" aria-expanded="false" aria-controls="metric-menu"
+                aria-labelledby="metric-label metric-current" aria-haspopup="listbox" aria-expanded="false" aria-controls="metric-menu"
                 data-metric-toggle style="--c:${color}">
                 <span class="metric-orb">${icon(sym)}</span>
-                <span class="metric-trigger-text"><b>${name}</b>${unit ? html`<small>${unit}</small>` : ''}</span>
+                <span class="metric-trigger-text" id="metric-current"><b>${name}</b>${unit ? html`<small>${unit}</small>` : ''}</span>
                 <span class="metric-caret">${icon('chevronDown')}</span>
               </button>
               <div id="metric-menu" class="metric-popover" role="listbox" aria-labelledby="metric-label" hidden>
-                ${GROUPS.map(([g, items]) => html`<div class="metric-group">
-                  <div class="metric-group-title">${g}</div>
-                  <div class="metric-group-list">${items.map((m) => {
+                ${GROUPS.map(([g, items]) => html`<div class="metric-group" role="group" aria-label="${g}">
+                  <div class="metric-group-title" aria-hidden="true">${g}</div>
+                  <div class="metric-group-list" role="none">${items.map((m) => {
                     const active = m[0] === metric;
                     return html`<button type="button" class="metric-opt" role="option"
                       aria-selected="${String(active)}" data-metric-opt="${m[0]}" style="--c:${m[3]}">
@@ -190,8 +194,8 @@ export default {
         </div>
         ${coverage ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>有效 ${coverage.observed_days} / ${coverage.days_in_range} 天 · 缺 ${coverage.missing_days} 天${evidence.data_through ? ` · 最后记录 ${evidence.data_through}` : ''}</span></div>` : ''}
         ${metric === 'resting_heart_rate' && evidence?.source === 'none' ? html`<p class="muted trend-note">没有静息心率记录。如需查看全部样本，请选择「平均心率」。</p>` : ''}
-        ${evidence?.weighting && data.length ? html`<p class="muted trend-note">每日按样本平均，汇总时各有效日等权。区间报告按样本等权。</p>` : ''}
-        ${evidence?.note ? html`<p class="muted trend-note">${evidence.note}（${evidence.field_coverage.observed_records} / ${evidence.field_coverage.total_records} 次）。</p>` : ''}
+        ${evidence?.weighting && data.length ? html`<p class="muted trend-note">${['resting_heart_rate', 'stress'].includes(metric) ? '每日按样本平均，汇总与区间报告均按有效日等权。' : '每日按样本平均，汇总时各有效日等权。区间报告按样本等权。'}</p>` : ''}
+        ${evidence?.note ? html`<p class="muted trend-note">${evidence.note}${evidence.field_coverage?.total_records ? `（${evidence.field_coverage.observed_records} / ${evidence.field_coverage.total_records} 次）。` : ''}</p>` : ''}
         ${aggregation === 'avg' ? html`<p class="muted trend-note">日均按有记录的天数计算，含 0，不补缺测。</p>` : ''}
         ${data.length ? html`
           <div class="grid g-4 trend-stats">

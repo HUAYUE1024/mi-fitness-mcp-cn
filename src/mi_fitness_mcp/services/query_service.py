@@ -2,7 +2,9 @@
 
 import base64
 import calendar
+import itertools
 import json
+import math
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from datetime import date, datetime, timedelta
@@ -322,13 +324,42 @@ def _pct_change(current: float | None, previous: float | None) -> float | None:
     return round((current - previous) / abs(previous) * 100, 1)
 
 
+_QUERY_CACHE_BYTES = 32 * 1024 * 1024
+_QS_INSTANCE_SEQ = itertools.count(1)
+
+
+def _estimate_query_weight(value: Any) -> int:
+    """Fast O(1)/bounded memory weight estimate to prevent OOM pinning in QueryService._cache."""
+    if value is None or isinstance(value, (bool, int, float)):
+        return 32
+    if isinstance(value, (str, bytes)):
+        return len(value) + 48
+    if isinstance(value, list):
+        n = len(value)
+        if n == 0:
+            return 64
+        sample = value[0]
+        per = 256 if isinstance(sample, dict) else 64
+        if isinstance(sample, dict):
+            per = max(128, len(sample) * 96)
+        return 64 + n * per
+    if isinstance(value, dict):
+        return 128 + sum(64 + _estimate_query_weight(v) for v in list(value.values())[:32])
+    if isinstance(value, tuple):
+        return 64 + sum(_estimate_query_weight(v) for v in value)
+    if isinstance(value, set):
+        return 64 + len(value) * 64
+    return 128
+
+
 class QueryService:
     """Reads fitness data for one account from the local database."""
 
     def __init__(self, db: Database, user_id: str):
         self.db = db
         self.user_id = user_id
-        self._cache = TTLCache("query")
+        self._instance_id = next(_QS_INSTANCE_SEQ)
+        self._cache = TTLCache("query", budget=(_QUERY_CACHE_BYTES, _estimate_query_weight))
         self._clear_epoch = 0
 
     def clear_cache(self) -> None:
@@ -486,6 +517,7 @@ class QueryService:
         if min_distance_km is not None and (
             isinstance(min_distance_km, bool)
             or not isinstance(min_distance_km, (int, float))
+            or not math.isfinite(min_distance_km)
             or min_distance_km < 0
         ):
             raise ValueError("min_distance_km must be a non-negative number")
@@ -595,7 +627,7 @@ class QueryService:
             {
                 "s": start_date,
                 "e": end_date,
-                "m": list(metrics) if metrics else None,
+                "m": sorted(set(metrics)) if metrics else None,
                 "l": latest_only,
             },
             end_date,
@@ -628,6 +660,8 @@ class QueryService:
                 columns=RAW_SAMPLE_COLUMNS["heart_rate"],
             )
 
+        if limit is None or limit > 2000:
+            return _compute()
         return self._cached(
             "heart_rate_samples",
             {"s": start_date, "e": end_date, "t": sample_type, "l": limit},
@@ -656,6 +690,8 @@ class QueryService:
                 columns=RAW_SAMPLE_COLUMNS["spo2"],
             )
 
+        if limit is None or limit > 2000:
+            return _compute()
         return self._cached(
             "spo2_samples",
             {"s": start_date, "e": end_date, "l": limit},
@@ -689,6 +725,8 @@ class QueryService:
                 columns=RAW_SAMPLE_COLUMNS["stress"],
             )
 
+        if limit is None or limit > 2000:
+            return _compute()
         return self._cached(
             "stress_samples",
             {"s": start_date, "e": end_date, "lv": level, "l": limit},
@@ -717,6 +755,8 @@ class QueryService:
                 columns=RAW_SAMPLE_COLUMNS["abnormal_heart_beat"],
             )
 
+        if limit is None or limit > 2000:
+            return _compute()
         return self._cached(
             "abnormal_hr_events",
             {"s": start_date, "e": end_date, "l": limit},
@@ -877,7 +917,7 @@ class QueryService:
             how = aggregation or natural
             daily_how = natural
             if (
-                granularity == "day"
+                (granularity == "day" and metric != "max_heart_rate")
                 or (data_type == "workouts" and how == "latest")
                 or (data_type != "daily_activity" and natural != "sum" and how in ("min", "max", "latest"))
             ):

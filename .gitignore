@@ -48,3 +48,6 @@ secrets.enc.lock
 
 # Local tooling
 .claude/
+
+# Ephemeral build revision stamp
+src/mi_fitness_mcp/_revision.txt

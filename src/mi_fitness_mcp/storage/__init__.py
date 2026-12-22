@@ -110,11 +110,19 @@ class Database(StorageMigrations, StorageQueries):
 
     def _connect(self) -> sqlite3.Connection:
         if not self._read_only:
-            return sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+            conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
+            try:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                return conn
+            except BaseException:
+                conn.close()
+                raise
         # Keep WAL visibility for later local syncs. immutable=1 would hide changes.
         try:
-            conn = sqlite3.connect(self.db_path.as_uri() + "?mode=ro", uri=True, timeout=30, check_same_thread=False)
-        except sqlite3.OperationalError:
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30, check_same_thread=False
+            )
+        except sqlite3.Error:
             raise DatabaseNotReadyError("本地数据库不可用，请运行 doctor --offline 检查并先在本机完成同步。") from None
         try:
             conn.execute("PRAGMA trusted_schema=OFF")
@@ -125,6 +133,12 @@ class Database(StorageMigrations, StorageQueries):
                     f"只读 Agent 需要 v{SCHEMA_VERSION} 数据库，当前为 v{version}。请运行 doctor --offline 检查版本。"
                 )
             return conn
+        except DatabaseNotReadyError:
+            conn.close()
+            raise
+        except sqlite3.Error:
+            conn.close()
+            raise DatabaseNotReadyError("本地数据库不可用或处于未恢复的 WAL 状态，请运行 doctor --offline 检查。") from None
         except BaseException:
             conn.close()
             raise
@@ -135,18 +149,26 @@ class Database(StorageMigrations, StorageQueries):
             owner = getattr(self._local, "owner", None)
             if owner is not None:
                 return owner.conn
-            # check_same_thread=False allows shutdown after all active leases have finished.
-            conn = self._connect()
-            try:
-                conn.row_factory = sqlite3.Row
-                conn.execute("PRAGMA synchronous=NORMAL")
-                conn.execute("PRAGMA temp_store=MEMORY")
-                conn.execute("PRAGMA cache_size=-16000")
-                conn.execute(f"PRAGMA mmap_size={_SQLITE_MMAP_BYTES}")
-                conn.execute("PRAGMA busy_timeout=30000")
-            except BaseException:
+        # Open and configure outside _conn_lock so slow/locked opens never stall other threads.
+        conn = self._connect()
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA temp_store=MEMORY")
+            conn.execute("PRAGMA cache_size=-16000")
+            conn.execute(f"PRAGMA mmap_size={_SQLITE_MMAP_BYTES}")
+            conn.execute("PRAGMA busy_timeout=30000")
+        except BaseException:
+            conn.close()
+            raise
+        with self._conn_lock:
+            if self._closed:
                 conn.close()
-                raise
+                raise RuntimeError("Database is closed")
+            owner = getattr(self._local, "owner", None)
+            if owner is not None:
+                conn.close()
+                return owner.conn
             self._connections.add(conn)
             self._local.owner = _ThreadConnection(conn, self._connections, self._conn_lock)
             return conn
@@ -159,12 +181,15 @@ class Database(StorageMigrations, StorageQueries):
 
     @contextmanager
     def _get_connection(self) -> Iterator[sqlite3.Connection]:
+        conn = self._open_thread_connection()
         with self._conn_lock:
-            conn = self._open_thread_connection()
+            self._check_open()
             self._active_leases += 1
-            self._local.leases = getattr(self._local, "leases", 0) + 1
+            depth = getattr(self._local, "leases", 0) + 1
+            self._local.leases = depth
+        outer = depth == 1
         try:
-            deadline = getattr(self._local, "query_deadline", None)
+            deadline = getattr(self._local, "query_deadline", None) if outer else None
             if deadline is not None:
                 def _check_deadline() -> int:
                     return 1 if time.monotonic() >= deadline else 0
@@ -173,7 +198,7 @@ class Database(StorageMigrations, StorageQueries):
             try:
                 yield conn
             except sqlite3.OperationalError as exc:
-                if deadline is not None and "interrupted" in str(exc).lower():
+                if getattr(self._local, "query_deadline", None) is not None and "interrupted" in str(exc).lower():
                     raise TimeoutError("SQLite query timed out") from exc
                 raise
             finally:
@@ -181,7 +206,7 @@ class Database(StorageMigrations, StorageQueries):
                     with contextlib.suppress(sqlite3.Error):
                         conn.set_progress_handler(None, 0)
         except BaseException:
-            if conn.in_transaction:
+            if outer and conn.in_transaction:
                 with contextlib.suppress(sqlite3.Error):
                     conn.rollback()
             raise
@@ -255,6 +280,17 @@ class Database(StorageMigrations, StorageQueries):
                     self._connections.add(conn)
             version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
             if self._last_data_version is not None and version != self._last_data_version:
+                # Re-verify schema version when another process commits so v10 never reads v11+.
+                schema_ver = int(self._observer.execute("PRAGMA user_version").fetchone()[0])
+                if self._read_only and schema_ver != SCHEMA_VERSION:
+                    raise DatabaseNotReadyError(
+                        f"只读 Agent 需要 v{SCHEMA_VERSION} 数据库，当前已变为 v{schema_ver}。请运行 doctor --offline 检查版本。"
+                    )
+                if schema_ver > SCHEMA_VERSION:
+                    raise ValueError(
+                        f"数据库版本 v{schema_ver} 高于当前支持的 v{SCHEMA_VERSION}。"
+                        "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+                    )
                 # This includes commits by our own thread connections as well as other processes.
                 self._external_version += 1
             self._last_data_version = version
@@ -410,6 +446,10 @@ class Database(StorageMigrations, StorageQueries):
 
     def finish_recent_sync(self, user_id: str, success: bool) -> None:
         with self._write_connection() as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_sync_failures "
+                "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)"
+            )
             if success:
                 conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, int(time.time())))
                 conn.execute("DELETE FROM agent_sync_failures WHERE user_id=?", (user_id,))
@@ -433,14 +473,13 @@ class Database(StorageMigrations, StorageQueries):
         if completed:
             start, end = map(date.fromisoformat, completed)
             today = local_now().date()
-            if start > today:
-                return
-            days = (start + timedelta(days=i) for i in range((min(today, end) - start).days + 1))
-            conn.executemany(
-                "INSERT INTO sync_days VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET "
-                "closed = MAX(closed, excluded.closed)",
-                ((user_id, data_type, day.isoformat(), (today - day).days >= SYNC_LOOKBACK_DAYS) for day in days),
-            )
+            if start <= today:
+                days = (start + timedelta(days=i) for i in range((min(today, end) - start).days + 1))
+                conn.executemany(
+                    "INSERT INTO sync_days VALUES (?, ?, ?, ?) ON CONFLICT DO UPDATE SET "
+                    "closed = MAX(closed, excluded.closed)",
+                    ((user_id, data_type, day.isoformat(), (today - day).days >= SYNC_LOOKBACK_DAYS) for day in days),
+                )
         ts = (
             last_record_ts.isoformat() if isinstance(last_record_ts, datetime) else last_record_ts
         )

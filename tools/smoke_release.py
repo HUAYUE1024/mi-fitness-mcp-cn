@@ -99,6 +99,24 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
             html = client.get("/", headers={"Accept": "text/html"}).raise_for_status()
             assert html.headers["Content-Type"].startswith("text/html") and "/static/js/app.js" in html.text
             assert html.headers.get("Cache-Control") == "no-store"
+            assert "script-src 'self'" in html.headers.get("Content-Security-Policy", "")
+            for asset in (
+                "/static/logo.svg",
+                "/static/js/theme-init.js",
+                "/static/css/tokens.css",
+                "/static/css/base.css",
+                "/static/css/layout.css",
+                "/static/css/components.css",
+                "/static/css/charts.css",
+                "/static/js/views/overview.js",
+                "/static/js/views/trends.js",
+                "/static/js/views/sleep.js",
+                "/static/js/views/insights.js",
+                "/static/js/views/data.js",
+                "/static/js/views/sync.js",
+                "/static/js/views/access.js",
+            ):
+                client.get(asset).raise_for_status()
             app_js = client.get("/static/js/app.js", headers={"Accept-Encoding": "gzip"}).raise_for_status()
             assert app_js.headers.get("Content-Encoding") == "gzip"
             assert app_js.headers.get("Cache-Control") == "public, max-age=0, must-revalidate"
@@ -137,6 +155,13 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
                 k: report["metrics"][k] for k in ("avg_daily_steps", "min_spo2", "avg_stress")
             }
             assert compact["personal"]["baseline"]["steps"] == dashboard["personal"]["baseline"]["steps"]
+            sleep_sum = client.get("/api/sleep-summary", params={**window, "include_daily": "true"}).raise_for_status().json()["data"]
+            assert isinstance(sleep_sum.get("daily"), list) and "stage_nights" in sleep_sum
+            csv_export = client.get(
+                "/api/export",
+                params={**window, "data_type": "daily_activity", "format": "csv"},
+            ).raise_for_status()
+            assert csv_export.content.startswith(b"\xef\xbb\xbf") and b"steps" in csv_export.content
         finally:
             if proc.poll() is None:
                 proc.terminate()
@@ -166,7 +191,14 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
     }
     async with asyncio.timeout(30), stdio_client(params) as streams, ClientSession(*streams) as client:
         assert (await client.initialize()).server_info.version == installed
-        schemas = {t.name: t.output_schema for t in (await client.list_tools()).tools}
+        all_tools = (await client.list_tools()).tools
+        assert all(t.annotations is not None for t in all_tools), "Every MCP tool must declare ToolAnnotations"
+        schemas = {t.name: t.output_schema for t in all_tools}
+        prompts = (await client.list_prompts()).prompts
+        prompt_names = {p.name for p in prompts}
+        assert {"morning_brief", "weekly_review", "sleep_audit", "training_load_check"}.issubset(prompt_names)
+        got_prompt = await client.get_prompt("morning_brief", {})
+        assert got_prompt.messages and "get_health_context" in got_prompt.messages[0].content.text
         for name, (args, metric) in evidence_tools.items():
             assert schemas.get(name), f"Missing output_schema for {name}"
             result = await client.call_tool(name, args)

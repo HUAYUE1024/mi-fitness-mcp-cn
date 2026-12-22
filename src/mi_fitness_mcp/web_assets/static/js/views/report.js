@@ -1,6 +1,6 @@
 import { html, raw } from '../lib/dom.js';
 import { get } from '../lib/api.js';
-import { addDays, mdLabel, num, shortDate } from '../lib/format.js';
+import { addDays, mdLabel, num, shortDate, suppressionHint } from '../lib/format.js';
 import { copy, modal } from '../lib/ui.js';
 import { state } from '../state.js';
 
@@ -32,7 +32,10 @@ const position = (i, n) => n === 1 ? 0.5 : i / (n - 1);
 
 function value(metric, v) {
   if (v == null) return '—';
-  if (metric === 'sleep_minutes') return `${Math.floor(v / 60)}:${String(v % 60).padStart(2, '0')}`;
+  if (metric === 'sleep_minutes') {
+    const mins = Math.round(v);
+    return `${Math.floor(mins / 60)}:${String(mins % 60).padStart(2, '0')}`;
+  }
   return num(v, metric === 'avg_heart_rate' ? 1 : 0);
 }
 
@@ -49,17 +52,18 @@ function summary(r) {
       ${Object.entries(r.comparison?.metric_periods || {}).map(([name, w]) =>
         html`<p>${name === 'workouts' ? '运动（不含上传宽限期）' : name === 'sleep' ? '主睡眠' : '体重'}：${span(w.period)} vs ${span(w.previous_period)}</p>`)}
     </div></div>
-    <table>
+    <div class="table-wrap"><table>
       <thead><tr><th scope="col">指标</th><th scope="col">本期</th><th scope="col">上期</th><th scope="col">${r.comparison ? '可比区间变化' : '变化'}</th></tr></thead>
       <tbody>${ROWS.map(([key, label, unit, digits]) => {
         const now = metricValue(r.metrics, key), prev = metricValue(r.previous_metrics, key);
         const change = now == null || prev == null ? null : r.change_pct[key];
+        const suppressed = change == null ? suppressionHint(r.change_pct_suppressed?.[key]) : '';
         return html`<tr><th scope="row">${label} <small>${unit}</small></th><td>${num(now, digits)}</td>
-          <td>${num(prev, digits)}</td><td>${percent(change)}
-            ${r.comparison && change != null ? html`<br><small>${num(r.comparison.metrics[key], digits)} vs ${num(r.comparison.previous_metrics[key], digits)}</small>` : ''}
+          <td>${num(prev, digits)}</td><td title="${suppressed}">${percent(change)}
+            ${r.comparison && change != null ? html`<br><small>${num(r.comparison.metrics[key], digits)} vs ${num(r.comparison.previous_metrics[key], digits)}</small>` : suppressed ? html`<br><small class="faint">${suppressed}</small>` : ''}
           </td></tr>`;
       })}</tbody>
-    </table>
+    </table></div>
     ${c ? html`<div class="report-notes">
       <p>本期 / 上期：活动 ${c.current.activity_days} / ${c.previous.activity_days} 天，步数 ${c.current.steps_days} / ${c.previous.steps_days} 天，
       主睡眠 ${c.current.sleep_days} / ${c.previous.sleep_days} 天，心率 ${num(c.current.heart_rate_samples)} / ${num(c.previous.heart_rate_samples)} 条，
@@ -107,8 +111,7 @@ function plot(r, metric, compare) {
   return html`<div class="plot-head">
     <div><h3>${label}</h3>${change != null ? html`<b>${percent(change)}</b>` : ''}
       ${r.comparison && change != null ? html`<span>可比 ${r.comparison.metric_periods?.[metric === 'workout_minutes' ? 'workouts' : metric === 'sleep_minutes' ? 'sleep' : '']?.period.days || r.comparison.period.days} 天：${value(metric, r.comparison.metrics[key])} vs ${value(metric, r.comparison.previous_metrics[key])} ${unit}</span>` : ''}
-      ${r.change_pct_suppressed?.[key] === 'no_closed_days' ? html`<span>当天尚未结束，暂不比较</span>` : ''}
-      ${r.change_pct_suppressed?.[key] === 'insufficient_coverage' ? html`<span>覆盖不足，未计算变化率</span>` : ''}
+      ${change == null && suppressionHint(r.change_pct_suppressed?.[key]) ? html`<span>${suppressionHint(r.change_pct_suppressed[key])}</span>` : ''}
       <span>上期${metric === 'steps' ? '日均' : ''} ${value(metric, prior)} ${prior == null ? '' : unit}</span></div>
     <div class="report-key"><span>本期</span><button type="button" data-prior aria-pressed="${compare}" aria-label="显示上期曲线">上期</button></div>
   </div>
@@ -201,10 +204,10 @@ function previewBrief(r, metric) {
   const choices = [...Object.values(CHARTS), ['avg_resting_heart_rate', '静息心率'], ['workout_kcal', '运动消耗']];
   const { el } = modal(html`<h2 class="card-title">给 Agent</h2>
     <p class="muted">只复制勾选的汇总与覆盖信息，不含账号或明细。请先预览。</p>
-    <fieldset class="actions"><legend>分享指标</legend>${choices.map(([key, title]) => html`
+    <fieldset class="brief-fieldset"><legend>分享指标</legend>${choices.map(([key, title]) => html`
       <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
     </fieldset>
-    <label class="field">比较范围<select data-compare>
+    <label class="field">比较范围<select class="select" data-compare>
       <option value="current">仅本期</option><option value="prior">本期 vs 等长上期</option>
       <option value="week">本周 vs 上周（截至所选末日，近 7 天 vs 前 7 天）</option>
     </select></label>

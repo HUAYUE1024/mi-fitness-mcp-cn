@@ -1,6 +1,7 @@
 """Connection status and background sync job endpoints."""
 
 import asyncio
+import logging
 import os
 import uuid
 from contextlib import suppress
@@ -22,6 +23,7 @@ from mi_fitness_mcp.storage import validate_date
 
 from . import _context as contexts
 
+logger = logging.getLogger(__name__)
 MAX_SYNC_TASKS = 100
 
 router = APIRouter()
@@ -35,7 +37,7 @@ async def get_status(request: Request, deep: bool = True) -> dict:
     if state.demo:
         return {**calendar, "mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
                 "message": "演示模式：合成数据，未连接小米云", "sync_in_progress": False}
-    header = request.headers.get("x-api-key")
+    header = None if getattr(request.state, "_ignore_stale_api_key", False) else request.headers.get("x-api-key")
     if state.default_context is None and (
         not header or contexts._secret_equals(header, os.environ.get("MI_FITNESS_API_KEY"))
     ):
@@ -147,8 +149,10 @@ async def _background_sync(app: FastAPI, sync_id: str, ctx: contexts.UserContext
             entry["status"] = "cancelled"
         raise
     except Exception as exc:
+        logger.exception("Background API sync failed (%s)", type(exc).__name__)
         if entry is not None:
-            entry.update({"status": "error", "error": str(exc)})
+            safe_msg = str(exc) if isinstance(exc, ValueError) else "同步失败，请稍后重试或检查连接状态"
+            entry.update({"status": "error", "error": safe_msg})
     finally:
         if entry is not None:
             entry.pop("task", None)
@@ -214,7 +218,7 @@ async def get_sync_status(sync_id: str, request: Request) -> dict:
     entry = request.app.state.sync_tasks.get(sync_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="Unknown sync_id")
-    ctx = await anyio.to_thread.run_sync(contexts._resolve_context, request)
+    ctx = await contexts._resolve_context_async(request)
     if entry["owner"] != (ctx.user_id, ctx.region):
         raise HTTPException(status_code=404, detail="Unknown sync_id")
     return {key: value for key, value in entry.items() if key not in ("owner", "task")}

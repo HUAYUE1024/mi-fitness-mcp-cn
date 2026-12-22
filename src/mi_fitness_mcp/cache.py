@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import math
 import os
 import threading
 import time
@@ -47,9 +48,12 @@ def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
     if raw is None or not raw.strip():
         return default
     try:
-        return max(minimum, float(raw.strip()))
+        val = float(raw.strip())
     except ValueError:
         return default
+    if not math.isfinite(val):
+        return default
+    return max(minimum, val)
 
 
 def _env_int(name: str, default: int, *, minimum: int = 1) -> int:
@@ -120,6 +124,8 @@ def _clone(value: Any) -> Any:
         return {k: _clone(v) for k, v in value.items()}
     if isinstance(value, tuple):
         return tuple(_clone(item) for item in value)
+    if isinstance(value, set):
+        return {_clone(item) for item in value}
     return value
 
 
@@ -147,12 +153,14 @@ class TTLCache:
         *,
         copy_on_read: bool = True,
         budget: tuple[int, Callable[[Any], int]] | None = None,
+        ignore_env_disable: bool = False,
     ):
         self.namespace = namespace
         self._max_entries_override = max_entries
         self.copy_on_read = copy_on_read
         self._entries: OrderedDict[str, _Entry] = OrderedDict()
         self._budget = budget
+        self._ignore_env_disable = ignore_env_disable
         self._weight = 0
         self._clear_epoch = 0
         self._key_epochs: dict[str, int] = {}
@@ -197,10 +205,13 @@ class TTLCache:
                 else:
                     flights.clear()
 
+    def _is_enabled(self) -> bool:
+        return self._ignore_env_disable or cache_enabled()
+
     def get(
         self, key: str, *, force_refresh: bool = False, copy: bool | None = None
     ) -> tuple[bool, Any]:
-        if force_refresh or not cache_enabled():
+        if force_refresh or not self._is_enabled():
             with self._lock:
                 self.bypasses += 1
             return False, None
@@ -240,7 +251,7 @@ class TTLCache:
         expected_epoch: tuple[int, int] | None = None,
         bump_epoch: bool = False,
     ) -> Any:
-        if ttl_seconds <= 0 or not cache_enabled():
+        if ttl_seconds <= 0 or not self._is_enabled():
             return value
         cap, weigh = self._budget or (0, None)
         weight = weigh(value) if weigh is not None else 0
@@ -263,6 +274,11 @@ class TTLCache:
                 self._bump_key_epoch_locked(key)
                 self._detach_inflight_locked(key=key)
             self._drop(key)
+            now = time.monotonic()
+            expired_keys = [k for k, e in self._entries.items() if e.expires_at <= now]
+            for ek in expired_keys:
+                self._drop(ek)
+                self.expirations += 1
             self._entries[key] = _Entry(stored, expires_at, weight)
             self._weight += weight
             while self._entries and (
@@ -292,7 +308,7 @@ class TTLCache:
         with self._lock:
             start_epoch = self._epoch_for_locked(key)
         result = factory()
-        if ttl_seconds > 0 and cache_enabled():
+        if ttl_seconds > 0 and self._is_enabled():
             self._store(
                 key,
                 result,

@@ -34,7 +34,8 @@ ENV PATH="/opt/venv/bin:$PATH" \
     PYTHONUNBUFFERED=1 \
     XDG_CONFIG_HOME=/data \
     XDG_DATA_HOME=/data \
-    XDG_STATE_HOME=/data
+    XDG_STATE_HOME=/data \
+    XDG_CACHE_HOME=/tmp/.cache
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends tzdata \

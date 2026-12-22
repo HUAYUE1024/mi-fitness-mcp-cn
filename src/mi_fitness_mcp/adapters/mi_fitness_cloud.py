@@ -73,7 +73,7 @@ DEFAULT_MAX_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 300.0
 # sync_recent discards the credential-bearing adapter after every attempt.
-_LONG_COOLDOWNS = TTLCache("long_cooldown", max_entries=128)
+_LONG_COOLDOWNS = TTLCache("long_cooldown", max_entries=128, ignore_env_disable=True)
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
 _RC4_DROP = bytes(1024)
 _RAW_PAGE_CACHE_BYTES = 16 * 1024 * 1024
@@ -438,6 +438,14 @@ class MiFitnessCloudAdapter(
                     "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=miothealth",
                     headers={"Cookie": f"userId={user_id}; passToken={pass_token}"},
                 )
+                if response.status_code == 429 or (
+                    response.status_code == 503 and "Retry-After" in response.headers
+                ):
+                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+                    if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
+                        self._record_cooldown(retry_after)
+                        if retry_after > MAX_RETRY_AFTER_SECONDS and self.user_id:
+                            _LONG_COOLDOWNS.set(self.user_id, self._cooldown_until, MAX_RETRY_AFTER_SECONDS)
                 response.raise_for_status()
                 payload = _read_login_payload(response.text)
                 new_token = payload["passToken"]
@@ -633,7 +641,7 @@ class MiFitnessCloudAdapter(
                 if attempt == self.request_retries - 1 or not retryable:
                     break
                 await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
-        if isinstance(last_error, (MiFitnessAuthenticationError, IncompletePageError)):
+        if isinstance(last_error, (MiFitnessAuthenticationError, IncompletePageError, MiFitnessRateLimitError)):
             raise last_error
         raise RuntimeError(f"Mi Fitness request failed: {_connection_error(last_error)}") from None
 
@@ -739,7 +747,7 @@ class MiFitnessCloudAdapter(
         return await self._cloud_cache.get_or_set_async(
             cache_key,
             _load,
-            ttl,
+            0.0 if force else ttl,
             force_refresh=force,
             copy=not _READONLY_FETCH_CTX.get(),
         )
@@ -760,13 +768,16 @@ class MiFitnessCloudAdapter(
         return left.result(), right.result()
 
     async def _discover_region(self, preferred_region: str) -> str:
+        end = datetime.now(UTC).date()
+        start = end - timedelta(days=59)
+        start_s, end_s = start.isoformat(), end.isoformat()
         candidates = [preferred_region] + [
             region for region in KNOWN_REGIONS if region != preferred_region
         ]
         for region in candidates:
             for key in ("weight", "steps", "heart_rate"):
                 try:
-                    result = await self._fetch_key(key, "2025-04-01", "2025-05-31", region=region)
+                    result = await self._fetch_key(key, start_s, end_s, region=region)
                     if result:
                         return region
                 except Exception:
@@ -808,7 +819,7 @@ class MiFitnessCloudAdapter(
         return await self._cloud_cache.get_or_set_async(
             cache_key,
             _load,
-            ttl,
+            0.0 if force else ttl,
             force_refresh=force,
             copy=not _READONLY_FETCH_CTX.get(),
         )

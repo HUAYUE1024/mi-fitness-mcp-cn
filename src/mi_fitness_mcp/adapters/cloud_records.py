@@ -122,10 +122,14 @@ class RecordDecoding:
         return raw
 
     def _timestamp_to_datetime(self, timestamp: Any, zone_offset: Any = 0) -> datetime:
+        if isinstance(zone_offset, bool):
+            raise InvalidRecordError("invalid_timestamp", field="zone_offset", expected="offset in seconds", received=zone_offset)
         try:
             tz = _tz_for_offset(int(zone_offset or 0))
         except (TypeError, ValueError, OverflowError):
             raise InvalidRecordError("invalid_timestamp", field="zone_offset", expected="offset in seconds", received=zone_offset) from None
+        if isinstance(timestamp, bool):
+            raise InvalidRecordError("invalid_timestamp", field="time", expected="Unix timestamp", received=timestamp)
         try:
             return datetime.fromtimestamp(int(timestamp), tz=tz)
         except (TypeError, ValueError, OverflowError, OSError):

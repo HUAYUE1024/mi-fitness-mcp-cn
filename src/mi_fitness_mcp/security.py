@@ -51,7 +51,11 @@ def xiaomi_https_url(value: str) -> str:
     """Validate cloud-supplied redirects strictly across RFC 3986 and WHATWG browser URL parsers."""
     from httpx import URL, InvalidURL
 
-    if not isinstance(value, str) or not value or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in value):
+    if (
+        not isinstance(value, str)
+        or not value
+        or any(ord(ch) <= 0x20 or ord(ch) == 0x7F or ch in ('"', "\\") for ch in value)
+    ):
         raise ValueError("小米返回了无效的登录地址")
     if "://" not in value:
         raise ValueError("小米返回了无效的登录地址")
@@ -429,7 +433,7 @@ def delete_secrets(accounts: Iterable[str]) -> None:
     if not targets:
         return
     if secret_vault_configured():
-        with contextlib.suppress(Exception):
+        try:
             passphrase = _vault_passphrase()
             if not passphrase:
                 return
@@ -442,15 +446,20 @@ def delete_secrets(accounts: Iterable[str]) -> None:
                         changed = True
                 if changed:
                     _write_vault(passphrase, data)
+        except Exception as exc:
+            logger.warning("Failed to delete secret(s) from vault (%s)", type(exc).__name__)
         return
     try:
         import keyring
 
         for account in targets:
-            with contextlib.suppress(Exception):
+            try:
                 keyring.delete_password(SERVICE_NAME, account)
-    except Exception:
-        pass
+            except Exception as exc:
+                if type(exc).__name__ != "PasswordDeleteError":
+                    logger.warning("Failed to delete secret from keyring (%s)", type(exc).__name__)
+    except Exception as exc:
+        logger.warning("Keyring unavailable during secret deletion (%s)", type(exc).__name__)
 
 
 def delete_secret(account: str) -> None:
