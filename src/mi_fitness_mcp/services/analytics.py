@@ -24,6 +24,7 @@ from mi_fitness_mcp.services.query_service import (
     _pct_change,
     _quality_label,
     _round,
+    _validate_range,
     main_sleep_by_day,
     metric_evidence,
     workout_cutoff,
@@ -204,14 +205,15 @@ class AnalyticsService(QueryService):
         validate_date(end_date, "end_date")
         if start_date > end_date:
             raise ValueError("start_date must not be after end_date")
+        through = min(end_date, local_today_str())
         return self._cached(
             "sleep_summary",
             {"s": start_date, "e": end_date, "daily": include_daily},
             end_date,
             lambda: self._summarize_sleep_sessions(
                 self.get_sleep_sessions(
-                    start_date, end_date, include_naps=False, force_refresh=force_refresh
-                ),
+                    start_date, through, include_naps=False, force_refresh=force_refresh
+                ) if start_date <= through else [],
                 include_daily=include_daily,
             ),
             force_refresh=force_refresh,
@@ -379,6 +381,10 @@ class AnalyticsService(QueryService):
 
     def get_dashboard_metrics(self, start: str, end: str) -> dict[str, Any]:
         """Only the three report values displayed next to the overview charts."""
+        _validate_range(start, end)
+        end = min(end, local_today_str())
+        if start > end:
+            return {"avg_daily_steps": None, "min_spo2": None, "avg_stress": None}
         steps = _step_stats(self.get_daily_summaries(start, end), start, end)
         return {
             "avg_daily_steps": steps["avg_steps"],
@@ -390,23 +396,25 @@ class AnalyticsService(QueryService):
         self, start_date: str, end_date: str, *, wanted: tuple[str, ...], activity: bool,
         daily_samples: bool = False, force_refresh: bool = False, summary: bool = True,
     ) -> dict[str, Any]:
-        uid, start, end = self.user_id, start_date, end_date
+        # Device time may be ahead. Restrict every input, not just the coverage denominator.
+        uid, start, end = self.user_id, start_date, min(end_date, local_today_str())
+        future = start > end
         values, cov, evidence = {}, {}, {}
         result = {"metrics": values, "coverage": cov, "evidence": evidence}
 
         def put(key, value, unit, days, **meta):
             values[key] = value
-            evidence[key] = _rich_evidence(start, end, unit, len(days), max(days, default=None), **meta)
+            evidence[key] = _rich_evidence(start, end_date, unit, len(days), max(days, default=None), **meta)
 
         if "steps" in wanted:
-            rows = self.get_daily_summaries(start, end, force_refresh=force_refresh)
-            stats = _step_stats(rows, start, end)
+            rows = [] if future else self.get_daily_summaries(start, end, force_refresh=force_refresh)
+            stats = _step_stats(rows, start, end_date)
             days = [r["date"] for r in rows if r["steps"] is not None]
             cov.update(steps_days=len(days), steps_missing_days=stats["missing_days"],
                        steps_data_through=stats["data_through"])
             for key, field, unit in (("total_steps", "total_steps", "steps"), ("avg_daily_steps", "avg_steps", "steps/day")):
                 values[key] = stats[field]
-                evidence[key] = metric_evidence(start, end, unit, len(days), stats["data_through"])
+                evidence[key] = metric_evidence(start, end_date, unit, len(days), stats["data_through"])
             put("days_with_activity", sum((r["steps"] or 0) > 0 for r in rows) if days else None, "days", days)
             if activity:
                 dates = {r["date"] for r in rows}
@@ -415,7 +423,7 @@ class AnalyticsService(QueryService):
                     "km", dates)
                 put("total_active_kcal", round(sum(d["active_kcal"] for d in rows)) if rows else None, "kcal", dates)
         if "sleep" in wanted:
-            sessions = self.get_sleep_sessions(start, end, include_naps=False, force_refresh=force_refresh)
+            sessions = [] if future else self.get_sleep_sessions(start, end, include_naps=False, force_refresh=force_refresh)
             selected = select_main_sleep(sessions)
             nights = main_sleep_by_day(selected)
             cov["sleep_days"] = len(nights)
@@ -429,14 +437,16 @@ class AnalyticsService(QueryService):
             if summary:
                 result["sleep"] = self._summarize_sleep_sessions(sessions)
         if "heart_rate" in wanted:
-            heart = self._range_parts(
+            heart = [] if future else self._range_parts(
                 "period_heart", start, end, lambda a, b: self.db.period_heart_rate_totals(uid, a, b),
                 data_type="heart_rate", force_refresh=force_refresh,
             )
             for i, key in enumerate(("heart_rate", "resting_heart_rate")):
                 count = cov[key + "_samples"] = sum(r[i + 2] for r in heart)
                 if i:
-                    rows = self._daily_stats("heart_rate", "bpm", start, end, is_resting=True, force_refresh=force_refresh)
+                    rows = self._daily_stats(
+                        "heart_rate", "bpm", start, end, is_resting=True, force_refresh=force_refresh,
+                    ) if count else []
                     days = [r["bucket"] for r in rows]
                     value = _combine([r["sum"] / r["count"] for r in rows], "avg") if rows else None
                 else:
@@ -449,7 +459,9 @@ class AnalyticsService(QueryService):
         for key, unit in (("spo2", "%"), ("stress", "score")):
             if key not in wanted:
                 continue
-            stats = self._sample_stats(key, start, end, daily=daily_samples, force_refresh=force_refresh)
+            stats = self._sample_stats(key, start, end, daily=daily_samples, force_refresh=force_refresh) if not future else {
+                "count": 0, "avg": None, "min": None, "days": [],
+            }
             count = cov[key + "_samples"] = stats["count"]
             days = stats["days"] if key == "stress" else self._valid_days_in_range(key, start, end) if count else []
             cov[key + "_days"] = len(days)
@@ -459,7 +471,7 @@ class AnalyticsService(QueryService):
             if key == "spo2":
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
-            rows, synced = self._workout_days(start, end, force_refresh=force_refresh)
+            rows, synced = ({}, set()) if future else self._workout_days(start, end, force_refresh=force_refresh)
             recorded = set(rows)
             count = sum(r["sessions"] for r in rows.values())
             kcal_count = sum(r["kcal_count"] for r in rows.values())
@@ -470,11 +482,11 @@ class AnalyticsService(QueryService):
                                       ("workout_kcal", "calories_kcal", "kcal")):
                 observed = {d: row[column] for d, row in rows.items() if row[column] is not None}
                 measured = kcal_count if key == "workout_kcal" else count
-                ev = workout_evidence(start, end, unit, synced, recorded, set(observed), total=count, measured=measured)
+                ev = workout_evidence(start, end_date, unit, synced, recorded, set(observed), total=count, measured=measured)
                 evidence[key] = ev
                 values[key] = workout_total(observed.values(), ev)
         if "weight" in wanted:
-            weights = self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
+            weights = [] if future else self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
             weights.sort(key=lambda r: timestamp_key(r["timestamp"]))
             days = {w["timestamp"][:10] for w in weights}
             put("weight_kg_end", weights[-1]["weight_kg"] if weights else None, "kg", days)
@@ -505,23 +517,26 @@ class AnalyticsService(QueryService):
             raise ValueError("date is out of supported bounds") from exc
 
         def _compute() -> dict[str, Any]:
+            through = min(day, local_today_str())
             week_days = self.get_daily_summaries(
-                week_start, day, force_refresh=force_refresh
-            )
+                week_start, through, force_refresh=force_refresh
+            ) if week_start <= through else []
             today = next((d for d in week_days if d["date"] == day), None)
             steps = _step_stats(week_days, week_start, day)
 
             sessions = self.get_sleep_sessions(
-                sleep_start, day, False, compact_stages=True, force_refresh=force_refresh,
-            )
+                sleep_start, through, False, compact_stages=True, force_refresh=force_refresh,
+            ) if day == through else []
             night = next((s for s in reversed(select_main_sleep(sessions)) if s["end_at"][:10] == day), None)
 
             def latest(data_type: str, column: str, where: dict | None = None) -> Any:
+                if week_start > through:
+                    return None
                 rows = self.db.query_latest(
                     data_type,
                     self.user_id,
                     week_start,
-                    day,
+                    through,
                     where=where,
                     columns=("timestamp", column),
                 )
@@ -530,8 +545,8 @@ class AnalyticsService(QueryService):
             body = self.db.query_latest(
                 "body_measurements",
                 self.user_id,
-                min(ALL_TIME[0], day),
-                day,
+                min(ALL_TIME[0], through),
+                through,
                 columns=("timestamp", "weight_kg", "bmi", "body_fat_pct"),
             )
             evidence = metric_evidence(week_start, day, "steps", steps["days_with_data"], steps["data_through"])

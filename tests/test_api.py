@@ -82,6 +82,8 @@ def test_demo_status_and_root(client):
 
 def test_coverage_window_is_opt_in_and_cannot_fall_back_to_all_time(client):
     key = {"data_types": "heart_rate", "include_fields": True}
+    bad = client.get("/api/coverage", params={"data_types": ["heart_rate", "heartrate"]})
+    assert bad.status_code == 400
     all_time = client.get("/api/coverage", params=key).json()["data"]
     assert len(all_time) == 1 and "sync" not in all_time[0] and all_time[0]["record_count"] > 0
     start, end = "1900-01-01", "1900-01-07"

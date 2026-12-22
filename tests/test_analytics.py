@@ -944,3 +944,31 @@ def test_closed_thresholds_for_sleep_weight_oxygen_and_stress(tmp_path, monkeypa
         assert stress["value"] == 50 and stress["baseline_delta"] == 0 and stress["weighting"] == "day"
     finally:
         db.close()
+
+
+def test_future_rows_do_not_enter_display_values_charts_or_evidence(svc, monkeypatch):
+    from mi_fitness_mcp.services import analytics, query_service
+
+    today = "2025-06-29"
+    for module in (analytics, query_service):
+        monkeypatch.setattr(module, "local_today_str", lambda: today)
+    first = "2025-06-23"
+    assert svc.db.count("daily_activity", DEMO_USER_ID, LAST, LAST) == 1
+    current = svc.get_period_report(first, today, chart_metric="all")
+    mixed = svc.get_period_report(first, LAST, chart_metric="all")
+    assert mixed["metrics"] == current["metrics"] and mixed["period"]["end_date"] == LAST
+    for ev in mixed["evidence"].values():
+        assert ev["coverage"]["future_days"] == 1
+        assert not ev["data_through"] or ev["data_through"] <= today
+    for metric, series in mixed["daily"].items():
+        assert series["current"] == [*current["daily"][metric]["current"], None]
+    bucket, = svc.get_metric_series("steps", first, LAST, "month")
+    assert bucket["end_date"] == today and bucket["value"] == current["metrics"]["total_steps"]
+    future = svc.get_period_report(LAST, LAST)
+    assert set(future["metrics"].values()) == {None}
+    for metric in SERIES_METRICS:
+        points, ev = svc.get_metric_series_with_evidence(metric, LAST, LAST)
+        assert not points and ev["quality"] == "future" and ev["data_through"] is None, metric
+    assert svc.get_sleep_summary(LAST, LAST)["nights"] == 0
+    assert svc.get_overview(LAST)["today"] is None
+    assert svc.get_health_context(days=1, end_date=LAST, metrics=["steps"])["metrics"]["steps"]["value"] is None

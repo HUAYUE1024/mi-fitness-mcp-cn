@@ -236,6 +236,19 @@ async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
     return ListToolsResult(tools=await list_tools())
 
 
+def _series_endpoints(data: dict, unit: str) -> str:
+    """Give text-only hosts actual observations, without repeating the whole series."""
+    rows = data["series"]
+    parts = []
+    for row in (rows[:1] + rows[-1:] if len(rows) > 1 else rows):
+        point = dict(zip(data["columns"], row, strict=True)) if "columns" in data else row
+        span = point["date"]
+        if "start_date" in point:
+            span = f'{point["start_date"]}–{point["end_date"]}（{point["observed_days"]} 天）'
+        parts.append(f'{span}={point["value"]} {unit}')
+    return "、".join(parts)
+
+
 def _agent_text(name: str, payload: dict) -> str:
     """Keep evidence legible even when the host ignores structuredContent."""
     data = payload["data"]
@@ -246,7 +259,10 @@ def _agent_text(name: str, payload: dict) -> str:
     period = data.get("period") or next(iter(evidence.values()), {})
     span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
     parts = []
+    if name == "get_personal_insights":
+        span = f'目标日 {data["date"]}，基线 {span}'
     if name == "get_data_coverage":
+        rows = {r["data_type"]: r for r in data["coverage"]}
         runtime = data["runtime"]
         span = f'{runtime["version"]}@{runtime["build_commit"]}'
     if comparison:
@@ -273,22 +289,41 @@ def _agent_text(name: str, payload: dict) -> str:
             value = cov["observed_days"]
         desc = f'{label}: ' + ("未知" if value is None else f'{value} {ev["unit"]}')
         if name == "query_metric_series" and "summary" not in data and data["count"]:
-            desc = label
+            desc = f'{label}：{_series_endpoints(data, ev["unit"])}'
+        if name == "get_data_coverage":
+            row = rows[key]
+            desc = f'{label}: {row["record_count"]} 条'
+            if row.get("field_counts") and row["record_count"]:
+                desc += "，字段有值条数 " + ", ".join(f"{k}={v}" for k, v in row["field_counts"].items())
+        denom = cov.get("denominator_days", cov["days_in_range"])
         desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
-                 f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
+                 f'覆盖 {denom - cov["missing_days"]}/{denom} 天，缺 {cov["missing_days"]} 天）')
+        if cov.get("in_progress_days"):
+            desc += " 今日进行中" + ("（已有记录）" if ev.get("includes_in_progress_day") else "")
+        if cov.get("future_days"):
+            desc += f' 未来 {cov["future_days"]} 天不计'
+        if "stage_nights" in ev and cov["observed_days"]:
+            desc += f' 分期 {ev["stage_nights"]}/{cov["observed_days"]} 晚'
+            if not ev["stage_nights"]:
+                desc += "，深睡时长未知"
+        if name == "get_health_context" and key == "heart_rate" and item.get("avg_heart_rate") is not None:
+            desc += f' 全部心率（按样本平均）={item["avg_heart_rate"]} bpm'
         if comparison and name == "get_period_report" and key in comparison["metrics"]:
             desc += f' 对比值={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
-        if ev["stale"] and not ("sync" in ev and not cov["observed_days"]):
+        if ev["stale"] and ev["quality"] != "future" and not ("sync" in ev and not cov["observed_days"]):
             desc += " 数据非最新"
         if cov.get("grace_days"):
             desc += f' 上传宽限期 {cov["grace_days"]} 天不参与对比'
         if cov.get("not_applicable_days"):
             desc += f' {cov["not_applicable_days"]} 天已同步无运动'
-        if ev.get("weighting") and (label == key or name == "query_metric_series"):
-            by_day = data.get("summary", {}).get("avg_weighting") == "day" or ev["weighting"] == "day"
-            desc += " 按有效日等权" if by_day else " 按样本平均"
-        if name == "get_personal_insights" and item.get("value") is not None:
-            desc += f' 当日={item["value"]}'
+        if name == "query_metric_series" and "summary" in data:
+            desc += " 按有效日等权" if data["summary"]["avg_weighting"] == "day" else " 按周期等权"
+        elif ev.get("weighting") and (label == key or name == "query_metric_series"):
+            desc += " 按有效日等权" if ev["weighting"] == "day" else " 按样本平均"
+        if name == "get_personal_insights":
+            desc += " 当日未知" if item["value"] is None else f' 当日={item["value"]} {ev["unit"]}'
+            if item.get("delta") is not None:
+                desc += f' 差值={item["delta"]:+g} {ev["unit"]}'
         if isinstance(item, dict):
             for field in ("comparison_value", "comparison_previous_value", "change_pct", "change_pct_suppressed",
                           "baseline_mean", "baseline_delta", "baseline_days", "delta_suppressed", "baseline_delta_suppressed",
@@ -314,7 +349,10 @@ def _agent_text(name: str, payload: dict) -> str:
             desc += " " + ev["note"]
         parts.append(desc)
     if name == "get_health_context" and "workouts" in evidence:
-        kcal = data["metrics"]["workouts"]["workout_kcal"]
+        workout = data["metrics"]["workouts"]
+        if workout["workout_minutes"] is not None:
+            parts.append(f'运动时长 {workout["workout_minutes"]} min')
+        kcal = workout["workout_kcal"]
         field = evidence["workouts"]["fields"]["workout_kcal"]
         parts.append("运动热量未知" if kcal is None else f"运动热量 {kcal} kcal")
         if field.get("note"):

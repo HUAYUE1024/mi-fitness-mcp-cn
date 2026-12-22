@@ -802,6 +802,11 @@ class QueryService:
         self, data_types: list[str] | None = None, *, force_refresh: bool = False, include_fields: bool = False,
         start_date: str | None = None, end_date: str | None = None,
     ) -> list[dict[str, Any]]:
+        if data_types is not None:
+            if not data_types:
+                raise ValueError("data_types must not be empty")
+            if set(data_types) - TABLES.keys():
+                raise ValueError("Unsupported data types; choose from: " + ", ".join(TABLES))
         window = None
         if start_date is not None or end_date is not None:
             if start_date is None or end_date is None:
@@ -861,6 +866,7 @@ class QueryService:
         aggregation: str | None = None,
         *,
         force_refresh: bool = False,
+        include_day_mean: bool = False,
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         """Build the series and its observed-day coverage from the same daily values."""
         _validate_range(start_date, end_date)
@@ -871,10 +877,12 @@ class QueryService:
         if aggregation is not None and aggregation not in AGGREGATIONS:
             raise ValueError(f"aggregation 必须是 {AGGREGATIONS} 之一")
 
+        data_type, column, natural = SERIES_METRICS[metric]
+        how = aggregation or natural
+        day_mean = how == "avg" and (data_type == "heart_rate" or (include_day_mean and granularity != "day"))
+
         def _compute() -> tuple[list[dict[str, Any]], dict[str, Any]]:
-            data_type, column, natural = SERIES_METRICS[metric]
             is_resting = metric == "resting_heart_rate"
-            how = aggregation or natural
             daily_how = natural
             if (
                 granularity == "day"
@@ -886,6 +894,8 @@ class QueryService:
             if (natural == "sum" or metric == "sleep_minutes") and granularity != "day" and how == "avg":
                 unit += "/day"
 
+            # Keep the requested end in the evidence, not in the data read. Device clocks can run ahead.
+            through = min(end_date, local_today_str())
             fields = {}
             if data_type == "workouts":
                 daily, evidence, fields = self._workout_series(
@@ -894,18 +904,20 @@ class QueryService:
                 evidence.update(aggregation=how, daily_aggregation=daily_how)
             else:
                 daily = self._daily_values(
-                    data_type, column, daily_how, start_date, end_date,
+                    data_type, column, daily_how, start_date, through,
                     is_resting=is_resting, force_refresh=force_refresh,
-                )
+                ) if start_date <= through else []
                 evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
+            if day_mean:
+                # A one-day partial week must not weigh like seven observed days.
+                usable = daily and evidence.get("source") not in ("field_missing", "partial_sync")
+                evidence["day_mean"] = _combine([v for _, v in daily], "avg") if usable else None
             if metric == "sleep_minutes":
                 evidence["aggregation"] = "mean_main_sleep_by_wake_date"
             if data_type == "heart_rate":
                 evidence.update(source=("resting" if is_resting else "all_samples") if daily else "none",
                                 daily_aggregation=daily_how, aggregation=how, quality=_quality_label(evidence["coverage"]))
                 if how == "avg":
-                    # Compute once before rounding or bucketing; partial weeks must not weigh like full weeks.
-                    evidence["day_mean"] = _combine([v for _, v in daily], "avg") if daily else None
                     if granularity == "day":
                         evidence.update(aggregation="mean_of_samples", weighting="sample")
                     else:
@@ -932,7 +944,7 @@ class QueryService:
                 else:
                     stop = day.replace(day=calendar.monthrange(day.year, day.month)[1])
                 points.append({
-                    "date": key, "start_date": max(key, start_date), "end_date": min(stop.isoformat(), end_date),
+                    "date": key, "start_date": max(key, start_date), "end_date": min(stop.isoformat(), through),
                     "observed_days": len(values), "value": _round(_combine(values, how), 2),
                 })
                 if fields:
@@ -941,7 +953,7 @@ class QueryService:
 
         return self._cached(
             "metric_series",
-            {"m": metric, "s": start_date, "e": end_date, "g": granularity, "a": aggregation},
+            {"m": metric, "s": start_date, "e": end_date, "g": granularity, "a": aggregation, "mean": day_mean},
             end_date,
             _compute,
             force_refresh=force_refresh,
@@ -950,12 +962,13 @@ class QueryService:
     def _workout_series(
         self, column: str, start: str, end: str, how: str, granularity: str, unit: str, *, force_refresh: bool,
     ) -> tuple[list[tuple[str, float]], dict, dict]:
-        rows, synced = self._workout_days(start, end, force_refresh=force_refresh)
+        through = min(end, local_today_str())
+        rows, synced = self._workout_days(start, through, force_refresh=force_refresh) if start <= through else ({}, set())
         if how == "sum":
             values = dict.fromkeys(synced - rows.keys(), 0)
             values.update((d, r[column]) for d, r in rows.items() if r[column] is not None)
         else:
-            values = dict(self._daily_values("workouts", column, how, start, end, force_refresh=force_refresh))
+            values = dict(self._daily_values("workouts", column, how, start, through, force_refresh=force_refresh)) if rows else {}
         total = sum(r["sessions"] for r in rows.values())
         measured = sum(r["kcal_count"] for r in rows.values()) if column == "calories_kcal" else total
         ev = workout_evidence(start, end, unit, synced, set(rows), values.keys() & rows.keys(),

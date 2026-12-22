@@ -805,6 +805,7 @@ async def test_agent_range_coverage_distinguishes_empty_partial_and_no_evidence(
     assert ev["workouts"]["sync"]["status"] == "unknown" and ev["workouts"]["sync"]["last_synced_date"] is None
     text = response.content[0].text
     assert "同步 3/3" in text and "暂无逐日同步凭据" in text and "无本地记录" in text
+    assert "2 条" in text and "steps=1" in text and "字段" in text
     narrowed = await call(params.name, {**params.arguments, "start_date": last, "data_types": ["daily_activity"]})
     assert narrowed["data"]["coverage"][0]["field_counts"]["steps"] == 0
     assert len(narrowed["data"]["coverage"]) == 1
@@ -851,3 +852,52 @@ async def test_coverage_bounds_and_all_history_text(demo_server, monkeypatch):
     response = await server._on_call_tool(None, SimpleNamespace(name=name, arguments={}))
     assert "daily_activity" in response.content[0].text.split(today)[0]
     assert response.structured_content["data"]["runtime"]["build_commit"] in response.content[0].text
+
+
+async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp.models import DailyActivity, SleepSession
+
+    # Sat/Sun + Mon: the last partial week must not weigh as much as the other two days.
+    common = {"user_id": DEMO_USER_ID, "provider": "mi_fitness", "source_type": "cloud_session"}
+    dates = ["2000-05-06", "2000-05-07", "2000-05-08"]
+    for i, day in enumerate(dates):
+        end = datetime.fromisoformat(f"{day}T08:00:00+08:00")
+        mins = 480 if i == 2 else 360
+        demo_server.upsert("sleep", [SleepSession(
+            **common, id=day, sleep_id=day, start_at=end.replace(hour=8 - mins // 60), end_at=end,
+            duration_minutes=mins, time_asleep_minutes=mins, time_awake_minutes=0,
+        )])
+        demo_server.upsert("daily_activity", [DailyActivity(
+            **common, id=day, date=day, steps=i * 100, distance_m=0, active_kcal=0,
+        )])
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    window = {"start_date": dates[0], "end_date": dates[-1]}
+
+    async def ask(name="query_metric_series", **args):
+        reply = await server._on_call_tool(None, SimpleNamespace(name=name, arguments=args))
+        assert not reply.is_error
+        return reply.structured_content["data"], reply.content[0].text
+
+    for detail in ("compact", "full"):
+        data, text = await ask(**window, metric="sleep_minutes", granularity="week", detail=detail)
+        assert data["count"] == 2 and "360" in text and "480" in text and "min" in text
+        assert "2000-05-06–2000-05-07" in text and "2000-05-01" not in text
+    _, text = await ask(**window, metric="steps")
+    assert "2000-05-06=0" in text and "2000-05-08=200" in text
+    for granularity in ("day", "week", "month"):
+        data, text = await ask(**window, metric="sleep_minutes", granularity=granularity, detail="summary")
+        assert data["summary"]["avg"] == 400 and data["summary"]["avg_weighting"] == "day"
+        assert "按有效日等权" in text
+    data, text = await ask(**window, metric="steps", detail="summary", granularity="week")
+    assert data["summary"]["avg"] == 150 and data["summary"]["avg_weighting"] == "bucket"
+    assert "按周期等权" in text
+    data, _ = await ask(**window, metric="steps", detail="summary", granularity="week", aggregation="avg")
+    assert data["summary"]["avg"] == 100 and data["summary"]["avg_weighting"] == "day"
+    _, text = await ask("get_health_context", **window, metrics=["sleep"], compare="none")
+    assert "分期 0/3" in text and "未知" in text
+    _, text = await ask("get_personal_insights", end_date=dates[-1], metrics=["steps"])
+    assert "2000-05-08" in text and "200" in text and "2000-05-07" in text

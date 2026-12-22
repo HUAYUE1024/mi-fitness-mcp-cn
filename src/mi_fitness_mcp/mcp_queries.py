@@ -285,7 +285,8 @@ def register_query_tools(
     @tool(
         "query_metric_series",
         "趋势：metric='steps', granularity='week'. Resting HR never substitutes other samples; avg_heart_rate includes all. "
-        "Weekly/monthly HR means weight observed days equally. Check workout field_coverage before using totals. "
+        "For summary.avg, daily points and weekly/monthly means weight observed days equally; other buckets "
+        "have equal weight per point. Check workout field_coverage before using totals. "
         "Use detail='summary' or granularity='month' for long ranges.",
         {
             "metric": {
@@ -323,6 +324,7 @@ def register_query_tools(
             granularity,
             aggregation,
             force_refresh=force,
+            include_day_mean=detail == "summary",
         )
         if detail == "summary":
             vals = [p["value"] for p in series if p.get("value") is not None]
@@ -332,15 +334,12 @@ def register_query_tools(
                 "points": len(series),
                 "min": min(vals) if vals else None,
                 "max": max(vals) if vals else None,
-                "avg": round(statistics.fmean(vals), 2) if vals else None,
+                "avg": evidence["day_mean"] if "day_mean" in evidence else (round(statistics.fmean(vals), 2) if vals else None),
+                "avg_weighting": "day" if granularity == "day" or "day_mean" in evidence else "bucket",
                 "sum": round(sum(vals), 2) if vals else None,
                 "first": series[0] if series else None,
                 "last": series[-1] if series else None,
             }
-            if SERIES_METRICS[metric][0] == "heart_rate":
-                summary["avg_weighting"] = "day" if granularity == "day" or "day_mean" in evidence else "bucket"
-                if "day_mean" in evidence:
-                    summary["avg"] = evidence["day_mean"]
             return _ok({"metric": metric, "summary": summary, "count": len(series), "evidence": {metric: evidence}})
         if detail == "compact":
             columns = ["date", "value"]
@@ -687,12 +686,6 @@ def register_query_tools(
     )
     def _handle_get_data_coverage(arguments: dict) -> dict:
         data_types = _optional_str_list(arguments.get("data_types"), "data_types")
-        if data_types is not None:
-            if not data_types:
-                raise ValueError("data_types must not be empty")
-            unknown = sorted(set(data_types) - set(DATA_TYPES))
-            if unknown:
-                raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         fields = _strict_bool(arguments.get("include_fields"), "include_fields")
         start, end = arguments.get("start_date"), arguments.get("end_date")
