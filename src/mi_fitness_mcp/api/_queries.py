@@ -302,9 +302,14 @@ async def get_dashboard(request: Request, start_date: Date, end_date: Date, comp
             series[metric], evidence[metric] = qs.get_metric_series_with_evidence(
                 metric, start_date, end_date,
             )
+        total_sleep_series, total_sleep_evidence = qs.get_metric_series_with_evidence(
+            "total_sleep_minutes", start_date, end_date,
+        )
         return {"status": "ok", "data": {
             "overview": qs.get_overview(end_date), "report": report,
             "series": series, "evidence": evidence,
+            "total_sleep_series": total_sleep_series,
+            "total_sleep_evidence": total_sleep_evidence,
             "personal": (
                 qs.get_personal_insights(end_date, steps_only=compact) if end_date >= "0001-01-31" else None
             ),
@@ -329,18 +334,22 @@ async def personal_insights(request: Request, end_date: Date | None = None, wind
 @router.get("/api/report")
 async def get_report(
     request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None, metrics: str | None = None,
+    sleep_scope: str = "main",
 ) -> Response:
     """周报/月报：区间指标 + 与上一等长区间的对比。"""
-    if set(request.query_params) - {"start_date", "end_date", "metrics", "chart_metric"}:
+    if set(request.query_params) - {"start_date", "end_date", "metrics", "chart_metric", "sleep_scope"}:
         raise HTTPException(400, "unknown report parameter")
+    if sleep_scope not in ("main", "total"):
+        raise HTTPException(400, "sleep_scope 必须是 main 或 total")
     return await _cached_json(
         request,
         "report",
-        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric, "metrics": metrics},
+        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric, "metrics": metrics, "sleep_scope": sleep_scope},
         end_date,
         lambda qs: {"status": "ok", "data": qs.get_period_report(
             start_date, end_date, chart_metric=chart_metric,
             metrics=[m.strip() for m in metrics.split(",")] if metrics is not None else None,
+            sleep_scope=sleep_scope,
         )},
     )
 
@@ -348,13 +357,14 @@ async def get_report(
 @router.get("/api/sleep-summary")
 async def get_sleep_summary(
     request: Request, start_date: Date, end_date: Date, include_daily: bool = False,
+    include_timeline: bool = False,
 ) -> Response:
     return await _cached_json(
         request,
         "sleep_summary",
-        {"start_date": start_date, "end_date": end_date, "include_daily": include_daily},
+        {"start_date": start_date, "end_date": end_date, "include_daily": include_daily, "include_timeline": include_timeline},
         end_date,
-        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date, include_daily=include_daily)},
+        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date, include_daily=include_daily, include_timeline=include_timeline)},
     )
 
 

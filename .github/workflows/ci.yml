@@ -47,7 +47,7 @@ jobs:
             python-version: "3.13"
           - os: windows-latest
             python-version: "3.12"
-          - os: macos-latest
+          - os: macos-26-intel
             python-version: "3.12"
     steps:
       - uses: actions/checkout@v5

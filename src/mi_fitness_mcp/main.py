@@ -285,12 +285,20 @@ def _run_doctor_diagnose(args) -> None:
         print(f"  同步游标：最后同步 {cur.get('last_sync_at') or '—'}，最后记录日 {cur.get('last_record_date') or '—'}，完成至 {cur.get('completed_through') or '—'}")
     if report["data_type"] == "sleep" and local.get("readable"):
         print(
-            f"  睡眠分布：主睡眠 {local.get('main_sleep_records_in_range', 0)} 条，"
+            f"  睡眠分布：全天有效日 {local.get('total_sleep_days_in_range', 0)} 天，"
+            f"主睡眠 {local.get('main_sleep_records_in_range', 0)} 条，"
             f"小睡 {local.get('nap_records_in_range', 0)} 条，"
-            f"去重后主睡眠 {local.get('after_dedup_main_records', 0)} 条，"
-            f"次日记录 {local.get('shifted_next_day_records', 0)} 条"
+            f"分类未知 {local.get('unknown_classification_records_in_range', 0)} 条，"
+            f"重叠排除 {local.get('overlap_excluded_records', 0)} 条，"
+            f"重叠不确定 {local.get('overlap_uncertain_days', 0)} 天"
         )
-        print(f"  总览昨晚睡眠：{'有' if local.get('overview_sleep_last_night_present') else '无'}")
+        tot_min = local.get("overview_total_sleep_minutes")
+        tot_suffix = f"（{tot_min} 分钟）" if tot_min is not None else ""
+        print(
+            f"  总览睡眠：全天 {'有' if local.get('overview_total_sleep_present') else '无'}{tot_suffix}"
+            f" · 主睡眠 {'有' if local.get('overview_sleep_last_night_present') else '无'}"
+            f" · 统计状态：{local.get('sleep_stat_status', 'unknown')}"
+        )
         if local.get("stored_but_filtered"):
             print(f"  已入库但被筛选：{', '.join(local.get('filtered_reasons') or [])}")
     if cloud.get("checked"):
@@ -506,10 +514,23 @@ def cmd_overview(args):
     dist_km = round(today["distance_m"] / 1000, 2) if today.get("distance_m") is not None else None
     kcal = round(today["active_kcal"]) if today.get("active_kcal") is not None else None
     print(f"👣 步数      {_fmt(today.get('steps'))}   距离 {_fmt(dist_km, ' km')}   活动消耗 {_fmt(kcal, ' kcal')}")
-    if night:
+    sleep_day = data.get("sleep_summary") or {}
+    if sleep_day.get("has_sleep"):
+        tot = sleep_day["total_sleep_minutes"]
+        parts = []
+        if sleep_day.get("main_sleep_minutes") is not None:
+            parts.append(f"主睡眠 {sleep_day['main_sleep_minutes'] // 60}h{sleep_day['main_sleep_minutes'] % 60:02d}m")
+        if sleep_day.get("nap_sleep_minutes"):
+            parts.append(f"小睡 {sleep_day['nap_sleep_minutes']}m")
+        if sleep_day.get("unknown_sleep_minutes"):
+            parts.append(f"未知分类 {sleep_day['unknown_sleep_minutes']}m")
+        score = f"  评分 {_fmt(sleep_day.get('main_sleep_score'))}" if sleep_day.get("main_sleep_score") is not None else ""
+        detail = f"（{' · '.join(parts)}）" if parts else ""
+        print(f"😴 全天睡眠  {tot // 60}h{tot % 60:02d}m{detail}{score}")
+    elif night:
         print(f"😴 昨晚睡眠  {night['time_asleep_minutes'] // 60}h{night['time_asleep_minutes'] % 60:02d}m   评分 {_fmt(night.get('sleep_score'))}")
     else:
-        print("😴 昨晚睡眠  —")
+        print("😴 全天睡眠  —")
     print(f"❤️  心率      静息 {_fmt(data['resting_heart_rate'], ' bpm')}   最近 {_fmt(data['latest_heart_rate'], ' bpm')}")
     print(f"🫁 血氧 {_fmt(data['latest_spo2'], '%')}   🧠 压力 {_fmt(data['latest_stress'])}")
     if weight:
@@ -647,7 +668,10 @@ def cmd_report(args):
     if note := report["evidence"]["workout_kcal"].get("note"):
         print(f"运动说明：{note.rstrip('。')}。")
     if sleep.get("nights"):
-        print(f"\n😴 平均 {sleep['avg_bedtime']} 入睡 / {sleep['avg_wake_time']} 起床，入睡时间波动 ±{sleep['bedtime_variability_minutes']} 分钟，{sleep['short_nights_under_6h']} 晚睡不足 6 小时")
+        print(f"\n😴 主睡眠均值 {_fmt(sleep.get('avg_asleep_minutes'), ' 分钟')} · 全天睡眠均值 {_fmt(sleep.get('avg_total_sleep_minutes'), ' 分钟')}（小睡 {sleep.get('nap_count', 0)} 段，未知 {sleep.get('unknown_count', 0)} 段）")
+        print(f"   平均 {sleep['avg_bedtime']} 入睡 / {sleep['avg_wake_time']} 起床，入睡时间波动 ±{sleep['bedtime_variability_minutes']} 分钟，{sleep['short_nights_under_6h']} 晚睡不足 6 小时")
+    elif sleep.get("total_sleep_days"):
+        print(f"\n😴 全天睡眠均值 {_fmt(sleep.get('avg_total_sleep_minutes'), ' 分钟')}（无主睡眠；小睡 {sleep.get('nap_count', 0)} 段，未知 {sleep.get('unknown_count', 0)} 段）")
 
 
 def cmd_records(args):

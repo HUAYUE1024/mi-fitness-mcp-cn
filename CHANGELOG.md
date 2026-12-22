@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.0.4.5（全天睡眠统计口径修复与全端一致性，2026-12-22）
+
+基于 `v1.0.4` 开发，**保留 SQLite v11**（无需再次迁移，完整保留 `v1.0.4` 的同步可靠性、`sync_failures` 单事务原子性、游标连续性、诊断机制与安全修复）。本版重点解决睡眠统计口径仅计主睡眠导致短睡眠漏计或无主睡眠日整天不显示的问题；**不宣称已解决 Issue #9 的全部线上原因，仍保留 Issue #9 待报告者实机复测确认**。
+
+### 核心改进（与 `v1.0.4` 同步可靠性修复区分）
+
+- **统一逐日睡眠聚合引擎（`services/sleep_metrics.py`）**：单源计算并清晰区分三种口径——**全天总睡眠**（按设备本地醒来日汇总主睡眠 + 小睡 + 分类未知的去重净睡眠）、**主睡眠**（沿用既有 `sleep_last_night` / `avg_asleep_minutes` / `sleep_minutes` 语义，保证旧客户端兼容）与**小睡及短睡眠**（独立统计次数与净时长）。当日仅有短睡眠或未知分类记录时，全天总睡眠正常展示，主睡眠允许为空。
+- **睡眠分类与重叠去重**：
+  - 优先使用上游显式 `is_nap`（`true`/`false`）；当上游省略 `is_nap` 且 `items` 为空、分期总计为 0 且时长 `< 180 分钟` 时，不再仅凭时长断言为小睡，改为保留 `is_nap = null`（`sleep_type = "unknown"`），继续计入全天总睡眠与 `unknown_count`。旧库已有记录不批量猜测或覆盖，可按需重同步指定日期。
+  - 全天汇总按实际时间区间去重，跨午夜、跨时区或高度重叠也保留独立首尾。分期完整时，净睡取设备报告的睡眠并集（`stage_interval_union`），清醒取去重跨度扣除净睡后的余量。原始时间线及旧主睡眠口径不变。
+  - 分期冲突分钟（`stage_conflict_minutes`）不分配给任何阶段。分期覆盖率（`stage_coverage_ratio`）改按可归类分钟 / 去重跨度计算，占比只统计可归类分钟。全天分期全冲突时，睡眠页不再回填主睡眠占比。
+  - 分期不完整且片段被裁剪时，`min(原净睡, 剩余跨度)` 是估计值，并非保证成立的下界（`conservative_non_overlapping_span`）。冲突与估计均标记 `overlap_uncertain=true` 并提供 `overlap_note`。
+  - 缺失分期的记录仍保留有效净睡时长，不转换为 0 分钟深睡/浅睡/REM。
+- **全端统一（REST / MCP / CLI / Web / 诊断）**：
+  - 总览首页主要展示全天总睡眠并列出主睡眠、小睡与分类未知；睡眠详情页展示完整睡眠时间线（区分 `主睡眠`、`小睡`、`分类未知`），分别展示去重后的分期占比与时间覆盖率；趋势页与数据页支持 `total_sleep_minutes` / `nap_sleep_minutes` 及未知分类徽章。
+  - MCP `get_health_overview`、`get_sleep_summary`、`get_period_report`、`get_health_context`、`query_metric_series`、`query_sleep` 支持 `total_sleep_minutes`、`nap_sleep_minutes`、`sleep_scope="total"|"main"`、`include_unknown` 与 `include_timeline`，保持现有字段/默认主睡眠语义及 `compact` 低 Token 预算（< 6 KB）。
+  - `doctor --diagnose sleep` 补齐全天有效日、主睡眠、小睡、分类未知、重叠排除、重叠不确定天数、分期覆盖率及 `sleep_stat_status`，维持严格只读与脱敏。
+- **四段版本号支持**：`1.0.4.5` 符合 PEP 440（`1.0.4 < 1.0.4.5 < 1.0.5`，非预发布）；`.github/workflows/publish.yml` 改用 `type=match` 正则提取四段与三段 Docker 镜像标签，避免 `type=semver` 漏匹配。
+
+### 升级与兼容说明
+
+- **从 `v1.0.4` 升级**：SQLite 仍为 `v11`，无表结构迁移；直接更新程序并重启 Web/MCP 进程即可。
+- **从 `v1.0.3` 升级**：仍按下方 `v1.0.4` 步骤停服备份后升至 SQLite `v11`，回退 `v1.0.3` 必须恢复升级前完整快照。
+
 ## 1.0.4（睡眠同步可靠性、只读诊断与 SQLite v11，2026-12-22）
 
 本版修复多类可能导致睡眠记录漏同步的问题，新增只读脱敏诊断入口，**SQLite 从 v10 升至 v11**（新增持久 `sync_failures` 表，不改写历史健康记录）。**降级回 1.0.3 必须停服并恢复升级前完整快照**。Issue #9 仍保持打开，待报告者升级后运行诊断命令复测确认。

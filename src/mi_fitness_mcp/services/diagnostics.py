@@ -15,10 +15,10 @@ from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.services.analytics import AnalyticsService
+from mi_fitness_mcp.services.sleep_metrics import classify_sleep_session
 from mi_fitness_mcp.services.sync_service import ADAPTER_ITERATORS
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database, DatabaseNotReadyError, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
-from mi_fitness_mcp.storage.sleep import select_main_sleep
 
 
 def _discover_offline_user_id(db: Database) -> tuple[str | None, bool]:
@@ -114,12 +114,16 @@ def _inspect_local_sqlite(
 
     if data_type == "sleep":
         svc = AnalyticsService(db, user_id)
-        all_sessions = svc.get_sleep_sessions(start_date, end_date, include_naps=True, compact_stages=True)
-        main_sessions = [s for s in all_sessions if not s.get("is_nap")]
-        nap_sessions = [s for s in all_sessions if s.get("is_nap")]
-        deduped_main = select_main_sleep(main_sessions)
+        all_sessions = svc.get_sleep_sessions(start_date, end_date, include_naps=True, compact_stages=False)
+        main_sessions = [s for s in all_sessions if classify_sleep_session(s) == "main"]
+        nap_sessions = [s for s in all_sessions if classify_sleep_session(s) == "nap"]
+        unknown_sessions = [s for s in all_sessions if classify_sleep_session(s) == "unknown"]
+        summary = svc.get_sleep_summary(start_date, end_date)
         overview = svc.get_overview(end_date)
         overview_present = overview.get("sleep_last_night") is not None
+        overview_sleep_day = overview.get("sleep_summary") or {}
+        overview_total_present = bool(overview_sleep_day.get("has_sleep"))
+        overview_total_minutes = overview_sleep_day.get("total_sleep_minutes")
 
         end_dt = date.fromisoformat(end_date)
         next_day = (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else None
@@ -129,20 +133,46 @@ def _inspect_local_sqlite(
         today = local_today_str()
         if end_date > today:
             reasons.append("end_date_after_reporting_today")
-        if total_in_range > 0 and not main_sessions and nap_sessions:
+        if total_in_range > 0 and not main_sessions and nap_sessions and not unknown_sessions:
             reasons.append("only_naps_in_range")
+        elif total_in_range > 0 and not main_sessions and (nap_sessions or unknown_sessions):
+            reasons.append("only_short_or_unknown_in_range")
         if shifted_next > 0 and not overview_present:
             reasons.append("next_day_records_present_check_timezone")
-        if total_in_range > 0 and not overview_present and not reasons:
+        if total_in_range > 0 and not overview_present and overview_total_present and not reasons:
+            reasons.append("only_short_or_unknown_on_end_date")
+        elif total_in_range > 0 and not overview_present and not reasons:
             reasons.append("no_main_sleep_on_end_date")
+
+        if failed_days:
+            sleep_stat_status = "pending_sync_failures"
+        elif total_in_range == 0:
+            sleep_stat_status = "filtered_by_timezone_or_date" if shifted_next > 0 else "no_records"
+        elif summary.get("overlap_uncertain_days", 0) > 0:
+            sleep_stat_status = "overlap_uncertain"
+        elif overview_total_present and not overview_present:
+            sleep_stat_status = "short_or_unknown_only"
+        elif not overview_total_present and reasons:
+            sleep_stat_status = "filtered_by_timezone_or_date"
+        else:
+            sleep_stat_status = "ok"
 
         local.update(
             {
+                "total_sleep_days_in_range": summary.get("total_sleep_days", 0),
                 "main_sleep_records_in_range": len(main_sessions),
                 "nap_records_in_range": len(nap_sessions),
-                "after_dedup_main_records": len(deduped_main),
+                "unknown_classification_records_in_range": len(unknown_sessions),
+                "after_dedup_main_records": summary.get("nights", 0),
+                "after_dedup_total_records": summary.get("kept_session_count", 0),
+                "overlap_excluded_records": summary.get("total_overlap_excluded", 0),
+                "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
+                "stage_coverage_ratio": summary.get("stage_coverage_ratio"),
                 "shifted_next_day_records": shifted_next,
                 "overview_sleep_last_night_present": overview_present,
+                "overview_total_sleep_present": overview_total_present,
+                "overview_total_sleep_minutes": overview_total_minutes,
+                "sleep_stat_status": sleep_stat_status,
                 "stored_but_filtered": bool(reasons and (total_in_range > 0 or shifted_next > 0)),
                 "filtered_reasons": reasons,
             }
@@ -275,7 +305,9 @@ def _classify_diagnosis(
                 "检测到次日醒来记录但当前报表时区下被过滤或归入次日；CN 用户请设置 MI_FITNESS_TIMEZONE=Asia/Shanghai。"
             )
         if "only_naps_in_range" in reasons:
-            hints.append("本地库中仅存在小睡记录（is_nap=1），总览 sleep_last_night 仅显示夜间主睡眠。")
+            hints.append("本地库中仅存在小睡记录（is_nap=1），总览 sleep_last_night 仅显示主睡眠；全天总睡眠已单独统计。")
+        if "only_short_or_unknown_in_range" in reasons or "only_short_or_unknown_on_end_date" in reasons:
+            hints.append("本地库存在短睡眠或分类未知记录（is_nap 为空），全天总睡眠已正常计入，主睡眠 sleep_last_night 允许为空。")
         if "end_date_after_reporting_today" in reasons:
             hints.append("查询截止日期晚于当前报表时区的今日日期，总览已自动屏蔽未来日。")
         if "no_main_sleep_on_end_date" in reasons:

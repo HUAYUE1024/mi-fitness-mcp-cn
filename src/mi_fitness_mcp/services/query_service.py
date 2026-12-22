@@ -27,6 +27,11 @@ from mi_fitness_mcp.constants import (
     SYNC_LOOKBACK_DAYS,
 )
 from mi_fitness_mcp.reporting import timezone_name
+from mi_fitness_mcp.services.sleep_metrics import (
+    SLEEP_WAKE_DATE_BASIS,
+    aggregate_sleep_days,
+    classify_sleep_session,
+)
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
 from mi_fitness_mcp.storage.sleep import select_main_sleep, usable_sleep_stages
@@ -457,7 +462,9 @@ class QueryService:
             for record in self.db.query(
                 "sleep", self.user_id, start_date, end_date, where=where, columns=cols
             ):
-                if not include_naps and record.get("is_nap"):
+                raw_nap = record.get("is_nap")
+                is_nap = None if raw_nap is None else bool(raw_nap)
+                if not include_naps and is_nap is not False:
                     continue
                 session: dict[str, Any] = {
                     "sleep_id": record.get("sleep_id"),
@@ -467,7 +474,8 @@ class QueryService:
                     "time_asleep_minutes": record.get("time_asleep_minutes"),
                     "time_awake_minutes": record.get("time_awake_minutes"),
                     "sleep_score": record.get("sleep_score"),
-                    "is_nap": bool(record.get("is_nap")),
+                    "is_nap": is_nap,
+                    "sleep_type": classify_sleep_session({"is_nap": is_nap}),
                 }
                 if include_stages and record.get("stages"):
                     stages = usable_sleep_stages(record["stages"], record["duration_minutes"])
@@ -930,7 +938,7 @@ class QueryService:
             ):
                 daily_how = how
             unit = METRIC_UNITS[metric]
-            if (natural == "sum" or metric == "sleep_minutes") and granularity != "day" and how == "avg":
+            if (natural == "sum" or metric in ("sleep_minutes", "total_sleep_minutes", "nap_sleep_minutes")) and granularity != "day" and how == "avg":
                 unit += "/day"
 
             # Keep the requested end in the evidence, not in the data read. Device clocks can run ahead.
@@ -944,7 +952,7 @@ class QueryService:
             else:
                 daily = self._daily_values(
                     data_type, column, daily_how, start_date, through,
-                    is_resting=is_resting, force_refresh=force_refresh,
+                    is_resting=is_resting, metric_name=metric, force_refresh=force_refresh,
                 ) if start_date <= through else []
                 evidence = metric_evidence(start_date, end_date, unit, len(daily), daily[-1][0] if daily else None)
             if day_mean:
@@ -952,7 +960,11 @@ class QueryService:
                 usable = daily and evidence.get("source") not in ("field_missing", "partial_sync")
                 evidence["day_mean"] = _combine([v for _, v in daily], "avg") if usable else None
             if metric == "sleep_minutes":
-                evidence["aggregation"] = "mean_main_sleep_by_wake_date"
+                evidence.update(aggregation="mean_main_sleep_by_wake_date", sleep_scope="main", wake_date_basis=SLEEP_WAKE_DATE_BASIS)
+            elif metric == "total_sleep_minutes":
+                evidence.update(aggregation="sum_all_sleep_net_by_wake_date", sleep_scope="total", wake_date_basis=SLEEP_WAKE_DATE_BASIS)
+            elif metric == "nap_sleep_minutes":
+                evidence.update(aggregation="sum_nap_sleep_net_by_wake_date", sleep_scope="nap", wake_date_basis=SLEEP_WAKE_DATE_BASIS)
             if data_type == "heart_rate":
                 evidence.update(source=("resting" if is_resting else "all_samples") if daily else "none",
                                 daily_aggregation=daily_how, aggregation=how, quality=_quality_label(evidence["coverage"]))
@@ -1034,6 +1046,7 @@ class QueryService:
         end_date: str,
         *,
         is_resting: bool = False,
+        metric_name: str | None = None,
         force_refresh: bool = False,
     ) -> list[tuple[str, float]]:
         if data_type == "daily_activity":
@@ -1045,6 +1058,19 @@ class QueryService:
                 if s[column] is not None
             ]
         if data_type == "sleep" and column == "time_asleep_minutes":
+            if metric_name in ("total_sleep_minutes", "nap_sleep_minutes"):
+                start_dt = date.fromisoformat(start_date)
+                end_dt = date.fromisoformat(end_date)
+                pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
+                pad_end = min(local_today_str(), (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date)
+                pad_end = max(pad_end, end_date)
+                sessions = self.get_sleep_sessions(
+                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
+                )
+                days = aggregate_sleep_days(sessions, start_date=start_date, end_date=end_date)
+                if metric_name == "total_sleep_minutes":
+                    return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"]]
+                return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0]
             sessions = self.get_sleep_sessions(
                 start_date, end_date, include_naps=False, force_refresh=force_refresh,
             )

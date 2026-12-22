@@ -67,7 +67,7 @@ _DETAIL_LEVELS = ("summary", "compact", "full")
 _DAILY_SUMMARY_FIELDS = ("date", "steps", "distance_m", "active_kcal", "total_kcal", "floors", "active_minutes")
 _SLEEP_FIELDS = (
     "sleep_id", "start_at", "end_at", "duration_minutes", "time_asleep_minutes",
-    "time_awake_minutes", "sleep_score", "is_nap", "stages",
+    "time_awake_minutes", "sleep_score", "is_nap", "sleep_type", "stages",
 )
 _WORKOUT_FIELDS = (
     "workout_id", "activity_type", "start_at", "end_at", "duration_minutes",
@@ -445,13 +445,18 @@ def register_query_tools(
 
     @tool(
         "query_sleep",
-        "Sleep sessions (duration, times, score, stages; prefer get_sleep_summary for trends).",
+        "Sleep sessions (duration, times, score, sleep_type main/nap/unknown, stages; prefer get_sleep_summary for stats).",
         {
             **RANGE,
             "include_naps": {
                 "type": "boolean",
                 "default": True,
-                "description": "Include naps",
+                "description": "Include naps (and unknown records unless include_unknown=false)",
+            },
+            "include_unknown": {
+                "type": "boolean",
+                "default": True,
+                "description": "Include records whose upstream classification is unknown (is_nap=null)",
             },
             "raw_stages": {
                 "type": "boolean",
@@ -470,27 +475,38 @@ def register_query_tools(
     )
     def _handle_query_sleep(arguments: dict) -> dict:
         include_naps = _strict_bool(arguments.get("include_naps"), "include_naps", default=True)
+        include_unknown = _strict_bool(arguments.get("include_unknown"), "include_unknown", default=True)
         raw_stages = _strict_bool(arguments.get("raw_stages"), "raw_stages", default=False)
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="full")
         fields = _parse_fields(arguments.get("fields"), _SLEEP_FIELDS)
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         qs = _need_query()
+        # Fetch all when unknown records might be requested separately from naps.
+        fetch_all = include_naps or include_unknown
         sessions = qs.get_sleep_sessions(
             arguments["start_date"],
             arguments["end_date"],
-            include_naps,
+            include_naps=fetch_all,
             compact_stages=not raw_stages and detail != "summary",
             force_refresh=force,
         )
+        if not include_naps:
+            sessions = [s for s in sessions if s.get("is_nap") is not True]
+        if not include_unknown:
+            sessions = [s for s in sessions if s.get("is_nap") is not None]
         if detail == "summary":
             today = local_today_str()
-            visible = [s for s in sessions if s["end_at"][:10] <= today]
-            main_sessions = [s for s in visible if not s.get("is_nap")]
-            naps = len(visible) - len(main_sessions)
+            start, end = arguments["start_date"], min(arguments["end_date"], today)
+            summary = qs.get_sleep_summary(start, end, force_refresh=force) if start <= end else qs.get_sleep_summary(arguments["start_date"], arguments["end_date"], force_refresh=force)
             return _ok({
-                "summary": qs._summarize_sleep_sessions(main_sessions),
-                "nap_count": naps,
-                "count": len(visible),
+                "summary": summary,
+                "total_sleep_days": summary.get("total_sleep_days", 0),
+                "avg_total_sleep_minutes": summary.get("avg_total_sleep_minutes"),
+                "nap_count": summary.get("nap_count", 0),
+                "unknown_count": summary.get("unknown_count", 0),
+                "overlap_excluded": summary.get("total_overlap_excluded", 0),
+                "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
+                "count": len([s for s in sessions if s["end_at"][:10] <= today]),
             })
         compact = [_compact_dict(s) for s in sessions]
         if detail == "compact" and fields is None:
@@ -720,7 +736,7 @@ def register_query_tools(
 
     @tool(
         "get_health_overview",
-        "Single-day health snapshot (default today): steps, sleep, resting HR, SpO2/stress/weight, and 7-day averages.",
+        "Single-day health snapshot (default today): steps, sleep_last_night (main only), sleep_summary (all-day total + breakdown), resting HR, SpO2/stress/weight, and 7-day averages.",
         {"date": {**DATE, "description": "YYYY-MM-DD (default today)"}, **FORCE_REFRESH},
     )
     def _handle_get_health_overview(arguments: dict) -> dict:
@@ -765,6 +781,12 @@ def register_query_tools(
                 "default": 30,
                 "description": "Personal baseline days",
             },
+            "sleep_scope": {
+                "type": "string",
+                "enum": ["main", "total"],
+                "default": "main",
+                "description": "Sleep statistic scope: 'main' (night/main sleep, default) or 'total' (all-day net sleep incl. naps/unknown)",
+            },
             "detail": {
                 "type": "string",
                 "enum": list(_DETAIL_LEVELS),
@@ -783,6 +805,7 @@ def register_query_tools(
         compare = _strict_enum(arguments.get("compare"), "compare", ("previous_period", "none"), default="previous_period")
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="compact")
         baseline_window = _strict_int(arguments.get("baseline_window"), "baseline_window", default=30)
+        sleep_scope = _strict_enum(arguments.get("sleep_scope"), "sleep_scope", ("main", "total"), default="main")
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         return _ok(
             _need_query().get_health_context(
@@ -793,6 +816,7 @@ def register_query_tools(
                 compare=compare,
                 detail=detail,
                 baseline_window=baseline_window,
+                sleep_scope=sleep_scope,
                 force_refresh=force,
             )
         )
@@ -837,10 +861,16 @@ def register_query_tools(
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,
             "metrics": {"type": "array", "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)}},
+            "sleep_scope": {
+                "type": "string",
+                "enum": ["main", "total"],
+                "default": "main",
+                "description": "Sleep statistic scope: 'main' (default) or 'total' (all-day net sleep incl. naps/unknown)",
+            },
             "chart_metric": {
                 "type": "string", "enum": [*REPORT_CHARTS, "all"],
                 "description": "Optional daily comparison (1–366 days). Index 0 is each period's start. "
-                "Null means no record, not zero. Sleep excludes naps. Prefer a single metric.",
+                "Null means no record, not zero. Prefer a single metric.",
             },
         },
         ("start_date", "end_date"),
@@ -849,11 +879,13 @@ def register_query_tools(
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="full")
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         chart = _strict_enum(arguments.get("chart_metric"), "chart_metric", (*REPORT_CHARTS, "all"))
+        sleep_scope = _strict_enum(arguments.get("sleep_scope"), "sleep_scope", ("main", "total"), default="main")
         report = _need_query().get_period_report(
             arguments["start_date"],
             arguments["end_date"],
             force_refresh=force,
             chart_metric=chart, metrics=_optional_str_list(arguments.get("metrics"), "metrics"),
+            sleep_scope=sleep_scope,
         )
         if detail != "full":
             keys = ["period", "metrics", "change_pct", "change_pct_suppressed", "evidence"]
@@ -870,32 +902,55 @@ def register_query_tools(
 
     @tool(
         "get_sleep_summary",
-        "Sleep by wake date, excluding naps and overlapping estimates. Stage shares cover only stage_nights, "
-        "not all nights. Includes duration, score, bedtime/wake regularity and nights <6h.",
-        {**RANGE, **FORCE_REFRESH},
+        "Unified sleep summary by device-local wake date: preserves main-sleep fields (nights, avg_asleep_minutes, regularity) "
+        "and adds all-day net sleep (avg_total_sleep_minutes, daily_total), naps, unknown classification, dedup & stage coverage.",
+        {
+            **RANGE,
+            "include_daily": {"type": "boolean", "default": False, "description": "Include daily, daily_total, and daily_breakdown"},
+            "include_timeline": {"type": "boolean", "default": False, "description": "Include per-day session timeline in daily_breakdown"},
+            **FORCE_REFRESH,
+        },
         ("start_date", "end_date"),
     )
     def _handle_get_sleep_summary(arguments: dict) -> dict:
         qs = _need_query()
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
+        include_daily = _strict_bool(arguments.get("include_daily"), "include_daily", default=False)
+        include_timeline = _strict_bool(arguments.get("include_timeline"), "include_timeline", default=False)
         start, end = arguments["start_date"], arguments["end_date"]
-        summary = dict(qs.get_sleep_summary(start, end, force_refresh=force, include_daily=True))
-        daily = summary.pop("daily", None) or []
+        summary = dict(qs.get_sleep_summary(start, end, force_refresh=force, include_daily=True, include_timeline=include_timeline))
+        daily = summary.get("daily") or []
+        daily_total = summary.get("daily_total") or []
+        if not include_daily:
+            summary.pop("daily", None)
+            summary.pop("daily_total", None)
+            summary.pop("daily_breakdown", None)
         days = [
             p["date"]
             for p in daily
             if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
         ]
+        total_days = [
+            p["date"]
+            for p in daily_total
+            if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
+        ]
         span_days = max(1, (date.fromisoformat(end) - date.fromisoformat(start)).days + 1)
         observed = len(days) if days else min(int(summary.get("nights") or 0), span_days)
         ev = metric_evidence(start, end, "min/night", observed, days[-1] if days else None)
-        if "stage_nights" in summary:
-            ev["stage_nights"] = summary["stage_nights"]
-        if "overlap_excluded" in summary:
-            ev["overlap_excluded"] = summary["overlap_excluded"]
-        if "aggregation" in summary:
-            ev["aggregation"] = summary["aggregation"]
-        return _ok({**summary, "evidence": {"sleep": ev}})
+        for k in ("stage_nights", "overlap_excluded", "aggregation", "wake_date_basis", "total_overlap_excluded", "overlap_uncertain_days", "stage_coverage_ratio", "nap_count", "unknown_count"):
+            if k in summary:
+                ev[k] = summary[k]
+        ev_total = metric_evidence(start, end, "min/day", len(total_days), total_days[-1] if total_days else None)
+        ev_total.update(
+            aggregation="sum_all_sleep_net_by_wake_date",
+            sleep_scope="total",
+            wake_date_basis=summary.get("wake_date_basis", "device_local_wake_date"),
+            overlap_excluded=summary.get("total_overlap_excluded", 0),
+            overlap_uncertain_days=summary.get("overlap_uncertain_days", 0),
+            stage_coverage_ratio=summary.get("stage_coverage_ratio"),
+        )
+        return _ok({**summary, "evidence": {"sleep": ev, "total_sleep": ev_total}})
 
     @tool(
         "get_heart_rate_summary",

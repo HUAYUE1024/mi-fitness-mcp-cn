@@ -26,16 +26,16 @@
 
 ---
 
-**[v1.0.4](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4) · SQLite v11** — 睡眠同步可靠性、只读脱敏诊断、单事务失败追踪与跨平台 CI · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11** — 全天睡眠统计口径修复（区分全天总睡眠、主睡眠、小睡与分类未知）与全端一致性（基于 `v1.0.4` 同步可靠性修复） · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.4（SQLite v11）
+### 升级到 1.0.4.5（SQLite v11，无新迁移）
 
-1. **停服备份。** 先关闭所有访问库的程序，保存一致的完整数据库快照（含未合并的 WAL）、配置和配套凭据；Docker 请保留 `/data` 卷及原主密钥。`database backup` 的健康数据副本不含 Key，不能代替降级快照。
-2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.4"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。
-3. **单进程启动。** 首次正常打开原库会自动离线升至 v11（单事务创建持久 `sync_failures` 表，保留所有历史记录、游标与已签发 Key；`v1.0.3` 会拒绝直接打开 v11）。
-4. **确认或回退。** 再查 `doctor --offline` 或 `/api/info`，确认 `schema_version` 与 `target_schema_version` 均为 11。降级回 `v1.0.3` 需停服并恢复升级前配套快照，不要用旧程序直接打开 v11。详见[完整变更](CHANGELOG.md)。
+- **全天睡眠口径**：总览首页、`get_health_overview.sleep_summary`、`get_sleep_summary`、`total_sleep_minutes` 及睡眠时间线现按设备本地醒来日汇总**全部有效睡眠（主睡眠 + 小睡 + 分类未知）的去重净睡眠**。既有 `sleep_last_night`、`avg_sleep_minutes` 与 `sleep_minutes` 仍保持主睡眠语义以兼容旧客户端；MCP/REST 可通过 `sleep_scope=total` 显式切换为全天口径。未经真机载荷核验，不宣称与小米运动健康 App 完全一致。
+- **全天睡眠去重**：只扣重叠时间，保留每段独有的首尾。分期完整时，净睡取设备报告的睡眠区间并集，清醒为去重跨度减净睡；这不表示设备对每分钟都达成一致。冲突分钟（`stage_conflict_minutes`）不归入任何阶段，分期覆盖率（`stage_coverage_ratio`）按可归类分钟占去重跨度计算，分期占比仅在可归类分钟内计算。分期不足时，裁剪后的净睡按 `min(该段净睡, 剩余跨度)` 保守估计，并非保证成立的下界。冲突和估计均标记 `overlap_uncertain=true`。
+- **从 `v1.0.4` 升级**：仍为 SQLite v11，无数据库迁移；更新 `uv tool install --force "mi-fitness-mcp[all]==1.0.4.5"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4.5"` 并重启服务即可。
+- **从 `v1.0.3`（SQLite v10）升级**：请先停服并保存升级前完整数据库快照（含未合并 WAL）、配置与凭据库，单进程启动自动无损升至 v11；回退 `v1.0.3` 必须恢复升级前完整快照（旧版拒绝直接打开 v11）。
 
 **排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 
@@ -329,7 +329,7 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 - `daily.<指标>.current` 和 `previous` 分别从本期、上期首日开始，按自然日对齐。无记录为 `null`，不插值；明确的 0 保留。运动按开始日合计分钟，未记录训练不等于确认休息。普通心率按样本平均，睡眠按醒来日统计主睡眠的平均分钟数（不含小睡）；区间报告、趋势和个人基线沿用同一日值。同步期间可能读到不同批次，需一致对照时请在同步完成后刷新。
 - **睡眠时长与分期是两种证据。** 净睡眠扣除清醒时间。只有已识别、连续且覆盖全段的分期才画图；无法识别的状态（包括 `6`）不算浅睡，也不意味着深睡为零。分期占比含清醒，按有分期的分钟加权；`stage_nights` 是有分期的醒来日数，可能远少于有时长的晚数。Web 的 `/api/sleep-summary?include_daily=true` 需同时传起止日期，返回与汇总同源的逐日值。
 - v1.0.3 中，同一醒来日两条主睡眠重叠超过**两者各自时长的一半**时，统计优先采用分期更完整的版本，再比较净时长；这是一条去重规则，不是设备来源鉴定。被排除的条数见 `overlap_excluded`；不同起点的明细仍保留。独立主睡眠按日内平均，不拼成一段。
-- **main 源码**还检查跨午夜的实际重叠；重叠达到较短记录的 80% 也判为候选重复。先择优再精简分期。历史分期缺损或分钟总量与时长不符（容许逐段取整）时仍统计有效时长，但不推算分期。仅有分钟总量不能证明分期时间轴连续。
+- **主睡眠择优（非全天汇总）**还检查跨午夜的实际重叠；重叠达到较短记录的 80% 也判为候选重复。先择优再精简分期。历史分期缺损或分钟总量与时长不符（容许逐段取整）时仍统计有效时长，但不推算分期。仅有分钟总量不能证明分期时间轴连续。
 - 旧库无法从已存的“浅睡”反推原状态。升级后按需运行 `mi-fitness-mcp sync --type sleep --start-date 2026-04-01 --end-date 2026-04-30`（换成待核对的日期）。只在同步时依据云端证据更新，离线打开旧库不批量改写。
 - Agent 可先调 `get_data_coverage({"include_fields":true,"data_types":["workouts","body_measurements"]})`，或访问 `GET /api/coverage?include_fields=true`。新增的 `field_counts` 是当前账号本地各数值字段的非空**行数**，不是有效天数；步数需满足记录标记，其他字段可能含历史默认值。只统计已有表数据，不联网，不代表设备或云端一定支持某字段。
 - 只问步数时用 `get_health_context({"metrics":["steps"],"days":30,"detail":"compact"})`，无需读取睡眠、心率等无关表；`full` 只保留所选指标之间的关联。`query_workouts` 的 `compact` 只返回类型、开始时间、时长及有记录的距离、热量；可用 `fields` 指定其他字段。

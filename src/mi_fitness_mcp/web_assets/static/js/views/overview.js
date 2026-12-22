@@ -12,7 +12,7 @@ let svgSeq = 0;
 const METRICS = {
   steps: ['步数', 'steps', 'var(--c-steps)', '步'],
   resting_heart_rate: ['静息心率', 'heart', 'var(--c-heart)', 'bpm'],
-  sleep_minutes: ['夜间睡眠', 'moon', 'var(--c-sleep)', '小时'],
+  sleep_minutes: ['全天睡眠', 'moon', 'var(--c-sleep)', '小时'],
   spo2: ['血氧', 'drop', 'var(--c-oxygen)', '%'],
   stress: ['压力', 'mind', 'var(--c-stress)', ''],
 };
@@ -29,25 +29,39 @@ function metricTile(key, value, detail, points) {
   const sleep = key === 'sleep_minutes';
   return html`<a href="${sleep ? '#sleep' : '#trends'}" class="card metric" style="--c:${color}" data-trend="${sleep ? '' : key}">
     <div class="metric-head"><span>${icon(symbol)}${name}</span>${icon('next')}</div>
-    <div class="metric-number" title="${sleep ? '趋势为醒来日主睡眠均值，不含小睡' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
+    <div class="metric-number" title="${sleep ? '趋势为按设备本地醒来日汇总的全天净睡眠（含主睡眠、小睡及分类未知）' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
       ${raw(spark(points, color))}
     </div>
     <small>${detail}</small>
   </a>`;
 }
 
-function sleepBreakdown(night) {
+function sleepBreakdown(night, summary) {
+  const hasAny = Boolean(summary?.has_sleep || night);
+  const stageSource = summary?.stage_minutes && Object.keys(summary.stage_minutes).length
+    ? summary.stage_minutes
+    : null;
   const parts = ['deep', 'light', 'rem', 'awake'].map((stage) => ({
     label: NAMES[stage], color: COLORS[stage],
-    value: night?.stages?.find((s) => s.stage === stage)?.minutes ?? 0,
+    value: stageSource ? (stageSource[stage] ?? 0) : (night?.stages?.find((s) => s.stage === stage)?.minutes ?? 0),
   }));
+  const metaParts = [];
+  if (summary?.has_sleep) {
+    if (summary.main_sleep_minutes != null) metaParts.push(`主睡眠 ${duration(summary.main_sleep_minutes)}`);
+    else metaParts.push('无主睡眠');
+    if (summary.nap_sleep_minutes) metaParts.push(`小睡 ${duration(summary.nap_sleep_minutes)}`);
+    if (summary.unknown_sleep_minutes) metaParts.push(`分类未知 ${duration(summary.unknown_sleep_minutes)}`);
+    if (summary.overlap_uncertain) metaParts.push('存在重叠保守去重');
+  }
+  const hasStages = parts.some((s) => s.value);
   return html`<section class="card sleep-breakdown">
     <div class="card-head"><h2>睡眠结构</h2><a href="#sleep">睡眠详情 ${icon('next')}</a></div>
-    ${parts.some((s) => s.value) ? html`
+    ${hasStages ? html`
       ${raw(stack(parts))}
       <ul class="legend">${parts.map((s) => html`<li><i style="background:${s.color}"></i>${s.label} <b>${duration(s.value)}</b></li>`)}</ul>
-    ` : empty(night ? '这一晚没有分期数据' : '这一天没有夜间睡眠记录', '', 'moon')}
-    ${night?.sleep_score != null ? html`<p class="muted">睡眠评分 ${num(night.sleep_score)}</p>` : ''}
+    ` : empty(hasAny ? '当日记录没有可用分期' : '这一天没有睡眠记录', hasAny ? '仅展示已测得的净睡时长，不将缺失分期补为 0。' : '', 'moon')}
+    ${metaParts.length ? html`<p class="muted">${metaParts.join(' · ')}</p>` : ''}
+    ${night?.sleep_score != null ? html`<p class="muted">主睡眠评分 ${num(night.sleep_score)}</p>` : ''}
   </section>`;
 }
 
@@ -107,9 +121,21 @@ export default {
       root.innerHTML = String(html`<section class="card">${empty('无法读取数据', res.error, 'alert')}</section>`);
       return;
     }
-    const { overview: o, report, series, evidence, personal } = res.data;
+    const { overview: o, report, series, evidence, personal, total_sleep_series: totalSleepSeries } = res.data;
     primeTrendCache(start, end, series, evidence);
-    const t = o.today, night = o.sleep_last_night;
+    const t = o.today, night = o.sleep_last_night, sleepDay = o.sleep_summary;
+    const sleepTotalMin = sleepDay?.has_sleep ? sleepDay.total_sleep_minutes : night?.time_asleep_minutes;
+    const sleepDetailParts = [];
+    if (sleepDay?.has_sleep) {
+      if (night) sleepDetailParts.push(`主睡眠 ${duration(night.time_asleep_minutes)}`);
+      else sleepDetailParts.push('无主睡眠');
+      if (sleepDay.nap_sleep_minutes) sleepDetailParts.push(`小睡 ${duration(sleepDay.nap_sleep_minutes)}`);
+      if (sleepDay.unknown_sleep_minutes) sleepDetailParts.push(`未知 ${duration(sleepDay.unknown_sleep_minutes)}`);
+    } else if (night) {
+      sleepDetailParts.push(`${hm(night.start_at)} 入睡 · ${hm(night.end_at)} 醒来`);
+    }
+    const sleepSub = sleepDetailParts.length ? sleepDetailParts.join(' · ') : '当日无记录';
+    const sleepSpark = Array.isArray(totalSleepSeries) ? totalSleepSeries : series.sleep_minutes;
     const options = [['steps', '步数'], ['resting_heart_rate', '静息心率'], ['stress', '压力']];
     const sid = ++svgSeq;
     const hazeId = `haze-${sid}`, ridgeId = `ridge-${sid}`;
@@ -148,12 +174,12 @@ export default {
       </div>
       <div class="grid g-4 vitals">
         ${metricTile('resting_heart_rate', num(o.resting_heart_rate), `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm`, series.resting_heart_rate)}
-        ${metricTile('sleep_minutes', night?.time_asleep_minutes != null ? num(night.time_asleep_minutes / 60, 1) : '—',
-          night ? `${hm(night.start_at)} 入睡 · ${hm(night.end_at)} 醒来` : '当晚无记录', series.sleep_minutes)}
+        ${metricTile('sleep_minutes', sleepTotalMin != null ? num(sleepTotalMin / 60, 1) : '—',
+          sleepSub, sleepSpark)}
         ${metricTile('spo2', num(o.latest_spo2), `近 7 天最新 · 区间最低 ${num(report.metrics.min_spo2)}%`, series.spo2)}
         ${metricTile('stress', num(o.latest_stress), `近 7 天最新 · 区间均值 ${num(report.metrics.avg_stress)}`, series.stress)}
       </div>
-      <div class="grid g-2">${sleepBreakdown(night)}${baseline(personal, o)}</div>
+      <div class="grid g-2">${sleepBreakdown(night, sleepDay)}${baseline(personal, o)}</div>
       ${evidence?.resting_heart_rate?.source === 'none' ? html`<p class="muted">没有静息心率记录。全部样本的平均心率可在「趋势」单独查看。</p>` : ''}
     `);
 

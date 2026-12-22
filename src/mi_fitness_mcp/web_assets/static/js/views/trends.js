@@ -13,7 +13,9 @@ const GROUPS = [
     ['active_kcal', '活动消耗', 'kcal', 'var(--c-workout)', 'bar', 'flame'],
   ]],
   ['睡眠与运动', [
-    ['sleep_minutes', '睡眠时长', '分钟', 'var(--c-sleep)', 'bar', 'moon'],
+    ['total_sleep_minutes', '全天睡眠时长', '分钟', 'var(--c-sleep)', 'bar', 'moon'],
+    ['sleep_minutes', '主睡眠时长', '分钟', 'var(--c-sleep)', 'bar', 'moon'],
+    ['nap_sleep_minutes', '短睡眠/小睡', '分钟', 'var(--c-sleep)', 'bar', 'moon'],
     ['workout_minutes', '运动时长', '分钟', 'var(--c-workout)', 'bar', 'bolt'],
     ['workout_kcal', '运动消耗', 'kcal', 'var(--c-workout)', 'bar', 'flame'],
   ]],
@@ -32,7 +34,7 @@ const GROUPS = [
 ];
 const FLAT = Object.fromEntries(GROUPS.flatMap(([, items]) => items.map((m) => [m[0], m])));
 const GRAN = [['day', '按日'], ['week', '按周'], ['month', '按月']];
-const TOTALS = new Set(['steps', 'distance_m', 'active_kcal', 'sleep_minutes', 'workout_minutes', 'workout_kcal']);
+const TOTALS = new Set(['steps', 'distance_m', 'active_kcal', 'sleep_minutes', 'total_sleep_minutes', 'nap_sleep_minutes', 'workout_minutes', 'workout_kcal']);
 const ui = { metric: 'steps', gran: 'day', aggregate: 'sum', seq: 0, open: false, onDocClick: null, onDocKey: null };
 
 function setMenuOpen(root, open, { focusSelected = false, focusTrigger = false } = {}) {

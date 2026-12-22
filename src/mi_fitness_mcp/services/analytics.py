@@ -32,6 +32,12 @@ from mi_fitness_mcp.services.query_service import (
     workout_evidence,
     workout_total,
 )
+from mi_fitness_mcp.services.sleep_metrics import (
+    SLEEP_WAKE_DATE_BASIS,
+    aggregate_sleep_days,
+    empty_sleep_day,
+    summarize_sleep_days,
+)
 from mi_fitness_mcp.storage import validate_date
 from mi_fitness_mcp.storage.queries import timestamp_key
 from mi_fitness_mcp.storage.schema import TABLES
@@ -207,33 +213,69 @@ class AnalyticsService(QueryService):
             "short_nights_under_6h": sum(v < 360 for v in nightly.values()),
         }
 
+    def _sleep_padded_bounds(self, start_date: str, end_date: str) -> tuple[str, str]:
+        start_dt = date.fromisoformat(start_date)
+        end_dt = date.fromisoformat(end_date)
+        pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
+        today = local_today_str()
+        pad_end = (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date
+        return pad_start, max(end_date, min(pad_end, today))
+
     def get_sleep_summary(
-        self, start_date: str, end_date: str, *, force_refresh: bool = False, include_daily: bool = False
+        self,
+        start_date: str,
+        end_date: str,
+        *,
+        force_refresh: bool = False,
+        include_daily: bool = False,
+        include_timeline: bool = False,
     ) -> dict[str, Any]:
-        """睡眠均值、各阶段占比与作息规律（入睡时间的离散程度越小越规律）。"""
+        """Unified sleep summary: main sleep (legacy fields) + all-day total, naps, unknown, and dedup stats."""
         validate_date(start_date, "start_date")
         validate_date(end_date, "end_date")
         if start_date > end_date:
             raise ValueError("start_date must not be after end_date")
         through = min(end_date, local_today_str())
+
+        def _compute() -> dict[str, Any]:
+            if start_date > through:
+                return summarize_sleep_days(
+                    [],
+                    start_date=start_date,
+                    end_date=end_date,
+                    include_daily=include_daily,
+                    include_timeline=include_timeline,
+                    main_summary_builder=self._summarize_sleep_sessions,
+                )
+            pad_start, pad_end = self._sleep_padded_bounds(start_date, through)
+            all_sessions = self.get_sleep_sessions(
+                pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh
+            )
+            return summarize_sleep_days(
+                all_sessions,
+                start_date=start_date,
+                end_date=through,
+                include_daily=include_daily,
+                include_timeline=include_timeline,
+                main_summary_builder=self._summarize_sleep_sessions,
+            )
+
         return self._cached(
             "sleep_summary",
-            {"s": start_date, "e": end_date, "daily": include_daily},
+            {"s": start_date, "e": end_date, "daily": include_daily, "tl": include_timeline},
             end_date,
-            lambda: self._summarize_sleep_sessions(
-                self.get_sleep_sessions(
-                    start_date, through, include_naps=False, force_refresh=force_refresh
-                ) if start_date <= through else [],
-                include_daily=include_daily,
-            ),
+            _compute,
             force_refresh=force_refresh,
         )
 
     def get_period_report(
         self, start_date: str, end_date: str, *, force_refresh: bool = False, for_dashboard: bool = False,
         chart_metric: str | None = None, metrics: list[str] | None = None, compare: bool = True,
+        sleep_scope: str = "main",
     ) -> dict[str, Any]:
         """Read only requested groups. A single chart also scopes its report by default."""
+        if sleep_scope not in ("main", "total"):
+            raise ValueError("sleep_scope must be 'main' or 'total'")
         start = date.fromisoformat(validate_date(start_date, "start_date"))
         end = date.fromisoformat(validate_date(end_date, "end_date"))
         length = (end - start).days + 1
@@ -253,7 +295,7 @@ class AnalyticsService(QueryService):
         today = local_today_str()
 
         def _compute() -> dict[str, Any]:
-            options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh}
+            options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh, "sleep_scope": sleep_scope}
             current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard)
             cov = {"current": current["coverage"]}
             result = {**current, "coverage": cov, "change_pct": {},
@@ -295,7 +337,7 @@ class AnalyticsService(QueryService):
                                       "end_date": (first + timedelta(days=length - skip - 1)).isoformat()}
                             pair[field] = {**bounds, "days": length - skip}
                             part = self._period_metrics(**bounds, wanted=groups, activity=all_activity,
-                                                        force_refresh=force_refresh, summary=False)
+                                                        force_refresh=force_refresh, summary=False, sleep_scope=sleep_scope)
                             for k in target:
                                 target[k].update(part[k])
                         windows[skip] = pair
@@ -344,7 +386,7 @@ class AnalyticsService(QueryService):
 
         report = self._cached(
             "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
-                              "compare": compare, "prior_ev": chart_metric == "all"},
+                              "compare": compare, "prior_ev": chart_metric == "all", "ss": sleep_scope},
             end_date, _compute, force_refresh=force_refresh,
         )
         if chart_metric is None:
@@ -355,11 +397,13 @@ class AnalyticsService(QueryService):
         for metric, aggregation in REPORT_CHARTS.items():
             if chart_metric not in ("all", metric) or _CHART_GROUP[metric] not in wanted:
                 continue
-            points, _ = self.get_metric_series_with_evidence(metric, dates[0], end_date, force_refresh=force_refresh)
+            series_metric = "total_sleep_minutes" if (metric == "sleep_minutes" and sleep_scope == "total") else metric
+            points, _ = self.get_metric_series_with_evidence(series_metric, dates[0], end_date, force_refresh=force_refresh)
             values = {p["date"]: p["value"] for p in points}
             series = [values.get(day) for day in dates]
             daily[metric] = {
-                "unit": METRIC_UNITS[metric], "aggregation": aggregation,
+                "unit": METRIC_UNITS[series_metric],
+                "aggregation": "sum_all_sleep_net_by_wake_date" if series_metric == "total_sleep_minutes" else aggregation,
                 "previous": series[:-length], "current": series[-length:],
             }
         return {**report, "daily": daily}
@@ -405,6 +449,7 @@ class AnalyticsService(QueryService):
     def _period_metrics(
         self, start_date: str, end_date: str, *, wanted: tuple[str, ...], activity: bool,
         daily_samples: bool = False, force_refresh: bool = False, summary: bool = True,
+        sleep_scope: str = "main",
     ) -> dict[str, Any]:
         # Device time may be ahead. Restrict every input, not just the coverage denominator.
         uid, start, end = self.user_id, start_date, min(end_date, local_today_str())
@@ -435,19 +480,50 @@ class AnalyticsService(QueryService):
                     "km", dates)
                 put("total_active_kcal", round(sum(kcal_rows)) if kcal_rows else None, "kcal", dates)
         if "sleep" in wanted:
-            sessions = [] if future else self.get_sleep_sessions(start, end, include_naps=False, force_refresh=force_refresh)
-            selected = select_main_sleep(sessions)
-            nights = main_sleep_by_day(selected)
-            cov["sleep_days"] = len(nights)
-            mean = round(statistics.fmean(nights.values())) if nights else None
-            put("avg_sleep_minutes", mean, "min/night", nights)
+            if future:
+                all_sessions: list[dict[str, Any]] = []
+            else:
+                pad_start, pad_end = self._sleep_padded_bounds(start, end)
+                all_sessions = self.get_sleep_sessions(
+                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh
+                )
+            sleep_sum = summarize_sleep_days(
+                all_sessions,
+                start_date=start,
+                end_date=end,
+                include_daily=True,
+                main_summary_builder=self._summarize_sleep_sessions,
+            )
+            daily_main = {p["date"]: p["value"] for p in sleep_sum.pop("daily", [])}
+            daily_total = {p["date"]: p["value"] for p in sleep_sum.pop("daily_total", [])}
+            sleep_sum.pop("daily_breakdown", None)
+            if sleep_scope == "total":
+                chosen_days = daily_total
+                mean = sleep_sum["avg_total_sleep_minutes"]
+                agg_label = "sum_all_sleep_net_by_wake_date"
+            else:
+                chosen_days = daily_main
+                mean = sleep_sum["avg_asleep_minutes"]
+                agg_label = REPORT_CHARTS["sleep_minutes"]
+            cov["sleep_days"] = len(chosen_days)
+            put("avg_sleep_minutes", mean, "min/night" if sleep_scope == "main" else "min/day", chosen_days)
             evidence["avg_sleep_minutes"].update(
-                aggregation=REPORT_CHARTS["sleep_minutes"],
-                overlap_excluded=len(sessions) - len(selected),
-                stage_nights=len({s["end_at"][:10] for s in selected if s.get("stages")}),
+                aggregation=agg_label,
+                sleep_scope=sleep_scope,
+                wake_date_basis=SLEEP_WAKE_DATE_BASIS,
+                overlap_excluded=sleep_sum["overlap_excluded"] if sleep_scope == "main" else sleep_sum["total_overlap_excluded"],
+                total_overlap_excluded=sleep_sum["total_overlap_excluded"],
+                overlap_uncertain_days=sleep_sum["overlap_uncertain_days"],
+                stage_nights=sleep_sum["stage_nights"],
+                total_stage_days=sleep_sum["total_stage_days"],
+                stage_coverage_ratio=sleep_sum["stage_coverage_ratio"],
+                avg_total_sleep_minutes=sleep_sum["avg_total_sleep_minutes"],
+                avg_main_sleep_minutes=sleep_sum["avg_asleep_minutes"],
+                nap_count=sleep_sum["nap_count"],
+                unknown_count=sleep_sum["unknown_count"],
             )
             if summary:
-                result["sleep"] = self._summarize_sleep_sessions(selected, overlap_excluded=len(sessions) - len(selected))
+                result["sleep"] = sleep_sum
         if "heart_rate" in wanted:
             heart = [] if future else self._range_parts(
                 "period_heart", start, end, lambda a, b: self.db.period_heart_rate_totals(uid, a, b),
@@ -537,12 +613,20 @@ class AnalyticsService(QueryService):
             today = next((d for d in week_days if d["date"] == day), None)
             steps = _step_stats(week_days, week_start, day)
 
-            sessions = self.get_sleep_sessions(
-                sleep_start, through, False, compact_stages=False, force_refresh=force_refresh,
-            ) if day == through else []
-            night = next((s for s in reversed(select_main_sleep(sessions)) if s["end_at"][:10] == day), None)
-            if night is not None and night.get("stages"):
-                night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
+            if day == through:
+                pad_start, pad_end = self._sleep_padded_bounds(sleep_start, through)
+                all_sessions = self.get_sleep_sessions(
+                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
+                )
+                main_sessions = [s for s in all_sessions if s.get("is_nap") is False]
+                night = next((s for s in reversed(select_main_sleep(main_sessions)) if s["end_at"][:10] == day), None)
+                if night is not None and night.get("stages"):
+                    night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
+                day_buckets = aggregate_sleep_days(all_sessions, start_date=day, end_date=day)
+                sleep_day = day_buckets[0] if day_buckets else empty_sleep_day(day)
+            else:
+                night = None
+                sleep_day = empty_sleep_day(day)
 
             def latest(data_type: str, column: str, where: dict | None = None) -> Any:
                 if week_start > through:
@@ -572,6 +656,7 @@ class AnalyticsService(QueryService):
                 "date": day,
                 "today": today,
                 "sleep_last_night": night,
+                "sleep_summary": sleep_day,
                 "resting_heart_rate": latest("heart_rate", "bpm", {"sample_type": "resting"}),
                 "latest_heart_rate": latest("heart_rate", "bpm"),
                 "latest_spo2": latest("spo2", "spo2_pct"),
@@ -921,9 +1006,12 @@ class AnalyticsService(QueryService):
         compare: str = "previous_period",
         detail: str = "compact",
         baseline_window: int = 30,
+        sleep_scope: str = "main",
         force_refresh: bool = False,
     ) -> dict[str, Any]:
         """Single-call multi-metric health bundle designed to cut AI round-trips and tokens."""
+        if sleep_scope not in ("main", "total"):
+            raise ValueError("sleep_scope must be 'main' or 'total'")
         anchor = validate_date(local_today_str() if end_date is None else end_date, "end_date")
         end_dt = date.fromisoformat(anchor)
         if start_date is not None:
@@ -960,7 +1048,8 @@ class AnalyticsService(QueryService):
 
         def _compute() -> dict[str, Any]:
             report = self.get_period_report(
-                start, anchor, metrics=list(wanted), compare=compare == "previous_period", force_refresh=force_refresh,
+                start, anchor, metrics=list(wanted), compare=compare == "previous_period",
+                force_refresh=force_refresh, sleep_scope=sleep_scope,
             )
             rep_metrics, rep_evidence = report["metrics"], report["evidence"]
             rep_change = report["change_pct"]
@@ -972,6 +1061,7 @@ class AnalyticsService(QueryService):
                     "basis": "closed_days", "period": {**closed, "days": days - 1},
                     "metrics": self._period_metrics(
                         **closed, wanted=wanted, activity=False, force_refresh=force_refresh, summary=False,
+                        sleep_scope=sleep_scope,
                     )["metrics"],
                 }
                 if rep_evidence.get("avg_sleep_minutes", {}).get("includes_in_progress_day"):
@@ -1102,7 +1192,7 @@ class AnalyticsService(QueryService):
             "health_context",
             {
                 "e": anchor, "d": days, "m": list(wanted),
-                "c": compare, "dt": detail, "bw": baseline_window, "baseline": include_baseline,
+                "c": compare, "dt": detail, "bw": baseline_window, "baseline": include_baseline, "ss": sleep_scope,
             },
             anchor,
             _compute,

@@ -221,17 +221,19 @@ class SleepRecords:
 
             explicit_nap = self._parse_optional_bool(payload.get("is_nap"))
             if explicit_nap is not None:
-                is_nap = explicit_nap
+                is_nap: bool | None = explicit_nap
+            elif (
+                has_stage_totals
+                and not segments
+                and asleep_minutes < 180
+                and stage_asleep_sum == 0
+            ):
+                # Upstream omitted `is_nap` and sent empty `items` with zeroed stage totals.
+                # Never assert nap purely from duration < 180 min; preserve as unknown (None)
+                # so fragmented short sleep still counts toward all-day total sleep.
+                is_nap = None
             else:
-                # Mi Fitness CN omits `is_nap` on daytime naps (< 3h) and sends empty `items`
-                # with explicitly zeroed `sleep_*_duration` totals. Require `has_stage_totals`
-                # so legacy payloads that omit stage metadata are not misclassified as naps.
-                is_nap = (
-                    has_stage_totals
-                    and not segments
-                    and asleep_minutes < 180
-                    and stage_asleep_sum == 0
-                )
+                is_nap = False
 
             raw_score = self._parse_non_negative_int(payload.get("score"), field="score")
             if raw_score is None or raw_score > 100:

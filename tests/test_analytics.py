@@ -66,6 +66,10 @@ def test_gap_report_on_entire_calendar_returns_intervals_without_expanding_days(
 def test_every_series_metric_returns_points(svc):
     for metric in SERIES_METRICS:
         series = svc.get_metric_series(metric, START, LAST)
+        if metric == "nap_sleep_minutes":
+            # Synthetic demo data has nightly main sleep only; nap_sleep_minutes is tested in test_sleep_total_v1045.py.
+            assert isinstance(series, list)
+            continue
         assert series, f"{metric} 没有数据点"
         assert all(isinstance(p["value"], (int, float)) for p in series)
 

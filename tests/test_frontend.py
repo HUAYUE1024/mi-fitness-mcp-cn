@@ -1221,6 +1221,7 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
           destroy() {}
         };
         const urls = [];
+        const allDayStages = {};
         globalThis.fetch = async (url) => {
           urls.push(url);
           if (url.startsWith('/api/sleep?')) {
@@ -1238,7 +1239,7 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
             ] }));
           }
           if (url.startsWith('/api/sleep-summary')) {
-            return new Response(JSON.stringify({ data: { avg_asleep_minutes: 455, avg_score: 85, nights: 2, stage_nights: 1, overlap_excluded: 1, daily: [{ date: '2026-04-02', value: 450 }, { date: '2026-04-03', value: 460 }], stage_share_pct: { deep: 30, rem: 20, light: 45, awake: 5 } } }));
+            return new Response(JSON.stringify({ data: { ...allDayStages, avg_asleep_minutes: 455, avg_score: 85, nights: 2, stage_nights: 1, overlap_excluded: 1, daily: [{ date: '2026-04-02', value: 450 }, { date: '2026-04-03', value: 460 }], stage_share_pct: { deep: 30, rem: 20, light: 45, awake: 5 } } }));
           }
           if (url.startsWith('/api/records')) {
             const goal = Number(new URL('http://x' + url).searchParams.get('step_goal') || 8000);
@@ -1291,6 +1292,13 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
         assert.equal(rows[0].attrs['aria-selected'], 'true');
         assert.equal(rows[1].attrs['aria-selected'], undefined);
         assert.match(nightPanel.innerHTML, /评分 82/);
+        const { clearCache } = await import('./js/lib/api.js');
+        clearCache();
+        Object.assign(allDayStages, { total_stage_share_pct: {}, stage_coverage_ratio: 0, stage_conflict_minutes: 60 });
+        await sleep.load(sleepRoot);
+        assert.match(sleepRoot.innerHTML, /分期覆盖 0\.0%.*冲突 60 分钟未归类/);
+        assert.match(sleepRoot.innerHTML, /暂无分期数据/);
+        assert.doesNotMatch(sleepRoot.innerHTML, />30%</);
 
         // 2) Insights #goal change fetches ONLY /api/records and patches #records-body in place.
         const recordsBox = { innerHTML: '' };
