@@ -227,7 +227,7 @@ export default {
         if (!token) return;
         const input = form.querySelector?.('input[name="token"]');
         if (input) input.value = '';
-        busy(form.querySelector('button[type=submit]'), async () => {
+        return busy(form.querySelector('button[type=submit]'), async () => {
           const res = await post('/api/auth/session/unlock', { token });
           if (!root.isConnected) return;
           if (!res.ok) return toast(res.error, 'error', '解锁失败');
@@ -240,7 +240,6 @@ export default {
           toast('本机仪表盘会话已解锁', 'ok');
           await this.load(root);
         });
-        return;
       }
       if (['browser-api-key', 'browser-admin-key'].includes(e.target.id)) {
         e.preventDefault();
@@ -269,7 +268,7 @@ export default {
         const ptInput = form.querySelector?.('input[name="pass_token"]');
         if (ptInput) ptInput.value = '';
         const runId = ++ui.tokenLoginRun;
-        busy(form.querySelector('button[type=submit]'), async () => {
+        return busy(form.querySelector('button[type=submit]'), async () => {
           const res = await post('/api/auth/token-login', payload);
           if (runId !== ui.tokenLoginRun || !root.isConnected || form.isConnected === false) return;
           if (!res.ok) return toast(res.error, 'error', '登录失败');
@@ -277,7 +276,6 @@ export default {
           root.querySelectorAll?.('[data-region-picker][data-sync-group="access"]').forEach((p) => setPickerValue(p, res.raw?.region || payload.region));
           await completeDirectLogin(root, { userId: res.raw?.user_id || payload.user_id, region: res.raw?.region || payload.region }, this);
         });
-        return;
       }
       if (e.target.id === 'password-login-form') {
         e.preventDefault();

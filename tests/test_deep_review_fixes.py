@@ -573,6 +573,8 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
         globalThis.fetch = async (url, init) => {
           calls.push([url, init?.method || 'GET', init?.body ? JSON.parse(init.body) : null]);
           if (url === '/api/auth/session') {
+            // Simulate a response on a later event loop turn, not a fixed number of microtasks.
+            await new Promise(resolve => setImmediate(resolve));
             return new Response(JSON.stringify({ can_unlock: true, unlocked, demo: false, direct_local: true }));
           }
           if (url === '/api/auth/session/unlock') {
@@ -618,7 +620,7 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
 
         // Unlock session via #dashboard-unlock-form.
         const tokInput = { value: 'mif_ses_demo' };
-        listeners.get('submit')({
+        await listeners.get('submit')({
           target: {
             id: 'dashboard-unlock-form',
             _fields: { token: 'mif_ses_demo' },
@@ -627,7 +629,6 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
           },
           preventDefault() {},
         });
-        for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.equal(tokInput.value, '');
         assert.equal(unlocked, true);
         assert.ok(events.includes('auth-changed'));
@@ -655,7 +656,7 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
 
         // Direct passToken login submits to /api/auth/token-login and enters logged-in state immediately.
         const ptInput = { value: 'secret-pass-token' };
-        listeners.get('submit')({
+        await listeners.get('submit')({
           target: {
             id: 'token-login-form',
             isConnected: true,
@@ -665,7 +666,6 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
           },
           preventDefault() {},
         });
-        for (let i = 0; i < 20; i++) await Promise.resolve();
         assert.equal(ptInput.value, '');
         assert.equal(state.status.mode, 'mi_fitness_cloud');
         assert.equal(state.status.user_id, '88888');
