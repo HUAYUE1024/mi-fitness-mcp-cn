@@ -192,6 +192,16 @@ export const get = (path, params, opts) => request('GET', path, { params, ...opt
 export const post = (path, body, params) => request('POST', path, { body: body ?? {}, params });
 export const del = (path) => request('DELETE', path);
 
+// The launch secret never belongs in HTTP URLs, storage, or diagnostic events.
+export async function unlockFromFragment() {
+  if (!location.hash.startsWith('#unlock=')) return;
+  const token = location.hash.slice('#unlock='.length);
+  history.replaceState(null, '', location.pathname);
+  if (!/^mif_ses_[A-Za-z0-9_-]{32}$/.test(token)) return;
+  const res = await post('/api/auth/session/unlock', { token });
+  if (!res.ok) location.hash = '#access';
+}
+
 async function fetchFile(path, params) {
   const res = await fetch(path + qs(params), { headers: keyHeaders(path) });
   if (res.status === 401 || (res.status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');

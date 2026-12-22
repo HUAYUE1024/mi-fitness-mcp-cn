@@ -17,7 +17,7 @@ from urllib.parse import parse_qs, urlsplit
 import anyio
 import httpx
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import KNOWN_REGIONS, XIAOMI_USER_AGENT
@@ -74,30 +74,6 @@ def _set_dashboard_cookie(response: Response, session_id: str) -> None:
     )
 
 
-def _maybe_attach_local_dashboard_cookie(request: Request, response: Response) -> None:
-    """Auto-mint an HttpOnly SameSite=Strict cookie on direct loopback HTML loads in `dashboard` mode."""
-    if not contexts.local_dashboard_auto_cookie() or not contexts._direct_local(request):
-        return
-    sec_site = (request.headers.get("sec-fetch-site") or "").lower()
-    sec_mode = (request.headers.get("sec-fetch-mode") or "").lower()
-    if sec_site in ("cross-site", "same-site") and sec_mode != "navigate":
-        return
-    if contexts._has_valid_dashboard_session(request):
-        return
-    sid = contexts._issue_dashboard_session(request.app.state)
-    _set_dashboard_cookie(response, sid)
-
-
-@session_router.get("/auth/session", include_in_schema=False)
-async def bootstrap_dashboard_session(request: Request, token: str = "") -> RedirectResponse:
-    """本机仪表盘一键解锁入口：校验本次启动口令，写入 HttpOnly/SameSite=Strict Cookie 后重定向至首页。"""
-    contexts._verify_dashboard_unlock_token(request, token)
-    sid = contexts._issue_dashboard_session(request.app.state)
-    response = RedirectResponse(url="/", status_code=303)
-    _set_dashboard_cookie(response, sid)
-    return response
-
-
 @session_router.get("/api/auth/session", include_in_schema=False)
 async def get_dashboard_session_state(request: Request) -> dict[str, bool]:
     """返回不含任何密钥或账号信息的访问鉴权能力标记，用于前端准确引导解锁或登录。"""
@@ -130,6 +106,7 @@ async def get_dashboard_session_state(request: Request) -> dict[str, bool]:
 async def unlock_dashboard_session(body: DashboardUnlockRequest, request: Request) -> JSONResponse:
     """在「接入」页输入终端输出的本次会话口令，解锁本机仪表盘会话。"""
     contexts._verify_dashboard_unlock_token(request, body.token)
+    contexts._revoke_dashboard_session(request)
     sid = contexts._issue_dashboard_session(request.app.state)
     response = JSONResponse({"status": "ok", "unlocked": True})
     _set_dashboard_cookie(response, sid)
@@ -243,13 +220,12 @@ async def _verify_xiaomi_adapter(
     adapter.max_pages = state.config.max_pages
     try:
         connected = await adapter.connect()
-        error = adapter.last_error
         if not connected:
-            raise HTTPException(status_code=400, detail=f"凭据验证失败：{error or 'cannot login'}")
+            raise HTTPException(status_code=400, detail="凭据验证失败，请检查账号、区域和连接。")
         raw_uid = getattr(adapter, "user_id", None)
         raw_token = getattr(adapter, "pass_token", None)
         if bind_user and (raw_uid != cleaned_uid or not isinstance(raw_token, str) or not raw_token.strip()):
-            raise HTTPException(502, "扫码账号与运动健康服务会话不一致，未保存登录")
+            raise HTTPException(502, "登录账号与运动健康服务会话不一致，未保存登录")
         canonical_uid = raw_uid.strip() if isinstance(raw_uid, str) and raw_uid.strip() else cleaned_uid
         canonical_token = raw_token.strip() if isinstance(raw_token, str) and raw_token.strip() else cleaned_token
         return adapter, canonical_uid, canonical_token, region
@@ -275,8 +251,8 @@ async def _activate_default_account(
                 config, uid, token = await anyio.to_thread.run_sync(
                     lambda: save_default_account(user_id, pass_token, region, first_setup=False)
                 )
-            except Exception as exc:
-                raise HTTPException(status_code=503, detail=f"保存本机登录凭据失败：{exc}") from exc
+            except Exception:
+                raise HTTPException(status_code=503, detail="保存本机登录凭据失败，请检查本机配置和凭据库。") from None
 
             default_key = contexts._context_cache_key(uid, token, config.region)
             if adapter is not None:
@@ -397,7 +373,7 @@ async def token_login(body: TokenLoginRequest, request: Request) -> dict:
     state = request.app.state
     _require_real_login(state)
     adapter, canonical_uid, canonical_token, region = await _verify_xiaomi_adapter(
-        state, body.user_id, body.pass_token, body.region
+        state, body.user_id, body.pass_token, body.region, bind_user=True
     )
     active_uid, active_region = await _activate_default_account(
         state, canonical_uid, canonical_token, region, adapter=adapter
@@ -407,7 +383,7 @@ async def token_login(body: TokenLoginRequest, request: Request) -> dict:
         "logged_in": True,
         "user_id": active_uid,
         "region": active_region,
-        "message": "已验证并登录小米账号，仪表盘、CLI 与 MCP 均已就绪",
+        "message": "已验证并保存本机默认登录。已运行的 MCP 客户端需重启才能切换账号。",
     }
 
 
@@ -524,7 +500,7 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             "logged_in": True,
             "user_id": active_uid,
             "region": active_region,
-            "message": "已登录小米账号，仪表盘、CLI 与 MCP 均已就绪",
+            "message": "已登录小米账号。已运行的 MCP 客户端需重启才能切换账号。",
         }
     label = (body.label or "").strip() or "password-login"
     key, canonical_uid, canonical_token = await _issue_verified_key(

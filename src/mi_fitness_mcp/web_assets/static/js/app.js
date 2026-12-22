@@ -1,7 +1,7 @@
 import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
-import { clearCache, get, getKey, onResponse, setKey } from './lib/api.js';
+import { clearCache, get, getKey, onResponse, setKey, unlockFromFragment } from './lib/api.js';
 import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
@@ -263,4 +263,4 @@ function bind() {
 renderShell();
 bind();
 // Resolve the server calendar before issuing the first relative-range request.
-void paintStatus().then(route);
+void unlockFromFragment().then(paintStatus).then(route);

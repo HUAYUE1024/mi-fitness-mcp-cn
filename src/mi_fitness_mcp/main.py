@@ -686,7 +686,7 @@ def cmd_dashboard(args):
     is_demo = os.getenv("MI_FITNESS_DEMO") == "1"
     explicit_keys = bool(
         os.environ.get("MI_FITNESS_API_KEY", "").strip()
-        and os.environ.get("MI_FITNESS_ADMIN_KEY", "").strip()
+        or os.environ.get("MI_FITNESS_ADMIN_KEY", "").strip()
     )
     use_session = (
         host in LOOPBACK
@@ -694,26 +694,41 @@ def cmd_dashboard(args):
         and not explicit_keys
         and os.getenv("MI_FITNESS_DASHBOARD_NO_SESSION") != "1"
     )
-    require_token = os.getenv("MI_FITNESS_DASHBOARD_REQUIRE_TOKEN") == "1"
-    session_token = (
-        enable_local_dashboard_session(auto_cookie=not require_token) if use_session else None
-    )
+    session_token = enable_local_dashboard_session() if use_session else None
+    open_browser = not getattr(args, "no_browser", False)
+    timer = sock = None
     try:
         _ensure_allowed_hosts_for_bind(host)
+        app = "mi_fitness_mcp.api:app"
+        options = {"host": host, "port": args.port, "access_log": False, "proxy_headers": False}
         browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        if session_token and open_browser:
+            # Bind first: never hand a launch secret to another service occupying our port.
+            server = uvicorn.Server(uvicorn.Config(app, **options))
+            sock = server.config.bind_socket()
+            browse_host = sock.getsockname()[0]
         if ":" in browse_host and not browse_host.startswith("["):
             browse_host = f"[{browse_host}]"
-        url = f"http://{browse_host}:{args.port}/"
-        open_url = f"{url}auth/session?token={session_token}" if (session_token and require_token) else url
+        port = sock.getsockname()[1] if sock else args.port
+        url = f"http://{browse_host}:{port}/"
         print(f"📊 仪表盘 & API：{url}  （{'演示数据' if is_demo else '本机数据'}，Ctrl+C 退出）", flush=True)
-        if session_token and require_token:
-            print("🔐 本机交互会话已启用口令保护（仅本次启动有效，不落盘）：", flush=True)
-            print(f"   一键打开：{open_url}", flush=True)
-            print(f"   会话口令：{session_token}", flush=True)
-        if not getattr(args, "no_browser", False):
-            threading.Timer(1.0, webbrowser.open, args=(open_url,)).start()
-        uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False, proxy_headers=False)
+        if session_token and sys.stdout.isatty():
+            print(f"🔐 本机解锁口令（仅本次启动有效，请勿转发）：{session_token}", flush=True)
+        elif session_token and not open_browser:
+            print("未向重定向输出写入口令；请在交互终端启动，或配置访问和管理密钥。", file=sys.stderr)
+        if open_browser:
+            open_url = f"{url}#unlock={session_token}" if session_token else url
+            timer = threading.Timer(1.0, webbrowser.open, args=(open_url,))
+            timer.start()
+        if sock:
+            server.run(sockets=[sock])
+        else:
+            uvicorn.run(app, **options)
     finally:
+        if timer:
+            timer.cancel()
+        if sock:
+            sock.close()
         if session_token:
             clear_local_dashboard_session()
 

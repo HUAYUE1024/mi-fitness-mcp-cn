@@ -53,116 +53,53 @@ _DASHBOARD_SESSION_TTL_SECONDS = 86400.0
 _DASHBOARD_UNLOCK_WINDOW_SECONDS = 300.0
 _DASHBOARD_UNLOCK_MAX_FAILS = 10
 _LOCAL_DASHBOARD_TOKEN: str | None = None
-_LOCAL_DASHBOARD_AUTO_COOKIE: bool = False
 
 
-def enable_local_dashboard_session(token: str | None = None, *, auto_cookie: bool = True) -> str:
-    """Enable an in-memory per-launch session for interactive loopback `dashboard` mode."""
-    global _LOCAL_DASHBOARD_TOKEN, _LOCAL_DASHBOARD_AUTO_COOKIE
-    value = (token or "").strip() or ("mif_ses_" + secrets.token_urlsafe(24))
-    _LOCAL_DASHBOARD_TOKEN = value
-    _LOCAL_DASHBOARD_AUTO_COOKIE = auto_cookie
-    return value
+def enable_local_dashboard_session() -> str:
+    """Enable a per-launch unlock secret, not blanket trust of local HTML clients."""
+    global _LOCAL_DASHBOARD_TOKEN
+    _LOCAL_DASHBOARD_TOKEN = "mif_ses_" + secrets.token_urlsafe(24)
+    return _LOCAL_DASHBOARD_TOKEN
 
 
 def clear_local_dashboard_session() -> None:
-    global _LOCAL_DASHBOARD_TOKEN, _LOCAL_DASHBOARD_AUTO_COOKIE
+    global _LOCAL_DASHBOARD_TOKEN
     _LOCAL_DASHBOARD_TOKEN = None
-    _LOCAL_DASHBOARD_AUTO_COOKIE = False
 
 
 def local_dashboard_token() -> str | None:
     return _LOCAL_DASHBOARD_TOKEN
 
 
-def local_dashboard_auto_cookie() -> bool:
-    return bool(_LOCAL_DASHBOARD_TOKEN and _LOCAL_DASHBOARD_AUTO_COOKIE)
-
-
-def _dashboard_sessions(state: Any) -> dict[str, float]:
-    sessions = getattr(state, "dashboard_sessions", None)
-    if sessions is None:
-        state.dashboard_sessions = sessions = {}
-    return sessions
-
-
-def _dashboard_unlock_attempts(state: Any) -> list[float]:
-    attempts = getattr(state, "dashboard_unlock_attempts", None)
-    if attempts is None:
-        state.dashboard_unlock_attempts = attempts = []
-    return attempts
-
-
 def _has_valid_dashboard_session(request: Request) -> bool:
-    """True only for direct loopback browsers holding an active HttpOnly dashboard cookie."""
     if not _LOCAL_DASHBOARD_TOKEN or not _direct_local(request):
         return False
     cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
     if not cookie:
         return False
     state = request.app.state
-    lock = getattr(state, "context_lock", None)
-    now = time.monotonic()
-    matched = False
-    if lock is not None:
-        with lock:
-            sessions = _dashboard_sessions(state)
-            for sid, exp in list(sessions.items()):
-                if exp <= now:
-                    sessions.pop(sid, None)
-                elif hmac.compare_digest(cookie.encode(), sid.encode()):
-                    matched = True
-    else:
-        sessions = _dashboard_sessions(state)
-        for sid, exp in list(sessions.items()):
-            if exp <= now:
-                sessions.pop(sid, None)
-            elif hmac.compare_digest(cookie.encode(), sid.encode()):
-                matched = True
-    return matched
+    with state.context_lock:
+        return state.dashboard_sessions.get(cookie, 0) > time.monotonic()
 
 
 def _issue_dashboard_session(state: Any) -> str:
     now = time.monotonic()
     sid = secrets.token_urlsafe(32)
-    lock = getattr(state, "context_lock", None)
-
-    def _store() -> None:
-        sessions = _dashboard_sessions(state)
+    with state.context_lock:
+        sessions = state.dashboard_sessions
         for old_sid, exp in list(sessions.items()):
             if exp <= now:
-                sessions.pop(old_sid, None)
+                sessions.pop(old_sid)
         while len(sessions) >= _DASHBOARD_MAX_SESSIONS:
-            oldest = min(sessions, key=sessions.get)
-            sessions.pop(oldest, None)
+            sessions.pop(min(sessions, key=sessions.get))
         sessions[sid] = now + _DASHBOARD_SESSION_TTL_SECONDS
-
-    if lock is not None:
-        with lock:
-            _store()
-    else:
-        _store()
     return sid
 
 
 def _revoke_dashboard_session(request: Request) -> None:
-    cookie = request.cookies.get(_DASHBOARD_SESSION_COOKIE)
-    if not cookie:
-        return
     state = request.app.state
-    lock = getattr(state, "context_lock", None)
-
-    def _remove() -> None:
-        sessions = _dashboard_sessions(state)
-        for sid in list(sessions):
-            if hmac.compare_digest(cookie.encode(), sid.encode()):
-                sessions.pop(sid, None)
-
-    if lock is not None:
-        with lock:
-            _remove()
-    else:
-        _remove()
+    with state.context_lock:
+        state.dashboard_sessions.pop(request.cookies.get(_DASHBOARD_SESSION_COOKIE), None)
 
 
 def _verify_dashboard_unlock_token(request: Request, candidate: str) -> None:
@@ -171,7 +108,7 @@ def _verify_dashboard_unlock_token(request: Request, candidate: str) -> None:
         raise HTTPException(status_code=403, detail="当前服务未启用本机仪表盘解锁会话")
     state = request.app.state
     now = time.monotonic()
-    attempts = _dashboard_unlock_attempts(state)
+    attempts = state.dashboard_unlock_attempts
     attempts[:] = [ts for ts in attempts if now - ts < _DASHBOARD_UNLOCK_WINDOW_SECONDS]
     if len(attempts) >= _DASHBOARD_UNLOCK_MAX_FAILS:
         retry_after = max(1, int(attempts[0] + _DASHBOARD_UNLOCK_WINDOW_SECONDS - now) + 1)
@@ -424,7 +361,7 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
         (
             request.method == "GET"
             and (
-                request.url.path in ("/dashboard", "/healthz", "/auth/session", "/api/auth/session")
+                request.url.path in ("/dashboard", "/healthz", "/api/auth/session")
                 or (request.url.path == "/" and _wants_html(request))
             )
         )
@@ -448,17 +385,13 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
         if _LOCAL_DASHBOARD_TOKEN and _direct_local(request):
             raise HTTPException(
                 status_code=401,
-                detail="请点击终端输出的「一键打开」链接，或在「接入」页输入本次启动的会话口令解锁本机仪表盘",
+                detail="请在「接入」页输入本次启动的终端口令解锁本机仪表盘",
             )
         raise HTTPException(403, "请配置 MI_FITNESS_API_KEY 或提供已签发的 X-API-Key")
     if _secret_equals(x_api_key, env_key):
         return
     row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, x_api_key)
     if row is None or row["revoked"]:
-        if env_key is None and _has_valid_dashboard_session(request):
-            # Browser holds a valid HttpOnly local dashboard session; ignore stale localStorage key.
-            request.state._ignore_stale_api_key = True
-            return
         raise HTTPException(status_code=401, detail="Invalid API key")
     request.state._api_key_row = dict(row)
 
@@ -466,7 +399,7 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
 def _resolve_context(request: Request) -> UserContext:
     """根据 X-API-Key 解析出对应用户上下文；静态 Key/无头 → 默认凭据。"""
     state = request.app.state
-    header = None if getattr(request.state, "_ignore_stale_api_key", False) else request.headers.get("x-api-key")
+    header = request.headers.get("x-api-key")
     ctx = state.default_context
     if header and not _secret_equals(header, os.environ.get("MI_FITNESS_API_KEY")):
         row = getattr(request.state, "_api_key_row", None)

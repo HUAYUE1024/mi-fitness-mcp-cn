@@ -171,8 +171,10 @@ export default {
     on(root, 'click', '[data-focus-pw]', () => { root.querySelector?.('#pw-user')?.focus?.(); });
     on(root, 'click', '[data-cancel-verify]', () => { setLoginNotice(root, null); });
     on(root, 'click', '[data-lock-session]', (e, button) => busy(button, async () => {
-      await post('/api/auth/session/logout', {});
+      const result = await post('/api/auth/session/logout', {});
       if (!root.isConnected) return;
+      if (!result.ok) return toast(result.error, 'error', '锁定失败');
+      state.firstSync = null;
       notifyAuthChanged();
       toast('已锁定当前浏览器的本机仪表盘会话', 'info');
       await this.load(root);
@@ -519,9 +521,9 @@ export default {
       : getKey() ? html`<span class="chip chip-up">已设置 X-API-Key</span>`
       : html`<span class="chip">未设置</span>`;
     const browserStatusNote = unlocked
-      ? '本机仪表盘已自动建立安全的本地浏览器会话，直接扫码、账号密码或 passToken 登录即可，无需填写任何 Key。'
+      ? '本机仪表盘已解锁。可使用扫码、账号密码或 passToken 登录。'
       : canUnlock
-        ? '服务重启或锁定后请刷新页面（F5），或在上方粘贴终端会话口令重新解锁。'
+        ? '服务重启或锁定后，请使用本次启动的终端口令重新解锁。'
         : headlessUnconfigured
           ? '当前以无头 API 模式启动且未配置环境变量。本地使用请运行 mi-fitness-mcp dashboard；无头部署请设置 MI_FITNESS_API_KEY 与 MI_FITNESS_ADMIN_KEY 后重启。'
           : '真实模式下默认需填入 X-API-Key；演示模式或开启 MI_FITNESS_TRUST_LOOPBACK=1 时本机直连可免填。';
@@ -533,7 +535,7 @@ export default {
         </div>
         <form id="dashboard-unlock-form" class="unlock-form" autocomplete="off">
           <div class="field">
-            <label for="dashboard-unlock-token">本次会话口令（或在启动终端点击「一键打开」链接）</label>
+            <label for="dashboard-unlock-token">本次会话口令（见本机启动终端，请勿转发）</label>
             <input id="dashboard-unlock-token" class="input mono" name="token" type="password" placeholder="mif_ses_..." required autocomplete="off">
           </div>
           <button class="btn btn-primary" type="submit">${raw(icon('key'))}解锁本次会话</button>
@@ -596,7 +598,7 @@ export default {
         </section>
 
         <section class="card">
-          <div class="card-head"><div><h2>此浏览器</h2><p>${unlocked ? '本机免密会话状态与远程连接选项' : '本机会话与远程密钥设置'}</p></div></div>
+          <div class="card-head"><div><h2>此浏览器</h2><p>${unlocked ? '本机解锁会话与远程连接选项' : '本机会话与远程密钥设置'}</p></div></div>
           <dl class="rows">
             <div><dt>状态</dt><dd>${browserStatusChip}</dd></div>
             <div><dt>说明</dt><dd class="muted" style="font-weight:400;max-width:66%">${browserStatusNote}</dd></div>
@@ -604,7 +606,7 @@ export default {
           ${unlocked ? html`<details class="maintenance" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
             <summary>高级：手动配置 X-API-Key / X-Admin-Key（仅远程或自定义服务需要）</summary>
             <form id="browser-api-key" class="browser-auth-form" autocomplete="off">
-              <div class="field"><label for="browser-api-key-value">X-API-Key</label><input id="browser-api-key-value" class="input mono" name="key" type="password" autocomplete="off" placeholder="本机已自动解锁，通常无需填写"></div>
+              <div class="field"><label for="browser-api-key-value">X-API-Key</label><input id="browser-api-key-value" class="input mono" name="key" type="password" autocomplete="off" placeholder="本机已解锁，通常无需填写"></div>
               <div class="btn-row">
                 <button class="btn btn-sm" type="submit">保存 Key</button>
                 ${getKey() ? html`<button class="btn btn-sm" type="button" data-clear-key>清除 Key</button>` : ''}

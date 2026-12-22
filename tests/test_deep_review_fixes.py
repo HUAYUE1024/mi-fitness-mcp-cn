@@ -290,7 +290,20 @@ async def test_mcp_all_tools_have_annotations_and_prompts_work(monkeypatch):
     names = {p.name for p in listed.prompts}
     assert {"morning_brief", "weekly_review", "sleep_audit", "training_load_check"}.issubset(names)
     prompt = await server._on_get_prompt(None, SimpleNamespace(name="morning_brief", arguments={"date": "2026-04-02"}))
-    assert prompt.messages and "2026-04-02" in prompt.messages[0].content.text
+    text = prompt.messages[0].content.text
+    assert "2026-04-02" in text and "2026-04-01" in text and "days=1" in text and "days=7" not in text
+    monkeypatch.setattr(server, "local_today_str", lambda: "2026-04-02")
+    for arguments, expected in (({}, "2026-04-01"), ({"end_date": "2024-02-29"}, "2024-02-29")):
+        weekly = await server._on_get_prompt(None, SimpleNamespace(name="weekly_review", arguments=arguments))
+        assert weekly.messages[0].content.text.count(expected) >= 2
+    zero = {"metric": "stress", "deviation_pct": None, "baseline_delta": 12, "unit": "score", "observed_days": 3}
+    msg = server._agent_text("get_anomalies", {"data_mode": "demo", "data": {"anomalies": [zero]}})
+    assert "+12 score" in msg and "%" not in msg
+    for name, args in (("weekly_review", {"end_date": "2024-02-30"}), ("morning_brief", {"date": "tomorrow"}),
+                       ("training_load_check", {"days": "2.5"}), ("sleep_audit", {"days": "366"}),
+                       ("weekly_review", {"days": "7"}), ("sleep_audit", {"days": "7 extra"})):
+        with pytest.raises(ValueError):
+            await server._on_get_prompt(None, SimpleNamespace(name=name, arguments=args))
 
 
 def test_frontend_mcp_workbench_suppression_hints_and_null_formatting(tmp_path):
@@ -420,10 +433,10 @@ def test_local_dashboard_session_unlock_and_direct_token_login(tmp_path, monkeyp
     monkeypatch.setattr(api_context, "MiFitnessCloudAdapter", FakeCloudAdapter)
     monkeypatch.setattr(auth_routes, "save_default_account", fake_save_default)
 
-    tok = api_context.enable_local_dashboard_session(auto_cookie=False)
+    tok = api_context.enable_local_dashboard_session()
     try:
         with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
-            # In require-token mode, GET / does NOT auto-mint a cookie; status & keys return 401.
+            # Loading public HTML does not prove possession of the launch secret.
             page = client.get("/", headers={"Accept": "text/html"})
             assert page.status_code == 200 and "mif_dash_session" not in page.headers.get("set-cookie", "")
             cap = client.get("/api/auth/session")
@@ -439,24 +452,22 @@ def test_local_dashboard_session_unlock_and_direct_token_login(tmp_path, monkeyp
             # Bad token rejected with 401.
             assert client.post("/api/auth/session/unlock", json={"token": "wrong"}).status_code == 401
 
-            # One-click GET /auth/session?token=... sets HttpOnly/SameSite=Strict cookie and redirects to /,
-            # even when clicked as a top-level navigation from another app/webview (Sec-Fetch-Site: cross-site).
-            boot = client.get(
-                f"/auth/session?token={tok}",
-                headers={"Sec-Fetch-Site": "cross-site"},
-                follow_redirects=False,
-            )
-            assert boot.status_code == 303 and boot.headers["location"] == "/"
+            # The browser exchanges a fragment for a cookie by POST, never by query string.
+            assert client.get("/auth/session", params={"token": tok}, follow_redirects=False).status_code == 404
+            assert client.post("/api/auth/session/unlock", json={"token": tok},
+                               headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+            boot = client.post("/api/auth/session/unlock", json={"token": tok})
+            assert boot.status_code == 200 and tok not in boot.text
             assert "httponly" in boot.headers["set-cookie"].lower()
             assert "samesite=strict" in boot.headers["set-cookie"].lower()
             assert boot.headers.get("cache-control") == "no-store"
 
-            # Stale X-API-Key left in browser localStorage never locks out an unlocked local dashboard session.
+            # A stale explicit key must not silently change the request to the default account.
             stale_headers = {"X-API-Key": "stale-garbage-key"}
             cap_stale = client.get("/api/auth/session", headers=stale_headers).json()
             assert cap_stale["unlocked"] is True and cap_stale["stale_api_key"] is True
-            assert client.get("/api/status?deep=false", headers=stale_headers).status_code == 200
-            assert client.get("/api/auth/keys", headers=stale_headers).status_code == 200
+            assert client.get("/api/status?deep=false", headers=stale_headers).status_code == 401
+            assert client.get("/api/auth/keys", headers=stale_headers).status_code == 401
 
             # Now both /api/status and /api/auth/keys work with zero env keys.
             st0 = client.get("/api/status?deep=false")
@@ -498,24 +509,28 @@ def test_local_dashboard_session_unlock_and_direct_token_login(tmp_path, monkeyp
     finally:
         api_context.clear_local_dashboard_session()
 
-    # Default dashboard mode (auto_cookie=True): direct browser load of GET / auto-unlocks with HttpOnly cookie.
-    api_context.enable_local_dashboard_session(auto_cookie=True)
-    try:
-        with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
-            # Non-HTML API/curl requests get no cookie and remain blocked (401).
-            assert client.get("/api/status?deep=false").status_code == 401
-            probe = client.get("/", headers={"Accept": "text/html", "Sec-Fetch-Site": "cross-site", "Sec-Fetch-Mode": "cors"})
-            assert "mif_dash_session" not in probe.headers.get("set-cookie", "")
 
-            # Normal direct browser navigation to / auto-issues HttpOnly SameSite=Strict cookie.
-            page = client.get("/", headers={"Accept": "text/html", "Sec-Fetch-Site": "none", "Sec-Fetch-Mode": "navigate"})
-            assert page.status_code == 200
-            cookie_hdr = page.headers.get("set-cookie", "").lower()
-            assert "mif_dash_session=" in cookie_hdr and "httponly" in cookie_hdr and "samesite=strict" in cookie_hdr
-            assert client.get("/api/status?deep=false").status_code == 200
-            assert client.get("/api/auth/keys").status_code == 200
+def test_dashboard_shell_never_unlocks_a_browser(tmp_path, monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from mi_fitness_mcp import api
+    from mi_fitness_mcp.api import _context as ctx
+    from mi_fitness_mcp.config import Config
+
+    monkeypatch.setattr(ctx, "load_default_account", lambda: (Config(database_path=str(tmp_path / "new.db")), None, None))
+    for name in ("DEMO", "API_KEY", "ADMIN_KEY", "TRUST_LOOPBACK"):
+        monkeypatch.delenv("MI_FITNESS_" + name, raising=False)
+    token = ctx.enable_local_dashboard_session()
+    try:
+        with TestClient(api.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+            assert client.post("/api/auth/session/unlock", json={"token": token}).status_code == 200
+            assert client.post("/api/auth/session/logout").status_code == 200
+            for page in ("/", "/dashboard"):
+                res = client.get(page, headers={"Accept": "text/html", "Sec-Fetch-Mode": "navigate"})
+                assert res.status_code == 200 and "set-cookie" not in res.headers
+                assert client.get("/api/auth/keys").status_code == 401
     finally:
-        api_context.clear_local_dashboard_session()
+        ctx.clear_local_dashboard_session()
 
 
 def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
@@ -552,6 +567,20 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
           }
           return new Response(JSON.stringify({ data: [] }));
         };
+
+        const { unlockFromFragment, log } = await import('./js/lib/api.js');
+        const launch = 'mif_ses_' + 'a'.repeat(32);
+        globalThis.location = { hash: '#unlock=' + launch, pathname: '/' };
+        globalThis.history = { replaceState(_obj, _title, path) { assert.equal(path, '/'); location.hash = ''; } };
+        await unlockFromFragment();
+        assert.equal(location.hash, '');
+        assert.equal(unlocked, true);
+        assert.equal(calls[0][0], '/api/auth/session/unlock');
+        assert.ok(!JSON.stringify(log).includes(launch));
+        await unlockFromFragment();
+        assert.equal(calls.length, 1);
+        unlocked = false;
+        calls.length = 0;
 
         const { default: access } = await import('./js/views/access.js');
         const { state } = await import('./js/state.js');
@@ -612,3 +641,33 @@ def test_frontend_direct_token_login_and_session_unlock_flow(tmp_path):
         cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=10,
     )
     assert done.returncode == 0, done.stderr
+
+
+def test_dashboard_binds_before_opening_fragment_and_cleans_up(monkeypatch, capsys):
+    import threading
+
+    import uvicorn
+
+    from mi_fitness_mcp import main
+    from mi_fitness_mcp.api import _context as ctx
+
+    for name in ("API_KEY", "ADMIN_KEY", "DEMO", "DASHBOARD_NO_SESSION"):
+        monkeypatch.delenv("MI_FITNESS_" + name, raising=False)
+    launches = []
+    args = SimpleNamespace(host="127.0.0.1", port=0, no_browser=False)
+    monkeypatch.setattr(threading, "Timer", lambda _, fn, args: SimpleNamespace(
+        start=lambda: launches.append(args[0]), cancel=lambda: None,
+    ))
+
+    def run(self, *, sockets):
+        port = sockets[0].getsockname()[1]
+        assert port > 0 and ctx.local_dashboard_token()
+        assert launches == [f"http://127.0.0.1:{port}/#unlock={ctx.local_dashboard_token()}"]
+
+    monkeypatch.setattr(uvicorn.Server, "run", run)
+    main.cmd_dashboard(args)
+    assert ctx.local_dashboard_token() is None and "mif_ses_" not in capsys.readouterr().out
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "fixture")
+    monkeypatch.setattr(uvicorn, "run", lambda *a, **kw: None)
+    main.cmd_dashboard(args)
+    assert len(launches) == 2 and "#" not in launches[-1]

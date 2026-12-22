@@ -373,8 +373,11 @@ def _agent_text(name: str, payload: dict) -> str:
             counts = field["field_coverage"]
             parts.append(f'{field["note"]}（{counts["observed_records"]}/{counts["total_records"]} 次）')
     if name == "get_anomalies":
-        changes = (f'{a["metric"]} {a["deviation_pct"]:+g}%（观测 {a["observed_days"]} 天）'
-                   for a in data["anomalies"])
+        changes = []
+        for anomaly in data["anomalies"]:
+            pct = anomaly["deviation_pct"]
+            delta = f'{pct:+g}%' if pct is not None else f'{anomaly["baseline_delta"]:+g} {anomaly["unit"]}'
+            changes.append(f'{anomaly["metric"]} {delta}（观测 {anomaly["observed_days"]} 天）')
         parts.append("偏离个人基线：" + ("、".join(changes) or "无符合条件的记录"))
     return f'{payload["data_mode"]} {span} · {"；".join(parts) or "暂无记录"}。'
 
@@ -451,69 +454,76 @@ async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
     return CallToolResult(content=content, is_error=is_error)
 
 
-_PROMPTS: tuple[tuple[str, str, list[PromptArgument], Callable[[dict[str, str]], str]], ...] = (
-    (
-        "morning_brief",
-        "晨间健康简报：结合昨晚主睡眠、昨日步数与静息心率对照个人 30 天基线，给出温和的非医学建议。",
-        [PromptArgument(name="date", description="目标日期 (YYYY-MM-DD，默认今天)", required=False)],
-        lambda a: (
-            f"请调用 get_health_context(days=7, end_date={json.dumps(a['date']) if a.get('date') else 'null'}, "
-            "metrics=['sleep','steps','heart_rate'], compare='previous_period', include_baseline=true, detail='compact') "
-            "和 get_anomalies(days=7)，用简洁中文输出晨间健康简报：昨晚主睡眠时长/分期覆盖、昨日步数与静息心率相对 30 天个人基线的变化、"
-            "数据新鲜度与缺测提示（缺测不等于零，不作医学诊断）。"
-        ),
-    ),
-    (
-        "weekly_review",
-        "周度健康复盘：对比近 7 天与上一周的活动、睡眠、心率、压力、血氧趋势与显著偏离。",
-        [PromptArgument(name="end_date", description="结束日期 (YYYY-MM-DD，默认昨天)", required=False)],
-        lambda a: (
-            f"请调用 get_health_context(days=7, end_date={json.dumps(a['end_date']) if a.get('end_date') else 'null'}, "
-            "metrics=['sleep','steps','heart_rate','stress','spo2','workouts'], compare='previous_period', include_baseline=true) "
-            "和 get_anomalies(days=7)，汇总本周亮点、退步项、数据覆盖率和下周可执行建议（明确标注日期、单位、有效天数，不作医学诊断）。"
-        ),
-    ),
-    (
-        "sleep_audit",
-        "睡眠深度排查：分析近 14–30 天睡眠时长、入睡/起床规律性、分期覆盖与与压力/运动的关联。",
-        [PromptArgument(name="days", description="天数（默认 30）", required=False)],
-        lambda a: (
-            f"请调用 get_health_context(days={a.get('days') or 30}, metrics=['sleep','stress','workouts'], "
-            "compare='previous_period', include_baseline=true) 与 get_personal_insights(window=30)，"
-            "重点分析主睡眠时长变化、低于 6 小时的夜晚、stage_nights 分期覆盖情况及睡眠-压力关联，区分未分类睡眠与缺测。"
-        ),
-    ),
-    (
-        "training_load_check",
-        "训练负荷与恢复评估：检查近期运动量、步数、静息心率与睡眠恢复信号。",
-        [PromptArgument(name="days", description="天数（默认 14）", required=False)],
-        lambda a: (
-            f"请调用 get_health_context(days={a.get('days') or 14}, metrics=['workouts','steps','heart_rate','sleep'], "
-            "compare='previous_period', include_baseline=true) 与 get_anomalies(days=7, metrics=['steps','sleep','heart_rate'])，"
-            "说明运动统计覆盖证据（区分未同步、宽限期与已确认无运动）、静息心率趋势和恢复状态。"
-        ),
-    ),
-)
-_PROMPTS_BY_NAME = {name: (desc, args, builder) for name, desc, args, builder in _PROMPTS}
+_PROMPTS = {
+    "morning_brief": ("晨报：昨晚主睡眠、昨日步数和静息心率。", "date", "醒来日期 YYYY-MM-DD，默认今天"),
+    "weekly_review": ("周报：对比前一周和个人基线。", "end_date", "结束日期 YYYY-MM-DD，默认昨天"),
+    "sleep_audit": ("睡眠时长、规律、分期覆盖和历史关联。", "days", "天数 1–365，默认 30"),
+    "training_load_check": ("训练量、步数与恢复趋势。", "days", "天数 1–365，默认 14"),
+}
 
 
 async def _on_list_prompts(_ctx: Any, _params: Any) -> ListPromptsResult:
-    return ListPromptsResult(
-        prompts=[Prompt(name=n, description=d, arguments=a) for n, d, a, _ in _PROMPTS]
-    )
+    return ListPromptsResult(prompts=[
+        Prompt(name=name, description=desc, arguments=[PromptArgument(name=arg, description=hint, required=False)])
+        for name, (desc, arg, hint) in _PROMPTS.items()
+    ])
 
 
 async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
-    entry = _PROMPTS_BY_NAME.get(params.name)
-    if entry is None:
-        raise ValueError(f"Unknown prompt: {params.name}")
-    desc, _, builder = entry
-    raw_args = params.arguments if isinstance(params.arguments, dict) else {}
-    text = builder({str(k): str(v) for k, v in raw_args.items() if v is not None})
-    return GetPromptResult(
-        description=desc,
-        messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))],
-    )
+    name = params.name
+    if name not in _PROMPTS:
+        raise ValueError("Unknown prompt")
+    desc, arg, _ = _PROMPTS[name]
+    args = {} if params.arguments is None else params.arguments
+    if not isinstance(args, dict) or args.keys() - {arg}:
+        raise ValueError(f"Only {arg} is supported")
+    with reporting_time(getattr(config, "timezone", "UTC")):
+        today = date.fromisoformat(local_today_str())
+    yesterday = today - timedelta(days=1)
+    if arg == "days":
+        raw = args.get(arg, "30" if name == "sleep_audit" else "14")
+        if (not isinstance(raw, str) or not 1 <= len(raw) <= 3 or not raw.isascii()
+                or not raw.isdecimal() or not 1 <= int(raw) <= 365):
+            raise ValueError("days must be an integer between 1 and 365")
+        days = int(raw)
+        end = yesterday
+    else:
+        raw = args.get(arg, (today if name == "morning_brief" else yesterday).isoformat())
+        try:
+            end = date.fromisoformat(raw)
+        except (ValueError, TypeError):
+            raise ValueError(f"{arg} must be YYYY-MM-DD") from None
+        required = 32 if name == "morning_brief" else 37
+        if end.isoformat() != raw or end > today or end.toordinal() < required:
+            raise ValueError(f"{arg} must be YYYY-MM-DD, not in the future and allow a 30-day baseline")
+        days = 7
+
+    if name == "morning_brief":
+        text = (
+            f'get_health_context(days=1, end_date="{end}", metrics=["sleep"], compare="none", detail="full") '
+            f'查询该醒来日的主睡眠与分期覆盖；get_anomalies(days=1, end_date="{end - timedelta(days=1)}", '
+            'metrics=["steps","heart_rate"]) 查看昨日步数和静息心率相对各自此前 30 天均值的变化。'
+        )
+    elif name == "sleep_audit":
+        text = (
+            f'get_health_context(days={days}, end_date="{end}", metrics=["sleep"], detail="full", include_baseline=false) '
+            '分析主睡眠时长、作息、短睡晚数和分期覆盖。另用 '
+            f'get_personal_insights(end_date="{today}", window=30, metrics=["sleep","stress","workouts"]) '
+            '说明截至昨天的 30 天关联，注明配对数，不能当做因果关系。'
+        )
+    else:
+        weekly = name == "weekly_review"
+        metrics = ["steps", "sleep", "heart_rate"]
+        if weekly:
+            metrics += ["stress", "spo2"]
+        text = (
+            f'get_health_context(days={days}, end_date="{end}", metrics={json.dumps([*metrics, "workouts"])}, '
+            f'compare="previous_period") 对比上期；get_anomalies(days={min(days, 7)}, end_date="{end}", '
+            f'metrics={json.dumps(metrics)}) '
+            '检查相对个人基线的偏离。运动需区分已同步无运动、缺测和补传期。'
+        )
+    text = f"{desc} 请调用 {text} 用中文标明日期、单位、有效天数和数据截至日。缺测不补零，不作医学诊断。"
+    return GetPromptResult(description=desc, messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))])
 
 
 app = Server(

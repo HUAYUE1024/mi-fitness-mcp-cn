@@ -37,7 +37,7 @@ async def get_status(request: Request, deep: bool = True) -> dict:
     if state.demo:
         return {**calendar, "mode": "demo", "connected": False, "user_id": DEMO_USER_ID,
                 "message": "演示模式：合成数据，未连接小米云", "sync_in_progress": False}
-    header = None if getattr(request.state, "_ignore_stale_api_key", False) else request.headers.get("x-api-key")
+    header = request.headers.get("x-api-key")
     if state.default_context is None and (
         not header or contexts._secret_equals(header, os.environ.get("MI_FITNESS_API_KEY"))
     ):
@@ -149,7 +149,7 @@ async def _background_sync(app: FastAPI, sync_id: str, ctx: contexts.UserContext
             entry["status"] = "cancelled"
         raise
     except Exception as exc:
-        logger.exception("Background API sync failed (%s)", type(exc).__name__)
+        logger.error("Background API sync failed (%s)", type(exc).__name__)
         if entry is not None:
             safe_msg = str(exc) if isinstance(exc, ValueError) else "同步失败，请稍后重试或检查连接状态"
             entry.update({"status": "error", "error": safe_msg})
