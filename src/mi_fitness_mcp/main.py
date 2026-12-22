@@ -266,7 +266,7 @@ def cmd_doctor(args):
             if not connected:
                 _fail(f"连接失败：{adapter.last_error or '小米服务不可用'}", "请核对网络和代理，登录过期时请重新登录。")
             print("   连接状态： ✅ 已连接")
-            print(f"   可同步的数据类型： {', '.join(data_types)}")
+            print(f"   可请求的数据类型（不代表所选日期有记录）： {', '.join(data_types)}")
         else:
             _fail("未找到 Mi Fitness 凭据", f"请运行： {PROGRAM_NAME} login")
     except Exception as e:
@@ -322,7 +322,9 @@ async def cmd_sync_async(args):
             db.close()
     for item in result["results"]:
         if item["status"] == "ok":
-            print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}")
+            empty = item["added"] == item["updated"] == item["skipped"] == 0
+            note = "（本次范围无可用记录，不代表测量值为 0）" if empty else ""
+            print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}{note}")
         else:
             print(f"❌ {item['data_type']}: {item.get('error', item['status'])}")
     title = {"ok": "同步完成", "partial": "部分完成", "incomplete": "同步不完整"}.get(result["status"], "同步失败")

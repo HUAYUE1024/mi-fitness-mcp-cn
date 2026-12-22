@@ -448,3 +448,32 @@ def test_doctor_exit_matches_session_without_health_requests(tmp_path, monkeypat
     assert ("已连接" in out) == (state == "connected")
     assert "fixture-user" not in out and "fixture-token" not in out
     assert not cfg.database_path.exists()
+
+
+def test_sync_empty_window_is_not_an_unchanged_reading(tmp_path, monkeypatch, capsys):
+    from mi_fitness_mcp import auth, config
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
+    cfg = config.Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "samples.db")
+    monkeypatch.setattr(auth, "load_default_account", lambda: (cfg, "fixture-user", "fixture-token"))
+
+    async def login(*_):
+        pass
+
+    day = "2026-04-02"
+    start = int(datetime.fromisoformat(f"{day}T00:00:00+08:00").timestamp())
+
+    async def page(self, base, path, params):
+        rows = []
+        if params["key"] == "spo2" and params["start_time"] == start:
+            rows.append({"time": params["start_time"], "zone_offset": 28800, "value": {"spo2": 97}})
+        return {"data_list": rows, "has_more": False}
+
+    monkeypatch.setattr(MiFitnessCloudAdapter, "_login_with_token", login)
+    monkeypatch.setattr(MiFitnessCloudAdapter, "_request", page)
+    cmd = ("sync", "--type", "spo2", "--start-date", day, "--end-date", day)
+    assert "新增 1" in run(capsys, *cmd)
+    same = run(capsys, *cmd)
+    assert "未变 1" in same and "无可用记录" not in same
+    empty = run(capsys, "sync", "--type", "spo2", "--start-date", "2026-04-03", "--end-date", "2026-04-03")
+    assert "无可用记录，不代表测量值为 0" in empty and "（ok）" in empty

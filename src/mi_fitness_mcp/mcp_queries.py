@@ -471,7 +471,7 @@ def register_query_tools(
             arguments["start_date"],
             arguments["end_date"],
             include_naps,
-            compact_stages=not raw_stages,
+            compact_stages=not raw_stages and detail != "summary",
             force_refresh=force,
         )
         if detail == "summary":
@@ -718,7 +718,8 @@ def register_query_tools(
         "get_health_context",
         "日常/睡眠：metrics=['sleep']; 近一周比前一周：days=7, compare='previous_period'. "
         "Use start_date OR days; compare='none' skips previous, include_baseline controls baseline. "
-        "personal baseline and optional comparison. Steps are daily mean; heart_rate.value weights measured resting days equally, "
+        "For sleep, stage_nights counts nights with verified stages; no stages does not mean zero deep sleep. "
+        "Steps are daily mean; heart_rate.value weights measured resting days equally, "
         "avg_heart_rate is separate. Check evidence.workouts.fields.workout_kcal for missing calories.",
         {
             "start_date": {**DATE, "description": "Inclusive start; omit days if provided"},
@@ -853,7 +854,8 @@ def register_query_tools(
 
     @tool(
         "get_sleep_summary",
-        "Sleep analysis: duration, score, bedtime/wake regularity, stage shares, and nights <6h.",
+        "Sleep by wake date, excluding naps and overlapping estimates. Stage shares cover only stage_nights, "
+        "not all nights. Includes duration, score, bedtime/wake regularity and nights <6h.",
         {**RANGE, **FORCE_REFRESH},
         ("start_date", "end_date"),
     )

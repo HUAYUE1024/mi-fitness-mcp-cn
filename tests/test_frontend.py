@@ -1238,7 +1238,7 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
             ] }));
           }
           if (url.startsWith('/api/sleep-summary')) {
-            return new Response(JSON.stringify({ data: { avg_asleep_minutes: 455, avg_score: 85, nights: 2, stage_share_pct: { deep: 30, rem: 20, light: 45, awake: 5 } } }));
+            return new Response(JSON.stringify({ data: { avg_asleep_minutes: 455, avg_score: 85, nights: 2, stage_nights: 1, overlap_excluded: 1, daily: [{ date: '2026-04-02', value: 450 }, { date: '2026-04-03', value: 460 }], stage_share_pct: { deep: 30, rem: 20, light: 45, awake: 5 } } }));
           }
           if (url.startsWith('/api/records')) {
             const goal = Number(new URL('http://x' + url).searchParams.get('step_goal') || 8000);
@@ -1282,6 +1282,9 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
         const { default: sleep } = await import('./js/views/sleep.js');
         sleep.init(sleepRoot);
         await sleep.load(sleepRoot);
+        assert.ok(urls.some((u) => u.startsWith('/api/sleep-summary') && u.includes('include_daily=true')));
+        assert.ok(sleepRoot.innerHTML.includes('分期覆盖 1 / 2 晚'));
+        assert.ok(sleepRoot.innerHTML.includes('已排除 1 条重叠记录'));
         const beforeSwitch = urls.length;
         sleepListeners.get('keydown')({ key: 'Enter', preventDefault() {}, target: { closest: () => rows[0] } });
         assert.equal(urls.length, beforeSwitch);

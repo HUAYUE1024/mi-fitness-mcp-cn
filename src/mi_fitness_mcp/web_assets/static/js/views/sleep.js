@@ -13,9 +13,9 @@ const nightDate = (s) => s.end_at.slice(0, 10);
 
 function nightDetailMarkup(sel) {
   return html`
-    <div class="card-head"><div><h2>${weekday(sel.start_at.slice(0, 10))}夜晚的分期</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，共 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : ''}</div>
-    <div id="c-hyp" class="chart">${sel.stages?.length ? '' : empty('这一晚没有分期数据', '', 'moon')}</div>
-    <ul class="legend" style="margin-top:16px">${(sel.stages?.length ? ['deep', 'rem', 'light', 'awake'] : []).map((k) => {
+    <div class="card-head"><div><h2>${weekday(nightDate(sel))}醒来的睡眠</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，共 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : ''}</div>
+    <div id="c-hyp" class="chart">${sel.stages?.length ? '' : empty('这一晚没有分期数据', '仅计睡眠时长，不推算深睡或浅睡。', 'moon')}</div>
+    <ul class="legend" style="margin-top:16px">${['deep', 'rem', 'light', 'awake'].filter((k) => sel.stages?.some((x) => x.stage === k)).map((k) => {
       const m = sel.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0);
       return html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(m)}</b></li>`;
     })}</ul>`;
@@ -65,7 +65,7 @@ export default {
     const { start, end } = state.range;
     const [list, sum] = await Promise.all([
       get('/api/sleep', { start_date: start, end_date: end, include_naps: false }),
-      get('/api/sleep-summary', { start_date: start, end_date: end }),
+      get('/api/sleep-summary', { start_date: start, end_date: end, include_daily: true }),
     ]);
     if (!root.isConnected || seq !== ui.seq) return;
     const nights = list.ok && Array.isArray(list.data) ? list.data : [];
@@ -93,14 +93,14 @@ export default {
       </div>
 
       <section class="card">
-        <div class="card-head"><div><h2>每晚睡眠时长</h2><p>虚线为 8 小时</p></div></div>
+        <div class="card-head"><div><h2>每晚睡眠时长</h2><p>${s.daily ? '按醒来日统计' : '原始记录，未合并'}${s.overlap_excluded ? ` · 已排除 ${s.overlap_excluded} 条重叠记录` : ''} · 虚线为 8 小时</p></div></div>
         <div id="c-dur"></div>
       </section>
 
       <div class="grid g-main">
         <section class="card" id="night-detail">${nightDetailMarkup(sel)}</section>
         <section class="card">
-          <div class="card-head"><div><h2>平均分期占比</h2><p>整个区间</p></div></div>
+          <div class="card-head"><div><h2>分期占比（含清醒）</h2><p>${s.stage_nights != null ? `分期覆盖 ${s.stage_nights} / ${s.nights} 晚` : '仅统计有分期的记录'}</p></div></div>
           ${shareOrder.length ? html`
             ${raw(stack(shareOrder.map((k) => ({ label: NAMES[k], value: share[k], color: COLORS[k] }))))}
             <div class="rows" style="margin-top:18px">${shareOrder.map((k) => html`<div><span class="k" style="display:flex;align-items:center;gap:8px"><i style="width:9px;height:9px;border-radius:3px;background:${raw(COLORS[k])}"></i>${NAMES[k]}</span><span class="v">${share[k]}%</span></div>`)}</div>`
@@ -109,7 +109,7 @@ export default {
       </div>
 
       <section class="card">
-        <div class="card-head"><div><h2>逐晚记录</h2><p>点击或按回车查看当晚分期</p></div></div>
+        <div class="card-head"><div><h2>逐晚记录</h2><p>保留各来源明细，点击或按回车查看分期</p></div></div>
         <div class="table-wrap"><table class="table"><thead><tr><th>醒来日期</th><th>入睡</th><th>起床</th><th class="r">睡着时长</th><th class="r">评分</th><th style="width:28%">分期</th></tr></thead>
           <tbody>${[...nights].reverse().map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === sel.sleep_id ? raw('aria-selected="true"') : ''}>
             <td>${nightDate(n)} <span class="faint">${weekday(nightDate(n))}</span></td><td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
@@ -118,7 +118,7 @@ export default {
       </section>
     `);
 
-    chart(root.querySelector('#c-dur'), nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes })), {
+    chart(root.querySelector('#c-dur'), s.daily ?? nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes })), {
       type: 'bar', color: 'var(--c-sleep)', ref: 480, height: 240, label: '每晚睡眠时长', fmt: (v) => duration(v),
     });
     if (sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS);

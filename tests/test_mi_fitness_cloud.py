@@ -41,6 +41,8 @@ async def test_sleep_duration_uses_complete_stages_or_span(monkeypatch, caplog, 
     with caplog.at_level("DEBUG"):
         (row,) = await _collect(adapter.iter_sleep_sessions("2026-04-01", "2026-04-02"))
     assert (row.duration_minutes, row.time_asleep_minutes, row.time_awake_minutes) == (total, sleep, total - sleep)
+    if reason != "stages":
+        assert not row.stages
     assert f"method={reason}" in caplog.text
     assert str(base) not in caplog.text
 
@@ -359,9 +361,10 @@ def test_sleep_stage_codes_match_verified_mapping():
     assert adapter._sleep_stage_name(3) == "light"
     assert adapter._sleep_stage_name(4) == "rem"
     assert adapter._sleep_stage_name(5) == "awake"
-    assert adapter._sleep_stage_name(1) == "light"
-    assert adapter._sleep_stage_name(None) == "light"
-    assert adapter._sleep_stage_name("bad") == "light"
+    assert adapter._sleep_stage_name(1) is None
+    assert adapter._sleep_stage_name(None) is None
+    assert adapter._sleep_stage_name("bad") is None
+    assert adapter._sleep_stage_name(6) is None
 
 
 @pytest.mark.asyncio
@@ -632,8 +635,8 @@ def test_sleep_stage_unverified_code_logs_warning_once(caplog):
     adapter = MiFitnessCloudAdapter(user_id="u1", pass_token="p1")
     MiFitnessCloudAdapter._UNVERIFIED_SLEEP_STAGE_WARNED.discard(1)
     with caplog.at_level(logging.WARNING):
-        assert adapter._sleep_stage_name(1) == "light"
-        assert adapter._sleep_stage_name(1) == "light"
+        assert adapter._sleep_stage_name(1) is None
+        assert adapter._sleep_stage_name(1) is None
     warnings = [r for r in caplog.records if "unverified Mi Fitness sleep stage" in r.message]
     assert len(warnings) == 1
 
@@ -830,3 +833,45 @@ async def test_health_error_omits_upstream_data(monkeypatch):
     assert not await adapter.health_check(force=True)
     assert adapter.last_error and "fixture-sensitive-data" not in adapter.last_error
     assert adapter.is_connected()
+
+
+@pytest.mark.parametrize("state,reported,net", [(6, 91, 91), (6, 3600, 90), (3, 91, 91)])
+async def test_sleep_subminute_cloud_totals_require_consistent_evidence(monkeypatch, state, reported, net):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    monkeypatch.setattr(adapter, "is_connected", lambda: True)
+    base = 1775000000
+    end = base + 6000 + 35
+
+    async def fetch(*_):
+        return [{"time": end, "value": {
+            "bedtime": base, "wake_up_time": end, "duration": reported,
+            "sleep_awake_duration": 10, "sleep_light_duration": 91 if state == 3 else 0,
+            "sleep_deep_duration": 0, "items": [
+                {"start_time": base + 600, "end_time": end, "state": state},
+                {"start_time": base, "end_time": base + 600, "state": 5},
+            ],
+        }}]
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    row, = await _collect(adapter.iter_sleep_sessions("2026-04-01", "2026-04-02"))
+    assert not row.is_nap
+    assert (row.duration_minutes, row.time_asleep_minutes, row.time_awake_minutes) == (net + 10, net, 10)
+    assert [(s.stage, s.minutes) for s in row.stages] == ([("awake", 10), ("light", 91)] if state == 3 else [])
+
+
+async def test_unknown_sleep_stage_does_not_invent_light_or_ignore_timed_awake(monkeypatch):
+    adapter = MiFitnessCloudAdapter(user_id="fixture")
+    monkeypatch.setattr(adapter, "is_connected", lambda: True)
+    base = 1775000000
+
+    async def fetch(*_):
+        return [{"time": base + 3600, "value": {
+            "bedtime": base, "wake_up_time": base + 3600, "sleep_deep_duration": 0,
+            "items": [{"start_time": base, "end_time": base + 3000, "state": 6},
+                      {"start_time": base + 3000, "end_time": base + 3600, "state": 5}],
+        }}]
+
+    monkeypatch.setattr(adapter, "_fetch_key", fetch)
+    row, = await _collect(adapter.iter_sleep_sessions("2026-04-01", "2026-04-02"))
+    assert not row.is_nap and not row.stages
+    assert row.time_asleep_minutes == 50 and row.time_awake_minutes == 10

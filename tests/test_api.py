@@ -177,7 +177,11 @@ def test_analytics_endpoints_return_data(client):
     w = window(client)
     assert client.get("/api/overview").json()["data"]["date"]
     assert client.get("/api/report", params=w).json()["data"]["metrics"]["total_steps"] >= 0
-    assert client.get("/api/sleep-summary", params=w).json()["data"]["nights"] > 0
+    summary = client.get("/api/sleep-summary", params=w).json()["data"]
+    assert summary["nights"] > 0 and "daily" not in summary
+    daily = client.get("/api/sleep-summary", params={**w, "include_daily": True}).json()["data"]["daily"]
+    assert len(daily) == summary["nights"]
+    assert round(sum(p["value"] for p in daily) / len(daily)) == summary["avg_asleep_minutes"]
     assert client.get("/api/heart-rate-summary", params=w).json()["data"]["days"]
     assert client.get("/api/records").json()["data"]["step_goal"] == 8000
     assert client.get("/api/gaps", params=w).json()["count"] == 5

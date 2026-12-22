@@ -348,13 +348,15 @@ async def get_report(
 
 
 @router.get("/api/sleep-summary")
-async def get_sleep_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+async def get_sleep_summary(
+    request: Request, start_date: Date, end_date: Date, include_daily: bool = False,
+) -> Response:
     return await _cached_json(
         request,
         "sleep_summary",
-        {"start_date": start_date, "end_date": end_date},
+        {"start_date": start_date, "end_date": end_date, "include_daily": include_daily},
         end_date,
-        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date)},
+        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date, include_daily=include_daily)},
     )
 
 

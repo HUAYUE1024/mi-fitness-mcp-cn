@@ -150,6 +150,8 @@ mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 
 有明确日期时可用 `mi-fitness-mcp sync --start-date 2026-11-01 --end-date 2026-11-30`。如果 App 有记录而本地没有，先确认手环已同步至 App、账号与区域一致、查询日期落在本地覆盖区间，再检查该类型是否提示 `incomplete`。缺测本身无法区分未佩戴、未开启监测和未同步。
 
+**同步完成不等于有读数。** `doctor` 列出的是适配器可以请求的类型，不是账号已上传的项目。同步结果中「未变 N」表示已有记录或未采用的版本；新增、更新、未变均为 0 表示这次范围没有可用记录，不是测量值为 0。用 `get_data_coverage` 查每类最近记录日，再与同步游标、手机 App 对照。日常活动不等于专项运动，异常心搏事件也不是普通心率。
+
 ---
 
 ## Personal Agent：Dot、Muse、Grok Bot / Gorkbot
@@ -311,6 +313,9 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 - **展示与变化率分开。** 展示值和曲线保留今天读数，以便看到当前进度。查截至今天的 7 天步数，变化率、亮点和基线差只用两期对应的前 6 个已结束日。已醒的主睡眠和称重可用今天实测值；运动另排除上传宽限期。实际日期见 `comparison.period` 和分组例外 `comparison.metric_periods`，实际数值见报告 `comparison.metrics/previous_metrics` 或上下文的 `comparison_value/comparison_previous_value`。无裁剪时直接比较两期值；单日洞察等当天结束后给差值。
 - Web 一次请求取四条指标，切图不再请求。REST 示例：`GET /api/report?start_date=2026-11-01&end_date=2026-11-30&chart_metric=all`。MCP `get_period_report` 可传相同参数，建议只取所需的 `steps`、`workout_minutes`、`avg_heart_rate` 或 `sleep_minutes`。省略 `chart_metric` 保持原报告。常规每日图限本期 1–366 天，无图汇总上限 3660 天。只选一张图默认只查对应指标组；也可显式指定 `metrics`（REST 用逗号分隔，MCP 用数组）。
 - `daily.<指标>.current` 和 `previous` 分别从本期、上期首日开始，按自然日对齐。无记录为 `null`，不插值；明确的 0 保留。运动按开始日合计分钟，未记录训练不等于确认休息。普通心率按样本平均，睡眠按醒来日统计主睡眠的平均分钟数（不含小睡）；区间报告、趋势和个人基线沿用同一日值。同步期间可能读到不同批次，需一致对照时请在同步完成后刷新。
+- **睡眠时长与分期是两种证据。** 净睡眠扣除清醒时间。只有已识别、连续且覆盖全段的分期才画图；无法识别的状态（包括 `6`）不算浅睡，也不意味着深睡为零。分期占比含清醒，按有分期的分钟加权；`stage_nights` 是有分期的醒来日数，可能远少于有时长的晚数。Web 的 `/api/sleep-summary?include_daily=true` 需同时传起止日期，返回与汇总同源的逐日值。
+- 同一醒来日两条主睡眠重叠超过**两者各自时长的一半**时，统计优先采用分期更完整的版本，再比较净时长；这是一条去重规则，不是设备来源鉴定。被排除的条数见 `overlap_excluded`；不同起点的明细仍保留。独立主睡眠按日内平均，不拼成一段。
+- 旧库无法从已存的“浅睡”反推原状态。升级后按需运行 `mi-fitness-mcp sync --type sleep --start-date 2026-04-01 --end-date 2026-04-30`（换成待核对的日期）。只在同步时依据云端证据更新，离线打开旧库不批量改写。
 - Agent 可先调 `get_data_coverage({"include_fields":true,"data_types":["workouts","body_measurements"]})`，或访问 `GET /api/coverage?include_fields=true`。新增的 `field_counts` 是当前账号本地各数值字段的非空**行数**，不是有效天数；步数需满足记录标记，其他字段可能含历史默认值。只统计已有表数据，不联网，不代表设备或云端一定支持某字段。
 - 只问步数时用 `get_health_context({"metrics":["steps"],"days":30,"detail":"compact"})`，无需读取睡眠、心率等无关表；`full` 只保留所选指标之间的关联。`query_workouts` 的 `compact` 只返回类型、开始时间、时长及有记录的距离、热量；可用 `fields` 指定其他字段。
 

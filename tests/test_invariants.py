@@ -347,6 +347,11 @@ async def test_sleep_partition_duration_and_order_invariance(monkeypatch):
             asleep = (lengths[0] + lengths[2]) // 60 if delta == 0 else sum(lengths) // 60 - 1
             assert rec.time_asleep_minutes == asleep
             assert rec.duration_minutes == sum(lengths) // 60 == rec.time_asleep_minutes + rec.time_awake_minutes
+            if delta:
+                assert not rec.stages
+            else:
+                assert sum(stage.minutes for stage in rec.stages) == rec.duration_minutes
+                assert sum(stage.minutes for stage in rec.stages if stage.stage == "awake") == rec.time_awake_minutes
 
 
 def test_circular_mean_is_permutation_invariant_including_zero_resultant():

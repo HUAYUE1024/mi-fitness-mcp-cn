@@ -18,7 +18,7 @@ if TYPE_CHECKING:
 
     from mi_fitness_mcp.models import SleepSession
 
-_SLEEP_COLUMNS = "id, start_at, end_at, time_asleep_minutes, sleep_score, collected_at, stages"
+_SLEEP_COLUMNS = "id, start_at, end_at, duration_minutes, time_asleep_minutes, sleep_score, collected_at, stages"
 _MINUTE = timedelta(minutes=1)
 _EPOCH = timedelta(days=date(1970, 1, 1).toordinal())
 _TimeKey = tuple[bool, timedelta]
@@ -37,11 +37,13 @@ def _time_key(value: datetime | str | None) -> _TimeKey | None:
 
 
 def _bedtime_and_span(
-    start: datetime | str, end: datetime | str,
+    start: datetime | str, end: datetime | str, duration: int | None = None,
 ) -> tuple[_TimeKey | None, int]:
     bed, wake = _time_key(start), _time_key(end)
     if bed is not None and wake is not None and bed[0] == wake[0] and bed[1] < wake[1]:
-        return bed, (wake[1] - bed[1]) // _MINUTE
+        span, remainder = divmod(wake[1] - bed[1], _MINUTE)
+        # A corroborated device total can round a fractional minute up.
+        return bed, span + 1 if remainder and duration == span + 1 else span
     return None, 0
 
 
@@ -55,9 +57,9 @@ def _stage_detail(stages: list[tuple[str, int]], span: int) -> int:
     return 3 if "rem" in names else 2 if "deep" in names else 1
 
 
-def _stored_stages(raw: str | None) -> list[tuple[str, int]]:
+def _stored_stages(raw: str | list | None) -> list[tuple[str, int]]:
     with suppress(ValueError, TypeError, RecursionError):
-        stages = json.loads(raw or "[]")
+        stages = raw if isinstance(raw, list) else json.loads(raw or "[]")
         if isinstance(stages, list):
             return [
                 (stage["stage"], stage["minutes"]) for stage in stages
@@ -65,6 +67,40 @@ def _stored_stages(raw: str | None) -> list[tuple[str, int]]:
                 and type(stage.get("minutes")) is int and stage["minutes"] > 0
             ]
     return []
+
+
+def select_main_sleep(sessions: list[dict]) -> list[dict]:
+    """Resolve competing views of a night for analytics, never delete detail rows."""
+    days: dict[str, list[int]] = defaultdict(list)
+    for i, session in enumerate(sessions):
+        days[session["end_at"][:10]].append(i)
+
+    excluded = set()
+    for indices in days.values():
+        if len(indices) < 2:
+            continue
+        candidates = []
+        for i in indices:
+            row = sessions[i]
+            bed, span = _bedtime_and_span(row["start_at"], row["end_at"], row["duration_minutes"])
+            if bed is None:
+                continue
+            wake = _time_key(row["end_at"])
+            detail = _stage_detail(_stored_stages(row.get("stages")), span)
+            priority = detail, row["time_asleep_minutes"], bool(row.get("sleep_score")), row.get("sleep_id") or ""
+            candidates.append((priority, bed, wake, i))
+        # ponytail: quadratic only within one wake date (usually 1–2 sessions).
+        # Use an interval index if high-frequency sources start reporting sleep.
+        kept = []
+        for _, (aware, start), (_, end), i in sorted(candidates, reverse=True):
+            if any(
+                aware == other_aware and 2 * (min(end, b) - max(start, a)) > max(end - start, b - a)
+                for other_aware, a, b in kept
+            ):
+                excluded.add(i)
+            else:
+                kept.append((aware, start, end))
+    return [s for i, s in enumerate(sessions) if i not in excluded] if excluded else sessions
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,14 +146,29 @@ def _stored_candidates(
         if row is not None:
             rows[record_id] = row
 
+    # Only a re-read of the exact same record and interval can invalidate
+    # historical estimates. Do not weaken dedup for other sources or shorter replays.
+    revisions = {
+        (rec.id, candidate.bed, _time_key(rec.end_at)): rec
+        for rec, candidate in zip(records, incoming, strict=True) if candidate.bed is not None
+    }
     matched = {}
     for record_id, row in rows.items():
-        bed, span = _bedtime_and_span(row["start_at"], row["end_at"])
+        bed, span = _bedtime_and_span(row["start_at"], row["end_at"], row["duration_minutes"])
         if record_id not in ids and bed not in beds:
             continue
         asleep = row["time_asleep_minutes"]
+        detail = _stage_detail(_stored_stages(row["stages"]), span)
+        revision = revisions.get((record_id, bed, _time_key(row["end_at"])))
+        if revision and (
+            row["duration_minutes"] != span
+            or (revision.unclassified_stages and detail <= 1)
+        ):
+            # Old decoders called unknown stages "light". Their apparent
+            # detail must not beat the corrected, explicitly unclassified version.
+            detail = -1
         matched[record_id] = _Candidate(
-            record_id, bed, _stage_detail(_stored_stages(row["stages"]), span),
+            record_id, bed, detail,
             min(span, max(0, asleep)) if type(asleep) is int else 0,
             _time_key(row["collected_at"]), row["sleep_score"] is not None,
         )
@@ -137,7 +188,7 @@ def write_sleep_sessions(
     for user_id, batch in by_user.items():
         incoming = []
         for record in batch:
-            bed, span = _bedtime_and_span(record.start_at, record.end_at)
+            bed, span = _bedtime_and_span(record.start_at, record.end_at, record.duration_minutes)
             incoming.append(_Candidate(
                 record.id, bed,
                 _stage_detail([(stage.stage, stage.minutes) for stage in record.stages if stage.minutes > 0], span),

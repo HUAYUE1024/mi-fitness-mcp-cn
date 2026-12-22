@@ -33,6 +33,7 @@ from mi_fitness_mcp.services.query_service import (
 from mi_fitness_mcp.storage import validate_date
 from mi_fitness_mcp.storage.queries import timestamp_key
 from mi_fitness_mcp.storage.schema import TABLES
+from mi_fitness_mcp.storage.sleep import select_main_sleep
 
 DEFAULT_GAP_TYPES = ("daily_activity", "heart_rate", "sleep", "spo2", "stress")
 DEFAULT_CONTEXT_METRICS = ("sleep", "steps", "heart_rate", "stress", "spo2")
@@ -149,9 +150,12 @@ class AnalyticsService(QueryService):
     """QueryService plus derived insights. Same constructor, same data scope."""
 
     @staticmethod
-    def _summarize_sleep_sessions(sessions: list[dict[str, Any]]) -> dict[str, Any]:
+    def _summarize_sleep_sessions(sessions: list[dict[str, Any]], *, include_daily: bool = False) -> dict[str, Any]:
         if not sessions:
-            return {"nights": 0}
+            return {"nights": 0, "daily": []} if include_daily else {"nights": 0}
+        original_count = len(sessions)
+        sessions = select_main_sleep(sessions)
+        stage_days = set()
         stage_minutes: dict[str, int] = {}
         for session in sessions:
             for stage in session.get("stages") or []:
@@ -160,6 +164,7 @@ class AnalyticsService(QueryService):
                     and stage.get("stage")
                     and (stage.get("minutes") or 0) > 0
                 ):
+                    stage_days.add(session["end_at"][:10])
                     stage_minutes[stage["stage"]] = (
                         stage_minutes.get(stage["stage"], 0) + int(stage["minutes"])
                     )
@@ -173,10 +178,13 @@ class AnalyticsService(QueryService):
         nightly = main_sleep_by_day(sessions)
         return {
             "nights": len(nightly),
+            **({"daily": [{"date": d, "value": v} for d, v in sorted(nightly.items())]} if include_daily else {}),
+            "stage_nights": len(stage_days),
+            "overlap_excluded": original_count - len(sessions),
             "aggregation": REPORT_CHARTS["sleep_minutes"],
             "avg_asleep_minutes": round(statistics.fmean(nightly.values())),
             "avg_duration_minutes": round(
-                statistics.fmean(s["duration_minutes"] for s in sessions)
+                statistics.fmean(main_sleep_by_day(sessions, "duration_minutes").values())
             ),
             "avg_score": _round(statistics.fmean(scores)) if scores else None,
             "avg_bedtime": _clock(avg_bed),
@@ -189,7 +197,7 @@ class AnalyticsService(QueryService):
         }
 
     def get_sleep_summary(
-        self, start_date: str, end_date: str, *, force_refresh: bool = False
+        self, start_date: str, end_date: str, *, force_refresh: bool = False, include_daily: bool = False
     ) -> dict[str, Any]:
         """睡眠均值、各阶段占比与作息规律（入睡时间的离散程度越小越规律）。"""
         validate_date(start_date, "start_date")
@@ -198,12 +206,13 @@ class AnalyticsService(QueryService):
             raise ValueError("start_date must not be after end_date")
         return self._cached(
             "sleep_summary",
-            {"s": start_date, "e": end_date},
+            {"s": start_date, "e": end_date, "daily": include_daily},
             end_date,
             lambda: self._summarize_sleep_sessions(
                 self.get_sleep_sessions(
                     start_date, end_date, include_naps=False, force_refresh=force_refresh
-                )
+                ),
+                include_daily=include_daily,
             ),
             force_refresh=force_refresh,
         )
@@ -406,14 +415,17 @@ class AnalyticsService(QueryService):
                     "km", dates)
                 put("total_active_kcal", round(sum(d["active_kcal"] for d in rows)) if rows else None, "kcal", dates)
         if "sleep" in wanted:
-            sessions = self.get_sleep_sessions(
-                start, end, include_naps=False, include_stages=summary, force_refresh=force_refresh,
-            )
-            nights = main_sleep_by_day(sessions)
+            sessions = self.get_sleep_sessions(start, end, include_naps=False, force_refresh=force_refresh)
+            selected = select_main_sleep(sessions)
+            nights = main_sleep_by_day(selected)
             cov["sleep_days"] = len(nights)
             mean = round(statistics.fmean(nights.values())) if nights else None
             put("avg_sleep_minutes", mean, "min/night", nights)
-            evidence["avg_sleep_minutes"]["aggregation"] = REPORT_CHARTS["sleep_minutes"]
+            evidence["avg_sleep_minutes"].update(
+                aggregation=REPORT_CHARTS["sleep_minutes"],
+                overlap_excluded=len(sessions) - len(selected),
+                stage_nights=len({s["end_at"][:10] for s in selected if s.get("stages")}),
+            )
             if summary:
                 result["sleep"] = self._summarize_sleep_sessions(sessions)
         if "heart_rate" in wanted:
@@ -499,22 +511,10 @@ class AnalyticsService(QueryService):
             today = next((d for d in week_days if d["date"] == day), None)
             steps = _step_stats(week_days, week_start, day)
 
-            night = next(
-                (
-                    s
-                    for s in reversed(
-                        self.get_sleep_sessions(
-                            sleep_start,
-                            day,
-                            False,
-                            compact_stages=True,
-                            force_refresh=force_refresh,
-                        )
-                    )
-                    if s["end_at"][:10] == day
-                ),
-                None,
+            sessions = self.get_sleep_sessions(
+                sleep_start, day, False, compact_stages=True, force_refresh=force_refresh,
             )
+            night = next((s for s in reversed(select_main_sleep(sessions)) if s["end_at"][:10] == day), None)
 
             def latest(data_type: str, column: str, where: dict | None = None) -> Any:
                 rows = self.db.query_latest(

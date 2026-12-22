@@ -21,20 +21,20 @@ class SleepRecords:
 
     _SLEEP_STAGES = {2: "deep", 3: "light", 4: "rem", 5: "awake"}
 
-    def _sleep_stage_name(self, state: Any) -> str:
+    def _sleep_stage_name(self, state: Any) -> str | None:
         # Verified against Mi Fitness CN cloud top-level sleep_deep/light/rem/awake
-        # durations: 2=deep, 3=light, 4=rem, 5=awake (unobserved 1 falls back to light).
+        # durations: 2=deep, 3=light, 4=rem, 5=awake (other codes have no verified stage).
         try:
             code = int(state)
-        except Exception:
-            return "light"
+        except (TypeError, ValueError, OverflowError):
+            return None
         name = self._SLEEP_STAGES.get(code)
         if name is not None:
             return name
         if code not in self._UNVERIFIED_SLEEP_STAGE_WARNED:
             self._UNVERIFIED_SLEEP_STAGE_WARNED.add(code)
-            logger.warning("Observed an unverified Mi Fitness sleep stage; displaying it as 'light'")
-        return "light"
+            logger.warning("Observed an unverified Mi Fitness sleep stage; omitting the stage breakdown")
+        return None
 
     async def iter_sleep_sessions(
         self,
@@ -78,7 +78,7 @@ class SleepRecords:
             stage_asleep_sum = sum(v for v in stage_values if v is not None)
 
             stages: list[SleepStage] = []
-            intervals: list[tuple[int, int, str]] = []
+            intervals: list[tuple[int, int, str | None]] = []
             segments = payload.get("items")
             if segments not in (None, "") and not isinstance(segments, list):
                 raise InvalidRecordError("invalid_field_type", field="items", expected="array", received=segments)
@@ -92,30 +92,52 @@ class SleepRecords:
                 if start is None or end is None or start >= end:
                     complete = False
                     continue
-                if state not in self._SLEEP_STAGES:
-                    complete = False
-                stage = self._sleep_stage_name(state)
-                intervals.append((start, end, stage))
-                if (minutes := (end - start) // 60):
-                    stages.append(SleepStage(stage=stage, minutes=minutes))
+                intervals.append((start, end, self._sleep_stage_name(state)))
 
-            # A complete partition has neither gaps nor overlaps and spans the recorded session.
+            # Only a partition of known states can support a hypnogram. A coarse
+            # timeline (e.g. codes 5/6) may still establish time spent awake.
+            intervals.sort(key=lambda item: item[0])
             cursor = sleep_start
-            for start, end, _ in sorted(intervals):
+            for start, end, _ in intervals:
                 if start != cursor:
                     complete = False
                     break
                 cursor = end
-            if complete and cursor == sleep_end:
-                duration_minutes = sum(end - start for start, end, _ in intervals) // 60
-                asleep_minutes = sum(end - start for start, end, stage in intervals if stage != "awake") // 60
-                awake_minutes = duration_minutes - asleep_minutes
-                method = "stages"
+            complete = complete and cursor == sleep_end
+            unclassified = any(stage is None for _, _, stage in intervals)
+            awake_seconds = sum(end - start for start, end, stage in intervals if stage == "awake")
+            span_seconds = sleep_end - sleep_start
+            if complete and (not unclassified or reported_awake is None):
+                asleep_minutes = (span_seconds - awake_seconds) // 60
+                awake_minutes = span_minutes - asleep_minutes
+                method = "stages" if not unclassified else "span_timed_awake"
             else:
-                duration_minutes = span_minutes
                 awake_minutes = min(span_minutes, reported_awake or 0)
-                asleep_minutes = duration_minutes - awake_minutes
+                asleep_minutes = span_minutes - awake_minutes
                 method = "span_inconsistent_stages" if segments else "span_missing_stages"
+
+            # Accept the cloud's extra rounded minute only with corroborating
+            # awake time and a fractional span. Never trust duration in isolation.
+            reported = self._optional_int(payload.get("duration"), field="duration")
+            if (
+                reported == asleep_minutes + 1 and reported_awake == awake_minutes
+                and span_seconds > 0 and span_seconds % 60
+                and (not complete or unclassified or stage_asleep_sum == reported)
+            ):
+                asleep_minutes = reported
+            duration_minutes = asleep_minutes + awake_minutes
+            if complete and not unclassified:
+                # Carry fractions separately so stage totals reconcile with the
+                # displayed asleep/awake minutes even for sub-minute intervals.
+                carry = {
+                    True: max(0, awake_minutes * 60 - awake_seconds),
+                    False: max(0, asleep_minutes * 60 - (span_seconds - awake_seconds)),
+                }
+                for start, end, stage in intervals:
+                    awake = stage == "awake"
+                    minutes, carry[awake] = divmod(end - start + carry[awake], 60)
+                    if minutes:
+                        stages.append(SleepStage(stage=stage, minutes=minutes))
             logger.debug("Mi Fitness sleep duration method=%s", method)
 
             explicit_nap = self._parse_optional_bool(payload.get("is_nap"))
@@ -127,7 +149,7 @@ class SleepRecords:
                 # so legacy payloads that omit stage metadata are not misclassified as naps.
                 is_nap = (
                     has_stage_totals
-                    and not stages
+                    and not segments
                     and asleep_minutes < 180
                     and stage_asleep_sum == 0
                 )
@@ -151,4 +173,5 @@ class SleepRecords:
                 or self._optional_int(payload.get("sleep_score"), field="sleep_score", max_value=100),
                 is_nap=is_nap,
                 stages=stages,
+                unclassified_stages=unclassified,
             )

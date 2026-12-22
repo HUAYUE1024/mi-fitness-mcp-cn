@@ -62,6 +62,8 @@ class SleepSession(BaseEntity):
     sleep_score: int | None = Field(None, ge=0, le=100, description="Sleep quality score")
     is_nap: bool = Field(default=False, description="Whether this is a nap")
     stages: list[SleepStage] = Field(default_factory=list, description="Sleep stages breakdown")
+    # Transient resync evidence: unknown stage codes are not a missing payload.
+    unclassified_stages: bool = Field(default=False, exclude=True, repr=False)
 
 
 class Workout(BaseEntity):

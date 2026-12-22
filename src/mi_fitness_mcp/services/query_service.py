@@ -28,6 +28,7 @@ from mi_fitness_mcp.constants import (
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
+from mi_fitness_mcp.storage.sleep import select_main_sleep
 
 T = TypeVar("T")
 _SLEEP_BASE_COLS = (
@@ -217,11 +218,11 @@ def workout_total(values: Iterable[float], evidence: dict) -> float | None:
     return round(total / 1000, 3) if evidence["unit"] == "km" else round(total, 2)
 
 
-def main_sleep_by_day(sessions: list[dict]) -> dict[str, int]:
-    """Mean main-session minutes per wake date. Callers request non-naps only."""
+def main_sleep_by_day(sessions: list[dict], field: str = "time_asleep_minutes") -> dict[str, int]:
+    """Mean per wake date, after resolving overlaps and excluding naps."""
     nights: dict[str, list[int]] = {}
     for session in sessions:
-        nights.setdefault(session["end_at"][:10], []).append(session["time_asleep_minutes"])
+        nights.setdefault(session["end_at"][:10], []).append(session[field])
     return {day: round(sum(v) / len(v)) for day, v in nights.items()}
 
 
@@ -968,9 +969,9 @@ class QueryService:
             ]
         if data_type == "sleep" and column == "time_asleep_minutes":
             sessions = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, include_stages=False, force_refresh=force_refresh,
+                start_date, end_date, include_naps=False, force_refresh=force_refresh,
             )
-            return sorted(main_sleep_by_day(sessions).items())
+            return sorted(main_sleep_by_day(select_main_sleep(sessions)).items())
         if how == "latest":
             where = {"sample_type": "resting"} if is_resting else None
             params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}

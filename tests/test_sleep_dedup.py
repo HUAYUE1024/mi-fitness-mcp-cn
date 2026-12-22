@@ -9,6 +9,7 @@ import pytest
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.models import SleepSession
+from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.sync_service import SyncService
 from mi_fitness_mcp.storage import TABLES, Database
 
@@ -372,3 +373,76 @@ async def test_sleep_resync_reconciles_duplicates_in_existing_schema(tmp_path, m
             assert conn.execute("SELECT sql FROM sqlite_master WHERE name = 'sleep_sessions'").fetchone()[0] == (
                 TABLES["sleep"].ddl().replace("IF NOT EXISTS ", "", 1)
             )
+
+
+@pytest.mark.parametrize("old_stages,legacy_minutes", [
+    ([("light", 90), ("awake", 10)], 100),
+    ([("light", 60), ("rem", 40)], 65),
+])
+async def test_resync_unclassified_sleep_replaces_legacy_estimates(db, monkeypatch, old_stages, legacy_minutes):
+    # The legacy mapper guessed light/REM; neither is supported by the new payload.
+    sample = _cloud_sleep(stages=[(6, 40), (5, 10), (6, 50)])
+    value = json.loads(sample["value"])
+    value.update(sleep_deep_duration=0, sleep_light_duration=0, sleep_awake_duration=10, duration=90)
+    sample["value"] = value
+    key = "mi_fitness_sleep_" + _sleep_id(sample)
+    stale = _session(key, datetime.fromtimestamp(BED, ZONE), 100, old_stages).model_copy(update={
+        "duration_minutes": legacy_minutes, "time_asleep_minutes": legacy_minutes - 10, "time_awake_minutes": 10,
+    })
+    db.upsert("sleep", [stale])
+    sync = _sync(monkeypatch, db, [sample])
+    result = await sync.sync_data_type("sleep", DAY, DAY)
+    assert (result["updated"], result["added"]) == (1, 0)
+    row, = _rows(db)
+    assert (row["duration_minutes"], row["time_asleep_minutes"], row["time_awake_minutes"]) == (100, 90, 10)
+    assert not row["is_nap"] and not json.loads(row["stages"])
+    assert (await sync.sync_data_type("sleep", DAY, DAY))["skipped"] == 1
+    assert db.get_sync_state("fixture", "sleep")["completed_through"] == DAY
+    summary = AnalyticsService(db, "fixture").get_sleep_summary(DAY, DAY)
+    assert summary["nights"] == 1 and summary["stage_nights"] == 0 and summary["stage_share_pct"] == {}
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+def test_overlapping_main_sleep_counts_once_without_erasing_sources(db, reverse):
+    start = datetime.fromtimestamp(BED, ZONE)
+    full = _session("wearable", start, 360, [("deep", 80), ("rem", 80), ("light", 200)])
+    coarse = _session("coarse", start + timedelta(minutes=100), 420)
+    nap = _session("nap", start + timedelta(minutes=30), 30).model_copy(update={"is_nap": True})
+    later = _session("separate", start + timedelta(days=1), 240)
+    rows = [full, coarse, nap, later]
+    db.upsert("sleep", rows[::-1] if reverse else rows)
+    q = AnalyticsService(db, "fixture")
+    assert len(q.get_sleep_sessions(DAY, NEXT_DAY)) == 4
+    assert q.get_sleep_summary(DAY, NEXT_DAY, include_daily=True)["daily"] == [
+        {"date": DAY, "value": 360}, {"date": NEXT_DAY, "value": 240},
+    ]
+    assert q.get_overview(DAY)["sleep_last_night"]["sleep_id"] == "wearable"
+    s = q.get_sleep_summary(DAY, NEXT_DAY)
+    assert s["nights"] == 2 and s["avg_asleep_minutes"] == s["avg_duration_minutes"] == 300
+    assert s["stage_nights"] == 1 and s["overlap_excluded"] == 1
+    report = q.get_period_report(DAY, NEXT_DAY, chart_metric="sleep_minutes")
+    assert report["metrics"]["avg_sleep_minutes"] == 300
+    assert report["daily"]["sleep_minutes"]["current"] == [360, 240]
+    for detail in ("summary", "compact", "full"):
+        result = q.get_health_context(start_date=DAY, end_date=NEXT_DAY, metrics=["sleep"],
+                                      detail=detail, compare="none", include_baseline=False)
+        assert result["metrics"]["sleep"]["value"] == 300
+        assert result["evidence"]["sleep"]["stage_nights"] == 1
+    assert db.count("sleep", "fixture", DAY, NEXT_DAY) == 4
+
+
+def test_short_intersection_is_not_evidence_of_duplicate_sleep(db):
+    start = datetime.fromtimestamp(BED, ZONE)
+    db.upsert("sleep", [_session("first", start, 240), _session("next", start + timedelta(minutes=220), 120)])
+    s = AnalyticsService(db, "fixture").get_sleep_summary(DAY, DAY)
+    assert s["avg_asleep_minutes"] == 180 and s["overlap_excluded"] == 0
+
+
+async def test_coarse_replay_does_not_erase_consistent_verified_stages(db, monkeypatch):
+    records = [_cloud_sleep(stages=FULL_STAGES)]
+    sync = _sync(monkeypatch, db, records)
+    await sync.sync_data_type("sleep", DAY, DAY)
+    before = _rows(db)
+    records[:] = [_cloud_sleep(stages=[(6, sum(m for _, m in FULL_STAGES))])]
+    assert (await sync.sync_data_type("sleep", DAY, DAY))["skipped"] == 1
+    assert _rows(db) == before
