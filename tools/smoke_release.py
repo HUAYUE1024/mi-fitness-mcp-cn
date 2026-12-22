@@ -197,8 +197,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         prompts = (await client.list_prompts()).prompts
         prompt_names = {p.name for p in prompts}
         assert {"morning_brief", "weekly_review", "sleep_audit", "training_load_check"}.issubset(prompt_names)
-        got_prompt = await client.get_prompt("morning_brief", {})
+        got_prompt = await client.get_prompt("morning_brief", {"date": "2024-03-01"})
         assert got_prompt.messages and "get_health_context" in got_prompt.messages[0].content.text
+        assert 'end_date="2024-02-29"' in got_prompt.messages[0].content.text
         for name, (args, metric) in evidence_tools.items():
             assert schemas.get(name), f"Missing output_schema for {name}"
             result = await client.call_tool(name, args)
@@ -254,6 +255,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         ):
             response = await client.call_tool(name, args)
             assert not response.is_error and response.content[0].text.startswith("demo ")
+            if name == "query_metric_series":
+                text = response.content[0].text
+                assert all(f"{day}=" in text for day in window.values()) and " steps" in text
             if name == "get_data_coverage":
                 runtime = response.structured_content["data"]["runtime"]
                 assert runtime == {"version": installed, "build_commit": mi_fitness_mcp.build_commit()}

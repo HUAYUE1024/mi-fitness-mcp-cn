@@ -848,7 +848,10 @@ async def test_coverage_bounds_and_all_history_text(demo_server, monkeypatch):
     assert ev["sync"]["eligible_days"] == ev["sync"]["synced_days"] == 2
     future = (await call(name, {**args, "start_date": tomorrow}))["data"]["evidence"]["daily_activity"]
     assert future["sync"]["status"] == "future" and future["sync"]["eligible_days"] == 0
+    assert future["quality"] == "future" and not future["stale"]
     monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    result = await server._on_call_tool(None, SimpleNamespace(name=name, arguments={**args, "start_date": tomorrow}))
+    assert "未来 1 天不计" in result.content[0].text and "0/0" not in result.content[0].text
     response = await server._on_call_tool(None, SimpleNamespace(name=name, arguments={}))
     assert "daily_activity" in response.content[0].text.split(today)[0]
     assert response.structured_content["data"]["runtime"]["build_commit"] in response.content[0].text

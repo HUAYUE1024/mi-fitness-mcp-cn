@@ -130,6 +130,10 @@ def _api_entry_weight(payload: Any) -> int:
     return max(1, size)
 
 
+def _new_response_cache() -> TTLCache:
+    return TTLCache("api_json", copy_on_read=False, budget=(_API_CACHE_MAX_BYTES, _api_entry_weight))
+
+
 def _context_cache_key(user_id: str, pass_token: str, region: str) -> tuple[str, str, str]:
     return (user_id, pass_token, region)
 
@@ -291,11 +295,7 @@ async def lifespan(app: FastAPI):
     app.state.dashboard_sessions = {}
     app.state.dashboard_unlock_attempts = []
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
-    app.state.response_cache = TTLCache(
-        "api_json",
-        copy_on_read=False,
-        budget=(_API_CACHE_MAX_BYTES, _api_entry_weight),
-    )
+    app.state.response_cache = _new_response_cache()
     app.state.key_last_touched = {}
     try:
         yield

@@ -310,8 +310,9 @@ def _agent_text(name: str, payload: dict) -> str:
             if row.get("field_counts") and row["record_count"]:
                 desc += "，字段有值条数 " + ", ".join(f"{k}={v}" for k, v in row["field_counts"].items())
         denom = cov.get("denominator_days", cov["days_in_range"])
-        desc += (f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，'
-                 f'覆盖 {denom - cov["missing_days"]}/{denom} 天，缺 {cov["missing_days"]} 天）')
+        missing = cov["missing_days"]
+        coverage = f"覆盖 {denom - missing}/{denom} 天，缺 {missing} 天" if denom else "暂无可统计覆盖率的日期"
+        desc += f'（quality={ev["quality"]}，data_through={ev["data_through"] or "未知"}，{coverage}）'
         if cov.get("in_progress_days"):
             desc += " 今日进行中" + ("（已有记录）" if ev.get("includes_in_progress_day") else "")
         if cov.get("future_days"):

@@ -32,25 +32,10 @@ STRESS_LEVELS = ["low", "medium", "high"]
 router = APIRouter()
 
 
-_API_CACHE_MAX_BYTES = 16 * 1024 * 1024
-_API_CACHE_MAX_ENTRY_BYTES = 512 * 1024
-
-
-def _api_entry_weight(payload: Any) -> int:
-    size = len(payload) if isinstance(payload, (bytes, bytearray)) else len(str(payload).encode("utf-8"))
-    if size > _API_CACHE_MAX_ENTRY_BYTES:
-        return _API_CACHE_MAX_BYTES + 1
-    return max(1, size)
-
-
 def _response_cache(request: Request) -> TTLCache:
     cache_obj: TTLCache | None = getattr(request.app.state, "response_cache", None)
     if cache_obj is None:
-        cache_obj = TTLCache(
-            "api_json",
-            copy_on_read=False,
-            budget=(_API_CACHE_MAX_BYTES, _api_entry_weight),
-        )
+        cache_obj = contexts._new_response_cache()
         request.app.state.response_cache = cache_obj
     return cache_obj
 

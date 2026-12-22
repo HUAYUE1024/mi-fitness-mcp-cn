@@ -126,7 +126,7 @@ def metric_evidence(
     reference = last if historical else today
     age = (reference - date.fromisoformat(data_through)).days if data_through else None
     ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-          "staleness_days": age, "stale": not historical and (age is None or age > 1 or age < 0),
+          "staleness_days": age, "stale": first <= today and not historical and (age is None or age > 1 or age < 0),
           "coverage": coverage, "quality": _quality_label(coverage),
           "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
     if not observed:
@@ -343,7 +343,7 @@ def _estimate_query_weight(value: Any) -> int:
             per = max(128, len(sample) * 96)
         return 64 + n * per
     if isinstance(value, dict):
-        return 128 + sum(64 + _estimate_query_weight(v) for v in list(value.values())[:32])
+        return 128 + sum(64 + _estimate_query_weight(v) for v in itertools.islice(value.values(), 32))
     if isinstance(value, tuple):
         return 64 + sum(_estimate_query_weight(v) for v in value)
     if isinstance(value, set):
