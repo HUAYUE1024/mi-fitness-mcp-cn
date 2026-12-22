@@ -262,10 +262,15 @@ export function chart(el, series, opt = {}) {
       : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
 
     let bars = withAlpha(stroke, .9);
-    if (isBar && opt.sunrise) {
+    if (isBar && typeof ctx?.createLinearGradient === 'function') {
       bars = ctx.createLinearGradient(0, 0, 0, height);
-      bars.addColorStop(0, '#ffa73f');
-      bars.addColorStop(1, stroke);
+      if (opt.sunrise) {
+        bars.addColorStop(0, '#ffa73f');
+        bars.addColorStop(1, stroke);
+      } else {
+        bars.addColorStop(0, stroke);
+        bars.addColorStop(1, withAlpha(stroke, 0.58));
+      }
     }
     const dataset = isBar
       ? {
@@ -273,7 +278,7 @@ export function chart(el, series, opt = {}) {
           data: values,
           backgroundColor: bars,
           hoverBackgroundColor: stroke,
-          borderRadius: 5,
+          borderRadius: { topLeft: 7, topRight: 7, bottomLeft: 2, bottomRight: 2 },
           borderSkipped: false,
           maxBarThickness: 32,
           categoryPercentage: 0.72,

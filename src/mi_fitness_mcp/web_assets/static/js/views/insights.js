@@ -21,9 +21,9 @@ function comparisons(res) {
     <div class="compare"><span class="h">指标</span><span class="h">当日</span><span class="h">基线均值</span><span class="h">差值</span></div>
     ${Object.entries(d.baseline).map(([k, m]) => {
       const [name, unit] = MEASURES[k];
-      return html`<div class="compare"><span>${name}（${unit}）</span><b>${num(m.value)}</b>
-        <span>${num(m.mean, 1)}<br><small class="faint">${d.evidence[k].coverage.observed_days} 天</small></span>
-        <b>${m.delta > 0 ? '+' : ''}${num(m.delta, 1)}</b></div>`;
+      return html`<div class="compare"><span>${name}（${unit}）</span><b class="num">${num(m.value)}</b>
+        <span class="num">${num(m.mean, 1)}<br><small class="faint">${d.evidence[k].coverage.observed_days} 天</small></span>
+        <b class="num">${m.delta > 0 ? '+' : ''}${num(m.delta, 1)}</b></div>`;
     })}
     <div class="card-head"><div><h2>共同变化</h2><p>均值至少需 ${d.min_days} 天，相关系数至少需 ${d.min_pairs} 对数据，仅供描述。r 接近 1 为同向，接近 -1 为反向。</p></div></div>
     <dl class="rows">${d.associations.map((a) => html`<div><dt>${MEASURES[a.left][0]}与${a.lag_days ? '次日' : '同日'}${MEASURES[a.right][0]}</dt>
@@ -115,10 +115,10 @@ export default {
 
         <section class="card">
           <div class="card-head"><div><h2>心率区间</h2><p>被动测量样本在各强度的分布</p></div></div>
-          ${zoneTotal ? html`<div class="rows" style="gap:0">${ZONES.map(([key, name, range, color]) => {
+          ${zoneTotal ? html`<div class="rows">${ZONES.map(([key, name, range, color]) => {
             const n = h.zone_samples[key] || 0, p = (n / zoneTotal) * 100;
-            return html`<div style="display:grid;grid-template-columns:64px minmax(0,1fr) 58px;gap:12px;align-items:center;border:0;padding:10px 0"><span><b style="font-weight:600">${name}</b><br><small class="faint">${range}</small></span>
-              <div style="height:8px;border-radius:4px;background:var(--surface-3);overflow:hidden"><i style="display:block;height:100%;width:${p}%;background:${raw(color)};border-radius:4px"></i></div><b class="num" style="text-align:right">${p.toFixed(1)}%</b></div>`;
+            return html`<div class="zone-row"><span><b style="font-weight:600">${name}</b><br><small class="faint">${range}</small></span>
+              <div class="zone-track"><i class="zone-fill" style="width:${p}%;background:${raw(color)}"></i></div><b class="num" style="text-align:right">${p.toFixed(1)}%</b></div>`;
           })}</div>
           ${h.overall?.count ? html`<p class="muted" style="margin-top:14px;font-size:12.5px">共 ${num(h.overall.count)} 个样本，区间最低 ${h.overall.min}，平均 ${h.overall.avg}，最高 ${h.overall.max} bpm。</p>` : ''}` : empty(hr.ok ? '没有心率样本' : '无法读取心率', hr.ok ? '' : hr.error, hr.ok ? 'heart' : 'alert')}
         </section>

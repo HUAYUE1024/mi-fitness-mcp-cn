@@ -112,7 +112,7 @@ export default {
         <div class="card-head"><div><h2>逐晚记录</h2><p>保留各来源明细，点击或按回车查看分期</p></div></div>
         <div class="table-wrap"><table class="table"><thead><tr><th>醒来日期</th><th>入睡</th><th>起床</th><th class="r">睡着时长</th><th class="r">评分</th><th style="width:28%">分期</th></tr></thead>
           <tbody>${[...nights].reverse().map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === sel.sleep_id ? raw('aria-selected="true"') : ''}>
-            <td>${nightDate(n)} <span class="faint">${weekday(nightDate(n))}</span></td><td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
+            <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td><td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
             <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
             <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : ''}</td></tr>`)}</tbody></table></div>
       </section>

@@ -31,9 +31,9 @@ function loginNoticeMarkup(notice) {
   if (!notice) return '';
   if (notice.status === 'qr_region') return html`<p class="muted" role="alert">${notice.message}</p>`;
   const safeUrl = safeXiaomiUrl(notice.verificationUrl);
-  return html`<div id="password-login-notice" role="status" style="margin-top:14px;padding:12px 14px;border-radius:10px;border:1px solid var(--line);background:var(--surface-2)">
-    <p style="margin:0 0 10px;font-size:13px">${notice.message}</p>
-    <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+  return html`<div id="password-login-notice" class="notice-box" role="status">
+    <p>${notice.message}</p>
+    <div class="btn-row">
       ${safeUrl ? html`<a class="btn btn-sm btn-primary" href="${safeUrl}" target="_blank" rel="noopener noreferrer">打开小米官方验证页</a>` : ''}
       <button type="button" class="btn btn-sm" data-qr data-qr-region="#pw-rg">${raw(icon('qr'))}改用扫码登录</button>
     </div>
@@ -201,7 +201,7 @@ export default {
     const m = modal(html`<h2 class="card-title" style="margin-bottom:4px">扫码登录</h2>
       <p class="muted" id="qr-msg" style="margin-bottom:16px">${res.raw.region_verified === false
         ? '票据区域未确认。请核对账号区域，扫码后还需验证运动健康服务会话。' : ''}手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
-      <div style="display:grid;place-items:center;padding:14px;border-radius:12px;background:#fff;margin-bottom:14px"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
+      <div class="qr-frame"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
       <div style="display:flex;justify-content:space-between;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span><button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button></div>
       <div style="display:flex;justify-content:flex-end;gap:10px"><button class="btn" data-close>取消</button></div>`, { onClose: () => { ui.qr = null; this.stopQr(); } });
     ui.qr = m;
@@ -314,19 +314,23 @@ export default {
           <div class="card-head"><div><h2>此浏览器</h2><p>仪表盘请求使用的 Key</p></div></div>
           <dl class="rows"><div><dt>状态</dt><dd>${getKey() ? html`<span class="chip chip-up">已设置</span>` : html`<span class="chip">未设置</span>`}</dd></div>
             <div><dt>说明</dt><dd class="muted" style="font-weight:400;max-width:62%">未设置服务访问 Key 时，可使用本机已配置的账号。</dd></div></dl>
-          <form id="browser-api-key" autocomplete="off" style="margin-top:16px">
+          <form id="browser-api-key" class="browser-auth-form" autocomplete="off">
             <div class="field"><label for="browser-api-key-value">X-API-Key</label><input id="browser-api-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
-            <button class="btn btn-sm" type="submit">保存 Key</button>
-            ${getKey() ? html`<button class="btn btn-sm" type="button" data-clear-key>清除 Key</button>` : ''}
+            <div class="btn-row">
+              <button class="btn btn-sm" type="submit">保存 Key</button>
+              ${getKey() ? html`<button class="btn btn-sm" type="button" data-clear-key>清除 Key</button>` : ''}
+            </div>
           </form>
-          <p class="muted">启动前设置 MI_FITNESS_ADMIN_KEY，在这里填入同一值。仅查看本地数据无需管理密钥。</p>
-          <form id="browser-admin-key" autocomplete="off" style="margin-top:16px">
+          <p class="helper-note">启动前设置 MI_FITNESS_ADMIN_KEY，在这里填入同一值。仅查看本地数据无需管理密钥。</p>
+          <form id="browser-admin-key" class="browser-auth-form" autocomplete="off">
             <div class="field"><label for="browser-admin-key-value">X-Admin-Key（扫码、密码登录及密钥管理必填）</label><input id="browser-admin-key-value" class="input mono" name="key" type="password" autocomplete="off"></div>
-            <p class="muted">用于管理与扫码，仅当前标签页有效。${getAdminKey() ? '已设置。' : '未设置。'}</p>
-            <button class="btn btn-sm" type="submit">保存 Admin Key</button>
-            ${getAdminKey() ? html`<button class="btn btn-sm" type="button" data-clear-admin-key>清除 Admin Key</button>` : ''}
+            <p class="field-hint">用于管理与扫码，仅当前标签页有效。${getAdminKey() ? '已设置。' : '未设置。'}</p>
+            <div class="btn-row">
+              <button class="btn btn-sm" type="submit">保存 Admin Key</button>
+              ${getAdminKey() ? html`<button class="btn btn-sm" type="button" data-clear-admin-key>清除 Admin Key</button>` : ''}
+            </div>
           </form>
-          <button class="btn btn-sm" data-copy-curl style="margin-top:16px">${raw(icon('copy'))}复制 cURL 示例</button>
+          <div class="btn-row" style="margin-top:16px"><button class="btn btn-sm" data-copy-curl>${raw(icon('copy'))}复制 cURL 示例</button></div>
         </section>
       </div>
 
@@ -353,7 +357,7 @@ export default {
 
       <section class="card">
         <div class="card-head"><div><h2>接口一览</h2><p>完整的交互式文档在后端的 <span class="mono">/docs</span></p></div></div>
-        <div class="table-wrap"><table class="table"><tbody>${ENDPOINTS.map(([m, p, d]) => html`<tr><td style="width:64px"><span class="chip ${m === 'POST' ? 'chip-accent' : ''}">${m}</span></td><td class="mono">${p}</td><td class="muted">${d}</td></tr>`)}</tbody></table></div>
+        <div class="table-wrap"><table class="table"><tbody>${ENDPOINTS.map(([m, p, d]) => html`<tr><td style="width:68px"><span class="chip ${m === 'POST' ? 'chip-accent' : 'chip-get'}">${m}</span></td><td class="mono">${p}</td><td class="muted">${d}</td></tr>`)}</tbody></table></div>
       </section>`);
   },
 };

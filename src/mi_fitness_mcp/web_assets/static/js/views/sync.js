@@ -163,7 +163,7 @@ export default {
     const progress = Object.values(j.progress || {});
     const title = { ok: '同步完成', partial: '部分完成', incomplete: '上游数据不完整' }[j.status] || '同步失败';
     const status = { ok: '成功', partial: '部分成功', incomplete: '不完整' }[j.status] || '失败';
-    el.innerHTML = String(html`<div class="card" style="background:var(--surface-2);box-shadow:none">
+    el.innerHTML = String(html`<div class="job-panel">
       <div class="card-head" style="margin-bottom:${j.results || progress.length ? 14 : 0}px"><div><h2>${active ? '同步进行中' : title}</h2>
         <p>${j.error || j.pollError || (active ? '后台按类型和日期分块同步。' : `新增 ${num(j.records_added)} 条，更新 ${num(j.records_updated)} 条，未变化 ${num(j.records_skipped)} 条`)}</p></div>
         <span class="chip ${active ? 'chip-warn' : j.status === 'ok' ? 'chip-up' : 'chip-down'}">${active ? '运行中' : status}</span></div>

@@ -53,11 +53,13 @@ export default {
       <section class="card">
         <div class="card-head">
           <div class="seg-scroll">${seg(Object.entries(SETS).map(([k, v]) => [k, v.label]), type, 'data-seg', '数据类型')}</div>
-          <div style="display:flex;gap:8px"><button class="btn btn-sm" data-export="csv">${raw(icon('download'))}导出 CSV</button><button class="btn btn-sm" data-export="json">${raw(icon('code'))}JSON</button></div>
+          <div class="btn-row"><button class="btn btn-sm" data-export="csv">${raw(icon('download'))}导出 CSV</button><button class="btn btn-sm" data-export="json">${raw(icon('code'))}JSON</button></div>
         </div>
-        <p class="muted" style="font-size:12.5px">支持文件选择器的浏览器可边下载边写入；大范围导出也可使用命令行。</p>
+        <div class="data-meta-bar">
+          ${rows.length ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : clippedByPreview ? html`，页面仅预览前 ${previewCap} 条，导出文件包含全部` : ''}</span></div>` : ''}
+          <span class="data-hint">支持文件选择器的浏览器可边下载边写入；大范围导出也可使用命令行。</span>
+        </div>
         ${rows.length ? html`
-          <p class="muted" style="font-size:12.5px;margin-bottom:6px">共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : clippedByPreview ? html`，页面仅预览前 ${previewCap} 条，导出文件包含全部` : ''}</p>
           <div class="table-wrap"><table class="table"><thead><tr>${set.cols.map((c) => html`<th class="${c[3] || ''}">${c[1]}</th>`)}</tr></thead>
             <tbody>${shown.slice(0, previewCap).map((row) => html`<tr>${set.cols.map((c) => html`<td class="${c[3] || ''} ${c[3] === 'r' ? 'num' : ''}">${c[2] ? c[2](row[c[0]]) : row[c[0]] ?? '—'}</td>`)}</tr>`)}</tbody></table></div>`
           : empty(res.ok ? '这段时间没有记录' : '读取失败', res.ok ? '换一个日期范围，或先同步数据。' : res.error, res.ok ? 'empty' : 'alert')}
