@@ -6,7 +6,6 @@ import itertools
 import json
 import math
 from collections.abc import Callable, Iterable
-from contextlib import suppress
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 
@@ -30,7 +29,7 @@ from mi_fitness_mcp.constants import (
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
-from mi_fitness_mcp.storage.sleep import select_main_sleep
+from mi_fitness_mcp.storage.sleep import select_main_sleep, usable_sleep_stages
 
 T = TypeVar("T")
 _SLEEP_BASE_COLS = (
@@ -471,12 +470,9 @@ class QueryService:
                     "is_nap": bool(record.get("is_nap")),
                 }
                 if include_stages and record.get("stages"):
-                    with suppress(json.JSONDecodeError, TypeError):
-                        parsed = json.loads(record["stages"])
-                        if isinstance(parsed, list):
-                            session["stages"] = (
-                                aggregate_sleep_stages(parsed) if compact_stages else parsed
-                            )
+                    stages = usable_sleep_stages(record["stages"], record["duration_minutes"])
+                    if stages is not None:
+                        session["stages"] = aggregate_sleep_stages(stages) if compact_stages else stages
                 sessions.append(session)
             return sessions
 

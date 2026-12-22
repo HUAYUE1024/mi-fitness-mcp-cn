@@ -446,3 +446,40 @@ async def test_coarse_replay_does_not_erase_consistent_verified_stages(db, monke
     records[:] = [_cloud_sleep(stages=[(6, sum(m for _, m in FULL_STAGES))])]
     assert (await sync.sync_data_type("sleep", DAY, DAY))["skipped"] == 1
     assert _rows(db) == before
+
+
+@pytest.mark.parametrize("bad", [
+    [{"stage": "deep", "minutes": "240"}],
+    [{"stage": "light", "minutes": 10}, {"stage": "other", "minutes": 230}],
+    [{"stage": "deep", "minutes": 15}],
+])
+def test_legacy_stage_damage_does_not_invent_coverage_or_lose_duration(db, bad):
+    db.upsert("sleep", [_session("legacy", datetime.fromtimestamp(BED, ZONE), 240)])
+    encoded = json.dumps(bad)
+    with db._write_connection() as conn:
+        conn.execute("UPDATE sleep_sessions SET stages=? WHERE id='legacy'", (encoded,))
+    svc = AnalyticsService(db, "fixture")
+    report = svc.get_period_report(DAY, DAY, metrics=["sleep"])
+    assert report["metrics"]["avg_sleep_minutes"] == 240
+    assert report["evidence"]["avg_sleep_minutes"]["stage_nights"] == 0
+    assert report["sleep"]["stage_share_pct"] == {} and report["sleep"]["stage_nights"] == 0
+    assert not svc.get_overview(DAY)["sleep_last_night"].get("stages")
+    assert _rows(db)[0]["stages"] == encoded
+
+
+def test_cross_day_overlap_uses_same_winner_among_unrelated_nights():
+    from mi_fitness_mcp.storage.sleep import select_main_sleep
+
+    def night(key, start, minutes):
+        end = start + timedelta(minutes=minutes)
+        return {"sleep_id": key, "start_at": start.isoformat(), "end_at": end.isoformat(),
+                "time_asleep_minutes": minutes, "duration_minutes": minutes}
+
+    base = datetime(2026, 4, 1, 21, tzinfo=ZONE)
+    most = night("full", base, 240)
+    fragment = night("part", base + timedelta(minutes=10), 70)
+    other = night("other", base + timedelta(hours=4), 120)
+    naive = night("naive", base.replace(tzinfo=None), 240)
+    rows = [night(str(i), base + timedelta(days=i), 420) for i in range(1, 401)]
+    for seq in ([fragment, naive, other, most, *rows], [*rows, most, naive, fragment, other]):
+        assert select_main_sleep(seq) == [row for row in seq if row is not fragment]

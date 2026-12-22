@@ -148,35 +148,26 @@ def _circular_mean_minutes(values: list[int]) -> float:
     return (math.atan2(sin_sum, cos_sum) * 1440.0 / two_pi) % 1440.0
 
 
-def _has_positive_stages(session: dict[str, Any]) -> bool:
-    return any(
-        isinstance(stage, dict) and stage.get("stage") and (stage.get("minutes") or 0) > 0
-        for stage in (session.get("stages") or [])
-    )
-
-
 class AnalyticsService(QueryService):
     """QueryService plus derived insights. Same constructor, same data scope."""
 
     @staticmethod
-    def _summarize_sleep_sessions(sessions: list[dict[str, Any]], *, include_daily: bool = False) -> dict[str, Any]:
+    def _summarize_sleep_sessions(
+        sessions: list[dict[str, Any]], *, include_daily: bool = False, overlap_excluded: int | None = None,
+    ) -> dict[str, Any]:
         if not sessions:
             return {"nights": 0, "daily": []} if include_daily else {"nights": 0}
-        original_count = len(sessions)
-        sessions = select_main_sleep(sessions)
+        if overlap_excluded is None:
+            original_count = len(sessions)
+            sessions = select_main_sleep(sessions)
+            overlap_excluded = original_count - len(sessions)
         stage_days = set()
         stage_minutes: dict[str, int] = {}
         for session in sessions:
             for stage in session.get("stages") or []:
-                if (
-                    isinstance(stage, dict)
-                    and stage.get("stage")
-                    and (stage.get("minutes") or 0) > 0
-                ):
-                    stage_days.add(session["end_at"][:10])
-                    stage_minutes[stage["stage"]] = (
-                        stage_minutes.get(stage["stage"], 0) + int(stage["minutes"])
-                    )
+                stage_days.add(session["end_at"][:10])
+                name = stage["stage"]
+                stage_minutes[name] = stage_minutes.get(name, 0) + stage["minutes"]
         staged = sum(stage_minutes.values())
         bed_mins: list[int] = []
         wake_mins: list[int] = []
@@ -200,7 +191,7 @@ class AnalyticsService(QueryService):
             "nights": len(nightly),
             **({"daily": [{"date": d, "value": v} for d, v in sorted(nightly.items())]} if include_daily else {}),
             "stage_nights": len(stage_days),
-            "overlap_excluded": original_count - len(sessions),
+            "overlap_excluded": overlap_excluded,
             "aggregation": REPORT_CHARTS["sleep_minutes"],
             "avg_asleep_minutes": round(statistics.fmean(nightly.values())) if nightly else None,
             "avg_duration_minutes": round(
@@ -453,10 +444,10 @@ class AnalyticsService(QueryService):
             evidence["avg_sleep_minutes"].update(
                 aggregation=REPORT_CHARTS["sleep_minutes"],
                 overlap_excluded=len(sessions) - len(selected),
-                stage_nights=len({s["end_at"][:10] for s in selected if _has_positive_stages(s)}),
+                stage_nights=len({s["end_at"][:10] for s in selected if s.get("stages")}),
             )
             if summary:
-                result["sleep"] = self._summarize_sleep_sessions(sessions)
+                result["sleep"] = self._summarize_sleep_sessions(selected, overlap_excluded=len(sessions) - len(selected))
         if "heart_rate" in wanted:
             heart = [] if future else self._range_parts(
                 "period_heart", start, end, lambda a, b: self.db.period_heart_rate_totals(uid, a, b),

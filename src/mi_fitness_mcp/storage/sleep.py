@@ -61,12 +61,28 @@ def _stored_stages(raw: str | list | None) -> list[tuple[str, int]]:
     with suppress(ValueError, TypeError, RecursionError):
         stages = raw if isinstance(raw, list) else json.loads(raw or "[]")
         if isinstance(stages, list):
-            return [
-                (stage["stage"], stage["minutes"]) for stage in stages
-                if isinstance(stage, dict) and stage.get("stage") in ("deep", "light", "rem", "awake")
-                and type(stage.get("minutes")) is int and stage["minutes"] > 0
-            ]
+            pairs = []
+            for stage in stages:
+                if not isinstance(stage, dict) or stage.get("stage") not in ("deep", "light", "rem", "awake"):
+                    return []
+                minutes = stage.get("minutes")
+                if type(minutes) is not int or minutes < 0:
+                    return []
+                if minutes:
+                    pairs.append((stage["stage"], minutes))
+            return pairs
     return []
+
+
+def usable_sleep_stages(raw: str, duration: int) -> list[dict] | None:
+    """Treat invalid or truncated historical stage data as unknown, not a partial distribution."""
+    with suppress(ValueError, TypeError, RecursionError):
+        stages = json.loads(raw)
+        if isinstance(stages, list):
+            if not _stage_detail(_stored_stages(stages), duration):
+                return []
+            return [s for s in stages if s["minutes"]]
+    return None
 
 
 def select_main_sleep(sessions: list[dict]) -> list[dict]:
@@ -82,30 +98,40 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
         wake = _time_key(row["end_at"])
         if wake is None:
             continue
-        detail = _stage_detail(_stored_stages(row.get("stages")), span)
-        priority = (
-            detail,
-            row["time_asleep_minutes"],
-            row.get("sleep_score") is not None,
-            row.get("sleep_id") or "",
-        )
-        candidates.append((priority, bed, wake, i))
+        candidates.append((bed, wake, span, i))
 
-    excluded: set[int] = set()
-    kept: list[tuple[bool, timedelta, timedelta]] = []
-    for _, (aware, start), (_, end), i in sorted(candidates, reverse=True):
-        if any(
-            aware == other_aware
-            and (overlap := min(end, b) - max(start, a)) > timedelta(0)
-            and (
-                2 * overlap > max(end - start, b - a)
-                or overlap * 5 >= 4 * min(end - start, b - a)
-            )
-            for other_aware, a, b in kept
-        ):
-            excluded.add(i)
+    # Split by actual time overlap, not wake date. A night crossing midnight stays together.
+    groups: list[list] = []
+    until = None
+    for candidate in sorted(candidates):
+        bed, wake, _, _ = candidate
+        if until is None or bed >= until:  # Naive and aware time keys sort separately.
+            groups.append([])
+            until = wake
         else:
-            kept.append((aware, start, end))
+            until = max(until, wake)
+        groups[-1].append(candidate)
+
+    def priority(candidate):
+        _, _, span, i = candidate
+        row = sessions[i]
+        detail = _stage_detail(_stored_stages(row.get("stages")), span)
+        return detail, row["time_asleep_minutes"], row.get("sleep_score") is not None, row.get("sleep_id") or "", candidate
+
+    excluded = set()
+    for group in groups:
+        if len(group) == 1:
+            continue
+        # ponytail: quadratic only inside a connected overlap cluster; use an interval tree for dense sources.
+        kept = []
+        for (_, start), (_, end), _, i in sorted(group, key=priority, reverse=True):
+            for a, b in kept:
+                overlap = min(end, b) - max(start, a)
+                if 2 * overlap > max(end - start, b - a) or 5 * overlap >= 4 * min(end - start, b - a):
+                    excluded.add(i)
+                    break
+            else:
+                kept.append((start, end))
     return [s for i, s in enumerate(sessions) if i not in excluded] if excluded else sessions
 
 
