@@ -444,6 +444,8 @@ async def test_paired_fetch_error_drains_peer_before_sync_unlock(data_type, fast
     ("86400", 429), ("86400", 503), ("1e308", 429), ("Fri, 31 Dec 9999 23:59:59 GMT", 429), ("5", 429),
 ])
 async def test_retry_after_fails_fast_or_waits(monkeypatch, delay, status):
+    # The fake wait consumes no time. Avoid host uptime rounding across a float exponent boundary.
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=cloud.time.time, monotonic=lambda: 1000.0))
     monkeypatch.setattr(cloud, "_LONG_COOLDOWNS", cloud.TTLCache("fixture"))
     adapter = cloud.MiFitnessCloudAdapter(user_id="u", pass_token="fixture")
     adapter._connected = True
@@ -479,4 +481,4 @@ async def test_retry_after_fails_fast_or_waits(monkeypatch, delay, status):
             assert next_sync._cooldown_until == adapter._cooldown_until > 0
             assert cloud.MiFitnessCloudAdapter(user_id="other")._cooldown_until == 0
             assert await adapter._request("https://hlth.io.mi.com", "/fixture", {}) == {"ok": True}
-            assert len(calls) == 2 and 299 <= waits[0] <= 300
+            assert len(calls) == 2 and waits == [300.0]
