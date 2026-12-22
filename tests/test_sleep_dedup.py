@@ -32,7 +32,8 @@ def _cloud_sleep(*, start=BED, stages=(), duration=30, sid="wearable", collected
         end += duration * 60
     value = {"bedtime": start, "wake_up_time": end, "items": items, "sleep_score": score}
     if not stages:
-        # The upstream adapter infers a nap from this short, phase-less payload.
+        # Upstream omitted is_nap with zeroed stage totals; v1.0.4.5 keeps classification unknown (None)
+        # instead of asserting nap purely from duration < 180 min.
         value.update(sleep_deep_duration=0, sleep_light_duration=0, sleep_rem_duration=0)
     return {
         "key": "sleep",
@@ -276,7 +277,7 @@ async def test_sleep_resync_keeps_independent_records_with_distinct_starts(db, m
     assert {row["sleep_id"] for row in _rows(db)} == {
         _sleep_id(record) for record in (night, overlap, nap)
     }
-    assert _rows(db)[-1]["is_nap"] == 1
+    assert _rows(db)[-1]["is_nap"] is None
 
 
 async def test_sleep_priority_persists_and_uses_collection_time_then_score(tmp_path, monkeypatch):

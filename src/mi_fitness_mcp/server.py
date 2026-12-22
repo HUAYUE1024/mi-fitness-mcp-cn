@@ -328,6 +328,10 @@ def _agent_text(name: str, payload: dict) -> str:
             desc += f' 分期 {ev["stage_nights"]}/{cov["observed_days"]} 晚'
             if not ev["stage_nights"]:
                 desc += "，深睡时长未知"
+        if ev.get("sleep_scope") == "total":
+            desc += " 口径=全天总睡眠（含主睡眠、小睡及未知）"
+        elif ev.get("avg_total_sleep_minutes") is not None and key in ("sleep", "avg_sleep_minutes"):
+            desc += f' 全天总睡眠均值={ev["avg_total_sleep_minutes"]} min/day'
         if name == "get_health_context" and key == "heart_rate" and item.get("avg_heart_rate") is not None:
             desc += f' 全部心率（按样本平均）={item["avg_heart_rate"]} bpm'
         if comparison and name == "get_period_report" and key in comparison["metrics"]:
@@ -433,6 +437,20 @@ def _compact_context(data: dict) -> dict:
                     k: v for k, v in sub.items() if k == "unit" or v != evidence.get(k)
                     or (k == "field_coverage" and field == "workout_kcal")
                 }
+        if name == "sleep":
+            # Keep compact Agent payloads well within the 6 KB token budget while preserving non-zero/non-default sleep evidence.
+            for k in ("wake_date_basis", "total_stage_days", "stage_coverage_ratio"):
+                ev.pop(k, None)
+            if ev.get("sleep_scope") == "main":
+                ev.pop("sleep_scope", None)
+                ev.pop("avg_main_sleep_minutes", None)
+            if ev.get("total_overlap_excluded") == ev.get("overlap_excluded"):
+                ev.pop("total_overlap_excluded", None)
+            for k in ("overlap_uncertain_days", "nap_count", "unknown_count"):
+                if not ev.get(k):
+                    ev.pop(k, None)
+            if ev.get("avg_total_sleep_minutes") == metrics["sleep"].get("value"):
+                ev.pop("avg_total_sleep_minutes", None)
         result["evidence"][name] = ev
     if "baseline_evidence" in data:
         result["baseline_evidence"] = {

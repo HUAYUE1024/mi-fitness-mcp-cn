@@ -26,9 +26,17 @@
 
 ---
 
-**[v1.0.4](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4) · SQLite v11.** [Changes and migration](CHANGELOG.md)
+**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11.** [Changes and migration](CHANGELOG.md)
 
-Upgrading from 1.0.3 (SQLite v10) upgrades the schema atomically to **v11** (adding persistent `sync_failures` for gap-safe cursor continuity and atomic partial writes). Health records, cursors and issued keys are preserved. **To roll back to v1.0.3, stop services and restore the pre-upgrade full backup snapshot** — v1.0.3 refuses to open or write v11 databases.
+Built on `v1.0.4` (sync reliability, read-only diagnostics, and SQLite v11 — **no new schema migration**). This release introduces a unified daily sleep aggregation engine that separates:
+
+- **All-day total sleep** (`sleep_summary.total_sleep_minutes`, `avg_total_sleep_minutes`, `total_sleep_minutes` series, `sleep_scope="total"`): deduplicated net asleep minutes across main, nap, and unknown-classification segments by device-local wake date.
+- **Main sleep** (`sleep_last_night`, `avg_asleep_minutes`, `sleep_minutes`): legacy main-sleep semantics kept strictly intact for backward compatibility.
+- **Naps / short sleep & unknown classification** (`nap_sleep_minutes`, `unknown_sleep_minutes`): records where upstream omits `is_nap` with empty segments and zeroed stage totals are preserved as `is_nap=null` (`sleep_type="unknown"`) instead of being guessed as naps solely from duration `< 180 min`. Historical rows are never bulk-rewritten.
+
+Partial overlaps use verifiable asleep-interval union when contiguous stages exist on both records, or a conservative non-overlapping span deduction flagged with `overlap_uncertain=true` otherwise. Without real-device payload verification, parity with the Xiaomi Mi Fitness App is not claimed.
+
+Upgrading from `v1.0.3` (v10) still upgrades atomically to **v11**; rolling back to `v1.0.3` requires restoring the pre-upgrade full backup snapshot.
 
 To diagnose missing sleep records without mutating the database or leaking secrets:
 
@@ -38,7 +46,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.4)
+## 30-second demo (v1.0.4.5)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 

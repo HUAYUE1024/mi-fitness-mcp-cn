@@ -26,16 +26,15 @@
 
 ---
 
-**[v1.0.4](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4) · SQLite v11** — 睡眠同步可靠性、只读脱敏诊断、单事务失败追踪与跨平台 CI · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11** — 全天睡眠统计口径修复（区分全天总睡眠、主睡眠、小睡与分类未知）与全端一致性（基于 `v1.0.4` 同步可靠性修复） · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.4（SQLite v11）
+### 升级到 1.0.4.5（SQLite v11，无新迁移）
 
-1. **停服备份。** 先关闭所有访问库的程序，保存一致的完整数据库快照（含未合并的 WAL）、配置和配套凭据；Docker 请保留 `/data` 卷及原主密钥。`database backup` 的健康数据副本不含 Key，不能代替降级快照。
-2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.4"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。
-3. **单进程启动。** 首次正常打开原库会自动离线升至 v11（单事务创建持久 `sync_failures` 表，保留所有历史记录、游标与已签发 Key；`v1.0.3` 会拒绝直接打开 v11）。
-4. **确认或回退。** 再查 `doctor --offline` 或 `/api/info`，确认 `schema_version` 与 `target_schema_version` 均为 11。降级回 `v1.0.3` 需停服并恢复升级前配套快照，不要用旧程序直接打开 v11。详见[完整变更](CHANGELOG.md)。
+- **全天睡眠口径**：总览首页、`get_health_overview.sleep_summary`、`get_sleep_summary`、`total_sleep_minutes` 及睡眠时间线现按设备本地醒来日汇总**全部有效睡眠（主睡眠 + 小睡 + 分类未知）的去重净睡眠**。既有 `sleep_last_night`、`avg_sleep_minutes` 与 `sleep_minutes` 仍保持主睡眠语义以兼容旧客户端；MCP/REST 可通过 `sleep_scope=total` 显式切换为全天口径。未经真机载荷核验，不宣称与小米运动健康 App 完全一致。
+- **从 `v1.0.4` 升级**：仍为 SQLite v11，无数据库迁移；更新 `uv tool install --force "mi-fitness-mcp[all]==1.0.4.5"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4.5"` 并重启服务即可。
+- **从 `v1.0.3`（SQLite v10）升级**：请先停服并保存升级前完整数据库快照（含未合并 WAL）、配置与凭据库，单进程启动自动无损升至 v11；回退 `v1.0.3` 必须恢复升级前完整快照（旧版拒绝直接打开 v11）。
 
 **排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 

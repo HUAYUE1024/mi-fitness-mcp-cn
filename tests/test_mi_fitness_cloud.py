@@ -484,7 +484,8 @@ async def test_iter_sleep_sessions_maps_stages_net_duration_and_naps(monkeypatch
         ("rem", 139),
         ("awake", 28),
     ]
-    assert nap.is_nap is True
+    # Upstream omitted is_nap on a short zeroed-stage payload: preserve as unknown (None), never guess nap=True.
+    assert nap.is_nap is None
     assert nap.time_asleep_minutes == 28
     assert nap.duration_minutes == 28
     assert legacy.is_nap is False

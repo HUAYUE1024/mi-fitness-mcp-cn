@@ -72,7 +72,7 @@ function summary(r) {
         stats.workout_kcal_records < metrics.workout_count
           ? html`<p>${period}运动消耗：${stats.workout_kcal_records ? '仅统计有热量记录的运动' : '运动未记录热量'}（${stats.workout_kcal_records} / ${metrics.workout_count} 次）。</p>` : '')}
       ${r.evidence?.workout_count?.note ? html`<p>运动：${r.evidence.workout_count.note}</p>` : ''}
-      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}普通心率按样本、静息心率和压力按有效日等权。主睡眠按醒来日，不含小睡。已结束的睡眠和体重读数可计入今天。</p>
+      <p>缺测不补零。${!c.activity_comparable || !c.steps_comparable ? '步数或活动覆盖不足时，隐藏对应变化率。' : ''}普通心率按样本、静息心率和压力按有效日等权。主睡眠按醒来日，不含小睡；${r.sleep?.avg_total_sleep_minutes != null ? `全天总睡眠均值 ${num(r.sleep.avg_total_sleep_minutes)} 分钟（有效 ${r.sleep.total_sleep_days} 天）。` : ''}已结束的睡眠和体重读数可计入今天。</p>
     </div>` : ''}
   </section>`;
 }
