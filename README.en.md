@@ -26,16 +26,20 @@
 
 ---
 
-**Source version: 1.0.3 (local, not published).** This page describes the checkout. Package examples below use the published v1.0.2. SQLite stays at v10.
+**[v1.0.3](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.3) · SQLite v10.** [Changes and migration](CHANGELOG.md)
 
-## 30-second demo (v1.0.2)
+Upgrading from 1.0.2 keeps schema v10. Back up first, update the Python environment or container that actually runs the service, then restart Web and the MCP host. Refreshing data alone cannot reload a running Agent.
+
+Sleep duration and stage coverage are separate. Unknown stages are not light sleep. Reports prefer better staged sessions when two main sleeps on the same wake date overlap by more than half of both intervals. Details stay available. Check `stage_nights` and `overlap_excluded`; stage shares only describe staged minutes, including awake time. To repair legacy estimates, rerun `mi-fitness-mcp sync --type sleep --start-date 2026-04-01 --end-date 2026-04-30` with the dates you need.
+
+## 30-second demo (v1.0.3)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
 **Upgrading from 1.0.1 to SQLite schema v10:**
 
 1. Stop all readers and writers. Keep a consistent full database snapshot including any uncheckpointed WAL, configuration and credential vault. Preserve Docker's `/data` and the matching master key. A health-only `database backup` excludes access keys and is not a downgrade snapshot.
-2. Install `uv tool install --force "mi-fitness-mcp[all]==1.0.2"`. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating. Released 1.0.1 used v9; builds from `082ea32` may already have v10.
+2. Install `uv tool install --force "mi-fitness-mcp[all]==1.0.3"`. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating. Released 1.0.1 used v9; builds from `082ea32` may already have v10.
 3. Configure access keys and start one instance. The first normal database open upgrades v9 offline, preserving records, cursors and issued keys. It reopens recent sync evidence and adds an Agent sync budget. Existing v10 is not upgraded again. If checkpointing is busy after commit, close other connections and complete the checkpoint; do not delete the WAL.
 4. Confirm both versions are 10 via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
 
@@ -92,7 +96,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 Stop earlier processes, back up the database, configuration and vault, then install the package. Set the keys below before restarting the dashboard. First use upgrades to schema v10 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.2"
+uv tool install --force "mi-fitness-mcp[all]==1.0.3"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -114,7 +118,7 @@ mi-fitness-mcp sync --start-date 2026-01-01 -v
 
 ## Personal agents: dot, Muse, Grok Bot and Gorkbot
 
-**1.0.3 source checkout:** `uv sync --locked --extra all --extra dev`. Stop old processes and back up the DB, configuration and vault before the offline schema v10 upgrade. Existing rows, cursors and keys survive; SQLite stores prefixes and digests rather than bearer keys. Legacy tokens are cleared only after a successful vault write. Key and old token cleanup uses secure deletion followed by WAL truncation. If busy, close other readers and restart; pending cleanup is retried even at v10. Older backups may still contain plaintext. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account. The default rejects unknown or conflicting ticket regions (409). If a proxy produces an unrecognized routing hint such as `dc=ak` or no hint, select **代理兼容扫码** or pass `allow_unconfirmed_region=true` to `/api/auth/qr/start` for that request. A `region_verified=false` ticket requires a successful Mi Fitness service session with a matching identity before key issuance. This does not verify that the selected region has data. Explicit mismatches, conflicting hints and untrusted URLs remain blocked. No proxy settings are changed. SOCKS support is included; invalid proxy configuration fails closed.
+**1.0.3 checkout:** `uv sync --locked --extra all --extra dev`. Stop old processes and back up the DB, configuration and vault before the offline schema v10 upgrade. Existing rows, cursors and keys survive; SQLite stores prefixes and digests rather than bearer keys. Legacy tokens are cleared only after a successful vault write. Key and old token cleanup uses secure deletion followed by WAL truncation. If busy, close other readers and restart; pending cleanup is retried even at v10. Older backups may still contain plaintext. Roll back with the matching pre-upgrade backup. QR login uses Settings → Xiaomi Account. The default rejects unknown or conflicting ticket regions (409). If a proxy produces an unrecognized routing hint such as `dc=ak` or no hint, select **代理兼容扫码** or pass `allow_unconfirmed_region=true` to `/api/auth/qr/start` for that request. A `region_verified=false` ticket requires a successful Mi Fitness service session with a matching identity before key issuance. This does not verify that the selected region has data. Explicit mismatches, conflicting hints and untrusted URLs remain blocked. No proxy settings are changed. SOCKS support is included; invalid proxy configuration fails closed.
 
 For cloud agents, use **Insights → 给 Agent** to preview one or more metrics. Choose current only, equal preceding period or rolling seven days vs the previous seven ending at the chosen date. Only the checked aggregates and evidence are copied. Or run `mi-fitness-mcp brief --demo --morning`: main sleep on the wake date (default today), yesterday’s steps and measured resting heart rate, each with its own prior 30-day baseline. Use `--end-date` to anchor the morning, not `--days` or `--start-date`. Remove `--demo` for the local account. Review before sharing; never supply credentials.
 

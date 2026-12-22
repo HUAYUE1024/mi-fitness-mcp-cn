@@ -26,14 +26,18 @@
 
 ---
 
-**本地源码 1.0.3（未发布）**：下文行为按当前源码说明。在检出目录运行 `uv sync --locked --extra all --extra dev`，用 `uv run --locked mi-fitness-mcp doctor --offline` 核对。SQLite 仍为 v10。已发布的安装示例对应 **[v1.0.2](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.2)** · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.3](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.3) · SQLite v10** — 睡眠分期覆盖、区间比较、代理扫码和只读 Agent · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 从 1.0.1 升级到 SQLite v10
+### 升级到 1.0.3
+
+从 1.0.2 升级仍为 SQLite v10。备份后更新实际使用的 Python 环境或容器，重启 Web 和 MCP 宿主。使用绝对路径注册的 Agent 需要更新对应环境；只刷新数据不会替换正在运行的进程。睡眠历史按需重同步，详见[统计口径](#区间报告与-personal-agent)。
+
+从 1.0.1（SQLite v9）升级请按下列步骤操作：
 
 1. **停服备份。** 先关闭所有访问库的程序，保存一致的完整数据库快照（含未合并的 WAL）、配置和配套凭据；Docker 请保留 `/data` 卷及原主密钥。`database backup` 的健康数据副本不含 Key，不能代替降级快照。
-2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.2"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.2"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。正式版 [1.0.1](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1) 是 v9；用过 `082ea32` 的库可能已是 v10，不重复升级。
+2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.3"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.3"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。正式版 [1.0.1](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1) 是 v9；用过 `082ea32` 的库可能已是 v10，不重复升级。
 3. **单进程启动。** 按下文配置访问密钥。首次正常打开原库自动离线升级，保留记录、同步游标、已签发 Key，重开近期日期的同步确认状态并新增 Agent 限频表。若提交后 WAL 清理被占用，请关闭其他连接并完成检查点，不要直接删除 WAL。
 4. **确认或回退。** 再查 `doctor --offline` 或 `/api/info`，确认 `schema_version` 与 `target_schema_version` 均为 10。降级需停服并恢复升级前配套快照，不要用旧程序直接打开 v10。详见[完整变更](CHANGELOG.md)。
 
@@ -129,9 +133,9 @@ mi-fitness-mcp dashboard
 **账号密码登录**支持手机号、邮箱或小米 ID。Web 端请在自己的本机服务输入，CLI 在交互终端隐藏密码输入。项目用密码向小米换取登录凭据，不把密码写入配置或应用日志。凭据保存在系统密钥环或配置好的加密凭据库。选择运动健康账号实际使用的区域（`cn/de/i2/ru/sg/us`），不确定时先查 App 的区域设置。
 
 - 扫码请打开手机「设置 → 小米账号」。选的是账号区域，不是代理出口。服务端会联合检查票据 `dc`、链接参数和域名（`sgp→sg`、`in→i2`）。遇到 `dc=ak` 等无法确认区域的票据，默认返回 409。
-- **代理兼容扫码（1.0.3 源码）**：保留现有代理，在「接入」勾选「代理兼容扫码」再扫码。仅当票据缺少区域或含单一未识别标记时允许继续，返回 `region_verified=false`；扫码后核验运动健康会话及账号一致性，通过才签发 Key，不把未知区域当成中国区。明确不匹配、相互冲突或不受信任的链接仍被拒绝。REST 管理客户端可为单次请求指定 `POST /api/auth/qr/start?region=cn&allow_unconfirmed_region=true`。会话验证不查询健康记录，也不保证所选区有数据。
+- **代理兼容扫码（1.0.3）**：保留现有代理，在「接入」勾选「代理兼容扫码」再扫码。仅当票据缺少区域或含单一未识别标记时允许继续，返回 `region_verified=false`；扫码后核验运动健康会话及账号一致性，通过才签发 Key，不把未知区域当成中国区。明确不匹配、相互冲突或不受信任的链接仍被拒绝。REST 管理客户端可为单次请求指定 `POST /api/auth/qr/start?region=cn&allow_unconfirmed_region=true`。会话验证不查询健康记录，也不保证所选区有数据。
 - 包含 [HTTPX SOCKS 支持](https://www.python-httpx.org/advanced/proxies/)。代理配置有误不会自动直连。检查 `ALL_PROXY`、`HTTPS_PROXY` 和 `NO_PROXY` 中的 IPv6 写法后重启。`mi-fitness-mcp doctor` 先检查代理；已配置真实账号时还会执行连接诊断。
-- **二次验证（1.0.3 源码）**：交互终端或 Web 表单会尝试打开已校验的小米官方页面。请本人确认，再回到原终端或原表单重新输入密码一次。页面显示 `OK` 不是连接成功。Web 若拦截弹窗请点「打开小米官方验证页」；同一进程、同一账号和区域的续接限一次、5 分钟内有效。终端可用 `login --no-browser` 手动打开链接。若仍要求验证，停止重试，检查手机确认结果与网络出口。图形验证码需改用扫码。不要把密码、验证码、验证链接、`passToken` 或 Key 交给 Agent。
+- **二次验证（1.0.3）**：交互终端或 Web 表单会尝试打开已校验的小米官方页面。请本人确认，再回到原终端或原表单重新输入密码一次。页面显示 `OK` 不是连接成功。Web 若拦截弹窗请点「打开小米官方验证页」；同一进程、同一账号和区域的续接限一次、5 分钟内有效。终端可用 `login --no-browser` 手动打开链接。若仍要求验证，停止重试，检查手机确认结果与网络出口。图形验证码需改用扫码。不要把密码、验证码、验证链接、`passToken` 或 Key 交给 Agent。
 - **扫码区域异常**：看服务端而非浏览器所在设备的代理、系统 VPN 及分流规则。检测到代理不代表请求一定经过它。请自行核对与账号区域是否一致；项目不会自动改代理、切到直连，或把未知票据当成中国区。长轮询无结果会等待，代理和 HTTP 错误会明确报错。
 - **Web 的账号和 MCP 的默认账号不是一回事。** Web 登录成功后签发当前账号的 Key。首次交互登录会尝试配置尚未设置的本机默认账号，已有默认账号不会被替换。CLI 和 stdio 读默认账号；要切换它，用 `login` 重新登录，确认账号后重启 MCP 进程。浏览器换 Key 不会切换正在运行的 MCP。
 - 演示模式不登录、不拉取真实数据。Web 登录需先在接入页填写管理密钥。不要将密码提交到不可信的远端仪表盘。
