@@ -14,6 +14,7 @@
 POST /api/auth/qr/start 生成二维码 → 扫码确认 → GET /api/auth/qr/poll 轮询到 confirmed 并自动发放 Key。
 """
 
+import logging
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -43,6 +44,8 @@ from ._context import _gate, _trusted_tls_proxy, _wants_html, lifespan
 
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
 WEB_ASSETS_DIR = PACKAGE_DIR / "web_assets"
+for _noisy in ("httpx", "httpcore"):
+    logging.getLogger(_noisy).setLevel(logging.WARNING)
 DASHBOARD_CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
     "img-src 'self' data: blob:; connect-src 'self'; object-src 'none'; "

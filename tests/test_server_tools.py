@@ -589,7 +589,14 @@ async def test_sync_recent_opt_in_window_and_persistent_limit(demo_server, monke
     for args in ({"days": 8}, {"days": False}, {"data_types": ["invalid"]}, {"start_date": "2024-01-01"}):
         assert (await call("sync_recent", args))["error_code"] == "invalid_argument"
     result = await call("sync_recent", {"days": 7, "data_types": ["daily_activity"]})
-    assert result["data"] == {"added_days": 1, "data_through": "2000-01-07"}
+    assert result["source"] == "cloud_sync"
+    assert result["data"]["added_days"] == 1
+    assert result["data"]["data_through"] == "2000-01-07"
+    assert result["data"]["window_data_through"] == "2000-01-07"
+    assert result["data"]["local_data_through"] == "2000-01-07"
+    assert result["data"]["window"] == {"start_date": "2000-01-01", "end_date": "2000-01-07"}
+    assert result["data"]["cloud_verified"] is True
+    assert result["data"]["synced_at"]
     assert (await call("sync_recent"))["error_code"] == "rate_limited"
     other = Database(demo_server.db_path)
     try:

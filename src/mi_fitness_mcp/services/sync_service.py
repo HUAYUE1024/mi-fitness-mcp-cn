@@ -4,6 +4,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import sqlite3
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -13,9 +14,10 @@ from typing import Any
 from pydantic import ValidationError
 
 from mi_fitness_mcp.adapters.base import DataAdapter, IncompletePageError, InvalidRecordError
+from mi_fitness_mcp.adapters.cloud_records import SyncDiagnostics, collect_sync_diagnostics
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
 from mi_fitness_mcp.constants import SYNC_LOOKBACK_DAYS
-from mi_fitness_mcp.reporting import local_today_str
+from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.security import FileLockBusyError
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import DEFAULT_GAP_TYPES, AnalyticsService
@@ -62,6 +64,38 @@ def _chunks(ranges: list[dict], size: int) -> Iterator[tuple[datetime, datetime]
 class SyncInProgressError(RuntimeError):
     def __init__(self):
         super().__init__("Another synchronization is already in progress")
+
+
+class _SkippedInvalidRecordsError(RuntimeError):
+    """Raised internally when a chunk skips unparseable upstream records."""
+
+    def __init__(self, diagnostics: SyncDiagnostics, persisted: dict[str, int], *, failure_recorded: bool = False):
+        reasons = ", ".join(f"{k}={v}" for k, v in sorted(diagnostics.reason_counts.items()))
+        super().__init__(
+            f"{diagnostics.data_type} {diagnostics.requested_start}..{diagnostics.requested_end}: "
+            f"skipped {diagnostics.skipped_records} invalid record(s) ({reasons})"
+        )
+        self.diagnostics = diagnostics
+        self.persisted = persisted
+        self.failure_recorded = failure_recorded
+
+
+def _merge_diagnostics(total: SyncDiagnostics, part: SyncDiagnostics | None) -> None:
+    if part is None:
+        return
+    if part.fetch_start and (total.fetch_start is None or part.fetch_start < total.fetch_start):
+        total.fetch_start = part.fetch_start
+    if part.fetch_end and (total.fetch_end is None or part.fetch_end > total.fetch_end):
+        total.fetch_end = part.fetch_end
+    if part.request_timezone:
+        total.request_timezone = part.request_timezone
+    total.pages_fetched += part.pages_fetched
+    total.upstream_records += part.upstream_records
+    total.parsed_records += part.parsed_records
+    total.skipped_records += part.skipped_records
+    total.filtered_records += part.filtered_records
+    for reason, count in part.reason_counts.items():
+        total.reason_counts[reason] = total.reason_counts.get(reason, 0) + count
 
 
 def _default_concurrency() -> int:
@@ -160,6 +194,11 @@ class SyncService:
             else:
                 lookback = max(0, self.default_lookback_days - 1)
                 start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
+            if not force_full and hasattr(self.db, "earliest_failed_sync_day"):
+                earliest_failed = self.db.earliest_failed_sync_day(self.user_id, data_type)
+                if earliest_failed and earliest_failed <= end_dt.date().isoformat():
+                    with contextlib.suppress(ValueError):
+                        start_dt = min(start_dt, datetime.fromisoformat(earliest_failed))
         if start_dt > end_dt:
             raise ValueError("start_date must not be after end_date")
         return start_dt, end_dt
@@ -190,6 +229,12 @@ class SyncService:
 
         totals = {"added": 0, "updated": 0, "skipped": 0}
         chunks: list[dict[str, Any]] = []
+        type_diag = SyncDiagnostics(
+            data_type=data_type,
+            requested_start=start_date,
+            requested_end=end_date,
+            reporting_timezone=timezone_name(),
+        )
         ranges = [{"start_date": start_date, "end_date": end_date}]
         if gaps_only:
             # Re-plan under the sync reservation with ContextVars propagated and timeout applied.
@@ -199,35 +244,84 @@ class SyncService:
                     query.find_data_gaps, start_date, end_date, [data_type],
                 )))
             ranges = report[0]["gaps"]
+
+        def _build_diag_payload(*, retryable: bool, affected_range: dict[str, str] | None = None) -> dict[str, Any]:
+            last_observed = None
+            last_synced = None
+            with contextlib.suppress(Exception):
+                state = self.db.get_sync_state(self.user_id, data_type)
+                if state:
+                    raw_ts = state.get("last_record_timestamp")
+                    if isinstance(raw_ts, str) and len(raw_ts) >= 10:
+                        last_observed = raw_ts[:10]
+                    last_synced = state.get("completed_through")
+            payload = {
+                **type_diag.to_dict(),
+                "added": totals["added"],
+                "updated": totals["updated"],
+                "unchanged": totals["skipped"],
+                "last_observed_date": last_observed,
+                "last_synced_date": last_synced,
+                "retryable": retryable,
+            }
+            if affected_range is not None:
+                payload["affected_range"] = affected_range
+            return payload
+
         for cursor, chunk_end in _chunks(ranges, self.chunk_days):
             chunk = {
                 "start_date": cursor.date().isoformat(),
                 "end_date": chunk_end.date().isoformat(),
             }
+            chunk_diag: SyncDiagnostics | None = None
             try:
                 if deadline is not None and loop.time() >= deadline:
                     raise TimeoutError
-                async with asyncio.timeout_at(deadline) as timeout:
-                    if not chunks:
-                        await self._require_connection()
-                    result = await self._sync_range(
-                        data_type, chunk["start_date"], chunk["end_date"], timeout, gaps_only=gaps_only,
-                    )
+                with collect_sync_diagnostics(
+                    data_type, chunk["start_date"], chunk["end_date"], reporting_timezone=timezone_name()
+                ) as chunk_diag:
+                    async with asyncio.timeout_at(deadline) as timeout:
+                        if not chunks:
+                            await self._require_connection()
+                        result = await self._sync_range(
+                            data_type, chunk["start_date"], chunk["end_date"], timeout, gaps_only=gaps_only,
+                        )
             except Exception as exc:
                 failure_status = "error"
-                if isinstance(exc, TimeoutError):
+                retryable = True
+                if isinstance(exc, _SkippedInvalidRecordsError):
+                    failure_status, code, message = "incomplete", "skipped_invalid_records", str(exc)
+                    for key in totals:
+                        totals[key] += exc.persisted.get(key, 0)
+                    logger.warning("%s", message)
+                elif isinstance(exc, TimeoutError):
                     code, message = "timeout", "Data type synchronization timed out"
                 elif isinstance(exc, (InvalidRecordError, ValidationError)):
                     failure_status, code = "incomplete", "invalid_record"
                     category = str(exc) if isinstance(exc, InvalidRecordError) else "invalid_record_fields"
+                    if chunk_diag is not None:
+                        diag_reason = "invalid_json" if category == "invalid_json" else "invalid_field"
+                        chunk_diag.record_skip(diag_reason, fatal=True)
                     message = f"{data_type} {chunk['start_date']}..{chunk['end_date']}: {category}"
                     if isinstance(exc, InvalidRecordError):
                         message += f" ({exc.diagnostic})"
                     logger.warning("%s", message)
                 elif isinstance(exc, IncompletePageError):
                     failure_status, code, message = "incomplete", "incomplete_page", str(exc)
+                    if chunk_diag is not None and not chunk_diag.reason_counts.get("pagination_incomplete"):
+                        chunk_diag.record_skip("pagination_incomplete", fatal=True)
                 else:
                     code, message = type(exc).__name__, str(exc)
+                _merge_diagnostics(type_diag, chunk_diag)
+                if (
+                    not getattr(exc, "failure_recorded", False)
+                    and not isinstance(exc, sqlite3.Error)
+                    and hasattr(self.db, "record_sync_failure")
+                ):
+                    with contextlib.suppress(Exception):
+                        self.db.record_sync_failure(
+                            self.user_id, data_type, chunk["start_date"], chunk["end_date"], code
+                        )
                 chunks.append(
                     {
                         **chunk,
@@ -247,10 +341,14 @@ class SyncService:
                     "chunks": chunks,
                     "error_code": code,
                     "error": message,
+                    "diagnostics": _build_diag_payload(retryable=retryable, affected_range=dict(chunk)),
                     **({"unprocessed_range": {
                         "start_date": (chunk_end + timedelta(days=1)).date().isoformat(), "end_date": end_date,
                     }} if chunk_end < end_dt else {}),
                 }
+            if chunk_diag is not None and chunk_diag.upstream_records == 0 and chunk_diag.skipped_records == 0:
+                chunk_diag.record_skip("upstream_empty", fatal=False)
+            _merge_diagnostics(type_diag, chunk_diag)
             for key in totals:
                 totals[key] += result[key]
             chunks.append({**chunk, "status": "ok", **{k: result[k] for k in totals}})
@@ -264,6 +362,7 @@ class SyncService:
             "start_date": start_date,
             "end_date": end_date,
             "chunks": chunks,
+            "diagnostics": _build_diag_payload(retryable=False),
         }
 
     def _persist_chunk(
@@ -271,8 +370,16 @@ class SyncService:
         completed: tuple[str, str] | None = None,
     ) -> dict[str, int]:
         if cursor_attr is None:
-            # A historical repair is not proof of continuous incremental coverage.
-            return self.db.upsert_with_cursor(data_type, records, self.user_id, None)
+            # A historical repair commits rows AND clears failure markers in one transaction,
+            # without advancing incremental cursor/sync_days.
+            if hasattr(self.db, "upsert_with_cursor"):
+                return self.db.upsert_with_cursor(
+                    data_type, records, self.user_id, None, clear_failures=completed
+                )
+            stats = self.db.upsert(data_type, records)
+            if completed is not None and hasattr(self.db, "clear_sync_failures"):
+                self.db.clear_sync_failures(self.user_id, data_type, completed[0], completed[1])
+            return stats
         latest = None
         if records:
             get_time = attrgetter(cursor_attr)
@@ -288,9 +395,23 @@ class SyncService:
             self.db.update_sync_state(self.user_id, data_type, latest)
         return stats
 
+    def _persist_partial_failure(
+        self, data_type: str, records: list[Any], start_date: str, end_date: str, reason: str,
+    ) -> tuple[dict[str, int], bool]:
+        """Atomically persist valid partial records and sync_failures in one transaction."""
+        if hasattr(self.db, "upsert_with_failure"):
+            return (
+                self.db.upsert_with_failure(data_type, records, self.user_id, start_date, end_date, reason),
+                True,
+            )
+        stats = self.db.upsert(data_type, records) if records else {"added": 0, "updated": 0, "skipped": 0}
+        return stats, False
+
     async def _sync_range(
         self, data_type: str, start_date: str, end_date: str, timeout: asyncio.Timeout, *, gaps_only: bool,
     ) -> dict:
+        from mi_fitness_mcp.adapters.cloud_records import active_sync_diagnostics
+
         cursor_attr = None if gaps_only else TABLES[data_type].cursor_attr
         iterator = getattr(self.adapter, ADAPTER_ITERATORS[data_type], None)
         if iterator is None:
@@ -311,6 +432,28 @@ class SyncService:
                 records = [record async for record in records_iter]
             else:
                 records = list(records_iter)
+
+        diag = active_sync_diagnostics()
+        if diag is not None and diag.skipped_records > 0:
+            # Atomically persist valid partial records AND failure markers in ONE SQLite
+            # transaction (never advancing sync_cursor or sync_days).
+            async with self._db_write_lock:
+                expires_at = timeout.when()
+                if expires_at is not None:
+                    if asyncio.get_running_loop().time() >= expires_at:
+                        raise TimeoutError
+                    timeout.reschedule(None)
+                if len(records) >= 50:
+                    write = asyncio.ensure_future(asyncio.to_thread(
+                        self._persist_partial_failure,
+                        data_type, records, start_date, end_date, "skipped_invalid_records",
+                    ))
+                    persisted, recorded = await _finish_worker_on_cancel(write)
+                else:
+                    persisted, recorded = self._persist_partial_failure(
+                        data_type, records, start_date, end_date, "skipped_invalid_records",
+                    )
+            raise _SkippedInvalidRecordsError(diag, persisted, failure_recorded=recorded)
 
         async with self._db_write_lock:
             expires_at = timeout.when()

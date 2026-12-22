@@ -5,6 +5,7 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime
 from typing import Any
 
+from mi_fitness_mcp.adapters.base import InvalidRecordError
 from mi_fitness_mcp.models import (
     AbnormalHeartBeatEvent,
     HeartRateSample,
@@ -12,28 +13,51 @@ from mi_fitness_mcp.models import (
     StressSample,
 )
 
-from .cloud_records import _readonly_fetch
+from .cloud_records import _padded_date_window, _readonly_fetch, active_sync_diagnostics
 
 
 class SampleRecords:
     def _build_heart_rate_samples(
-        self, records: list[dict[str, Any]], resting_records: list[dict[str, Any]]
+        self,
+        records: list[dict[str, Any]],
+        resting_records: list[dict[str, Any]],
+        *,
+        date_bounds: tuple[str, str] | None = None,
     ) -> list[HeartRateSample]:
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
+        diag = active_sync_diagnostics()
+        if diag is not None:
+            diag.record_upstream_fallback(len(records) + len(resting_records))
         samples: list[HeartRateSample] = []
         append = samples.append
 
         if records:
             for item in records:
-                payload = self._parse_value(item)
+                item_day = self._item_day_if_known(item)
+                try:
+                    payload = self._parse_value(item)
+                except InvalidRecordError:
+                    if date_bounds is not None and item_day is not None and not (date_bounds[0] <= item_day <= date_bounds[1]):
+                        if diag is not None:
+                            diag.record_skip("out_of_range", fatal=False)
+                        continue
+                    raise
                 bpm = self._optional_int(payload.get("bpm"), field="bpm")
                 if bpm is None:
+                    if diag is not None:
+                        diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
                     continue
                 sample_type = "active" if self._optional_int(payload.get("type"), field="type") else "passive"
                 raw_time = item.get("time", "")
                 dt = self._record_datetime(item)
+                if date_bounds is not None and not (date_bounds[0] <= dt.date().isoformat() <= date_bounds[1]):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
                 ts = int(dt.timestamp())
+                if diag is not None:
+                    diag.record_parsed()
                 append(
                     HeartRateSample(
                         id=f"mi_fitness_hr_{ts}",
@@ -53,15 +77,31 @@ class SampleRecords:
 
         if resting_records:
             for item in resting_records:
-                payload = self._parse_value(item)
+                item_day = self._item_day_if_known(item)
+                try:
+                    payload = self._parse_value(item)
+                except InvalidRecordError:
+                    if date_bounds is not None and item_day is not None and not (date_bounds[0] <= item_day <= date_bounds[1]):
+                        if diag is not None:
+                            diag.record_skip("out_of_range", fatal=False)
+                        continue
+                    raise
                 bpm = self._optional_int(payload.get("bpm"), field="bpm")
                 if bpm is None:
+                    if diag is not None:
+                        diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
                     continue
                 raw_time = item.get("time", "")
                 collected_at = self._record_datetime(item)
                 rec_ts = int(collected_at.timestamp())
                 ts = self._optional_int(payload.get("date_time"), field="date_time") or rec_ts
                 measured_at = collected_at if ts == rec_ts else self._timestamp_to_datetime(ts, item.get("zone_offset"))
+                if date_bounds is not None and not (date_bounds[0] <= measured_at.date().isoformat() <= date_bounds[1]):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                if diag is not None:
+                    diag.record_parsed()
                 append(
                     HeartRateSample(
                         id=f"mi_fitness_resting_hr_{ts}",
@@ -87,11 +127,15 @@ class SampleRecords:
     ) -> list[HeartRateSample]:
         if not self.is_connected() or not start_date or not end_date:
             return []
+        pad = self._request_timezone() == UTC
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
         with _readonly_fetch():
             records, resting_records = await self._fetch_pair(
-                "heart_rate", "resting_heart_rate", start_date, end_date
+                "heart_rate", "resting_heart_rate", fetch_start, fetch_end
             )
-        return self._build_heart_rate_samples(records, resting_records)
+        return self._build_heart_rate_samples(
+            records, resting_records, date_bounds=(start_date, end_date) if pad else None
+        )
 
     async def iter_heart_rate(
         self,
@@ -121,20 +165,50 @@ class SampleRecords:
             return
             yield
 
+        pad = self._request_timezone() == UTC
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
-            records = await self._fetch_key("spo2", start_date, end_date)
+            records = await self._fetch_key("spo2", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item in records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if pad and item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
             collected_ts = self._optional_int(item.get("time"), strict=False)
             timestamp = self._optional_int(payload.get("time"), field="time") or collected_ts
             offset = item.get("zone_offset", 0)
             measured_at = self._optional_timestamp_datetime(timestamp, offset)
-            field = "spo2" if payload.get("spo2") is not None else "value"
-            spo2_val = self._optional_int(payload.get(field), field=field, max_value=100)
-            if measured_at is None or spo2_val is None:
+            if pad and measured_at is not None and not (start_date <= measured_at.date().isoformat() <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
                 continue
+            spo2_val = self._optional_int(payload.get("spo2"), field="spo2", max_value=100)
+            if spo2_val is None:
+                spo2_val = self._optional_int(payload.get("value"), field="value", max_value=100)
+            if measured_at is None:
+                if pad and item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                if diag is not None:
+                    diag.record_skip("invalid_timestamp" if (item.get("time") not in (None, "") or payload.get("time") not in (None, "")) else "missing_timestamp", fatal=True)
+                continue
+            if spo2_val is None:
+                if diag is not None:
+                    diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
+                continue
+            if diag is not None:
+                diag.record_parsed()
             yield SpO2Sample(
                 id=f"mi_fitness_spo2_{timestamp}",
                 provider="mi_fitness",
@@ -158,8 +232,13 @@ class SampleRecords:
             return
             yield
 
+        pad = self._request_timezone() == UTC
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
-            records = await self._fetch_key("stress", start_date, end_date)
+            records = await self._fetch_key("stress", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item in records:
@@ -168,10 +247,26 @@ class SampleRecords:
             timestamp = self._optional_int(payload.get("time"), field="time") or collected_ts
             offset = item.get("zone_offset", 0)
             measured_at = self._optional_timestamp_datetime(timestamp, offset)
-            field = next((key for key in ("stress", "score") if payload.get(key) is not None), "value")
-            score = self._parse_non_negative_int(payload.get(field), field=field)
-            if measured_at is None or score is None or score > 100:
+            score = None
+            for key in ("stress", "score", "value"):
+                candidate = self._parse_non_negative_int(payload.get(key), field=key)
+                if candidate is not None and candidate <= 100:
+                    score = candidate
+                    break
+            if measured_at is None:
+                if diag is not None:
+                    diag.record_skip("invalid_timestamp" if (item.get("time") not in (None, "") or payload.get("time") not in (None, "")) else "missing_timestamp", fatal=True)
                 continue
+            if score is None:
+                if diag is not None:
+                    diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
+                continue
+            if pad and not (start_date <= measured_at.date().isoformat() <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
+            if diag is not None:
+                diag.record_parsed()
             yield StressSample(
                 id=f"mi_fitness_stress_{timestamp}",
                 provider="mi_fitness",
@@ -196,21 +291,41 @@ class SampleRecords:
             return
             yield
 
+        pad = self._request_timezone() == UTC
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
-            records = await self._fetch_key("abnormal_heart_beat", start_date, end_date)
+            records = await self._fetch_key("abnormal_heart_beat", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         for item in records:
             payload = self._parse_value(item)
             if not payload:
+                if diag is not None:
+                    diag.record_skip("empty_value", fatal=False)
                 continue
             offset = item.get("zone_offset", 0)
             collected_ts = self._optional_int(item.get("time"), strict=False)
             start_ts = self._optional_int(payload.get("start_time"), field="start_time") or collected_ts
             start_at = self._optional_timestamp_datetime(start_ts, offset)
             if start_at is None:
+                if diag is not None:
+                    diag.record_skip("invalid_timestamp" if (item.get("time") not in (None, "") or payload.get("start_time") not in (None, "")) else "missing_timestamp", fatal=True)
                 continue
-            end_at = self._optional_timestamp_datetime(self._optional_int(payload.get("end_time"), field="end_time"), offset) or start_at
+            raw_end_ts = self._optional_int(payload.get("end_time"), field="end_time")
+            end_at = self._optional_timestamp_datetime(raw_end_ts, offset) or start_at
+            if end_at < start_at:
+                if diag is not None:
+                    diag.record_skip("invalid_order", fatal=True)
+                continue
+            if pad and not (start_date <= start_at.date().isoformat() <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
             duration_seconds = max(0, int((end_at - start_at).total_seconds()))
             event_id = f"{item.get('sid', self.user_id)}_{start_ts}"
+            if diag is not None:
+                diag.record_parsed()
             yield AbnormalHeartBeatEvent(
                 id=f"mi_fitness_abnormal_hr_{event_id}",
                 provider="mi_fitness",

@@ -14,11 +14,12 @@ _COLUMNS = {t.name: sorted(t.all_columns) for t in TABLES.values()}
 _COLUMNS["sync_cursor"] = ["data_type", "last_record_timestamp", "last_sync_at", "user_id"]
 
 _COLUMNS["sync_days"] = ["closed", "data_type", "day", "user_id"]
+_COLUMNS["sync_failures"] = ["data_type", "day", "failed_at", "reason", "user_id"]
 
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
     version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
-    if version not in (7, 8, 9, SCHEMA_VERSION):
+    if version not in (7, 8, 9, 10, SCHEMA_VERSION):
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")
@@ -30,6 +31,9 @@ def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
         kind = conn.execute(
             f"SELECT type FROM {schema}.sqlite_schema WHERE name = ?", (table,)
         ).fetchone()
+        if version < 11 and table == "sync_failures" and kind is None:
+            counts[table] = 0
+            continue
         columns = conn.execute(f"PRAGMA {schema}.table_xinfo({table})")
         if kind != ("table",) or sorted(row[1] for row in columns) != expected:
             raise ValueError("数据表结构不匹配")

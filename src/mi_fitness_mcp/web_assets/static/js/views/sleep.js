@@ -66,18 +66,26 @@ export default {
     const seq = ++ui.seq;
     const { start, end } = state.range;
     const [list, sum] = await Promise.all([
-      get('/api/sleep', { start_date: start, end_date: end, include_naps: false }),
+      get('/api/sleep', { start_date: start, end_date: end, include_naps: true }),
       get('/api/sleep-summary', { start_date: start, end_date: end, include_daily: true }),
     ]);
     if (!root.isConnected || seq !== ui.seq) return;
-    const nights = list.ok && Array.isArray(list.data) ? list.data : [];
+    const allRows = list.ok && Array.isArray(list.data) ? list.data : [];
+    const nights = allRows.filter((n) => !n.is_nap);
+    const naps = allRows.filter((n) => n.is_nap);
     ui.nights = nights;
     if (!nights.length) {
       destroyChartsIn(root);
-      root.innerHTML = String(html`<section class="card">${empty(list.ok ? '这段时间没有睡眠记录' : '读取失败', list.ok ? '手环需要在睡眠时佩戴，并在小米运动健康里开启睡眠监测。' : list.error, 'moon')}</section>`);
+      const emptyMsg = !list.ok
+        ? list.error
+        : naps.length
+          ? `当前范围仅有 ${naps.length} 条小睡记录，可在「数据」页查看；若刚醒来未看到昨晚主睡眠，请核对报表时区设置。`
+          : '手环需要在睡眠时佩戴，并在小米运动健康里开启睡眠监测；如 App 有记录但未同步，可运行 doctor --diagnose sleep 排查。';
+      root.innerHTML = String(html`<section class="card">${empty(list.ok ? '这段时间没有夜间主睡眠记录' : '读取失败', emptyMsg, 'moon')}</section>`);
       return;
     }
     const s = sum.ok && sum.data ? sum.data : {};
+    const futureFiltered = Boolean(sum.ok && Array.isArray(s.daily) && !s.daily.length && nights.length);
     const sel = nights.find((n) => n.sleep_id === ui.selected) || nights.at(-1);
     ui.selected = sel.sleep_id;
     const share = s.stage_share_pct || {};
@@ -95,7 +103,7 @@ export default {
       </div>
 
       <section class="card">
-        <div class="card-head"><div><h2>每晚睡眠时长</h2><p>${s.daily ? '按醒来日统计' : '原始记录，未合并'}${s.overlap_excluded ? ` · 已排除 ${s.overlap_excluded} 条重叠记录` : ''} · 虚线为 8 小时</p></div></div>
+        <div class="card-head"><div><h2>每晚睡眠时长</h2><p>${s.daily?.length ? '按醒来日统计' : futureFiltered ? '汇总已按当前报表时区截止至今日，以下展示原始记录（请核对时区设置）' : '原始记录，未合并'}${s.overlap_excluded ? ` · 已排除 ${s.overlap_excluded} 条重叠记录` : ''} · 虚线为 8 小时</p></div></div>
         <div id="c-dur"></div>
       </section>
 
@@ -120,10 +128,10 @@ export default {
       </section>
     `);
 
-    const durPoints = s.daily ?? nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes }));
+    const durPoints = s.daily?.length ? s.daily : nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes }));
     chart(root.querySelector('#c-dur'), durPoints, {
       type: 'bar', color: 'var(--c-sleep)', ref: 480, height: 240, label: '每晚睡眠时长', fmt: (v) => duration(v),
-      dailyRange: s.daily ? { start, end } : null,
+      dailyRange: s.daily?.length ? { start, end } : null,
     });
     if (sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
   },

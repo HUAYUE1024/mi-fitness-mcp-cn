@@ -194,7 +194,129 @@ def cmd_setup(args):
     print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
 
 
+def _run_doctor_diagnose(args) -> None:
+    import asyncio
+
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.config import Config, get_config_path, load_config
+    from mi_fitness_mcp.security import clear_vault_cache
+    from mi_fitness_mcp.services.diagnostics import diagnose_data_type
+
+    offline = getattr(args, "offline", False)
+    demo = getattr(args, "demo", False)
+    as_json = getattr(args, "json", False)
+    days = getattr(args, "days", None)
+    if days is None:
+        days = 14
+    adapter = None
+    db = None
+    db_path = None
+    user_id = None
+    region = "cn"
+    tz = "UTC"
+
+    if demo:
+        from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
+
+        db = demo_database()
+        user_id = DEMO_USER_ID
+        region = "cn"
+        tz = Config().timezone
+    else:
+        config_path = get_config_path()
+        if not config_path.exists():
+            config = Config(mode="not_configured")
+            db_path = config.database_path
+            tz = config.timezone
+            region = config.region
+        elif offline:
+            # True offline mode: never touch OS keyring or encrypted secret vault.
+            config = load_config(initialize=False)
+            db_path = config.database_path
+            tz = config.timezone
+            region = config.region
+        else:
+            config, user_id, pass_token = load_default_account()
+            clear_vault_cache()
+            db_path = config.database_path
+            tz = config.timezone
+            region = config.region
+            if user_id and pass_token and config.region.strip():
+                adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
+                adapter.http_timeout = config.http_timeout_seconds
+                adapter.request_retries = config.request_retries
+                adapter.max_pages = config.max_pages
+
+    try:
+        with reporting_time(tz):
+            report = asyncio.run(
+                diagnose_data_type(
+                    data_type=args.diagnose,
+                    start_date=getattr(args, "start_date", None),
+                    end_date=getattr(args, "end_date", None),
+                    days=days,
+                    db_path=db_path,
+                    db=db,
+                    user_id=user_id,
+                    region=region,
+                    adapter=adapter,
+                    demo=demo,
+                )
+            )
+    finally:
+        if db is not None:
+            db.close()
+
+    if as_json:
+        _print_json(report)
+        return
+
+    rng = report["requested_range"]
+    local = report["local"]
+    cloud = report["cloud"]
+    print(f"{PROGRAM_NAME} {report['version']} - 指标专项诊断（{report['data_type']}）\n{'=' * 50}")
+    print(f"构建提交：{report['build_commit']}  数据库版本：v{local['schema_version']}（目标 v{report['target_schema_version']}）")
+    print(f"区域：{report['region']}  报表时区：{report['reporting_timezone']}  今日：{report['local_today']}")
+    print(f"诊断范围：{rng['start_date']} ~ {rng['end_date']}  结论：{report['diagnosis']}")
+    print(f"\n[本地库] 区间记录数：{local['total_records_in_range']}  最后观测日：{local['last_observed_date'] or '—'}  区间已同步天数：{local['synced_days_in_range']}")
+    if local.get("sync_cursor"):
+        cur = local["sync_cursor"]
+        print(f"  同步游标：最后同步 {cur.get('last_sync_at') or '—'}，最后记录日 {cur.get('last_record_date') or '—'}，完成至 {cur.get('completed_through') or '—'}")
+    if report["data_type"] == "sleep" and local.get("readable"):
+        print(
+            f"  睡眠分布：主睡眠 {local.get('main_sleep_records_in_range', 0)} 条，"
+            f"小睡 {local.get('nap_records_in_range', 0)} 条，"
+            f"去重后主睡眠 {local.get('after_dedup_main_records', 0)} 条，"
+            f"次日记录 {local.get('shifted_next_day_records', 0)} 条"
+        )
+        print(f"  总览昨晚睡眠：{'有' if local.get('overview_sleep_last_night_present') else '无'}")
+        if local.get("stored_but_filtered"):
+            print(f"  已入库但被筛选：{', '.join(local.get('filtered_reasons') or [])}")
+    if cloud.get("checked"):
+        print(
+            f"\n[云端只读探测] 连接：{'已连接' if cloud.get('connected') else '失败'}  "
+            f"分页：{cloud.get('pages_fetched', 0)}  上游返回：{cloud.get('upstream_records', 0)}  "
+            f"解析成功：{cloud.get('parsed_records', 0)}  跳过失败：{cloud.get('skipped_records', 0)}"
+        )
+        if cloud.get("reason_counts"):
+            reasons = ", ".join(f"{k}={v}" for k, v in cloud["reason_counts"].items())
+            print(f"  分类计数：{reasons}")
+        if cloud.get("error_code"):
+            print(f"  错误类别：{cloud['error_code']}")
+    else:
+        print("\n[云端只读探测] 已跳过（离线/演示/未配置凭据）")
+    if report["hints"]:
+        print("\n建议：")
+        for hint in report["hints"]:
+            print(f"  - {hint}")
+    print("\n说明：诊断结果仅含计数、日期、时区与错误类别，不含 Cookie、passToken、账号 ID 或原始记录。")
+
+
 def cmd_doctor(args):
+    if getattr(args, "diagnose", None):
+        _run_doctor_diagnose(args)
+        return
     import asyncio
     import sqlite3
 
@@ -328,7 +450,13 @@ async def cmd_sync_async(args):
             note = "（本次范围无可用记录，不代表测量值为 0）" if empty else ""
             print(f"✅ {item['data_type']}: 新增 {item['added']}，更新 {item['updated']}，未变 {item['skipped']}{note}")
         else:
-            print(f"❌ {item['data_type']}: {item.get('error', item['status'])}")
+            diag = item.get("diagnostics") or {}
+            reasons = diag.get("reason_counts") or {}
+            diag_note = ""
+            if diag.get("skipped_records"):
+                reason_text = ", ".join(f"{k}={v}" for k, v in reasons.items())
+                diag_note = f"（上游 {diag.get('upstream_records', 0)} 条，解析 {diag.get('parsed_records', 0)} 条，跳过 {diag.get('skipped_records', 0)} 条：{reason_text}；已保留有效记录且未推进游标）"
+            print(f"❌ {item['data_type']}: {item.get('error', item['status'])}{diag_note}")
     title = {"ok": "同步完成", "partial": "部分完成", "incomplete": "同步不完整"}.get(result["status"], "同步失败")
     print(f"\n{title}：新增 {result['records_added']}，更新 {result['records_updated']}（{result['status']}）")
     if result["status"] != "ok":
@@ -494,6 +622,8 @@ def cmd_report(args):
         print("区间包含未来日期，暂不比较。")
     elif not coverage["activity_comparable"]:
         print("活动记录未覆盖可比较日期，不显示活动指标的变化百分比。")
+    elif not coverage.get("steps_comparable", True):
+        print("步数记录未覆盖可比较日期，不显示步数指标的变化百分比。")
     rows = [
         ("总步数", m["total_steps"], "", "total_steps"),
         ("日均步数", m["avg_daily_steps"], "", "avg_daily_steps"),
@@ -515,7 +645,7 @@ def cmd_report(args):
             change += f"  已结束日 {comparison['metrics'][key]} vs {comparison['previous_metrics'][key]}"
         print(f"{label:<10}{_fmt(value, suffix):>14}{change}")
     if note := report["evidence"]["workout_kcal"].get("note"):
-        print(f"运动消耗：{note}。")
+        print(f"运动说明：{note.rstrip('。')}。")
     if sleep.get("nights"):
         print(f"\n😴 平均 {sleep['avg_bedtime']} 入睡 / {sleep['avg_wake_time']} 起床，入睡时间波动 ±{sleep['bedtime_variability_minutes']} 分钟，{sleep['short_nights_under_6h']} 晚睡不足 6 小时")
 
@@ -773,8 +903,14 @@ def build_parser() -> argparse.ArgumentParser:
     setup.add_argument("--no-browser", action="store_true", help="密码登录二次验证时不自动打开浏览器")
     setup.set_defaults(func=cmd_setup)
 
-    doctor = sub.add_parser("doctor", help="检查构建、数据库版本、配置和连接")
+    doctor = sub.add_parser("doctor", help="检查构建、数据库版本、配置、连接与单项数据诊断")
     doctor.add_argument("--offline", action="store_true", help="仅本地诊断，不读取账号凭据或检查云连接")
+    doctor.add_argument("--diagnose", choices=list(DATA_TYPES), help="专项诊断指定指标（例如 sleep），只读不写库、不泄露凭据")
+    doctor.add_argument("--days", type=int, default=None, help="专项诊断天数（1–90，默认 14）")
+    doctor.add_argument("--start-date", help="专项诊断起始日期（YYYY-MM-DD）")
+    doctor.add_argument("--end-date", help="专项诊断截止日期（YYYY-MM-DD）")
+    doctor.add_argument("--demo", action="store_true", help="使用合成演示数据运行专项诊断")
+    doctor.add_argument("--json", action="store_true", help="专项诊断以脱敏 JSON 输出")
     doctor.set_defaults(func=cmd_doctor)
 
     sync = sub.add_parser("sync", help="从小米云同步数据到本地")

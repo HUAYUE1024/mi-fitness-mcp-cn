@@ -20,6 +20,7 @@ from mi_fitness_mcp.constants import (
     REPORT_CHARTS,
     SERIES_METRICS,
 )
+from mi_fitness_mcp.reporting import local_today_str
 from mi_fitness_mcp.services.query_service import (
     BODY_MEASUREMENT_FIELDS,
     HEART_RATE_SAMPLE_TYPES,
@@ -269,16 +270,20 @@ def register_query_tools(
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         summaries = _need_query().get_daily_summaries(start, end, force_refresh=force)
         if detail == "summary":
-            step_vals = [s["steps"] for s in summaries if s.get("steps") is not None]
+            today = local_today_str()
+            visible = [s for s in summaries if s["date"] <= today]
+            step_vals = [s["steps"] for s in visible if s.get("steps") is not None]
+            dist_vals = [s["distance_m"] for s in visible if s.get("distance_m") is not None]
+            kcal_vals = [s["active_kcal"] for s in visible if s.get("active_kcal") is not None]
             return _ok({
                 "start_date": start,
                 "end_date": end,
-                "days": len(summaries),
+                "days": len(visible),
                 "steps_days": len(step_vals),
                 "total_steps": sum(step_vals) if step_vals else None,
                 "avg_steps": round(statistics.fmean(step_vals)) if step_vals else None,
-                "total_distance_m": round(sum(s.get("distance_m") or 0 for s in summaries), 1) if summaries else None,
-                "total_active_kcal": round(sum(s.get("active_kcal") or 0 for s in summaries), 1) if summaries else None,
+                "total_distance_m": round(sum(dist_vals), 1) if dist_vals else None,
+                "total_active_kcal": round(sum(kcal_vals), 1) if kcal_vals else None,
             })
         rows = [_compact_dict(s) for s in summaries] if detail == "compact" else summaries
         return _ok({"summaries": _project_rows(rows, fields)})
@@ -478,12 +483,14 @@ def register_query_tools(
             force_refresh=force,
         )
         if detail == "summary":
-            main_sessions = [s for s in sessions if not s.get("is_nap")]
-            naps = len(sessions) - len(main_sessions)
+            today = local_today_str()
+            visible = [s for s in sessions if s["end_at"][:10] <= today]
+            main_sessions = [s for s in visible if not s.get("is_nap")]
+            naps = len(visible) - len(main_sessions)
             return _ok({
                 "summary": qs._summarize_sleep_sessions(main_sessions),
                 "nap_count": naps,
-                "count": len(sessions),
+                "count": len(visible),
             })
         compact = [_compact_dict(s) for s in sessions]
         if detail == "compact" and fields is None:

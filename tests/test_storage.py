@@ -355,7 +355,9 @@ def test_busy_secret_checkpoint_retried_after_v10_commit(tmp_path, monkeypatch):
         with pytest.raises(RuntimeError, match="WAL"):
             Database(path)
         reader.rollback()
-        assert reader.execute("PRAGMA user_version").fetchone()[0] == 10
+        from mi_fitness_mcp.storage import SCHEMA_VERSION
+
+        assert reader.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         assert reader.execute("SELECT COUNT(*) FROM secret_cleanup").fetchone()[0] == 1
         db = Database(path)
         try:
@@ -392,6 +394,8 @@ def test_newer_schema_blocks_open_and_live_writers(tmp_path):
             # Already running processes must check again after reserving the writer.
             for write in (
                 lambda: db.upsert("heart_rate", [hr("u", 0)]),
+                lambda: db.upsert_with_failure("heart_rate", [hr("u", 0)], "u", "2026-01-01", "2026-01-01", "test"),
+                lambda: db.record_sync_failure("u", "sleep", "2026-01-01", "2026-01-01", "test"),
                 lambda: db.update_sync_state("u", "heart_rate"),
                 lambda: db.recent_sync_wait("u"),
             ):
@@ -399,6 +403,7 @@ def test_newer_schema_blocks_open_and_live_writers(tmp_path):
                     write()
             assert other.execute("SELECT COUNT(*) FROM heart_rate_samples").fetchone()[0] == 0
             assert other.execute("SELECT COUNT(*) FROM sync_cursor").fetchone()[0] == 0
+            assert other.execute("SELECT COUNT(*) FROM sync_failures").fetchone()[0] == 0
             assert not other.execute("SELECT 1 FROM sqlite_schema WHERE name='agent_sync_failures'").fetchone()
     finally:
         db.close()

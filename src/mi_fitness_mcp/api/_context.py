@@ -108,19 +108,20 @@ def _verify_dashboard_unlock_token(request: Request, candidate: str) -> None:
         raise HTTPException(status_code=403, detail="当前服务未启用本机仪表盘解锁会话")
     state = request.app.state
     now = time.monotonic()
-    attempts = state.dashboard_unlock_attempts
-    attempts[:] = [ts for ts in attempts if now - ts < _DASHBOARD_UNLOCK_WINDOW_SECONDS]
-    if len(attempts) >= _DASHBOARD_UNLOCK_MAX_FAILS:
-        retry_after = max(1, int(attempts[0] + _DASHBOARD_UNLOCK_WINDOW_SECONDS - now) + 1)
-        raise HTTPException(
-            status_code=429,
-            detail="解锁失败次数过多，请稍后再试",
-            headers={"Retry-After": str(retry_after)},
-        )
-    if not _secret_equals(candidate, expected):
-        attempts.append(now)
-        raise HTTPException(status_code=401, detail="会话口令无效，请核对终端输出的口令")
-    attempts.clear()
+    with state.context_lock:
+        attempts = state.dashboard_unlock_attempts
+        attempts[:] = [ts for ts in attempts if now - ts < _DASHBOARD_UNLOCK_WINDOW_SECONDS]
+        if len(attempts) >= _DASHBOARD_UNLOCK_MAX_FAILS:
+            retry_after = max(1, int(attempts[0] + _DASHBOARD_UNLOCK_WINDOW_SECONDS - now) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail="解锁失败次数过多，请稍后再试",
+                headers={"Retry-After": str(retry_after)},
+            )
+        if not _secret_equals(candidate, expected):
+            attempts.append(now)
+            raise HTTPException(status_code=401, detail="会话口令无效，请核对终端输出的口令")
+        attempts.clear()
 
 
 def _api_entry_weight(payload: Any) -> int:
@@ -255,7 +256,7 @@ async def lifespan(app: FastAPI):
     else:
         config, user_id, pass_token = await anyio.to_thread.run_sync(load_default_account)
     with reporting_time(config.timezone):
-        db = demo_database() if demo else Database(config.database_path)
+        db = demo_database() if demo else Database(config.database_path, defer_wal_cleanup=True)
     try:
         _migrate_key_secrets(db)
     except RuntimeError as exc:

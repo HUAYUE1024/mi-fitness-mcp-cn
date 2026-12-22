@@ -3,7 +3,6 @@
 
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from datetime import date, timedelta
 from typing import Any
 
 from mi_fitness_mcp.adapters.base import InvalidRecordError
@@ -11,7 +10,7 @@ from mi_fitness_mcp.models import (
     DailyActivity,
 )
 
-from .cloud_records import _readonly_fetch
+from .cloud_records import _padded_date_window, _readonly_fetch, active_sync_diagnostics
 
 
 class ActivityRecords:
@@ -26,11 +25,12 @@ class ActivityRecords:
 
         # The cloud filters by upload time in the region's clock. Include the
         # complete device-local measurement days and one full next upload day.
-        first, last = date.fromisoformat(start_date), date.fromisoformat(end_date)
-        fetch_start = (first - timedelta(days=1)).isoformat() if first > date.min else start_date
-        fetch_end = (last + timedelta(days=min(2, (date.max - last).days))).isoformat()
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date, before_days=1, after_days=2)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
             records, calorie_records = await self._fetch_pair("steps", "calories", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records) + len(calorie_records))
         # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per local
         # 30-minute bucket to match Mi Fitness App's half-hour bar aggregation:
         # - Records without `sid` share the "" bucket so single-source streams still sum normally.
@@ -50,19 +50,33 @@ class ActivityRecords:
         )
         step_days: set[str] = set()
         for item in records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
             if not payload:
+                if diag is not None:
+                    diag.record_skip("empty_value", fatal=False)
                 continue
             collected_at = self._record_datetime(item)
             raw_ts = self._optional_int(payload.get("time"), field="time") or int(collected_at.timestamp())
             zone_offset = int(item.get("zone_offset", 0) or 0)
             date_str = self._timestamp_to_datetime(raw_ts, zone_offset).date().isoformat()
             if not start_date <= date_str <= end_date:
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
                 continue
             steps = self._parse_non_negative_float(payload.get("steps"), field="steps")
             distance = self._parse_non_negative_float(payload.get("distance"), field="distance")
             calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
             if steps is None and distance is None and calories is None:
+                if diag is not None:
+                    diag.record_skip("sentinel_value", fatal=False)
                 continue
             bucket = (raw_ts + zone_offset) // bucket_seconds
             sid = str(item.get("sid") or "")
@@ -85,7 +99,15 @@ class ActivityRecords:
             lambda: defaultdict(lambda: defaultdict(float))
         )
         for item in calorie_records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
             if not payload:
                 continue
             collected_at = self._record_datetime(item)
@@ -124,6 +146,8 @@ class ActivityRecords:
                 active_kcal_total = step_kcal_total
 
             meta = daily_meta[date_str]
+            if diag is not None:
+                diag.record_parsed()
             yield DailyActivity(
                 id=f"mi_fitness_activity_{date_str}",
                 provider="mi_fitness",

@@ -330,7 +330,7 @@ class TTLCache:
     ) -> T:
         """Async lookup with cancellation-safe Singleflight coalescing for concurrent misses."""
         should_copy = self.copy_on_read if copy is None else copy
-        use_cache = cache_enabled()
+        use_cache = self._is_enabled()
         if not use_cache:
             with self._lock:
                 self.bypasses += 1

@@ -198,7 +198,7 @@ async def test_cancel_sync_stops_active_background_job(monkeypatch):
     assert server.sync_active is False
 
 
-@pytest.mark.parametrize("schema", [None, 9, 10, 11])
+@pytest.mark.parametrize("schema", [None, 10, 11, 12])
 async def test_read_only_agent_does_not_create_migrate_or_write(tmp_path, monkeypatch, schema):
     import sqlite3
     from contextlib import asynccontextmanager, closing
@@ -226,7 +226,7 @@ async def test_read_only_agent_does_not_create_migrate_or_write(tmp_path, monkey
         assert len(await server.list_tools()) == 6
         assert not server.db._connections
         result, _ = await server._call_tool_payload("get_data_coverage", {})
-        if schema != 10:
+        if schema != storage.SCHEMA_VERSION:
             assert result["error_code"] == "not_configured"
             assert "doctor --offline" in result["error"]
         else:

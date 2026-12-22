@@ -2,13 +2,15 @@
 
 
 from collections.abc import AsyncIterator
+from datetime import UTC
 
+from mi_fitness_mcp.adapters.base import InvalidRecordError
 from mi_fitness_mcp.models import (
     BodyMeasurement,
     Workout,
 )
 
-from .cloud_records import _readonly_fetch
+from .cloud_records import _padded_date_window, _readonly_fetch, active_sync_diagnostics
 
 
 class MeasurementRecords:
@@ -21,25 +23,56 @@ class MeasurementRecords:
             return
             yield
 
+        pad = self._request_timezone() == UTC and "_fetch_sport_records_by_time" not in self.__dict__
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
-            records = await self._fetch_sport_records_by_time(start_date, end_date)
+            records = await self._fetch_sport_records_by_time(fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         for item in records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if pad and item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
             if not payload:
+                if diag is not None:
+                    diag.record_skip("empty_value", fatal=False)
                 continue
             zone_offset = item.get("zone_offset", 0)
             start_ts = self._optional_int(payload.get("start_time"), field="start_time") or self._optional_int(item.get("time"), strict=False)
             end_ts = self._optional_int(payload.get("end_time"), field="end_time")
-            duration_seconds = self._parse_non_negative_int(payload.get("duration"), field="duration") or 0
+            raw_duration = self._parse_non_negative_int(payload.get("duration"), field="duration")
+            duration_seconds = raw_duration or 0
             if not end_ts and start_ts:
                 end_ts = int(start_ts) + duration_seconds
             if not start_ts or not end_ts:
+                if pad and item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                if diag is not None:
+                    has_ts = payload.get("start_time") not in (None, "") or item.get("time") not in (None, "")
+                    diag.record_skip("invalid_timestamp" if has_ts else "missing_timestamp", fatal=True)
                 continue
-
             start_at = self._timestamp_to_datetime(start_ts, zone_offset)
+            if pad and not (start_date <= start_at.date().isoformat() <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
+            if int(end_ts) < int(start_ts):
+                if diag is not None:
+                    diag.record_skip("invalid_order", fatal=True)
+                continue
             end_at = self._timestamp_to_datetime(end_ts, zone_offset)
-            duration_minutes = max(0, int(duration_seconds // 60))
-            if duration_minutes == 0:
+            if raw_duration is not None:
+                duration_minutes = max(0, int(raw_duration // 60))
+            else:
                 duration_minutes = max(0, (int(end_ts) - int(start_ts)) // 60)
 
             workout_id = f"{item.get('sid', self.user_id)}_{item.get('key', 'workout')}_{item.get('time', start_ts)}"
@@ -50,6 +83,8 @@ class MeasurementRecords:
             steps = self._parse_non_negative_int(payload.get("steps"), field="steps")
             if steps is None:
                 steps = self._parse_non_negative_int(payload.get("total_steps"), field="total_steps")
+            if diag is not None:
+                diag.record_parsed()
             yield Workout(
                 id=f"mi_fitness_workout_{workout_id}",
                 provider="mi_fitness",
@@ -86,20 +121,36 @@ class MeasurementRecords:
             return
             yield
 
+        pad = self._request_timezone() == UTC and "_fetch_key" not in self.__dict__
+        fetch_start, fetch_end = _padded_date_window(start_date, end_date) if pad else (start_date, end_date)
+        diag = active_sync_diagnostics()
         with _readonly_fetch():
-            records = await self._fetch_key("weight", start_date, end_date)
+            records = await self._fetch_key("weight", fetch_start, fetch_end)
+        if diag is not None:
+            diag.record_upstream_fallback(len(records))
         for item in records:
             payload = self._parse_value(item)
             weight_kg = self._optional_float(payload.get("weight"), field="weight")
             if weight_kg is None or weight_kg <= 0:
+                if diag is not None:
+                    diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
                 continue
             measured_at = self._record_datetime(item)
+            if pad and not (start_date <= measured_at.date().isoformat() <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
             bmi = self._optional_float(payload.get("bmi"), field="bmi")
+            if diag is not None:
+                diag.record_parsed()
             yield BodyMeasurement(
                 id=f"mi_fitness_weight_{int(item.get('time', 0))}",
                 provider="mi_fitness",
                 source_type="cloud_session",
+                source_record_id=str(item.get("time", "")) or None,
                 user_id=self.user_id or "unknown",
+                timezone=item.get("zone_name") or "UTC",
+                collected_at=measured_at,
                 timestamp=measured_at,
                 weight_kg=weight_kg,
                 bmi=bmi if (bmi is not None and bmi > 0) else None,

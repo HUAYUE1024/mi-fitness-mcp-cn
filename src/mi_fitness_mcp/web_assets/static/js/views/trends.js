@@ -153,10 +153,19 @@ export default {
     const label = aggregation === 'avg' ? `日均${name}` : name;
     const vals = data.map((d) => d.value);
     const byDay = evidence?.weighting === 'day';
-    const avg = evidence?.day_mean ?? mean(vals);
+    const hideSummaryStats = ['field_missing', 'partial_sync'].includes(evidence?.source);
+    const avg = hideSummaryStats ? null : (evidence?.day_mean ?? mean(vals));
+    const maxVal = hideSummaryStats || !vals.length ? null : vals.reduce((a, b) => Math.max(a, b));
+    const minVal = hideSummaryStats || !vals.length ? null : vals.reduce((a, b) => Math.min(a, b));
     const digits = metric === 'workout_kcal' ? 2 :
       ['weight_kg', 'bmi', 'body_fat_pct', 'resting_heart_rate', 'avg_heart_rate'].includes(metric) ? 1 : 0;
-    const fmt = (v) => `${num(v, digits)}${unit ? ` ${unit}` : ''}`;
+    const fmt = (v) => (v == null ? '—' : `${num(v, digits)}${unit ? ` ${unit}` : ''}`);
+    const covDenom = coverage ? (coverage.denominator_days ?? coverage.days_in_range) : null;
+    const covExtra = coverage ? [
+      coverage.in_progress_days ? `含进行中 ${coverage.in_progress_days} 天` : '',
+      coverage.grace_days ? `上传宽限 ${coverage.grace_days} 天` : '',
+      coverage.future_days ? `未来 ${coverage.future_days} 天` : '',
+    ].filter(Boolean).join(' · ') : '';
 
     destroyChartsIn(root);
     root.innerHTML = String(html`
@@ -192,14 +201,14 @@ export default {
           ${aggregation ? html`<div class="field"><span class="label">统计方式</span>
             ${seg([['sum', '合计'], ['avg', '有效日均']], aggregation, 'data-aggregate', '统计方式')}</div>` : ''}
         </div>
-        ${coverage ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>有效 ${coverage.observed_days} / ${coverage.days_in_range} 天 · 缺 ${coverage.missing_days} 天${evidence.data_through ? ` · 最后记录 ${evidence.data_through}` : ''}</span></div>` : ''}
+        ${coverage ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>有效 ${coverage.observed_days} / ${covDenom} 天 · 缺 ${coverage.missing_days} 天${covExtra ? ` · ${covExtra}` : ''}${evidence.data_through ? ` · 最后记录 ${evidence.data_through}` : ''}</span></div>` : ''}
         ${metric === 'resting_heart_rate' && evidence?.source === 'none' ? html`<p class="muted trend-note">没有静息心率记录。如需查看全部样本，请选择「平均心率」。</p>` : ''}
         ${evidence?.weighting && data.length ? html`<p class="muted trend-note">${['resting_heart_rate', 'stress'].includes(metric) ? '每日按样本平均，汇总与区间报告均按有效日等权。' : '每日按样本平均，汇总时各有效日等权。区间报告按样本等权。'}</p>` : ''}
         ${evidence?.note ? html`<p class="muted trend-note">${evidence.note}${evidence.field_coverage?.total_records ? `（${evidence.field_coverage.observed_records} / ${evidence.field_coverage.total_records} 次）。` : ''}</p>` : ''}
         ${aggregation === 'avg' ? html`<p class="muted trend-note">日均按有记录的天数计算，含 0，不补缺测。</p>` : ''}
         ${data.length ? html`
           <div class="grid g-4 trend-stats">
-            ${[[byDay ? '有效日均' : gran === 'day' ? '平均' : '各周期平均', fmt(avg)], ['最高', fmt(vals.reduce((a, b) => Math.max(a, b)))], ['最低', fmt(vals.reduce((a, b) => Math.min(a, b)))], ['数据点', String(data.length)]].map(([k, v]) => html`
+            ${[[byDay ? '有效日均' : gran === 'day' ? '平均' : '各周期平均', fmt(avg)], ['最高', fmt(maxVal)], ['最低', fmt(minVal)], ['数据点', String(data.length)]].map(([k, v]) => html`
               <div class="trend-kpi"><div class="eyebrow">${k}</div><div class="num">${v}</div></div>`)}
           </div>
           <div id="chart"></div>`

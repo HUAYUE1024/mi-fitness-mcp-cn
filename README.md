@@ -26,20 +26,18 @@
 
 ---
 
-**[v1.0.3](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.3) · SQLite v10** — 睡眠分期覆盖、区间比较、代理扫码和只读 Agent · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.4](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4) · SQLite v11** — 睡眠同步可靠性、只读脱敏诊断、单事务失败追踪与跨平台 CI · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.3
-
-从 1.0.2 升级仍为 SQLite v10。备份后更新实际使用的 Python 环境或容器，重启 Web 和 MCP 宿主。使用绝对路径注册的 Agent 需要更新对应环境；只刷新数据不会替换正在运行的进程。睡眠历史按需重同步，详见[统计口径](#区间报告与-personal-agent)。
-
-从 1.0.1（SQLite v9）升级请按下列步骤操作：
+### 升级到 1.0.4（SQLite v11）
 
 1. **停服备份。** 先关闭所有访问库的程序，保存一致的完整数据库快照（含未合并的 WAL）、配置和配套凭据；Docker 请保留 `/data` 卷及原主密钥。`database backup` 的健康数据副本不含 Key，不能代替降级快照。
-2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.3"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.3"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。正式版 [1.0.1](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.1) 是 v9；用过 `082ea32` 的库可能已是 v10，不重复升级。
-3. **单进程启动。** 按下文配置访问密钥。首次正常打开原库自动离线升级，保留记录、同步游标、已签发 Key，重开近期日期的同步确认状态并新增 Agent 限频表。若提交后 WAL 清理被占用，请关闭其他连接并完成检查点，不要直接删除 WAL。
-4. **确认或回退。** 再查 `doctor --offline` 或 `/api/info`，确认 `schema_version` 与 `target_schema_version` 均为 10。降级需停服并恢复升级前配套快照，不要用旧程序直接打开 v10。详见[完整变更](CHANGELOG.md)。
+2. **安装并离线检查。** 使用 `uv tool install --force "mi-fitness-mcp[all]==1.0.4"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4"`。使用原配置运行 `mi-fitness-mcp doctor --offline`，核对构建提交、实际和目标库版本。此命令不联网、不读账号凭据、不执行迁移。
+3. **单进程启动。** 首次正常打开原库会自动离线升至 v11（单事务创建持久 `sync_failures` 表，保留所有历史记录、游标与已签发 Key；`v1.0.3` 会拒绝直接打开 v11）。
+4. **确认或回退。** 再查 `doctor --offline` 或 `/api/info`，确认 `schema_version` 与 `target_schema_version` 均为 11。降级回 `v1.0.3` 需停服并恢复升级前配套快照，不要用旧程序直接打开 v11。详见[完整变更](CHANGELOG.md)。
+
+**排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 
 **今天按哪个时区？** 报表使用 `MI_FITNESS_TIMEZONE`，其次是 `config.json` 的 `timezone`，默认 `UTC`；Compose 默认 `Asia/Shanghai`。使用 IANA 名称，设置后重启。演示模式忽略真实配置，用环境变量或 UTC。访问 `/api/status?deep=false` 查看 `today` 和 `timezone`。切换时区会改变相对日期、日界和新鲜度，不会重分桶历史记录，也不会拆分设备按日汇总的步数。
 
@@ -162,6 +160,7 @@ mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 - 区间内没有记录的类型也会出现。查看 MCP 的 `data.evidence.<类型>.sync` 或 REST 每行的 `sync`：`complete` / `partial` 代表逐日同步凭据齐全 / 部分存在，`unknown` 代表没有凭据，`future` 代表全在未来。同步覆盖包括今天、不包括未来；`closed_days` 是经过补传期后又同步确认的天数。`last_synced_date` 是凭据覆盖的最晚日期，不是任务执行时间，也不保证前面无缺口。
 - 记录覆盖和同步覆盖是两回事。记录按本地表行统计（如睡眠含小睡、活动可能只有热量）；同步后无可用记录不证明没运动、没佩戴或设备不支持。需要字段计数时加 `include_fields=true`。
 - MCP 的 `data.runtime.build_commit` 是该进程启动时的构建标识。与相同 Python 环境的 `doctor --offline` 对照；若不一致，请核对注册路径并重启宿主，而不是反复同步。旧版没有此字段。
+- 单项指标排障（main 源码）：运行 `mi-fitness-mcp doctor --diagnose sleep --days 14`（加 `--offline` 仅查本地库，加 `--json` 输出可附到 Issue 的脱敏 JSON）。只读不写库、不推进游标，也不输出 Cookie、`passToken`、账号 ID 或原始记录；可区分云端空响应、云端记录解析跳过（`missing_timestamp`/`invalid_timestamp`/`invalid_order`）、分页中断，以及本地已入库但因小睡或 `UTC` 报表时区被过滤。
 
 支持 MCP Prompts 的客户端可选 `morning_brief`、`weekly_review`、`sleep_audit`、`training_load_check`（main 源码）。晨报的 `date` 是醒来日，步数和静息心率看前一天；周回顾默认截至昨天。趋势 `query_metric_series` 的短文本列出首末观测值，不是最小值和最大值。`detail="summary"` 时查看 `summary.avg_weighting`：`day` 按有效日等权，`bucket` 按分组等权，首尾不满一周或一月时尤其要区分。
 
@@ -319,7 +318,7 @@ mi-fitness-mcp database backup --source health.db --output backup.db
 mi-fitness-mcp database restore --source backup.db --output restored.db
 ```
 
-可读取 schema v7–v10，新建副本为 v10。检查 SQLite 完整性、记录数及同账号同起止时间的疑似重复睡眠/运动组，不自动删除。备份和恢复均只新建经过校验的库，复制**所有账号**的健康表、来源标记和同步游标，不包含 API 密钥或账号凭据，不自动切换数据库。文件未加密，请保存在受保护的目录。恢复后先检查新库，停服再修改数据库路径；如需撤回，切回原路径。非 Windows 目标目录需支持硬链接。
+可读取 schema v7–v11，新建副本为当前目标版本（`main` 为 v11，含 `sync_failures`；已发布 `v1.0.3` 为 v10）。检查 SQLite 完整性、记录数及同账号同起止时间的疑似重复睡眠/运动组，不自动删除。备份和恢复均只新建经过校验的库，复制**所有账号**的健康表、来源标记和同步游标，不包含 API 密钥或账号凭据，不自动切换数据库。文件未加密，请保存在受保护的目录。恢复后先检查新库，停服再修改数据库路径；如需撤回，切回原路径。非 Windows 目标目录需支持硬链接。**注意**：若需从 v11 降级回 `v1.0.3`（v10），必须恢复升级前保存的完整原库快照（含 WAL、配置与凭据），旧版程序会拒绝直接打开 v11。
 
 ### 区间报告与 Personal Agent
 
@@ -363,7 +362,7 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 - **离线迁移。** schema v10 保留旧记录、游标和已签发 Key，重开近期同步日，新增受限同步限频表，不强制联网。空分段推进 `completed_through`；补缺模式不推进游标。旧 Key 转前缀加摘要，旧 passToken 仅在成功写入凭据库后清空。清理旧 Key 和旧 passToken 时启用 `secure_delete`，提交后截断 WAL；若被占用请关闭其他连接并重启，v10 也会继续清理。旧备份可能含明文。降级须恢复匹配的升级前备份。
 - **旧库离线升级。** SQLite schema v7 只新增可空的来源标记；不覆盖历史步数、记录或时间戳，也不联网回填。旧正步数仍有效，无法确定来源的旧 0 按未知处理，直到重新同步得到明确的步数。日汇总、活动导出的 JSON `steps` 对未知返回 `null`，CSV 保留原列、未知为空；真实的 0 仍输出为 `0`。
 - **云端限流。** 429 或带 `Retry-After` 的 503：合法等待时间不超过 300 秒时遵守；超出则本次立即失败并提示恢复时间，适配器冷却 300 秒；同一进程内新建的同账号适配器也继承冷却（v1.0.3 需启用缓存；main 源码即使关闭查询缓存也保留限流状态）。跨进程或重启不共享，请仍按上游给出的更晚时间重试。负数、非有限及非法值回退到常规重试。
-- **不完整不是成功。** 缺少下一页游标、游标不前进或成功响应缺少必要结构时，受影响数据块为 `incomplete`（`error_code: incomplete_page`）；若已有其他块成功，汇总可能为 `partial`。失败块不写入记录和游标，已提交块保留。同步页显示未处理范围，并可从失败块继续到原定结束日期；重试是幂等的。明确的空结果仍算成功。尚未用真实小米账号验证各区域的上游响应。
+- **不完整不是成功。** 缺少下一页游标、游标不前进、成功响应缺少必要结构或非空记录解析跳过时，受影响数据块为 `incomplete`（`error_code: incomplete_page` / `skipped_invalid_records`）；若已有其他块成功，汇总可能为 `partial`。未解析成功的分片不推进连续同步游标，并在同一事务内将同分片有效记录与失败日期写入 `sync_failures`（`main` 源码升级至 SQLite v11），避免崩溃窗口与后续跳过缺口。同步页显示未处理范围，并可从失败块继续到原定结束日期；重试是幂等的。明确的空结果仍算成功。不同账号、设备型号与区域的真实云端载荷仍需结合只读诊断 `mi-fitness-mcp doctor --diagnose sleep` 按需核实。
 - **给 MCP 的统计证据。** `get_health_overview`、`get_period_report` 和 `query_metric_series` 新增 `structuredContent`，普通模式和启用兼容开关的旧客户端仍可读取 JSON 文本。步数均值/总量及所请求的时间序列有 `evidence`：包含首尾日期、单位、有效/缺失天数和覆盖率。`data_through` 是区间内最后一个**有该指标**的本地日期（没有则为 `null`），不是云端同步游标。合法空结果不标记为错误。
 - **跨午夜睡眠去重。** 同一账号同一睡眠的早期和完整版本可能出现在不同日期；重同步时按记录 ID 或有效入睡时刻合并，保留质量更高的版本。睡眠去重本身无需额外迁移；已有重复记录可重同步受影响的范围，不会在启动时批量改写。
 
