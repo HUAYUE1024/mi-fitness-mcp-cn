@@ -1,7 +1,7 @@
 import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
-import { clearCache, get, onResponse } from './lib/api.js';
+import { clearCache, get, getKey, onResponse, setKey } from './lib/api.js';
 import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
@@ -96,18 +96,25 @@ function renderTools(view) {
   });
 }
 
+let calendarRefreshing = false;
+
 function refreshCalendar() {
   const { preset, end } = state.range;
   if (document.hidden || preset === 'custom' || end === todayStr()) return;
   clearCache();
   // Login and sync own their in-flight forms; only date-driven views need to reload.
-  setRange({ preset }, { notify: !!current?.range });
+  calendarRefreshing = true;
+  try {
+    setRange({ preset }, { notify: !!current?.range });
+  } finally {
+    calendarRefreshing = false;
+  }
 }
 
 async function paintStatus() {
   const seq = ++statusSeq;
   const res = await get('/api/status', { deep: false }).catch(() => ({
-    ok: false, data: null, error: '无法读取连接状态',
+    ok: false, status: 0, data: null, error: '无法读取连接状态',
   }));
   if (seq !== statusSeq) return;
   const previousMode = state.status?.mode;
@@ -119,10 +126,35 @@ async function paintStatus() {
   }
   const box = $('#source');
   if (!box) return;
-  const demo = s.mode === 'demo', ok = s.connected;
-  box.querySelector('.dot').dataset.state = !res.ok ? 'off' : demo ? 'demo' : ok ? 'ok' : 'off';
-  box.querySelector('b').textContent = !res.ok ? '后端离线' : demo ? '演示数据' : ok ? '已连接小米云' : s.mode === 'not_configured' ? '未配置账号' : '未连接';
-  box.querySelector('span').textContent = !res.ok ? res.error : demo ? '合成数据，非真实记录' : s.user_id ? `账号 ${s.user_id}` : '运行 setup 或扫码登录';
+  const authBlocked = !res.ok && (res.status === 401 || res.status === 403);
+  if (authBlocked && res.status === 401) {
+    const sessRes = await get('/api/auth/session').catch(() => null);
+    if (seq !== statusSeq) return;
+    const sess = sessRes?.ok ? sessRes.raw : null;
+    if (sess?.unlocked && sess?.stale_api_key && getKey()) {
+      setKey('');
+      return;
+    }
+    if (sess?.can_unlock && !sess?.unlocked && routeId() !== 'access') {
+      location.hash = '#access';
+    }
+  }
+  const demo = res.ok && s.mode === 'demo';
+  const unconfigured = res.ok && s.mode === 'not_configured';
+  const ok = res.ok && s.connected;
+  const configuredIdle = res.ok && !demo && !unconfigured && !ok;
+  const dotState = authBlocked || unconfigured ? 'warn' : !res.ok ? 'off' : demo ? 'demo' : ok ? 'ok' : 'idle';
+  const label = authBlocked ? (res.status === 401 ? '需要解锁' : '需要密钥') : !res.ok ? '后端离线' : demo ? '演示数据' : ok ? '已连接小米云' : unconfigured ? '未配置账号' : '已配置';
+  const detail = authBlocked
+    ? (res.error || '请到接入页解锁本机会话或设置访问密钥')
+    : !res.ok ? res.error
+    : demo ? '合成数据，非真实记录'
+    : configuredIdle ? (s.user_id ? `账号 ${s.user_id}，等待云端同步` : '已配置账号')
+    : s.user_id ? `账号 ${s.user_id}` : '运行 setup 或扫码登录';
+  box.setAttribute?.('href', authBlocked || unconfigured ? '#access' : '#sync');
+  box.querySelector('.dot').dataset.state = dotState;
+  box.querySelector('b').textContent = label;
+  box.querySelector('span').textContent = detail;
   if (demo && previousMode !== 'demo' && STATUS_DEPENDENT.has(current?.id)) void route();
 }
 
@@ -149,7 +181,10 @@ async function show(id) {
   state.view = view.id;
   document.title = `${view.title} · Mi Fitness`;
   $('#title').textContent = view.id === 'overview' ? '健康总览' : view.title;
-  $('#subtitle').textContent = view.subtitle(state.range);
+  const baseSub = view.subtitle(state.range);
+  const customTag = view.range && view.id !== 'overview' && state.range.preset === 'custom'
+    ? ` · ${state.range.start} 至 ${state.range.end}` : '';
+  $('#subtitle').textContent = baseSub + customTag;
   document.querySelectorAll('[data-nav]').forEach((a, i) => {
     if (a.dataset.nav === view.id) {
       a.setAttribute('aria-current', 'page');
@@ -164,8 +199,9 @@ async function show(id) {
   const fresh = old.cloneNode(false);
   old.replaceWith(fresh);
   mount(fresh, html`<div class="grid g-4">${[1, 2, 3, 4].map(() => skeleton(132))}</div>${skeleton(300)}`);
-  view.init?.(fresh);
+  const preserveScroll = calendarRefreshing;
   try {
+    view.init?.(fresh);
     await view.load(fresh);
   } catch (err) {
     if (mine !== token) return;
@@ -173,7 +209,7 @@ async function show(id) {
     mount(fresh, html`<div class="card"><div class="empty"><b>页面出错了</b><p>${String(err.message || err)}</p><button type="button" class="btn btn-sm" data-retry-view>重试</button></div></div>`);
     fresh.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { void show(view.id); });
   }
-  if (mine === token) window.scrollTo({ top: 0 });
+  if (mine === token && !preserveScroll) window.scrollTo({ top: 0 });
 }
 
 const route = () => show(routeId());
@@ -220,7 +256,7 @@ function bind() {
     const now = performance.now();
     if (now - lastAuthToast < 3000) return;
     lastAuthToast = now;
-    toast('需要有效的 API Key；管理操作可能还需 Admin Key，请到「接入」页设置', 'error', '未授权');
+    toast('请到「接入」页解锁本机仪表盘会话，或填写有效的访问密钥', 'error', '需要授权');
   });
 }
 

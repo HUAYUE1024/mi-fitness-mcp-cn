@@ -12,13 +12,15 @@ const ui = { selected: null, seq: 0, nights: [] };
 const nightDate = (s) => s.end_at.slice(0, 10);
 
 function nightDetailMarkup(sel) {
+  const hasStages = Boolean(sel.stages?.length);
+  const stageList = ['deep', 'rem', 'light', 'awake'].filter((k) => sel.stages?.some((x) => x.stage === k));
   return html`
-    <div class="card-head"><div><h2>${weekday(nightDate(sel))}醒来的睡眠</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，共 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : ''}</div>
-    <div id="c-hyp" class="chart">${sel.stages?.length ? '' : empty('这一晚没有分期数据', '仅计睡眠时长，不推算深睡或浅睡。', 'moon')}</div>
-    <ul class="legend" style="margin-top:16px">${['deep', 'rem', 'light', 'awake'].filter((k) => sel.stages?.some((x) => x.stage === k)).map((k) => {
+    <div class="card-head"><div><h2>${weekday(nightDate(sel))}醒来的睡眠</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，总跨度 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score != null ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : ''}</div>
+    <div id="c-hyp" class="chart">${hasStages ? '' : empty('这一晚没有分期数据', '仅计净睡与清醒时长，不推算深睡或浅睡。', 'moon')}</div>
+    ${stageList.length ? html`<ul class="legend" style="margin-top:16px">${stageList.map((k) => {
       const m = sel.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0);
       return html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(m)}</b></li>`;
-    })}</ul>`;
+    })}</ul>` : html`<div class="meta-strip" style="margin-top:12px"><i class="meta-dot" style="--c:var(--c-sleep)" aria-hidden="true"></i><span>净睡 ${duration(sel.time_asleep_minutes)} · 清醒 ${duration(sel.time_awake_minutes)}</span></div>`}`;
 }
 
 export default {
@@ -43,7 +45,7 @@ export default {
     }
     destroyChartsIn(panel);
     panel.innerHTML = String(nightDetailMarkup(sel));
-    if (sel.stages?.length) hypnogram(panel.querySelector('#c-hyp'), sel.stages, COLORS);
+    if (sel.stages?.length) hypnogram(panel.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
     root.querySelectorAll?.('[data-night]').forEach((tr) => {
       if (tr.dataset.night === sel.sleep_id) tr.setAttribute('aria-selected', 'true');
       else tr.removeAttribute('aria-selected');
@@ -114,13 +116,15 @@ export default {
           <tbody>${[...nights].reverse().map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === sel.sleep_id ? raw('aria-selected="true"') : ''}>
             <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td><td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
             <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
-            <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : ''}</td></tr>`)}</tbody></table></div>
+            <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : html`<span class="sleep-unclassified">仅时长 · 无分期</span>`}</td></tr>`)}</tbody></table></div>
       </section>
     `);
 
-    chart(root.querySelector('#c-dur'), s.daily ?? nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes })), {
+    const durPoints = s.daily ?? nights.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes }));
+    chart(root.querySelector('#c-dur'), durPoints, {
       type: 'bar', color: 'var(--c-sleep)', ref: 480, height: 240, label: '每晚睡眠时长', fmt: (v) => duration(v),
+      dailyRange: s.daily ? { start, end } : null,
     });
-    if (sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS);
+    if (sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
   },
 };

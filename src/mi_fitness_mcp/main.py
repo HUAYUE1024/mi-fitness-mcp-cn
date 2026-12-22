@@ -93,7 +93,8 @@ def _open_verification(url: str | None, *, no_browser: bool) -> None:
             if webbrowser.open_new_tab(url):
                 print("请在小米官方页面完成二次验证，然后回到此终端。")
                 return
-    _fail("请在浏览器打开小米官方页面完成二次验证后重新登录：", url)
+    print("请在浏览器打开小米官方页面完成二次验证，完成后回到此终端重新输入密码：")
+    print(f"  {url}")
 
 
 def _setup_with_password(args) -> None:
@@ -144,7 +145,8 @@ def _setup_with_password(args) -> None:
     if result.status == "captcha_required":
         _fail(result.message or "小米要求图形验证码", f"请运行 `{PROGRAM_NAME} dashboard` 改用扫码登录")
 
-    assert result.user_id and result.pass_token
+    if not result.user_id or not result.pass_token:
+        _fail("小米登录未返回完整凭据，请稍后重试或改用扫码")
     adapter = MiFitnessCloudAdapter(user_id=result.user_id, pass_token=result.pass_token, region=region)
     connected, _, _ = asyncio.run(_check_adapter_health(adapter))
     if not connected or adapter.user_id != result.user_id or not adapter.pass_token:
@@ -373,7 +375,9 @@ def cmd_overview(args):
     today, night, week = data["today"] or {}, data["sleep_last_night"], data["last_7_days"]
     weight = data["latest_weight"]
     print(f"📅 {data['date']} 健康快照（{source}）\n{'=' * 50}")
-    print(f"👣 步数      {_fmt(today.get('steps'))}   距离 {_fmt(round(today['distance_m'] / 1000, 2) if today else None, ' km')}   活动消耗 {_fmt(round(today['active_kcal']) if today else None, ' kcal')}")
+    dist_km = round(today["distance_m"] / 1000, 2) if today.get("distance_m") is not None else None
+    kcal = round(today["active_kcal"]) if today.get("active_kcal") is not None else None
+    print(f"👣 步数      {_fmt(today.get('steps'))}   距离 {_fmt(dist_km, ' km')}   活动消耗 {_fmt(kcal, ' kcal')}")
     if night:
         print(f"😴 昨晚睡眠  {night['time_asleep_minutes'] // 60}h{night['time_asleep_minutes'] % 60:02d}m   评分 {_fmt(night.get('sleep_score'))}")
     else:
@@ -630,8 +634,10 @@ def cmd_serve(args):
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
     """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
     if host in LOOPBACK:
+        from mi_fitness_mcp.api._context import local_dashboard_token
+
         trust = os.getenv("MI_FITNESS_TRUST_LOOPBACK", os.getenv("MI_FITNESS_DEMO", "0"))
-        if not os.environ.get("MI_FITNESS_API_KEY", "").strip() and trust != "1":
+        if not local_dashboard_token() and not os.environ.get("MI_FITNESS_API_KEY", "").strip() and trust != "1":
             print("本机 API 默认也要密钥：配置 MI_FITNESS_API_KEY 或使用已签发的 Key。", file=sys.stderr)
         return
     if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") == "1":
@@ -669,18 +675,47 @@ def cmd_dashboard(args):
 
     import uvicorn
 
+    from mi_fitness_mcp.api._context import (
+        clear_local_dashboard_session,
+        enable_local_dashboard_session,
+    )
+
     if getattr(args, "demo", False):
         os.environ["MI_FITNESS_DEMO"] = "1"
     host = getattr(args, "host", "127.0.0.1")
-    _ensure_allowed_hosts_for_bind(host)
-    browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
-    if ":" in browse_host and not browse_host.startswith("["):
-        browse_host = f"[{browse_host}]"
-    url = f"http://{browse_host}:{args.port}/"
-    print(f"📊 仪表盘 & API：{url}  （{'演示数据' if os.getenv('MI_FITNESS_DEMO') == '1' else '本机数据'}，Ctrl+C 退出）")
-    if not getattr(args, "no_browser", False):
-        threading.Timer(1.0, webbrowser.open, args=(url,)).start()
-    uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False, proxy_headers=False)
+    is_demo = os.getenv("MI_FITNESS_DEMO") == "1"
+    explicit_keys = bool(
+        os.environ.get("MI_FITNESS_API_KEY", "").strip()
+        and os.environ.get("MI_FITNESS_ADMIN_KEY", "").strip()
+    )
+    use_session = (
+        host in LOOPBACK
+        and not is_demo
+        and not explicit_keys
+        and os.getenv("MI_FITNESS_DASHBOARD_NO_SESSION") != "1"
+    )
+    require_token = os.getenv("MI_FITNESS_DASHBOARD_REQUIRE_TOKEN") == "1"
+    session_token = (
+        enable_local_dashboard_session(auto_cookie=not require_token) if use_session else None
+    )
+    try:
+        _ensure_allowed_hosts_for_bind(host)
+        browse_host = "127.0.0.1" if host in ("0.0.0.0", "::") else host
+        if ":" in browse_host and not browse_host.startswith("["):
+            browse_host = f"[{browse_host}]"
+        url = f"http://{browse_host}:{args.port}/"
+        open_url = f"{url}auth/session?token={session_token}" if (session_token and require_token) else url
+        print(f"📊 仪表盘 & API：{url}  （{'演示数据' if is_demo else '本机数据'}，Ctrl+C 退出）", flush=True)
+        if session_token and require_token:
+            print("🔐 本机交互会话已启用口令保护（仅本次启动有效，不落盘）：", flush=True)
+            print(f"   一键打开：{open_url}", flush=True)
+            print(f"   会话口令：{session_token}", flush=True)
+        if not getattr(args, "no_browser", False):
+            threading.Timer(1.0, webbrowser.open, args=(open_url,)).start()
+        uvicorn.run("mi_fitness_mcp.api:app", host=host, port=args.port, access_log=False, proxy_headers=False)
+    finally:
+        if session_token:
+            clear_local_dashboard_session()
 
 
 # ------------------------------------------------------------------ parser

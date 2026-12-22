@@ -71,35 +71,41 @@ def _stored_stages(raw: str | list | None) -> list[tuple[str, int]]:
 
 def select_main_sleep(sessions: list[dict]) -> list[dict]:
     """Resolve competing views of a night for analytics, never delete detail rows."""
-    days: dict[str, list[int]] = defaultdict(list)
-    for i, session in enumerate(sessions):
-        days[session["end_at"][:10]].append(i)
+    if len(sessions) < 2:
+        return sessions
 
-    excluded = set()
-    for indices in days.values():
-        if len(indices) < 2:
+    candidates = []
+    for i, row in enumerate(sessions):
+        bed, span = _bedtime_and_span(row["start_at"], row["end_at"], row["duration_minutes"])
+        if bed is None:
             continue
-        candidates = []
-        for i in indices:
-            row = sessions[i]
-            bed, span = _bedtime_and_span(row["start_at"], row["end_at"], row["duration_minutes"])
-            if bed is None:
-                continue
-            wake = _time_key(row["end_at"])
-            detail = _stage_detail(_stored_stages(row.get("stages")), span)
-            priority = detail, row["time_asleep_minutes"], bool(row.get("sleep_score")), row.get("sleep_id") or ""
-            candidates.append((priority, bed, wake, i))
-        # ponytail: quadratic only within one wake date (usually 1–2 sessions).
-        # Use an interval index if high-frequency sources start reporting sleep.
-        kept = []
-        for _, (aware, start), (_, end), i in sorted(candidates, reverse=True):
-            if any(
-                aware == other_aware and 2 * (min(end, b) - max(start, a)) > max(end - start, b - a)
-                for other_aware, a, b in kept
-            ):
-                excluded.add(i)
-            else:
-                kept.append((aware, start, end))
+        wake = _time_key(row["end_at"])
+        if wake is None:
+            continue
+        detail = _stage_detail(_stored_stages(row.get("stages")), span)
+        priority = (
+            detail,
+            row["time_asleep_minutes"],
+            row.get("sleep_score") is not None,
+            row.get("sleep_id") or "",
+        )
+        candidates.append((priority, bed, wake, i))
+
+    excluded: set[int] = set()
+    kept: list[tuple[bool, timedelta, timedelta]] = []
+    for _, (aware, start), (_, end), i in sorted(candidates, reverse=True):
+        if any(
+            aware == other_aware
+            and (overlap := min(end, b) - max(start, a)) > timedelta(0)
+            and (
+                2 * overlap > max(end - start, b - a)
+                or overlap * 5 >= 4 * min(end - start, b - a)
+            )
+            for other_aware, a, b in kept
+        ):
+            excluded.add(i)
+        else:
+            kept.append((aware, start, end))
     return [s for i, s in enumerate(sessions) if i not in excluded] if excluded else sessions
 
 

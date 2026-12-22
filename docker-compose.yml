@@ -1,6 +1,9 @@
 services:
   mi-fitness:
-    build: .
+    build:
+      context: .
+      args:
+        MI_FITNESS_BUILD_COMMIT: "${MI_FITNESS_BUILD_COMMIT:-}"
     # Or use the pre-built image after release:
     # image: ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
     container_name: mi-fitness-mcp

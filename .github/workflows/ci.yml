@@ -31,13 +31,22 @@ jobs:
           python -m pip install "ruff>=0.4.0"
       - name: Ruff check
         run: |
-          python -m ruff check src tests hatch_build.py tools/benchmark.py tools/benchmark_extended.py tools/smoke_release.py
+          python -m ruff check src tests hatch_build.py tools
 
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        include:
+          - os: ubuntu-latest
+            python-version: "3.11"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.12"
     steps:
       - uses: actions/checkout@v5
         with:
@@ -47,6 +56,8 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: "pip"
           cache-dependency-path: pyproject.toml
+      - name: Verify Node.js for frontend JS module tests
+        run: node --version
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
@@ -96,3 +107,10 @@ jobs:
           HOME="$RUNNER_TEMP/bare-home" XDG_CONFIG_HOME="$RUNNER_TEMP/bare-home/config" \
             XDG_DATA_HOME="$RUNNER_TEMP/bare-home/data" XDG_STATE_HOME="$RUNNER_TEMP/bare-home/state" \
             "$bare_venv/bin/mi-fitness-mcp" overview --demo --json > /dev/null
+
+          sdist_wheels=("$RUNNER_TEMP/sdist-wheel"/*.whl)
+          test "${#sdist_wheels[@]}" -eq 1
+          smoke_venv="$RUNNER_TEMP/sdist-wheel-smoke"
+          python -m venv "$smoke_venv"
+          "$smoke_venv/bin/pip" install "${sdist_wheels[0]}[all]"
+          (cd "$RUNNER_TEMP" && "$smoke_venv/bin/python" -I "$GITHUB_WORKSPACE/tools/smoke_release.py")

@@ -147,8 +147,8 @@ class Table:
         mutable = [c for c in insert_cols if c not in ("id", "user_id")]
         updates = {c: f"excluded.{c}" for c in mutable}
         if self.data_type == "daily_activity":
-            # A calorie-only fetch must not erase a previously observed step count.
-            for c in ("steps", "steps_recorded"):
+            # A calorie-only fetch must not erase previously observed steps or distance.
+            for c in ("steps", "steps_recorded", "distance_m"):
                 updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
         row_ph = "(" + ", ".join("?" * len(insert_cols)) + ")"
         insert_prefix = f"INSERT INTO {self.name} ({', '.join(insert_cols)}) VALUES "

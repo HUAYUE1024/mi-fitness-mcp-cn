@@ -229,11 +229,12 @@
 .plot-foot a { color: var(--ink); padding-block: 8px; margin-left: 12px; text-underline-offset: 4px; }
 .plot-peak b { font-size: 20px; font-weight: 600; margin: 0 5px; }
 .report-table .card-head { margin-bottom: 10px; }
-.report-table table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: 13px; }
+.report-table table { border-collapse: collapse; width: 100%; min-width: 420px; font-size: 13px; }
 .report-table th, .report-table td {
-  border-bottom: 1px solid var(--line); text-align: right; padding: 10px 12px; font-weight: 450; overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line); text-align: right; padding: 10px 12px; font-weight: 450;
 }
-.report-table th:first-child { text-align: left; width: 32%; }
+.report-table td { white-space: nowrap; }
+.report-table th:first-child { text-align: left; width: 34%; }
 .report-table td:first-of-type { font-weight: 650; }
 .report-table thead, .report-table small, .report-notes { font-size: 12px; color: var(--text-2); }
 .report-table thead { background: var(--surface-2); }

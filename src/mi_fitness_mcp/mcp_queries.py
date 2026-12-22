@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import statistics
 from collections.abc import Callable, Iterable
 from datetime import date
@@ -113,8 +114,8 @@ def _strict_number(
 ) -> float | None:
     if value is None:
         return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise ValueError(f"{name} must be a number")
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        raise ValueError(f"{name} must be a finite number")
     if minimum is not None and value < minimum:
         raise ValueError(f"{name} must be >= {minimum}")
     return float(value)
@@ -871,21 +872,22 @@ def register_query_tools(
         qs = _need_query()
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         start, end = arguments["start_date"], arguments["end_date"]
-        summary = qs.get_sleep_summary(start, end, force_refresh=force)
-        days: list[str] = []
-        if summary.get("nights") and hasattr(qs, "get_sleep_sessions"):
-            main_sleeps = qs.get_sleep_sessions(start, end, include_naps=False, force_refresh=force)
-            for s in main_sleeps:
-                day_str = str(s.get("end_at", ""))[:10]
-                try:
-                    if len(day_str) == 10 and date.fromisoformat(day_str).isoformat() == day_str and start <= day_str <= end:
-                        days.append(day_str)
-                except ValueError:
-                    continue
-            days = sorted(set(days))
+        summary = dict(qs.get_sleep_summary(start, end, force_refresh=force, include_daily=True))
+        daily = summary.pop("daily", None) or []
+        days = [
+            p["date"]
+            for p in daily
+            if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
+        ]
         span_days = max(1, (date.fromisoformat(end) - date.fromisoformat(start)).days + 1)
         observed = len(days) if days else min(int(summary.get("nights") or 0), span_days)
         ev = metric_evidence(start, end, "min/night", observed, days[-1] if days else None)
+        if "stage_nights" in summary:
+            ev["stage_nights"] = summary["stage_nights"]
+        if "overlap_excluded" in summary:
+            ev["overlap_excluded"] = summary["overlap_excluded"]
+        if "aggregation" in summary:
+            ev["aggregation"] = summary["aggregation"]
         return _ok({**summary, "evidence": {"sleep": ev}})
 
     @tool(

@@ -126,7 +126,7 @@ mi-fitness-mcp dashboard
 
 | 场景 | 从这里开始 |
 | --- | --- |
-| 在自己电脑上使用 | 运行 `mi-fitness-mcp dashboard`，在[接入页](http://127.0.0.1:8321/#access)选「扫码登录」或「账号密码登录」 |
+| 在自己电脑上使用 | 按上方示例配置 `MI_FITNESS_API_KEY` 与 `MI_FITNESS_ADMIN_KEY` 后运行 `mi-fitness-mcp dashboard`，在[接入页](http://127.0.0.1:8321/#access)先填入密钥再选「扫码登录」或「账号密码登录」 |
 | 终端使用、需要指定默认账号 | 运行 `mi-fitness-mcp login --region cn`，按提示输入小米账号和密码 |
 | 已有自己的 `userId` 和 `passToken` | 运行 `mi-fitness-mcp setup`，按提示输入，无需再用密码登录 |
 
@@ -288,8 +288,8 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 | 交互式 OpenAPI 文档 | `http://127.0.0.1:8321/docs` |
 
 ```bash
-# 直接调用 REST API（与仪表盘同一端口 8321）
-curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07"
+# 直接调用 REST API（与仪表盘同一端口 8321；真实模式需带 X-API-Key，演示模式可省略）
+curl "http://127.0.0.1:8321/api/report?start_date=2026-11-01&end_date=2026-11-07" -H "X-API-Key: $MI_FITNESS_API_KEY"
 ```
 
 <p align="center">

@@ -39,7 +39,7 @@ from mi_fitness_mcp.services.query_service import SERIES_METRICS
 from mi_fitness_mcp.storage import SCHEMA_VERSION
 
 from . import _auth, _queries, _sync
-from ._context import _gate, _wants_html, lifespan
+from ._context import _gate, _trusted_tls_proxy, _wants_html, lifespan
 
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
 WEB_ASSETS_DIR = PACKAGE_DIR / "web_assets"
@@ -64,8 +64,11 @@ def _dashboard_html_bytes() -> bytes:
     return b"<h1>Mi Fitness Dashboard</h1>"
 
 
-def _dashboard_html() -> HTMLResponse:
-    return HTMLResponse(content=_dashboard_html_bytes())
+def _dashboard_html(request: Request | None = None) -> HTMLResponse:
+    response = HTMLResponse(content=_dashboard_html_bytes())
+    if request is not None:
+        _auth._maybe_attach_local_dashboard_cookie(request, response)
+    return response
 
 
 app = FastAPI(
@@ -91,8 +94,8 @@ def _allowed_origin(scope, host: str) -> bool:
         return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
     if len(origins) != 1:
         return False
-    scheme = scope["scheme"]
-    authority = host.lower().removesuffix(":443" if scheme == "https" else ":80")
+    scheme = "https" if _trusted_tls_proxy(Request(scope)) else scope["scheme"]
+    authority = host.strip().lower().removesuffix(":443" if scheme == "https" else ":80")
     if origins[0] == f"{scheme}://{authority}":
         return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
     return origins[0] in _CORS_ORIGINS and (
@@ -128,6 +131,7 @@ class LocalSecurityMiddleware:
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
+        is_auth_boot = path.startswith("/auth/")
         if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host):
             await JSONResponse({"detail": "Origin not allowed"}, status_code=403)(scope, receive, send)
             return
@@ -138,9 +142,13 @@ class LocalSecurityMiddleware:
             try:
                 await _gate(request, request.headers.get("x-api-key"))
             except HTTPException as exc:
-                await JSONResponse({"detail": exc.detail}, status_code=exc.status_code)(scope, receive, send)
+                await JSONResponse(
+                    {"detail": exc.detail},
+                    status_code=exc.status_code,
+                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                )(scope, receive, send)
                 return
-        no_store = is_docs or path in ("/", "/dashboard") or path.startswith("/api/")
+        no_store = is_docs or is_auth_boot or path in ("/", "/dashboard") or path.startswith("/api/")
         immutable_vendor = not no_store and path.startswith("/static/vendor/")
         revalidate_static = not no_store and not immutable_vendor and path.startswith("/static/")
 
@@ -182,7 +190,7 @@ class _SelectiveGZipMiddleware:
         self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/api/auth/"):
+        if scope.get("type") == "http" and str(scope.get("path", "")).startswith(("/api/auth/", "/auth/")):
             await self.app(scope, receive, send)
             return
         await self._gzip(scope, receive, send)
@@ -211,6 +219,7 @@ async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResp
     return JSONResponse({"detail": sanitized}, status_code=422)
 
 
+app.include_router(_auth.session_router)
 app.include_router(_auth.router)
 
 
@@ -233,14 +242,14 @@ def _service_info() -> dict[str, Any]:
 async def root(request: Request) -> Response | dict[str, Any]:
     """浏览器访问返回 Web 仪表盘，API/curl 客户端返回服务元数据 JSON。"""
     if _wants_html(request):
-        return _dashboard_html()
+        return _dashboard_html(request)
     return _service_info()
 
 
 @app.get("/dashboard", include_in_schema=False)
-async def dashboard_page() -> HTMLResponse:
+async def dashboard_page(request: Request) -> HTMLResponse:
     """始终返回 Web 仪表盘页面。"""
-    return _dashboard_html()
+    return _dashboard_html(request)
 
 
 @app.get("/healthz", include_in_schema=False)

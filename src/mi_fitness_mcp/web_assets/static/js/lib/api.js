@@ -176,7 +176,7 @@ export async function request(method, path, { body, params, signal, cache } = {}
     } : out;
     if (method !== 'GET' || startEpoch === cacheEpoch) log.last = event;
     listeners.forEach((fn) => fn(event));
-    if (status === 401) emitAuth('auth-required');
+    if (status === 401 || (status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');
     return out;
   };
 
@@ -194,8 +194,15 @@ export const del = (path) => request('DELETE', path);
 
 async function fetchFile(path, params) {
   const res = await fetch(path + qs(params), { headers: keyHeaders(path) });
-  if (res.status === 401) emitAuth('auth-required');
-  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (res.status === 401 || (res.status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const parsed = JSON.parse(await res.text());
+      detail = describe(parsed, res.status);
+    } catch { /* fallback to status code */ }
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
   return res;
 }
 

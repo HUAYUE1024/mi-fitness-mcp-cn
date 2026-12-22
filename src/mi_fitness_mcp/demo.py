@@ -162,12 +162,15 @@ def generate_demo_data(
                                        start_at=ts, end_at=ts + timedelta(seconds=45), duration_seconds=45, **_COMMON)
             )
 
+    window_start = (end - timedelta(days=max(1, days) - 1)).isoformat()
+    window_end = end.isoformat()
     stats = {}
     for data_type, rows in batches.items():
-        stats[data_type] = db.upsert(data_type, rows)
-        if rows:
-            attr = TABLES[data_type].cursor_attr
-            db.update_sync_state(DEMO_USER_ID, data_type, max(getattr(r, attr) for r in rows))
+        attr = TABLES[data_type].cursor_attr
+        latest = max(getattr(r, attr) for r in rows) if rows else None
+        stats[data_type] = db.upsert_with_cursor(
+            data_type, rows, DEMO_USER_ID, latest, completed=(window_start, window_end)
+        )
     return stats
 
 

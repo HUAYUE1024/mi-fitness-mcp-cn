@@ -57,8 +57,18 @@ def finish_secret_cleanup(conn: sqlite3.Connection) -> None:
     row = conn.execute("SELECT pending FROM secret_cleanup WHERE id=1").fetchone()
     if not row:
         return
-    if conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]:
-        raise RuntimeError("数据库已提交，WAL 清理被占用；请关闭其他连接后重启，程序将自动重试")
+    # PRAGMA wal_checkpoint(TRUNCATE) does not honor SQLite busy_timeout; retry
+    # briefly (bounded by busy_timeout, max 2s) so concurrent openers serialize cleanly.
+    timeout_row = conn.execute("PRAGMA busy_timeout").fetchone()
+    timeout_ms = int(timeout_row[0]) if timeout_row and timeout_row[0] is not None else 0
+    deadline = time.monotonic() + min(max(timeout_ms, 0) / 1000.0, 2.0)
+    while True:
+        busy = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()[0]
+        if not busy:
+            break
+        if time.monotonic() >= deadline:
+            raise RuntimeError("数据库已提交，WAL 清理被占用；请关闭其他连接后重启，程序将自动重试")
+        time.sleep(0.01)
     # A newer purge request may have been committed since the checkpoint.
     begin_write(conn)
     conn.execute("DELETE FROM secret_cleanup WHERE pending=?", (row[0],))

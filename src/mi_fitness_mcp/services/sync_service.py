@@ -150,8 +150,13 @@ class SyncService:
                 state.get("completed_through") or "", (state.get("last_record_timestamp") or "")[:10],
             )
             if cursor:
-                last = datetime.fromisoformat(cursor).toordinal()
-                start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - SYNC_LOOKBACK_DAYS))
+                try:
+                    last = datetime.fromisoformat(cursor).toordinal()
+                except ValueError:
+                    lookback = max(0, self.default_lookback_days - 1)
+                    start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
+                else:
+                    start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - SYNC_LOOKBACK_DAYS))
             else:
                 lookback = max(0, self.default_lookback_days - 1)
                 start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
@@ -187,11 +192,12 @@ class SyncService:
         chunks: list[dict[str, Any]] = []
         ranges = [{"start_date": start_date, "end_date": end_date}]
         if gaps_only:
-            # Re-plan under the sync reservation. A browser preview can be stale.
+            # Re-plan under the sync reservation with ContextVars propagated and timeout applied.
             query = AnalyticsService(self.db, self.user_id)
-            report = await _finish_worker_on_cancel(loop.run_in_executor(
-                None, query.find_data_gaps, start_date, end_date, [data_type],
-            ))
+            async with asyncio.timeout_at(deadline):
+                report = await _finish_worker_on_cancel(asyncio.ensure_future(asyncio.to_thread(
+                    query.find_data_gaps, start_date, end_date, [data_type],
+                )))
             ranges = report[0]["gaps"]
         for cursor, chunk_end in _chunks(ranges, self.chunk_days):
             chunk = {
@@ -315,9 +321,10 @@ class SyncService:
                 # original deadline again before starting the next chunk.
                 timeout.reschedule(None)
             if len(records) >= 50:
-                write = asyncio.get_running_loop().run_in_executor(
-                    None, self._persist_chunk, data_type, records, cursor_attr, (start_date, end_date)
-                )
+                # Propagate reporting_time ContextVar into the worker thread via asyncio.to_thread.
+                write = asyncio.ensure_future(asyncio.to_thread(
+                    self._persist_chunk, data_type, records, cursor_attr, (start_date, end_date)
+                ))
                 stats = await _finish_worker_on_cancel(write)
             else:
                 stats = self._persist_chunk(data_type, records, cursor_attr, (start_date, end_date))

@@ -8,15 +8,17 @@ import { state } from '../state.js';
 const lvl = { low: '低', medium: '中', high: '高' };
 const T = (s) => (s ? String(s).slice(0, 16).replace('T', ' ') : '—');
 
+const fmtUnit = (v, unit, digits = 0) => (v == null ? '—' : `${num(v, digits)}${unit}`);
+
 const SETS = {
-  daily_activity: { label: '每日活动', path: '/api/summary', cols: [['date', '日期'], ['steps', '步数', (v) => num(v), 'r'], ['distance_m', '距离', (v) => `${num(v / 1000, 2)} 公里`, 'r'], ['active_kcal', '活动消耗', (v) => `${num(v)} kcal`, 'r']] },
-  heart_rate: { label: '心率', path: '/api/heart-rate', limit: 400, cols: [['timestamp', '时间', T], ['bpm', '心率', (v) => `${v} bpm`, 'r'], ['sample_type', '类型', (v) => ({ resting: '静息', passive: '被动', active: '主动', workout: '运动' }[v] || v)]] },
-  sleep: { label: '睡眠', path: '/api/sleep', cols: [['start_at', '入睡', T], ['end_at', '起床', (v) => hm(v)], ['time_asleep_minutes', '睡着时长', duration, 'r'], ['time_awake_minutes', '清醒', (v) => `${v} 分`, 'r'], ['sleep_score', '评分', (v) => num(v), 'r']] },
-  workouts: { label: '运动', path: '/api/workouts', cols: [['start_at', '开始', T], ['activity_type', '类型', sportName], ['duration_minutes', '时长', (v) => `${v} 分`, 'r'], ['distance_m', '距离', (v) => (v != null ? `${num(v / 1000, 2)} 公里` : '—'), 'r'], ['calories_kcal', '消耗', (v) => (v != null ? `${num(v, 2)} kcal` : '—'), 'r'], ['avg_heart_rate_bpm', '平均心率', (v) => num(v), 'r'], ['avg_pace_sec_per_km', '配速', pace, 'r']] },
-  body_measurements: { label: '体成分', path: '/api/body-measurements', cols: [['timestamp', '时间', T], ['weight_kg', '体重', (v) => `${v} kg`, 'r'], ['bmi', 'BMI', (v) => num(v, 1), 'r'], ['body_fat_pct', '体脂率', (v) => (v == null ? '—' : `${v}%`), 'r'], ['muscle_mass_kg', '肌肉量', (v) => (v == null ? '—' : `${v} kg`), 'r'], ['water_pct', '水分', (v) => (v == null ? '—' : `${v}%`), 'r']] },
-  spo2: { label: '血氧', path: '/api/spo2', limit: 400, cols: [['timestamp', '时间', T], ['spo2_pct', '血氧', (v) => `${v}%`, 'r']] },
-  stress: { label: '压力', path: '/api/stress', limit: 400, cols: [['timestamp', '时间', T], ['stress_score', '压力分', (v) => v, 'r'], ['level', '等级', (v) => lvl[v] || v]] },
-  abnormal_heart_beat: { label: '异常心跳', path: '/api/abnormal-heart-beat', cols: [['start_at', '开始', T], ['end_at', '结束', (v) => hm(v)], ['duration_seconds', '持续', (v) => `${v} 秒`, 'r']] },
+  daily_activity: { label: '每日活动', path: '/api/summary', cols: [['date', '日期'], ['steps', '步数', (v) => num(v), 'r'], ['distance_m', '距离', (v) => (v == null ? '—' : `${num(v / 1000, 2)} 公里`), 'r'], ['active_kcal', '活动消耗', (v) => fmtUnit(v, ' kcal'), 'r']] },
+  heart_rate: { label: '心率', path: '/api/heart-rate', limit: 400, cols: [['timestamp', '时间', T], ['bpm', '心率', (v) => fmtUnit(v, ' bpm'), 'r'], ['sample_type', '类型', (v) => ({ resting: '静息', passive: '被动', active: '主动', workout: '运动' }[v] || v || '—')]] },
+  sleep: { label: '睡眠', path: '/api/sleep', cols: [['start_at', '入睡', T], ['end_at', '起床', (v) => hm(v)], ['is_nap', '类型', (v) => (v ? html`<span class="chip">小睡</span>` : '主睡眠')], ['time_asleep_minutes', '睡着时长', duration, 'r'], ['time_awake_minutes', '清醒', (v) => fmtUnit(v, ' 分'), 'r'], ['sleep_score', '评分', (v) => num(v), 'r']] },
+  workouts: { label: '运动', path: '/api/workouts', cols: [['start_at', '开始', T], ['activity_type', '类型', sportName], ['duration_minutes', '时长', (v) => fmtUnit(v, ' 分'), 'r'], ['distance_m', '距离', (v) => (v != null ? `${num(v / 1000, 2)} 公里` : '—'), 'r'], ['calories_kcal', '消耗', (v) => (v != null ? `${num(v, 2)} kcal` : '—'), 'r'], ['avg_heart_rate_bpm', '平均心率', (v) => num(v), 'r'], ['avg_pace_sec_per_km', '配速', pace, 'r']] },
+  body_measurements: { label: '体成分', path: '/api/body-measurements', cols: [['timestamp', '时间', T], ['weight_kg', '体重', (v) => fmtUnit(v, ' kg', 1), 'r'], ['bmi', 'BMI', (v) => num(v, 1), 'r'], ['body_fat_pct', '体脂率', (v) => fmtUnit(v, '%', 1), 'r'], ['muscle_mass_kg', '肌肉量', (v) => fmtUnit(v, ' kg', 1), 'r'], ['water_pct', '水分', (v) => fmtUnit(v, '%', 1), 'r']] },
+  spo2: { label: '血氧', path: '/api/spo2', limit: 400, cols: [['timestamp', '时间', T], ['spo2_pct', '血氧', (v) => fmtUnit(v, '%'), 'r']] },
+  stress: { label: '压力', path: '/api/stress', limit: 400, cols: [['timestamp', '时间', T], ['stress_score', '压力分', (v) => num(v), 'r'], ['level', '等级', (v) => lvl[v] || v || '—']] },
+  abnormal_heart_beat: { label: '异常心跳', path: '/api/abnormal-heart-beat', cols: [['start_at', '开始', T], ['end_at', '结束', (v) => hm(v)], ['duration_seconds', '持续', (v) => fmtUnit(v, ' 秒'), 'r']] },
 };
 const ui = { type: 'daily_activity', seq: 0 };
 

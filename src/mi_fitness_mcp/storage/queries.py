@@ -277,10 +277,23 @@ class StorageQueries:
             owner_tid = threading.get_ident()
             with self._conn_lock:
                 self._check_open()
-                conn = sqlite3.connect(
-                    self.db_path.resolve().as_uri() + "?mode=ro", uri=True,
-                    timeout=30, check_same_thread=False,
-                )
+            conn = sqlite3.connect(
+                self.db_path.resolve().as_uri() + "?mode=ro", uri=True,
+                timeout=30, check_same_thread=False,
+            )
+            try:
+                conn.execute("PRAGMA trusted_schema=OFF")
+                conn.execute("PRAGMA query_only=ON")
+                conn.execute("PRAGMA temp_store=MEMORY")
+                conn.execute("PRAGMA cache_size=-16000")
+                conn.execute("PRAGMA busy_timeout=30000")
+            except BaseException:
+                conn.close()
+                raise
+            with self._conn_lock:
+                if self._closed:
+                    conn.close()
+                    raise RuntimeError("Database is closed")
                 self._active_leases += 1
                 self._export_leases_by_tid[owner_tid] = self._export_leases_by_tid.get(owner_tid, 0) + 1
             try:

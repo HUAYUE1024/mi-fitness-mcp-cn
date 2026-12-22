@@ -10,7 +10,8 @@ _clock: ContextVar[datetime | None] = ContextVar("reporting_clock", default=None
 
 
 def _now(name: str) -> datetime:
-    name = os.getenv("MI_FITNESS_TIMEZONE") or name
+    env_tz = (os.getenv("MI_FITNESS_TIMEZONE") or "").strip()
+    name = env_tz or (name.strip() if isinstance(name, str) else name)
     try:
         zone = UTC if name == "UTC" else ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):

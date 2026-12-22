@@ -14,7 +14,7 @@ const CHARTS = {
   spo2: ['spo2'], stress: ['stress'],
 };
 const JOB_KEY = 'mi_fitness_sync_job';
-const ui = { picked: new Set(TYPES.map((t) => t[0])), full: false, start: '', end: '', job: null, timer: null, key: null };
+const ui = { picked: new Set(TYPES.map((t) => t[0])), full: false, start: '', end: '', job: null, timer: null, key: null, seq: 0 };
 const running = (job) => ['queued', 'running'].includes(job?.status);
 const readJobId = () => {
   try { return sessionStorage.getItem(JOB_KEY) || ''; } catch { return ''; }
@@ -103,7 +103,8 @@ export default {
         saveJobId('');
         const completed = ui.job;
         const succeeded = completed.status === 'ok' || completed.status === 'partial';
-        if (succeeded) {
+        const hadWrites = succeeded || completed.records_added > 0 || completed.records_updated > 0;
+        if (hadWrites) {
           clearCache();
           if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
             document.dispatchEvent?.(new CustomEvent('sync-completed'));
@@ -120,6 +121,8 @@ export default {
         }
         if (succeeded) {
           toast(`新增 ${num(completed.records_added)}，更新 ${num(completed.records_updated)}`, completed.status === 'ok' ? 'ok' : 'info', completed.status === 'ok' ? '同步完成' : '部分完成');
+          void this.load(root);
+        } else if (completed.status === 'incomplete' || completed.status === 'error') {
           void this.load(root);
         }
       }
@@ -168,7 +171,7 @@ export default {
         <p>${j.error || j.pollError || (active ? '后台按类型和日期分块同步。' : `新增 ${num(j.records_added)} 条，更新 ${num(j.records_updated)} 条，未变化 ${num(j.records_skipped)} 条`)}</p></div>
         <span class="chip ${active ? 'chip-warn' : j.status === 'ok' ? 'chip-up' : 'chip-down'}">${active ? '运行中' : status}</span></div>
       ${j.nextMessage ? html`<p class="muted" role="status">${j.nextMessage}</p>` : ''}
-      ${active && progress.length ? html`<div class="rows">${progress.map((c) => html`<div><span class="k">${NAMES[c.data_type]}</span><span class="v">已完成 ${num(c.completed_chunks)} 段 · ${c.start_date} 至 ${c.end_date}${c.status === 'incomplete' ? '不完整' : c.status === 'error' ? '失败' : ''}</span></div>`)}</div>` : ''}
+      ${active && progress.length ? html`<div class="rows">${progress.map((c) => html`<div><span class="k">${NAMES[c.data_type]}</span><span class="v">已完成 ${num(c.completed_chunks)} 段 · ${c.start_date} 至 ${c.end_date}${c.status === 'incomplete' ? ' 不完整' : c.status === 'error' ? ' 失败' : ''}</span></div>`)}</div>` : ''}
       ${j.results ? html`<div class="rows">${j.results.map((r) => {
         const failed = r.chunks?.find((chunk) => ['error', 'incomplete'].includes(chunk.status));
         const pending = r.unprocessed_range;
@@ -182,6 +185,7 @@ export default {
   },
 
   async load(root) {
+    const seq = ++ui.seq;
     const key = getKey();
     if (ui.key !== null && ui.key !== key) {
       ui.job = null;
@@ -191,9 +195,10 @@ export default {
     const remembered = readJobId();
     if (!ui.job && remembered) ui.job = { id: remembered, status: 'queued' };
     const [st, cov] = await Promise.all([get('/api/status', { deep: false }), get('/api/coverage')]);
-    if (!root.isConnected || key !== getKey()) return;
+    if (!root.isConnected || seq !== ui.seq || key !== getKey()) return;
     const s = st.data || {}, c = cov.ok ? cov.data : [];
     const demo = s.mode === 'demo';
+    const needsSetup = !demo && (st.status === 401 || st.status === 403 || s.mode === 'not_configured');
     const cmap = Object.fromEntries(c.map((x) => [x.data_type, x]));
     const flow = state.firstSync;
     if (flow?.userId && st.ok && flow.userId !== s.user_id) state.firstSync = null;
@@ -210,6 +215,7 @@ export default {
         <section class="card">
           <div class="card-head"><div><h2>${first ? '首次同步：选择日期范围' : '开始同步'}</h2><p>${first ? '已完成连接检查。确认日期后手动开始；同步成功且有可绘制的数据时，会打开首张图表。' : '不填日期时，会从上次同步的位置继续；第一次同步默认拉取最近 30 天。'}</p></div></div>
           ${demo ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('sync'))}<b>演示模式不连接小米云</b><p>当前看到的是合成数据，所以无需同步。用自己的账号启动后，这里就可以拉取真实数据。</p></div>`
+          : needsSetup ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('key'))}<b>${st.status === 401 || st.status === 403 ? '请先在「接入」页配置访问密钥' : '请先登录小米账号'}</b><p>${st.error || '完成账号登录或填入 X-API-Key 后即可从小米云拉取健康数据。'}</p><a class="btn btn-primary btn-sm" href="#access">前往接入页</a></div>`
           : needsCheck ? html`<a class="btn btn-primary" href="#access">先检查账号连接</a>` : html`
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span class="label muted" style="font-size:12px;font-weight:550">数据类型</span><button class="btn btn-ghost btn-sm" data-all>全选 / 清空</button></div>
             <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${TYPES.map(([k, n]) => html`<button type="button" class="toggle-chip" data-pick="${k}" aria-pressed="${String(ui.picked.has(k))}">${n}</button>`)}</div>

@@ -32,10 +32,25 @@ STRESS_LEVELS = ["low", "medium", "high"]
 router = APIRouter()
 
 
+_API_CACHE_MAX_BYTES = 16 * 1024 * 1024
+_API_CACHE_MAX_ENTRY_BYTES = 512 * 1024
+
+
+def _api_entry_weight(payload: Any) -> int:
+    size = len(payload) if isinstance(payload, (bytes, bytearray)) else len(str(payload).encode("utf-8"))
+    if size > _API_CACHE_MAX_ENTRY_BYTES:
+        return _API_CACHE_MAX_BYTES + 1
+    return max(1, size)
+
+
 def _response_cache(request: Request) -> TTLCache:
     cache_obj: TTLCache | None = getattr(request.app.state, "response_cache", None)
     if cache_obj is None:
-        cache_obj = TTLCache("api_json", copy_on_read=False)
+        cache_obj = TTLCache(
+            "api_json",
+            copy_on_read=False,
+            budget=(_API_CACHE_MAX_BYTES, _api_entry_weight),
+        )
         request.app.state.response_cache = cache_obj
     return cache_obj
 
@@ -72,7 +87,7 @@ async def _cached_json(
     clear_epoch = getattr(qs, "_clear_epoch", 0)
     cache_key = make_cache_key(
         "api_json",
-        f"{id(qs)}:{qs.user_id}",
+        f"{getattr(qs, '_instance_id', id(qs))}:{qs.user_id}",
         f"{qs_ver}.{clear_epoch}",
         op,
         params,
@@ -267,7 +282,8 @@ async def get_coverage(
     start_date: Date | None = None, end_date: Date | None = None,
 ) -> Response:
     params = {"data_types": data_types, "include_fields": include_fields, "start_date": start_date, "end_date": end_date}
-    return await _cached_json(request, "coverage", params, end_date, lambda qs: _listing(qs.get_data_coverage(**params)))
+    cache_params = {**params, **({"_today": local_today_str()} if end_date is None else {})}
+    return await _cached_json(request, "coverage", cache_params, end_date, lambda qs: _listing(qs.get_data_coverage(**params)))
 
 
 # ---------------------------------------------------------------- 分析接口
@@ -318,8 +334,9 @@ async def get_dashboard(request: Request, start_date: Date, end_date: Date, comp
 @router.get("/api/personal-insights")
 async def personal_insights(request: Request, end_date: Date | None = None, window: int = 30) -> Response:
     """指定日（默认昨天）与此前 30 或 90 天个人均值比较，并返回配对天数和本地相关性。"""
+    cache_params = {"end_date": end_date, "window": window, **({"_today": local_today_str()} if end_date is None else {})}
     return await _cached_json(
-        request, "personal_insights", {"end_date": end_date, "window": window}, end_date,
+        request, "personal_insights", cache_params, end_date,
         lambda qs: {"status": "ok", "data": qs.get_personal_insights(end_date, window)},
     )
 
