@@ -222,6 +222,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         ):
             response = await client.call_tool(name, args)
             assert not response.is_error and response.content[0].text.startswith("demo ")
+            if name == "get_data_coverage":
+                runtime = response.structured_content["data"]["runtime"]
+                assert runtime == {"version": installed, "build_commit": mi_fitness_mcp.build_commit()}
             if name == "get_health_context":
                 data = response.structured_content["data"]
                 assert set(data["metrics"]) == {"steps"} and "baseline_period" not in data
@@ -231,6 +234,11 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
             if name == "get_period_report":
                 assert set(response.structured_content["data"]["metrics"]) == {"avg_sleep_minutes"}
             assert response.structured_content["data_mode"] == "demo"
+        empty = await client.call_tool("get_data_coverage", {
+            "data_types": ["heart_rate"], "start_date": "1900-01-01", "end_date": "1900-01-07",
+        })
+        assert not empty.is_error and empty.structured_content["data"]["coverage"][0]["record_count"] == 0
+        assert empty.structured_content["data"]["evidence"]["heart_rate"]["sync"]["status"] == "unknown"
         bundle = await client.call_tool("get_health_context", {
             **window, "metrics": ["workouts", "heart_rate"], "compare": "none",
         })

@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterable
 from datetime import date
 from typing import TYPE_CHECKING, Any
 
+from mi_fitness_mcp import __version__, build_commit
 from mi_fitness_mcp.constants import (
     AGGREGATIONS,
     ANOMALY_SERIES,
@@ -236,6 +237,8 @@ def register_query_tools(
     default_sample_limit: Callable[[], int | None],
 ) -> None:
     """Register query tools in the published order."""
+    # Pin the running build before an in-place upgrade can replace its wheel stamp.
+    revision = build_commit()
 
     @tool(
         "get_daily_summary",
@@ -664,8 +667,11 @@ def register_query_tools(
 
     @tool(
         "get_data_coverage",
-        "数据覆盖/缺记录：get_data_coverage(include_fields=true). Local range, day count and rows by type.",
+        "数据覆盖/缺记录：可同时传 start_date、end_date，按类型区分本地记录与同步凭据。"
+        "Omit both for all-time history. Empty local results do not prove no activity. "
+        "runtime identifies the running server build, not the newest installed package.",
         {
+            **RANGE,
             "data_types": {
                 "type": "array",
                 "items": {"type": "string", "enum": list(DATA_TYPES)},
@@ -689,16 +695,25 @@ def register_query_tools(
                 raise ValueError(f"Unsupported data types: {', '.join(unknown)}")
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         fields = _strict_bool(arguments.get("include_fields"), "include_fields")
-        coverage = _need_query().get_data_coverage(data_types, force_refresh=force, include_fields=fields)
+        start, end = arguments.get("start_date"), arguments.get("end_date")
+        rows = _need_query().get_data_coverage(
+            data_types, start_date=start, end_date=end, force_refresh=force, include_fields=fields,
+        )
         evidence = {}
-        for row in coverage:
+        coverage = []
+        for row in rows:
+            coverage.append({k: v for k, v in row.items() if k != "sync"})
             try:
-                evidence[row["data_type"]] = metric_evidence(
-                    row["first_date"], row["last_date"], "days", row["days_with_data"], row["last_date"],
+                ev = metric_evidence(
+                    start or row["first_date"], end or row["last_date"], "days", row["days_with_data"], row["last_date"],
                 )
             except (ValueError, TypeError):
                 continue  # Keep legacy date issues visible in coverage, not invalid date fields.
-        return _ok({"coverage": coverage, "evidence": evidence})
+            if "sync" in row:
+                ev["sync"] = row["sync"]
+            evidence[row["data_type"]] = ev
+        return _ok({"coverage": coverage, "evidence": evidence,
+                    "runtime": {"version": __version__, "build_commit": revision}})
 
     # ------------------------------------------------------------------ analytics
 

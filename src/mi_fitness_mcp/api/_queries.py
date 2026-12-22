@@ -264,14 +264,10 @@ async def get_abnormal_heart_beat(
 @router.get("/api/coverage")
 async def get_coverage(
     request: Request, data_types: Annotated[list[str] | None, Query()] = None, include_fields: bool = False,
+    start_date: Date | None = None, end_date: Date | None = None,
 ) -> Response:
-    return await _cached_json(
-        request,
-        "coverage",
-        {"data_types": data_types, "include_fields": include_fields},
-        None,
-        lambda qs: _listing(qs.get_data_coverage(data_types, include_fields=include_fields)),
-    )
+    params = {"data_types": data_types, "include_fields": include_fields, "start_date": start_date, "end_date": end_date}
+    return await _cached_json(request, "coverage", params, end_date, lambda qs: _listing(qs.get_data_coverage(**params)))
 
 
 # ---------------------------------------------------------------- 分析接口

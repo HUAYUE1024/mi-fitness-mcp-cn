@@ -246,6 +246,9 @@ def _agent_text(name: str, payload: dict) -> str:
     period = data.get("period") or next(iter(evidence.values()), {})
     span = " – ".join(str(period[k]) for k in ("start_date", "end_date") if k in period)
     parts = []
+    if name == "get_data_coverage":
+        runtime = data["runtime"]
+        span = f'{runtime["version"]}@{runtime["build_commit"]}'
     if comparison:
         windows = [comparison[k] for k in ("period", "previous_period") if k in comparison]
         dates = " vs ".join(f'{w["start_date"]}–{w["end_date"]}' for w in windows)
@@ -266,6 +269,7 @@ def _agent_text(name: str, payload: dict) -> str:
             label += " 基线"
             value = item["mean"]
         if name == "get_data_coverage":
+            label += f' {ev["start_date"]}–{ev["end_date"]}'
             value = cov["observed_days"]
         desc = f'{label}: ' + ("未知" if value is None else f'{value} {ev["unit"]}')
         if name == "query_metric_series" and "summary" not in data and data["count"]:
@@ -274,7 +278,7 @@ def _agent_text(name: str, payload: dict) -> str:
                  f'覆盖 {cov["observed_days"]}/{cov["days_in_range"]} 天，缺 {cov["missing_days"]} 天）')
         if comparison and name == "get_period_report" and key in comparison["metrics"]:
             desc += f' 对比值={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
-        if ev["stale"]:
+        if ev["stale"] and not ("sync" in ev and not cov["observed_days"]):
             desc += " 数据非最新"
         if cov.get("grace_days"):
             desc += f' 上传宽限期 {cov["grace_days"]} 天不参与对比'
@@ -295,6 +299,17 @@ def _agent_text(name: str, payload: dict) -> str:
             desc += f' change_pct={data["change_pct"][key]}'
         if key in data.get("change_pct_suppressed", {}):
             desc += f' change_pct_suppressed={data["change_pct_suppressed"][key]}'
+        if "sync" in ev:
+            sync = ev["sync"]
+            if not sync["eligible_days"]:
+                desc += " 未来日期不计入同步覆盖"
+            else:
+                if sync["status"] == "unknown":
+                    desc += " 暂无逐日同步凭据"
+                else:
+                    desc += f' 同步 {sync["synced_days"]}/{sync["eligible_days"]} 天（已过补传期确认 {sync["closed_days"]} 天）'
+                if not cov["observed_days"]:
+                    desc += " 无本地记录，不代表测量值为零"
         if ev.get("note"):
             desc += " " + ev["note"]
         parts.append(desc)
@@ -390,7 +405,7 @@ app = Server(
     instructions=(
         "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
         "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30)，默认昨天; "
-        "覆盖→get_data_coverage(include_fields=true)。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
+        "覆盖→get_data_coverage(include_fields=true)，排查缺测时同时传起止日查看 sync，核对进程版本看 runtime。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
         "历史区间的 staleness_days 相对末日，stale=false 不代表完整。仅近期 stale=true 才提示过期，须说明截至日或未知。仅当用户授权且工具可用时调用 sync_recent 再查询；"
         "失败请用户手动登录或同步，绝不索要密码。"
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
@@ -627,7 +642,7 @@ def _serialize(payload: dict[str, Any]) -> str:
 
 
 def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
-    if name in {"get_data_coverage", "get_personal_records"}:
+    if name == "get_personal_records":
         return None
     if name == "get_health_overview":
         return arguments.get("date") or local_today_str()

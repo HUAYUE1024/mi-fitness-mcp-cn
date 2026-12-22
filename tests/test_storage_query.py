@@ -324,3 +324,20 @@ def test_monthly_rollup_retries_one_read_when_another_connection_writes(tmp_path
     finally:
         writer.close()
         db.close()
+
+
+def test_dense_coverage_stays_within_requested_range(tmp_path):
+    db = Database(tmp_path / "coverage-window.db")
+    try:
+        day = "2024-02-29"
+        base = hr("inside", day + "T00:00:00+08:00")
+        db.upsert("heart_rate", [
+            hr("first", "2024-02-28T23:59:59+08:00"),
+            hr("last", "2024-03-01T00:00:00+08:00"),
+            *(base.model_copy(update={"id": str(i)}) for i in range(4096)),
+        ])
+        row, = db.get_data_coverage("u1", ["heart_rate"], window=(day, day), include_fields=True)
+        assert row["first_date"] == row["last_date"] == day
+        assert row["days_with_data"] == 1 and row["record_count"] == row["field_counts"]["bpm"] == 4096
+    finally:
+        db.close()

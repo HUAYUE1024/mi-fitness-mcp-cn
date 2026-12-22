@@ -800,12 +800,37 @@ class QueryService:
 
     def get_data_coverage(
         self, data_types: list[str] | None = None, *, force_refresh: bool = False, include_fields: bool = False,
+        start_date: str | None = None, end_date: str | None = None,
     ) -> list[dict[str, Any]]:
+        window = None
+        if start_date is not None or end_date is not None:
+            if start_date is None or end_date is None:
+                raise ValueError("Provide both start_date and end_date, or neither")
+            _validate_range(start_date, end_date)
+            # A future-only range has an empty intersection with the reporting calendar.
+            window = start_date, min(end_date, local_today_str())
+
+        def read() -> list[dict[str, Any]]:
+            rows = self.db.get_data_coverage(self.user_id, data_types, include_fields=include_fields, window=window)
+            if window:
+                eligible = max(0, (date.fromisoformat(window[1]) - date.fromisoformat(window[0])).days + 1)
+                for row in rows:
+                    sync = row["sync"]
+                    synced = sync["synced_days"]
+                    if not eligible:
+                        status = "future"
+                    elif not synced:
+                        status = "unknown"
+                    else:
+                        status = "complete" if synced == eligible else "partial"
+                    sync.update(eligible_days=eligible, status=status)
+            return rows
+
         return self._cached(
             "data_coverage",
-            {"t": sorted(data_types) if data_types else None, "fields": include_fields},
-            None,
-            lambda: self.db.get_data_coverage(self.user_id, data_types, include_fields=include_fields),
+            {"t": sorted(data_types) if data_types else None, "fields": include_fields, "window": window},
+            end_date,
+            read,
             force_refresh=force_refresh,
         )
 

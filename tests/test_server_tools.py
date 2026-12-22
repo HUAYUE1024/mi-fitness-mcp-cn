@@ -759,3 +759,95 @@ async def test_agent_compact_coverage_anomaly_text_and_default_yesterday(fixed_a
     monkeypatch.setattr(server.query_service, "get_anomalies", lambda **_: {"anomalies": [anomaly]})
     response = await server._on_call_tool(None, SimpleNamespace(name="get_anomalies", arguments={"days": 1}))
     assert "heart_rate +19%（观测 1 天）" in response.content[0].text
+
+
+async def test_agent_range_coverage_distinguishes_empty_partial_and_no_evidence(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp import __version__, build_commit
+    from mi_fitness_mcp.models import DailyActivity
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    db = demo_server
+    uid = "fixture"
+    monkeypatch.setattr(server, "query_service", AnalyticsService(db, uid))
+    first, last = "2024-03-01", "2024-03-03"
+    db.upsert_with_cursor("spo2", [], uid, completed=(first, last))
+    db.upsert_with_cursor("heart_rate", [], uid, completed=(first, first))
+    db.upsert_with_cursor("heart_rate", [], uid, completed=(last, last))
+    db.upsert_with_cursor("workouts", [], "other", completed=(first, last))
+    base = DailyActivity(id=first, date=first, provider="mi_fitness", source_type="cloud_session",
+                         user_id=uid, steps=0, distance_m=0, active_kcal=10)
+    db.upsert("daily_activity", [
+        base, base.model_copy(update={"id": last, "date": last, "steps_recorded": False}),
+        base.model_copy(update={"id": "outside", "date": "2024-03-04", "steps": 123}),
+    ])
+    types = ["spo2", "heart_rate", "workouts", "daily_activity"]
+    params = SimpleNamespace(name="get_data_coverage", arguments={
+        "data_types": types, "include_fields": True, "start_date": first, "end_date": last,
+    })
+    response = await server._on_call_tool(None, params)
+    assert not response.is_error
+    data = response.structured_content["data"]
+    assert data["runtime"] == {"version": __version__, "build_commit": build_commit()}
+    rows = {r["data_type"]: r for r in data["coverage"]}
+    assert set(rows) == set(types) == set(data["evidence"])
+    assert rows["spo2"]["record_count"] == 0 and rows["spo2"]["last_date"] is None
+    assert rows["daily_activity"]["record_count"] == 2 and rows["daily_activity"]["field_counts"]["steps"] == 1
+    assert data["evidence"]["daily_activity"]["coverage"]["missing_days"] == 1
+    ev = data["evidence"]
+    assert ev["spo2"]["sync"] == {
+        "synced_days": 3, "eligible_days": 3, "closed_days": 3, "last_synced_date": last, "status": "complete",
+    }
+    assert ev["spo2"]["quality"] == "empty" and ev["spo2"]["coverage"]["observed_days"] == 0
+    assert ev["heart_rate"]["sync"]["status"] == "partial" and ev["heart_rate"]["sync"]["synced_days"] == 2
+    assert ev["workouts"]["sync"]["status"] == "unknown" and ev["workouts"]["sync"]["last_synced_date"] is None
+    text = response.content[0].text
+    assert "同步 3/3" in text and "暂无逐日同步凭据" in text and "无本地记录" in text
+    narrowed = await call(params.name, {**params.arguments, "start_date": last, "data_types": ["daily_activity"]})
+    assert narrowed["data"]["coverage"][0]["field_counts"]["steps"] == 0
+    assert len(narrowed["data"]["coverage"]) == 1
+    db.upsert_with_cursor("heart_rate", [], uid, completed=(first, last))
+    refreshed = (await call(params.name, params.arguments))["data"]
+    assert refreshed["evidence"]["heart_rate"]["sync"]["status"] == "complete"
+    monkeypatch.setenv("MI_FITNESS_MCP_TEXT", "json")
+    compat = await server._on_call_tool(None, params)
+    assert json.loads(compat.content[0].text) == compat.structured_content
+    legacy = (await call(params.name, {"data_types": types}))["data"]
+    assert len(legacy["coverage"]) == 1 and legacy["coverage"][0]["record_count"] == 3
+    assert "sync" not in legacy["evidence"]["daily_activity"]
+
+
+async def test_coverage_bounds_and_all_history_text(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp.models import DailyActivity
+    from mi_fitness_mcp.services import query_service
+
+    name = "get_data_coverage"
+    start, today, tomorrow = "2024-03-01", "2024-03-02", "2024-03-03"
+    uid = "calendar"
+    monkeypatch.setattr(server, "query_service", AnalyticsService(demo_server, uid))
+    monkeypatch.setattr(query_service, "local_today_str", lambda: today)
+    base = DailyActivity(id=today, date=today, provider="mi_fitness", source_type="cloud_session",
+                         user_id=uid, steps=0, distance_m=0, active_kcal=0)
+    demo_server.upsert_with_cursor("daily_activity", [base, base.model_copy(update={"id": tomorrow, "date": tomorrow})],
+                                   uid, completed=(start, tomorrow))
+    for agent in (False, True):
+        monkeypatch.setattr(server, "agent_mode", agent)
+        for args in [{"start_date": start}, {"end_date": today}, {"start_date": tomorrow, "end_date": today},
+                     {"start_date": "", "end_date": start}]:
+            assert (await call(name, args))["error_code"] == "invalid_argument"
+    args = {"start_date": start, "end_date": tomorrow, "data_types": ["daily_activity"]}
+    data = (await call(name, args))["data"]
+    assert data["coverage"][0]["record_count"] == 1
+    ev = data["evidence"]["daily_activity"]
+    assert ev["coverage"]["future_days"] == 1 and ev["coverage"]["missing_days"] == 1
+    assert ev["sync"]["eligible_days"] == ev["sync"]["synced_days"] == 2
+    future = (await call(name, {**args, "start_date": tomorrow}))["data"]["evidence"]["daily_activity"]
+    assert future["sync"]["status"] == "future" and future["sync"]["eligible_days"] == 0
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    response = await server._on_call_tool(None, SimpleNamespace(name=name, arguments={}))
+    assert "daily_activity" in response.content[0].text.split(today)[0]
+    assert response.structured_content["data"]["runtime"]["build_commit"] in response.content[0].text

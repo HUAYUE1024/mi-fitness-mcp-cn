@@ -80,6 +80,21 @@ def test_demo_status_and_root(client):
     assert "steps" in client.get("/").json()["metrics"]
 
 
+def test_coverage_window_is_opt_in_and_cannot_fall_back_to_all_time(client):
+    key = {"data_types": "heart_rate", "include_fields": True}
+    all_time = client.get("/api/coverage", params=key).json()["data"]
+    assert len(all_time) == 1 and "sync" not in all_time[0] and all_time[0]["record_count"] > 0
+    start, end = "1900-01-01", "1900-01-07"
+    assert client.get("/api/coverage", params={**key, "start_date": start}).status_code == 400
+    args = {**key, "start_date": start, "end_date": end}
+    row, = client.get("/api/coverage", params=args).json()["data"]
+    assert row["record_count"] == row["field_counts"]["bpm"] == 0
+    assert row["last_date"] is None and row["sync"] == {
+        "status": "unknown", "synced_days": 0, "closed_days": 0, "eligible_days": 7, "last_synced_date": None,
+    }
+    assert client.get("/api/coverage", params=key).json()["data"] == all_time
+
+
 def test_report_chart_and_field_coverage_are_opt_in_and_cache_isolated(client):
     w = window(client)
     report = client.get("/api/report", params=w).json()["data"]

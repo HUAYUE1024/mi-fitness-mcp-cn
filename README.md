@@ -154,6 +154,12 @@ mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 
 有明确日期时可用 `mi-fitness-mcp sync --start-date 2026-11-01 --end-date 2026-11-30`。如果 App 有记录而本地没有，先确认手环已同步至 App、账号与区域一致、查询日期落在本地覆盖区间，再检查该类型是否提示 `incomplete`。缺测本身无法区分未佩戴、未开启监测和未同步。
 
+**后续源码功能（不含在 v1.0.3）**：按范围排查空记录，例如 `get_data_coverage({"data_types":["heart_rate","spo2"],"start_date":"2026-04-01","end_date":"2026-04-07"})`。日期必须成对传入；省略两者保持原有全库查询，仅列有记录的类型。REST 对应 `GET /api/coverage?data_types=heart_rate&start_date=2026-04-01&end_date=2026-04-07`。
+
+- 区间内没有记录的类型也会出现。查看 MCP 的 `data.evidence.<类型>.sync` 或 REST 每行的 `sync`：`complete` / `partial` 代表逐日同步凭据齐全 / 部分存在，`unknown` 代表没有凭据，`future` 代表全在未来。同步覆盖包括今天、不包括未来；`closed_days` 是经过补传期后又同步确认的天数。`last_synced_date` 是凭据覆盖的最晚日期，不是任务执行时间，也不保证前面无缺口。
+- 记录覆盖和同步覆盖是两回事。记录按本地表行统计（如睡眠含小睡、活动可能只有热量）；同步后无可用记录不证明没运动、没佩戴或设备不支持。需要字段计数时加 `include_fields=true`。
+- MCP 的 `data.runtime.build_commit` 是该进程启动时的构建标识。与相同 Python 环境的 `doctor --offline` 对照；若不一致，请核对注册路径并重启宿主，而不是反复同步。旧版没有此字段。
+
 **同步完成不等于有读数。** `doctor` 列出的是适配器可以请求的类型，不是账号已上传的项目。同步结果中「未变 N」表示已有记录或未采用的版本；新增、更新、未变均为 0 表示这次范围没有可用记录，不是测量值为 0。用 `get_data_coverage` 查每类最近记录日，再与同步游标、手机 App 对照。日常活动不等于专项运动，异常心搏事件也不是普通心率。
 
 ---

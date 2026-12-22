@@ -703,41 +703,47 @@ class StorageQueries:
 
     def get_data_coverage(
         self, user_id: str, data_types: Sequence[str] | None = None, *, include_fields: bool = False,
+        window: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """每类数据的首/末日期、有数据的天数与记录条数。"""
+        """All-time keeps its sparse shape. Explicit windows include empty types and sync evidence."""
         results = []
         wanted = set(data_types) if data_types else None
         with self._read_snapshot() as conn:
             for data_type, table in TABLES.items():
                 if wanted is not None and data_type not in wanted:
                     continue
+                where, params = ("user_id = ?", [user_id])
+                if window:
+                    where, params = self._range_filter(table, user_id, *window, None)
+                source = f"FROM {table.name} WHERE {where}"
+                days = None
                 if data_type in _DENSE_SKIP_TABLES:
-                    count = conn.execute(
-                        f"SELECT COUNT(*) FROM {table.name} WHERE user_id = ?", (user_id,)
-                    ).fetchone()[0]
-                    if not count:
+                    count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+                    if not count and not window:
                         continue
-                    # Keep one aggregate for small histories; its temp set is cheap.
-                    if count >= 4096 and (days := self._indexed_days(conn, table, user_id)):
-                        results.append({
-                            "data_type": data_type, "first_date": days[0], "last_date": days[-1],
-                            "days_with_data": len(days), "record_count": count,
-                        })
+                    if count >= 4096:
+                        days = self._indexed_days(conn, table, user_id, *params[1:])
+                if days:
+                    item = {"data_type": data_type, "first_date": days[0], "last_date": days[-1],
+                            "days_with_data": len(days), "record_count": count}
+                else:
+                    expr = f"substr({table.time_col}, 1, 10)"
+                    row = conn.execute(
+                        f"SELECT MIN({expr}) AS first_date, MAX({expr}) AS last_date, "
+                        f"COUNT(DISTINCT {expr}) AS days_with_data, COUNT(*) AS record_count {source}", params,
+                    ).fetchone()
+                    if not row["first_date"] and not window:
                         continue
-                expr = f"substr({table.time_col}, 1, 10)"
-                row = conn.execute(
-                    f"""
-                    SELECT MIN({expr}) AS first_date, MAX({expr}) AS last_date,
-                           COUNT(DISTINCT {expr}) AS days_with_data, COUNT(*) AS record_count
-                    FROM {table.name} WHERE user_id = ?
-                    """,
-                    (user_id,),
-                ).fetchone()
-                if row["first_date"]:
-                    results.append({"data_type": data_type, **dict(row)})
-            if include_fields:
-                for item in results:
-                    table = TABLES[item["data_type"]]
+                    item = {"data_type": data_type, **dict(row)}
+                if window:
+                    # The latest cursor alone cannot establish continuous sync coverage.
+                    item["sync"] = dict(conn.execute(
+                        "SELECT COUNT(*) AS synced_days, COALESCE(SUM(closed), 0) AS closed_days, "
+                        "MAX(day) AS last_synced_date FROM sync_days "
+                        "WHERE user_id=? AND data_type=? AND day BETWEEN ? AND ?", (user_id, data_type, *window),
+                    ).fetchone())
+                results.append(item)
+                if include_fields:
                     counts = {}
                     optional = []
                     for field, spec in table.fields:
@@ -752,7 +758,7 @@ class StorageQueries:
                             optional.append(f"COUNT({field}) AS {field}")
                     if optional:
                         counts.update(conn.execute(
-                            f"SELECT {', '.join(optional)} FROM {table.name} WHERE user_id = ?", (user_id,),
+                            f"SELECT {', '.join(optional)} {source}", params,
                         ).fetchone())
                     item["field_counts"] = counts
         return results
