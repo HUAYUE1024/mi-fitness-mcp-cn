@@ -19,6 +19,7 @@ import logging
 import mimetypes
 import re
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -90,8 +91,11 @@ def _static_version_and_sig() -> str:
             except OSError:
                 continue
             sig = tuple(entries)
+            # Guard against racy same-tick same-length edits (Git-style 1s window on NTFS/coarse FS).
+            now_ns = time.time_ns()
+            racy = any(now_ns - max(e[2], e[3]) < 1_000_000_000 for e in sig)
             cached = _STATIC_VERSION_CACHE
-            if cached is not None and cached[0] == sig and cached[1] == commit:
+            if not racy and cached is not None and cached[0] == sig and cached[1] == commit:
                 return cached[2]
             h = hashlib.sha256()
             h.update(f"{__version__}:{commit}\n".encode())
