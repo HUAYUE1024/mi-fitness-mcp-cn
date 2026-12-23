@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from contextlib import suppress
 from dataclasses import dataclass
@@ -21,6 +22,7 @@ if TYPE_CHECKING:
 
 _SLEEP_COLUMNS = "id, start_at, end_at, duration_minutes, time_asleep_minutes, sleep_score, collected_at, stages"
 _MINUTE = timedelta(minutes=1)
+_MAX_MIXED_SHIFT = timedelta(hours=14)
 _EPOCH = timedelta(days=date(1970, 1, 1).toordinal())
 MAX_SLEEP_SESSION_MINUTES = 24 * 60
 _TimeKey = tuple[bool, timedelta]
@@ -117,6 +119,94 @@ def usable_sleep_stages(raw: str | None, duration: int | None) -> list[dict] | N
     return None
 
 
+def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
+    """Validate datetime endpoints, numeric fields, duration bounds, and time conservation."""
+    raw_start = row.get("start_at")
+    raw_end = row.get("end_at")
+    bed = _time_key(raw_start)
+    wake = _time_key(raw_end)
+    wall_start = _wall_key(raw_start)
+    wall_end = _wall_key(raw_end)
+
+    raw_asleep = row.get("time_asleep_minutes")
+    raw_awake = row.get("time_awake_minutes")
+    raw_dur = row.get("duration_minutes")
+
+    asleep_coerced = _safe_nonneg_int(raw_asleep)
+    awake_coerced = 0 if raw_awake is None else _safe_nonneg_int(raw_awake)
+    dur_coerced = None if raw_dur is None else _safe_nonneg_int(raw_dur)
+
+    numeric_invalid = (
+        asleep_coerced is None
+        or (raw_awake is not None and awake_coerced is None)
+        or (raw_dur is not None and dur_coerced is None)
+    )
+    asleep = asleep_coerced if asleep_coerced is not None else 0
+    awake = awake_coerced if awake_coerced is not None else 0
+    duration = dur_coerced if dur_coerced is not None else asleep + awake
+
+    invalid_reason: str | None = None
+    bed_span: tuple[bool, timedelta] | None = None
+    span = 0
+    if bed is None or wake is None or wall_start is None or wall_end is None:
+        invalid_reason = "invalid_datetime"
+    elif bed[0] != wake[0]:
+        invalid_reason = "mixed_timezone_endpoints"
+    elif wake[1] <= bed[1]:
+        invalid_reason = "end_before_or_equal_start"
+    elif numeric_invalid:
+        invalid_reason = "invalid_numeric_field"
+    else:
+        bed_span, span = _bedtime_and_span(raw_start, raw_end, duration)
+        if bed_span is None or span <= 0:
+            invalid_reason = "end_before_or_equal_start"
+        elif span > MAX_SLEEP_SESSION_MINUTES or duration > MAX_SLEEP_SESSION_MINUTES:
+            invalid_reason = "excessive_duration"
+        elif asleep > span + 1:
+            invalid_reason = "asleep_exceeds_span"
+        elif awake > span + 1 or (raw_awake is not None and asleep + awake > span + 1):
+            invalid_reason = "conservation_violation"
+
+    # Keep only minutes supported by both the clock and the reported totals.
+    # Reserve reported awake time first; do not assign unexplained gaps to either state.
+    mismatch = False
+    if invalid_reason is None:
+        accounted = min(duration, span, asleep + awake)
+        # A positive interval with no accounted minutes is not evidence of zero sleep.
+        if not accounted:
+            invalid_reason = "conservation_violation"
+        elif duration != asleep + awake or accounted < duration or abs(duration - span) > 1:
+            mismatch = True
+            duration = accounted
+            awake = min(awake, duration)
+            asleep = duration - awake
+
+    stages = _stored_stages(row.get("stages")) if invalid_reason is None else []
+    staged_sleep = sum(m for name, m in stages if name != "awake")
+    staged_awake = sum(m for name, m in stages if name == "awake")
+    stage_mismatch = bool(stages) and (
+        staged_sleep != asleep or staged_awake != awake or duration * _MINUTE != wake[1] - bed[1]
+    )
+    # Segment rounding can leave small gaps: detail still ranks sources but
+    # only exact, consistent timelines can contribute to a stage distribution.
+    detail = _stage_detail(stages, span) if staged_sleep <= asleep and staged_awake <= awake else 0
+    return {
+        "bed": bed_span if invalid_reason is None else None,
+        "wake": wake if invalid_reason is None else None,
+        "wall_start": wall_start,
+        "wall_end": wall_end,
+        "span": span,
+        "asleep": asleep,
+        "awake": awake,
+        "duration": duration,
+        "invalid_reason": invalid_reason,
+        "conservation_mismatch": mismatch,
+        "stage_mismatch": stage_mismatch,
+        "raw_stages": [] if stage_mismatch else stages,
+        "detail": detail,
+    }
+
+
 def _intervals_match_mixed(
     a_start: timedelta, a_end: timedelta, a_wall_start: timedelta, a_wall_end: timedelta, a_id: str,
     b_start: timedelta, b_end: timedelta, b_wall_start: timedelta, b_wall_end: timedelta, b_id: str,
@@ -139,7 +229,7 @@ def _intervals_match_mixed(
         # like "0" on consecutive nights never collapse unrelated records across dates.
         a_dur = a_wall_end - a_wall_start
         b_dur = b_wall_end - b_wall_start
-        if abs(a_wall_start - b_wall_start) <= timedelta(hours=14) and abs(a_dur - b_dur) <= timedelta(hours=2):
+        if abs(a_wall_start - b_wall_start) <= _MAX_MIXED_SHIFT and abs(a_dur - b_dur) <= timedelta(hours=2):
             return True, False
         return False, False
     if wall_ov > timedelta(0):
@@ -201,30 +291,19 @@ def _select_overlap_components(items: list[dict[str, Any]]) -> list[list[dict[st
     naive_idxs = by_mode[False]
     aware_idxs = by_mode[True]
     if naive_idxs and aware_idxs:
-        aware_by_id: dict[str, list[int]] = defaultdict(list)
+        # Naive starts are already sorted and equal their wall times. Include exact UTC
+        # matches, possible wall overlaps and the bounded same-ID reconciliation window.
+        starts = [items[i]["wall_start"] for i in naive_idxs]
+        longest = max(items[i]["wall_end"] - items[i]["wall_start"] for i in naive_idxs)
+        lookback = max(longest, _MAX_MIXED_SHIFT)
         for j in aware_idxs:
-            if items[j]["sleep_id"]:
-                aware_by_id[items[j]["sleep_id"]].append(j)
-        for i in naive_idxs:
-            ni = items[i]
-            matched_ids = aware_by_id.get(ni["sleep_id"], ()) if ni["sleep_id"] else ()
-            for j in matched_ids:
-                if find(i) == find(j):
-                    continue
-                matched, _ = _intervals_match_mixed(
-                    ni["bed"][1], ni["wake"][1], ni["wall_start"], ni["wall_end"], ni["sleep_id"],
-                    items[j]["bed"][1], items[j]["wake"][1], items[j]["wall_start"], items[j]["wall_end"], items[j]["sleep_id"],
-                )
-                if matched:
-                    union(i, j)
-            for j in aware_idxs:
-                if find(i) == find(j):
-                    continue
-                matched, _ = _intervals_match_mixed(
-                    ni["bed"][1], ni["wake"][1], ni["wall_start"], ni["wall_end"], ni["sleep_id"],
-                    items[j]["bed"][1], items[j]["wake"][1], items[j]["wall_start"], items[j]["wall_end"], items[j]["sleep_id"],
-                )
-                if matched:
+            aware = items[j]
+            wall = aware["wall_start"]
+            utc = aware["bed"][1]
+            lo = bisect_left(starts, min(utc, wall - lookback))
+            hi = bisect_right(starts, max(utc, wall + _MAX_MIXED_SHIFT, aware["wall_end"]))
+            for i in naive_idxs[lo:hi]:
+                if find(i) != find(j) and _same_overlap_pair(items[i], aware)[0]:
                     union(i, j)
 
     comps: dict[int, list[dict[str, Any]]] = defaultdict(list)
@@ -257,7 +336,7 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
         shifts[i] = (timedelta(0), timedelta(0))
 
     pos = 0
-    while pos < len(queue):
+    while pos < len(queue) and len(shifts) < len(group):
         cur = queue[pos]
         pos += 1
         ci = group[cur]
@@ -312,50 +391,24 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
         return sessions
 
     candidates = []
-    for i, row in enumerate(sessions):
-        bed, span = _bedtime_and_span(row.get("start_at"), row.get("end_at"), row.get("duration_minutes"))
-        wake = _time_key(row.get("end_at"))
-        wall_start = _wall_key(row.get("start_at"))
-        wall_end = _wall_key(row.get("end_at"))
-        asleep = _safe_nonneg_int(row.get("time_asleep_minutes"))
-        raw_awake = row.get("time_awake_minutes")
-        awake = 0 if raw_awake is None else _safe_nonneg_int(raw_awake)
-        raw_dur = row.get("duration_minutes")
-        dur = None if raw_dur is None else _safe_nonneg_int(raw_dur)
-        raw_score = _safe_nonneg_int(row.get("sleep_score"))
-        valid_score = raw_score is not None and raw_score <= 100
-        if (
-            bed is None
-            or wake is None
-            or wall_start is None
-            or wall_end is None
-            or span <= 0
-            or span > MAX_SLEEP_SESSION_MINUTES
-            or (raw_dur is not None and (dur is None or dur > MAX_SLEEP_SESSION_MINUTES))
-            or asleep is None
-            or awake is None
-            or asleep > span + 1
-            or (raw_awake is not None and (awake > span + 1 or asleep + awake > span + 1))
-        ):
+    for row in sessions:
+        item = _validate_sleep_row(row)
+        if item["invalid_reason"]:
             continue
-        detail = _stage_detail(_stored_stages(row.get("stages")), span)
-        candidates.append(
-            {
-                "i": i,
-                "bed": bed,
-                "wake": wake,
-                "wall_start": wall_start,
-                "wall_end": wall_end,
-                "span": span,
-                "detail": detail,
-                "asleep": asleep,
-                "has_score": valid_score,
-                "sleep_id": str(row.get("sleep_id") or ""),
+        # Return corrected statistical inputs, never mutate the stored/raw session.
+        if item["conservation_mismatch"]:
+            row = {
+                **row, "duration_minutes": item["duration"],
+                "time_asleep_minutes": item["asleep"], "time_awake_minutes": item["awake"],
             }
-        )
+        if item["stage_mismatch"]:
+            row = {**row, "stages": []}
+        score = _safe_nonneg_int(row.get("sleep_score"))
+        item.update(row=row, sleep_id=str(row.get("sleep_id") or ""), has_score=score is not None and score <= 100)
+        candidates.append(item)
 
     if len(candidates) < 2:
-        return [sessions[c["i"]] for c in candidates]
+        return [c["row"] for c in candidates]
 
     def priority(c: dict[str, Any]):
         return (
@@ -368,7 +421,6 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
             c["wake"],
         )
 
-    excluded: set[int] = set()
     for group in _select_overlap_components(candidates):
         if len(group) == 1:
             continue
@@ -378,16 +430,14 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
         kept: list[tuple[timedelta, timedelta]] = []
         for idx in ordered:
             start, end = aligned[idx]
-            orig_i = group[idx]["i"]
             for a, b in kept:
                 overlap = min(end, b) - max(start, a)
                 if 2 * overlap > max(end - start, b - a) or 5 * overlap >= 4 * min(end - start, b - a):
-                    excluded.add(orig_i)
+                    group[idx]["excluded"] = True
                     break
             else:
                 kept.append((start, end))
-    valid_indices = {c["i"] for c in candidates}
-    return [s for i, s in enumerate(sessions) if i in valid_indices and i not in excluded]
+    return [c["row"] for c in candidates if not c.get("excluded")]
 
 
 @dataclass(frozen=True, slots=True)

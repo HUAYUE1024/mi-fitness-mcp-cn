@@ -391,3 +391,120 @@ async def test_legacy_db_mixed_tz_multisource_and_corrupt_fields_end_to_end(tmp_
     assert diag["local"]["readable"] is True
     assert diag["local"]["invalid_session_count"] == 1
     assert diag["local"]["mixed_timezone_days"] == 1
+
+
+def _write_legacy_sleep(db, *, duration, asleep=420, awake=60, stages="[]"):
+    with db._write_connection() as conn:
+        conn.execute(
+            """INSERT INTO sleep_sessions (
+                user_id, id, provider, source_type, timezone, collected_at, sleep_id,
+                start_at, end_at, duration_minutes, time_asleep_minutes, time_awake_minutes, is_nap, stages
+            ) VALUES (?, 'legacy', 'mi_fitness', 'cloud_session', 'UTC', '2024-03-01T08:00:00Z', 'legacy',
+                      '2024-03-01T00:00:00Z', '2024-03-01T08:00:00Z', ?, ?, ?, 0, ?)""",
+            (UID, duration, asleep, awake, stages),
+        )
+
+
+def test_legacy_sleep_conserves_minutes_across_aggregates_without_rewriting_sqlite(tmp_path):
+    date = "2024-03-01"
+    with closing(Database(tmp_path / "conserve.db")) as db:
+        _write_legacy_sleep(db, duration=360)
+        svc = AnalyticsService(db, UID)
+        day = svc.get_overview(date)["sleep_summary"]
+        assert (day["total_sleep_minutes"], day["total_awake_minutes"], day["total_duration_minutes"]) == (300, 60, 360)
+        assert day["overlap_uncertain"] and day["conservation_warning_count"] == 1
+        assert day["main_sleep_total_minutes"] == 300
+        summary = svc.get_sleep_summary(date, date, include_daily=True)
+        assert summary["avg_asleep_minutes"] == summary["avg_total_sleep_minutes"] == 300
+        assert summary["avg_duration_minutes"] == 360
+        raw, = svc.get_sleep_sessions(date, date)
+        assert (raw["time_asleep_minutes"], raw["time_awake_minutes"], raw["duration_minutes"]) == (420, 60, 360)
+
+
+def test_zero_accounted_span_is_unknown_but_measured_awake_only_is_valid():
+    empty = _row("missing", "2024-03-01T01:00", "2024-03-01T02:00", asleep=0)
+    awake = _row("awake", "2024-03-02T01:00", "2024-03-02T02:00", asleep=0, awake=60)
+    missing, measured = aggregate_sleep_days([empty, awake])
+    assert not missing["has_sleep"] and missing["total_sleep_minutes"] is None
+    assert missing["invalid_reason_counts"] == {"conservation_violation": 1}
+    assert measured["has_sleep"] and measured["total_sleep_minutes"] == 0
+    assert measured["total_awake_minutes"] == measured["total_duration_minutes"] == 60
+
+
+def test_single_stage_mismatch_excluded_from_both_distributions(tmp_path):
+    date = "2024-03-01"
+    with closing(Database(tmp_path / "stage.db")) as db:
+        _write_legacy_sleep(db, duration=480, stages='[{"stage":"light","minutes":480}]')
+        svc = AnalyticsService(db, UID)
+        summary = svc.get_sleep_summary(date, date, include_daily=True, include_timeline=True)
+        day, = summary["daily_breakdown"]
+        assert day["overlap_uncertain"] and "分期" in day["overlap_note"]
+        assert (day["total_sleep_minutes"], day["total_awake_minutes"]) == (420, 60)
+        assert day["stage_minutes"] == {} and not day["sessions"][0]["has_stages"]
+        assert summary["stage_coverage_ratio"] == 0 and summary["stage_nights"] == 0
+        assert summary["stage_share_pct"] == summary["total_stage_share_pct"] == {}
+        assert not svc.get_overview(date)["sleep_last_night"].get("stages")
+        assert svc.get_sleep_sessions(date, date)[0]["stages"] == [{"stage": "light", "minutes": 480}]
+
+
+def test_contradictory_duplicate_cannot_hide_behind_a_consistent_stage_timeline():
+    row = _row("bad", "2024-03-01T00:00", "2024-03-01T08:00", asleep=420, awake=60,
+               stages=[{"stage": "rem", "minutes": 480}])
+    good = {**row, "sleep_id": "good", "stages": [
+        {"stage": "light", "minutes": 420}, {"stage": "awake", "minutes": 60},
+    ]}
+    day, = aggregate_sleep_days([row, good])
+    assert day["overlap_uncertain"] and "分期" in day["overlap_note"]
+    assert day["stage_minutes"] == {"light": 420, "awake": 60}
+    assert day["total_sleep_minutes"] == 420 and day["stage_coverage_ratio"] == 1
+    assert day["sessions"][0]["stage_mismatch"] and day["sessions"][0]["excluded_as_duplicate"]
+
+
+def test_partial_main_overlap_uses_contributions_not_legacy_mean_inputs():
+    sessions = [
+        _row("first", "2024-03-01T01:00:00", "2024-03-01T02:00:00", asleep=60),
+        _row("second", "2024-03-01T01:43:00", "2024-03-01T02:43:00", asleep=60),
+    ]
+    day, = aggregate_sleep_days(sessions)
+    assert day["main_sleep_minutes"] == day["main_sleep_mean_minutes"] == 60
+    assert day["main_sleep_total_minutes"] == day["total_sleep_minutes"] == 103
+    assert sum(s["contributed_asleep_minutes"] for s in day["sessions"]) == 103
+
+
+@pytest.mark.asyncio
+async def test_doctor_invalid_records_take_priority_over_no_main_sleep(tmp_path):
+    with closing(Database(tmp_path / "invalid.db")) as db:
+        _write_legacy_sleep(db, duration=480, asleep="not-a-minute")
+        result = await diagnose_data_type(
+            data_type="sleep", start_date="2024-03-01", end_date="2024-03-01", db=db, user_id=UID
+        )
+    local = result["local"]
+    assert result["diagnosis"] == local["sleep_stat_status"] == "invalid_records"
+    assert not local["stored_but_filtered"] and not local["filtered_reasons"]
+    assert local["invalid_reason_counts"] == {"invalid_numeric_field": 1}
+    assert "not-a-minute" not in str(result)
+
+
+def test_mixed_timezone_candidate_search_skips_distant_days_even_for_reused_ids(monkeypatch):
+    from datetime import datetime, timedelta
+
+    from mi_fitness_mcp.storage import sleep as storage_sleep
+
+    calls = 0
+    match = storage_sleep._intervals_match_mixed
+
+    def counted(*args):
+        nonlocal calls
+        calls += 1
+        return match(*args)
+
+    monkeypatch.setattr(storage_sleep, "_intervals_match_mixed", counted)
+    rows = []
+    for i in range(100):
+        start = datetime(2024, 1, 1) + timedelta(days=i)
+        end = start + timedelta(hours=8)
+        for suffix in ("", "+08:00"):
+            rows.append(_row("0", start.isoformat() + suffix, end.isoformat() + suffix))
+    days = aggregate_sleep_days(rows[::-1])
+    assert len(days) == 100 and all(d["total_sleep_minutes"] == 480 for d in days)
+    assert calls < 10 * len(rows)  # Bound candidate comparisons, not machine-dependent elapsed time.

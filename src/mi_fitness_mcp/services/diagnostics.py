@@ -165,7 +165,10 @@ def _inspect_local_sqlite(
         elif total_in_range > 0 and not overview_present and not reasons:
             reasons.append("no_main_sleep_on_end_date")
 
-        if failed_days:
+        if summary.get("invalid_session_count", 0):
+            sleep_stat_status = "invalid_records"
+            reasons.clear()
+        elif failed_days:
             sleep_stat_status = "pending_sync_failures"
         elif total_in_range == 0:
             sleep_stat_status = "filtered_by_timezone_or_date" if shifted_next > 0 else "no_records"
@@ -295,6 +298,9 @@ def _classify_diagnosis(
     data_type: str, local: dict[str, Any], cloud: dict[str, Any] | None, *, multi_account_ambiguous: bool = False
 ) -> tuple[str, list[str]]:
     hints: list[str] = []
+    if data_type == "sleep" and local.get("invalid_session_count", 0):
+        hints.append("本地睡眠记录校验失败，异常记录已排除。请先备份数据库，再检查 invalid_reason_counts。")
+        return "invalid_records", hints
     if cloud and cloud.get("checked"):
         if not cloud.get("connected"):
             hints.append("云端未连通：请检查网络、代理出口或重新登录（mi-fitness-mcp login）。")
