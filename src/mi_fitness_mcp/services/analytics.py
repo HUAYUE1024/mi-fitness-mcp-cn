@@ -191,7 +191,13 @@ class AnalyticsService(QueryService):
             if avg_bed is not None
             else []
         )
-        scores = [s["sleep_score"] for s in sessions if s.get("sleep_score") is not None]
+        scores = [
+            s["sleep_score"]
+            for s in sessions
+            if isinstance(s.get("sleep_score"), (int, float))
+            and not isinstance(s.get("sleep_score"), bool)
+            and math.isfinite(s["sleep_score"])
+        ]
         nightly = main_sleep_by_day(sessions)
         return {
             "nights": len(nightly),
@@ -216,9 +222,10 @@ class AnalyticsService(QueryService):
     def _sleep_padded_bounds(self, start_date: str, end_date: str) -> tuple[str, str]:
         start_dt = date.fromisoformat(start_date)
         end_dt = date.fromisoformat(end_date)
-        pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
+        # Offsets span up to 26h (-12 to +14) plus overnight sleep up to 24h -> +/-2 days keeps dedup window-invariant.
+        pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
         today = local_today_str()
-        pad_end = (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date
+        pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
         return pad_start, max(end_date, min(pad_end, today))
 
     def get_sleep_summary(
@@ -619,7 +626,8 @@ class AnalyticsService(QueryService):
                     pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
                 )
                 main_sessions = [s for s in all_sessions if s.get("is_nap") is False]
-                night = next((s for s in reversed(select_main_sleep(main_sessions)) if s["end_at"][:10] == day), None)
+                selected_mains = select_main_sleep(main_sessions)
+                night = next((s for s in reversed(selected_mains) if str(s.get("end_at") or "")[:10] == day), None)
                 if night is not None and night.get("stages"):
                     night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
                 day_buckets = aggregate_sleep_days(all_sessions, start_date=day, end_date=day)

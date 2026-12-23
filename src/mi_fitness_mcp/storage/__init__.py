@@ -280,8 +280,9 @@ class Database(StorageMigrations, StorageQueries):
                     self._observer = conn
                     self._connections.add(conn)
             version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
-            if self._last_data_version is not None and version != self._last_data_version:
-                # Re-verify schema version when another process commits so older binaries never read newer schemas.
+            if self._last_data_version is None or version != self._last_data_version:
+                # Re-verify schema version on the first check and whenever another commit lands
+                # so older binaries never read newer schemas after an external upgrade.
                 schema_ver = int(self._observer.execute("PRAGMA user_version").fetchone()[0])
                 if self._read_only and schema_ver != SCHEMA_VERSION:
                     raise DatabaseNotReadyError(
@@ -292,8 +293,9 @@ class Database(StorageMigrations, StorageQueries):
                         f"数据库版本 v{schema_ver} 高于当前支持的 v{SCHEMA_VERSION}。"
                         "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
                     )
-                # This includes commits by our own thread connections as well as other processes.
-                self._external_version += 1
+                if self._last_data_version is not None:
+                    # This includes commits by our own thread connections as well as other processes.
+                    self._external_version += 1
             self._last_data_version = version
             return self._write_seq, self._external_version
 

@@ -226,9 +226,20 @@ def workout_total(values: Iterable[float], evidence: dict) -> float | None:
 
 def main_sleep_by_day(sessions: list[dict], field: str = "time_asleep_minutes") -> dict[str, int]:
     """Mean per wake date, after resolving overlaps and excluding naps."""
-    nights: dict[str, list[int]] = {}
+    nights: dict[str, list[float]] = {}
     for session in sessions:
-        nights.setdefault(session["end_at"][:10], []).append(session[field])
+        val = session.get(field)
+        end_at = session.get("end_at")
+        if (
+            not isinstance(end_at, str)
+            or len(end_at) < 10
+            or isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val < 0
+        ):
+            continue
+        nights.setdefault(end_at[:10], []).append(val)
     return {day: round(sum(v) / len(v)) for day, v in nights.items()}
 
 
@@ -1058,23 +1069,27 @@ class QueryService:
                 if s[column] is not None
             ]
         if data_type == "sleep" and column == "time_asleep_minutes":
+            start_dt = date.fromisoformat(start_date)
+            end_dt = date.fromisoformat(end_date)
+            pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
+            pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
+            pad_end = max(end_date, min(local_today_str(), pad_end))
             if metric_name in ("total_sleep_minutes", "nap_sleep_minutes"):
-                start_dt = date.fromisoformat(start_date)
-                end_dt = date.fromisoformat(end_date)
-                pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
-                pad_end = min(local_today_str(), (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date)
-                pad_end = max(pad_end, end_date)
                 sessions = self.get_sleep_sessions(
                     pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
                 )
                 days = aggregate_sleep_days(sessions, start_date=start_date, end_date=end_date)
                 if metric_name == "total_sleep_minutes":
-                    return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"]]
-                return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0]
+                    return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"] and d["total_sleep_minutes"] is not None]
+                return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0 and d["nap_sleep_minutes"] is not None]
             sessions = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, force_refresh=force_refresh,
+                pad_start, pad_end, include_naps=False, force_refresh=force_refresh,
             )
-            return sorted(main_sleep_by_day(select_main_sleep(sessions)).items())
+            selected = [
+                s for s in select_main_sleep(sessions)
+                if start_date <= str(s.get("end_at") or "")[:10] <= end_date
+            ]
+            return sorted(main_sleep_by_day(selected).items())
         if how == "latest":
             where = {"sample_type": "resting"} if is_resting else None
             params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}

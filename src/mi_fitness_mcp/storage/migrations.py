@@ -21,6 +21,26 @@ SCHEMA_VERSION = 11  # Persistent sync_failures table for gap-safe cursor contin
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
+REQUIRED_TABLES: frozenset[str] = frozenset(
+    {
+        *(t.name for t in TABLES.values()),
+        "sync_cursor",
+        "api_keys",
+        "sync_days",
+        "agent_sync_limits",
+        "sync_failures",
+        "secret_cleanup",
+    }
+)
+
+
+def missing_required_tables(conn: sqlite3.Connection) -> list[str]:
+    """Return sorted required table names absent from the opened SQLite database."""
+    present = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    return sorted(REQUIRED_TABLES - present)
 SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
     user_id TEXT NOT NULL,
     data_type TEXT NOT NULL,
@@ -128,6 +148,12 @@ class StorageMigrations:
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
             if _checked_version(conn) == SCHEMA_VERSION:
+                missing = missing_required_tables(conn)
+                if missing:
+                    raise sqlite3.DatabaseError(
+                        f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
+                        "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
+                    )
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return
@@ -137,6 +163,12 @@ class StorageMigrations:
             current_version = begin_write(conn)
             if current_version == SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
+                missing = missing_required_tables(conn)
+                if missing:
+                    raise sqlite3.DatabaseError(
+                        f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
+                        "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
+                    )
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return

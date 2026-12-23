@@ -11,14 +11,26 @@ from typing import Any
 from mi_fitness_mcp import __version__, build_commit
 from mi_fitness_mcp.adapters.base import IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.cloud_records import SyncDiagnostics, collect_sync_diagnostics
-from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+from mi_fitness_mcp.adapters.mi_fitness_cloud import KNOWN_REGIONS, MiFitnessCloudAdapter
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.sleep_metrics import classify_sleep_session
 from mi_fitness_mcp.services.sync_service import ADAPTER_ITERATORS
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database, DatabaseNotReadyError, validate_date
+from mi_fitness_mcp.storage.migrations import missing_required_tables
 from mi_fitness_mcp.storage.schema import TABLES
+
+_VALID_REGIONS = frozenset(KNOWN_REGIONS)
+
+
+def _validate_region(region: str) -> str:
+    if not isinstance(region, str):
+        raise ValueError("region must be a string")
+    normalized = region.strip().lower()
+    if normalized not in _VALID_REGIONS:
+        raise ValueError(f"Unsupported region; choose from: {', '.join(KNOWN_REGIONS)}")
+    return normalized
 
 
 def _discover_offline_user_id(db: Database) -> tuple[str | None, bool]:
@@ -28,7 +40,7 @@ def _discover_offline_user_id(db: Database) -> tuple[str | None, bool]:
     """
     users: set[str] = set()
     with db._get_connection() as conn:
-        for table_name in (*(t.name for t in TABLES.values()), "sync_cursor", "sync_days"):
+        for table_name in (*(t.name for t in TABLES.values()), "sync_cursor", "sync_days", "sync_failures", "api_keys"):
             with contextlib.suppress(sqlite3.Error):
                 for (uid,) in conn.execute(f"SELECT DISTINCT user_id FROM {table_name} LIMIT 2"):
                     if uid:
@@ -65,11 +77,15 @@ def _inspect_local_sqlite(
     *,
     db_exists: bool,
     schema_version: int | None,
+    local_error_code: str | None = None,
+    missing_tables: list[str] | None = None,
 ) -> dict[str, Any]:
     local: dict[str, Any] = {
         "database_exists": db_exists,
         "schema_version": schema_version,
         "readable": False,
+        "error_code": local_error_code,
+        "missing_tables": list(missing_tables) if missing_tables else [],
         "db_mutated": False,
         "cache_used": False,
         "total_records_in_range": 0,
@@ -97,7 +113,12 @@ def _inspect_local_sqlite(
             if hasattr(db, "failed_sync_days")
             else []
         )
-    except (DatabaseNotReadyError, sqlite3.Error, ValueError):
+    except (DatabaseNotReadyError, sqlite3.Error, ValueError, TypeError) as exc:
+        local["error_code"] = (
+            "database_corrupted"
+            if isinstance(exc, sqlite3.DatabaseError)
+            else type(exc).__name__
+        )
         return local
 
     local["readable"] = True
@@ -167,6 +188,10 @@ def _inspect_local_sqlite(
                 "after_dedup_total_records": summary.get("kept_session_count", 0),
                 "overlap_excluded_records": summary.get("total_overlap_excluded", 0),
                 "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
+                "mixed_timezone_days": summary.get("mixed_timezone_days", 0),
+                "invalid_session_count": summary.get("invalid_session_count", 0),
+                "invalid_reason_counts": summary.get("invalid_reason_counts", {}),
+                "conservation_warning_count": summary.get("conservation_warning_count", 0),
                 "stage_coverage_ratio": summary.get("stage_coverage_ratio"),
                 "shifted_next_day_records": shifted_next,
                 "overview_sleep_last_night_present": overview_present,
@@ -286,9 +311,32 @@ def _classify_diagnosis(
         if cloud.get("parsed_records", 0) > 0 and local.get("total_records_in_range", 0) == 0:
             hints.append(f"云端可解析到记录但本地库为空，请执行同步补拉：mi-fitness-mcp sync --type {data_type} --start-date <起始日期>")
             return "cloud_has_data_not_synced", hints
+        if cloud.get("error_code"):
+            hints.append(
+                f"云端探测发生异常（{cloud['error_code']}），无法确认云端是否存在记录；请稍后重试或检查网络/代理。"
+            )
+            return "cloud_error", hints
         if cloud.get("upstream_records", 0) == 0:
             hints.append("小米云端在扩展查询窗口内返回 0 条记录；请确认 App 已完成云同步且区域配置（cn/sg/us 等）与账号一致。")
             return "upstream_empty", hints
+
+    if local.get("error_code") == "database_corrupted":
+        hints.append("本地 SQLite 数据库无法正常读取或已损坏；请勿覆盖原文件，先备份后从健康备份恢复。")
+        return "database_corrupted", hints
+    if local.get("error_code") == "schema_incompatible":
+        ver = local.get("schema_version")
+        if isinstance(ver, int) and ver > SCHEMA_VERSION:
+            hints.append(f"本地数据库版本为 v{ver}，高于当前程序支持的 v{SCHEMA_VERSION}；请升级程序或使用匹配备份。")
+        else:
+            hints.append(f"本地数据库版本为 v{ver}，需要升级至 v{SCHEMA_VERSION}；请先备份数据库再运行同步或升级命令。")
+        return "schema_incompatible", hints
+    if local.get("error_code") == "missing_tables":
+        missing = ", ".join(local.get("missing_tables") or [])
+        hints.append(f"本地数据库缺少必要表（{missing}）；请勿静默重建，先备份并从完整备份恢复。")
+        return "missing_tables", hints
+    if local.get("error_code"):
+        hints.append(f"本地数据库读取失败（{local['error_code']}）；请检查文件权限、磁盘空间及数据库状态。")
+        return "local_read_error", hints
 
     if multi_account_ambiguous:
         hints.append("本地库包含多个账号，离线模式不读取凭据库无法区分当前账号；请去掉 --offline 执行诊断。")
@@ -341,23 +389,40 @@ async def diagnose_data_type(
     """Run a read-only, privacy-safe diagnostic for a single health data type."""
     if data_type not in DATA_TYPES:
         raise ValueError(f"Unsupported data type: {data_type}")
+    region = _validate_region(region)
     resolved_start, resolved_end = _resolve_diagnostic_window(start_date, end_date, days)
 
     owned_db = False
     db_exists = db is not None
     actual_version: int | None = SCHEMA_VERSION if db is not None else None
+    local_error_code: str | None = None
+    missing_tables: list[str] = []
     if db is None and db_path is not None:
         resolved_path = db_path.expanduser()
         db_exists = resolved_path.exists()
         if db_exists:
             uri = resolved_path.resolve().as_uri() + "?mode=ro"
-            with contextlib.suppress(sqlite3.Error), contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
-                conn.execute("PRAGMA trusted_schema=OFF")
-                actual_version = conn.execute("PRAGMA user_version").fetchone()[0]
-            if actual_version == SCHEMA_VERSION:
-                with contextlib.suppress(DatabaseNotReadyError, sqlite3.Error):
-                    db = Database(resolved_path, read_only=True)
-                    owned_db = True
+            try:
+                with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
+                    conn.execute("PRAGMA trusted_schema=OFF")
+                    actual_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                    if actual_version == SCHEMA_VERSION:
+                        missing_tables = missing_required_tables(conn)
+            except sqlite3.Error:
+                local_error_code = "database_corrupted"
+            else:
+                if actual_version != SCHEMA_VERSION:
+                    local_error_code = "schema_incompatible"
+                elif missing_tables:
+                    local_error_code = "missing_tables"
+                else:
+                    try:
+                        db = Database(resolved_path, read_only=True)
+                        owned_db = True
+                    except DatabaseNotReadyError:
+                        local_error_code = "database_corrupted"
+                    except sqlite3.Error:
+                        local_error_code = "database_corrupted"
 
     multi_account_ambiguous = False
     try:
@@ -372,6 +437,8 @@ async def diagnose_data_type(
             resolved_end,
             db_exists=db_exists,
             schema_version=actual_version,
+            local_error_code=local_error_code,
+            missing_tables=missing_tables,
         )
     finally:
         if owned_db and db is not None:
