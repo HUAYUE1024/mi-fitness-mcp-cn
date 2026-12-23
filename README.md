@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.5 RC](CHANGELOG.md) · SQLite v12** — 数据正确性、凭据轮换持久化、分级 API Key 权限与版本化防混用静态资源（候选发布版，**尚未正式发布**） · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — 数据正确性、凭据轮换持久化、分级 API Key 权限与版本化防混用静态资源 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 

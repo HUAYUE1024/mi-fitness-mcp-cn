@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.5 RC](CHANGELOG.md) · SQLite v12** — Hardening release candidate (**not yet formally released**): data correctness, CAS-protected `passToken` rotation persistence, scoped API keys, and anti-skew versioned static assets.
+**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — Hardening release: data correctness, CAS-protected `passToken` rotation persistence, scoped API keys, and anti-skew versioned static assets.
 
 > **⚠️ Breaking Upgrade Notice (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -42,7 +42,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.5 RC)
+## 30-second demo (v1.0.5)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
