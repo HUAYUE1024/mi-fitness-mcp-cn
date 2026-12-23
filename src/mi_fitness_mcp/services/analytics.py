@@ -224,9 +224,8 @@ class AnalyticsService(QueryService):
         end_dt = date.fromisoformat(end_date)
         # Offsets span up to 26h (-12 to +14) plus overnight sleep up to 24h -> +/-2 days keeps dedup window-invariant.
         pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
-        today = local_today_str()
         pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
-        return pad_start, max(end_date, min(pad_end, today))
+        return pad_start, pad_end
 
     def get_sleep_summary(
         self,
@@ -652,6 +651,12 @@ class AnalyticsService(QueryService):
                     night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
                 day_buckets = aggregate_sleep_days(all_sessions, start_date=day, end_date=day)
                 sleep_day = day_buckets[0] if day_buckets else empty_sleep_day(day)
+                if night is not None and (sleep_day["mixed_timezone_detected"] or sleep_day["overlap_uncertain"]):
+                    night = {
+                        **night,
+                        "mixed_timezone_detected": sleep_day["mixed_timezone_detected"],
+                        "overlap_uncertain": sleep_day["overlap_uncertain"],
+                    }
             else:
                 night = None
                 sleep_day = empty_sleep_day(day)

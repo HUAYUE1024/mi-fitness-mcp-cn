@@ -123,19 +123,29 @@ def _intervals_match_mixed(
 ) -> tuple[bool, bool]:
     """Compare one naive and one aware sleep interval without guessing legacy timezone.
 
-    Returns (matches, match_by_wall_clock). Wall-clock overlap or identical sleep_id
-    reconciles legacy local-time rows; exact UTC equality reconciles legacy UTC naive rows.
+    Returns (matches, match_by_wall_clock). Exact UTC equality always takes priority so
+    legacy UTC naive rows are never shifted away from their real instant. Different-ID
+    wall-clock matches require substantial overlap so short naps or partial shifts do not
+    swallow unrelated nights.
     """
-    if a_id and a_id == b_id:
-        # Prefer aligning by display wall clock if it overlaps; otherwise fall back to UTC.
-        wall_ov = min(a_wall_end, b_wall_end) - max(a_wall_start, b_wall_start)
-        return True, wall_ov > timedelta(0)
-    wall_ov = min(a_wall_end, b_wall_end) - max(a_wall_start, b_wall_start)
-    if wall_ov > timedelta(0):
-        return True, True
-    # Exact UTC match catches legacy naive UTC exports without merging unrelated daytime naps.
+    # Exact UTC match catches legacy naive UTC exports regardless of |offset| < duration.
     if a_start == b_start and a_end == b_end:
         return True, False
+    wall_ov = min(a_wall_end, b_wall_end) - max(a_wall_start, b_wall_start)
+    if a_id and a_id == b_id:
+        if wall_ov > timedelta(0):
+            return True, True
+        # Bound same-ID reconciliation to plausible TZ offset span (<=14h) so recycled IDs
+        # like "0" on consecutive nights never collapse unrelated records across dates.
+        a_dur = a_wall_end - a_wall_start
+        b_dur = b_wall_end - b_wall_start
+        if abs(a_wall_start - b_wall_start) <= timedelta(hours=14) and abs(a_dur - b_dur) <= timedelta(hours=2):
+            return True, False
+        return False, False
+    if wall_ov > timedelta(0):
+        max_dur = max(a_wall_end - a_wall_start, b_wall_end - b_wall_start)
+        if max_dur > timedelta(0) and 2 * wall_ov >= max_dur:
+            return True, True
     return False, False
 
 
@@ -199,7 +209,14 @@ def _select_overlap_components(items: list[dict[str, Any]]) -> list[list[dict[st
             ni = items[i]
             matched_ids = aware_by_id.get(ni["sleep_id"], ()) if ni["sleep_id"] else ()
             for j in matched_ids:
-                union(i, j)
+                if find(i) == find(j):
+                    continue
+                matched, _ = _intervals_match_mixed(
+                    ni["bed"][1], ni["wake"][1], ni["wall_start"], ni["wall_end"], ni["sleep_id"],
+                    items[j]["bed"][1], items[j]["wake"][1], items[j]["wall_start"], items[j]["wall_end"], items[j]["sleep_id"],
+                )
+                if matched:
+                    union(i, j)
             for j in aware_idxs:
                 if find(i) == find(j):
                     continue
@@ -222,22 +239,45 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
     if len({item["bed"][0] for item in group}) == 1:
         return {i: (item["bed"][1], item["wake"][1]) for i, item in enumerate(group)}
 
-    # Anchor from aware records without mutating stored timestamps.
-    shifts: dict[int, timedelta] = {}
-    queue: list[int] = []
-    for i, item in enumerate(group):
-        if item["bed"][0]:
-            shifts[i] = timedelta(0)
-            queue.append(i)
+    def _seed_key(idx: int) -> tuple:
+        it = group[idx]
+        return (
+            it.get("detail", 0),
+            it.get("asleep", 0),
+            it.get("has_score", False),
+            it["sleep_id"],
+            it["bed"][1],
+            it["wake"][1],
+        )
+
+    # Anchor from aware records in deterministic order so alignment never depends on input order.
+    shifts: dict[int, tuple[timedelta, timedelta]] = {}
+    queue: list[int] = sorted((i for i, item in enumerate(group) if item["bed"][0]), key=_seed_key, reverse=True)
+    for i in queue:
+        shifts[i] = (timedelta(0), timedelta(0))
+
     pos = 0
     while pos < len(queue):
         cur = queue[pos]
         pos += 1
         ci = group[cur]
-        c_start = ci["bed"][1] + shifts[cur]
-        c_end = ci["wake"][1] + shifts[cur]
-        for j, nj in enumerate(group):
-            if j in shifts or ci["bed"][0] == nj["bed"][0]:
+        cur_bed_shift, cur_wake_shift = shifts[cur]
+        c_start = ci["bed"][1] + cur_bed_shift
+        c_end = ci["wake"][1] + cur_wake_shift
+        # Deterministic neighbor traversal.
+        candidates = sorted((j for j in range(len(group)) if j not in shifts), key=_seed_key, reverse=True)
+        for j in candidates:
+            nj = group[j]
+            if ci["bed"][0] == nj["bed"][0]:
+                # Propagate an already-aligned naive node's shift to overlapping naive siblings
+                # so clusters stay cohesive instead of tearing apart or creating false collisions.
+                if not ci["bed"][0] and max(ci["wall_start"], nj["wall_start"]) < min(ci["wall_end"], nj["wall_end"]):
+                    aligned_start = nj["bed"][1] + cur_bed_shift
+                    aligned_end = nj["wake"][1] + cur_wake_shift
+                    if aligned_end <= aligned_start:
+                        aligned_end = nj["wake"][1] + cur_bed_shift
+                    shifts[j] = (aligned_start - nj["bed"][1], aligned_end - nj["wake"][1])
+                    queue.append(j)
                 continue
             matched, by_wall = _intervals_match_mixed(
                 c_start, c_end, ci["wall_start"], ci["wall_end"], ci["sleep_id"],
@@ -246,13 +286,22 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
             if not matched:
                 continue
             if by_wall:
-                # Place the naive row at the aware partner's UTC shift when display wall clocks match.
-                shifts[j] = (ci["bed"][1] + shifts[cur]) - ci["wall_start"]
+                # Use partner's separate bedtime/wake offsets so DST transitions do not add phantom tails.
+                bed_shift = c_start - ci["wall_start"]
+                wake_shift = c_end - ci["wall_end"]
+                aligned_start = nj["bed"][1] + bed_shift
+                aligned_end = nj["wake"][1] + wake_shift
+                if aligned_end <= aligned_start:
+                    wake_shift = bed_shift
+                shifts[j] = (bed_shift, wake_shift)
             else:
-                shifts[j] = timedelta(0)
+                shifts[j] = (timedelta(0), timedelta(0))
             queue.append(j)
     return {
-        i: (item["bed"][1] + shifts.get(i, timedelta(0)), item["wake"][1] + shifts.get(i, timedelta(0)))
+        i: (
+            item["bed"][1] + shifts.get(i, (timedelta(0), timedelta(0)))[0],
+            item["wake"][1] + shifts.get(i, (timedelta(0), timedelta(0)))[1],
+        )
         for i, item in enumerate(group)
     }
 
@@ -271,6 +320,10 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
         asleep = _safe_nonneg_int(row.get("time_asleep_minutes"))
         raw_awake = row.get("time_awake_minutes")
         awake = 0 if raw_awake is None else _safe_nonneg_int(raw_awake)
+        raw_dur = row.get("duration_minutes")
+        dur = None if raw_dur is None else _safe_nonneg_int(raw_dur)
+        raw_score = _safe_nonneg_int(row.get("sleep_score"))
+        valid_score = raw_score is not None and raw_score <= 100
         if (
             bed is None
             or wake is None
@@ -278,6 +331,7 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
             or wall_end is None
             or span <= 0
             or span > MAX_SLEEP_SESSION_MINUTES
+            or (raw_dur is not None and (dur is None or dur > MAX_SLEEP_SESSION_MINUTES))
             or asleep is None
             or awake is None
             or asleep > span + 1
@@ -295,7 +349,7 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
                 "span": span,
                 "detail": detail,
                 "asleep": asleep,
-                "has_score": row.get("sleep_score") is not None,
+                "has_score": valid_score,
                 "sleep_id": str(row.get("sleep_id") or ""),
             }
         )

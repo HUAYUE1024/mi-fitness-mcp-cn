@@ -144,7 +144,10 @@ def test_versioned_static_assets_and_css_fixes_are_served_cleanly(tmp_path, monk
         assert app_js.status_code == 200
         assert app_js.headers["cache-control"] == "public, max-age=31536000, immutable"
 
-        # Path traversal blocked.
+        # Encoded path traversal blocked (both raw .. and %2e%2e).
+        bad_trav = client.get(f"/static/v/{ver}/%2e%2e/%2e%2e/pyproject.toml")
+        assert bad_trav.status_code == 404
+        assert bad_trav.headers["cache-control"] == "no-store"
         assert client.get(f"/static/v/{ver}/../../pyproject.toml").status_code == 404
 
     # Verify CSS rules for dark-mode double pill and flex shrink fix.

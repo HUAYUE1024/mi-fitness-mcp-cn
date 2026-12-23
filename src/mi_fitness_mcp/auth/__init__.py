@@ -81,15 +81,15 @@ def load_default_account(*, local_only: bool = False) -> tuple[config_store.Conf
         return config, *load_mi_fitness_token()
 
 
-def persist_default_token_rotation(user_id: str, new_pass_token: str) -> bool:
-    """Persist a rotated passToken only if the default account still matches user_id."""
+def persist_default_token_rotation(
+    user_id: str, new_pass_token: str, *, expected_old_token: str | None = None
+) -> bool:
+    """Persist a rotated passToken only if the default account still matches (CAS on old token)."""
     if not user_id or not new_pass_token:
         return False
     with config_store.config_lock():
-        try:
-            config = config_store.load_config(initialize=False)
-        except (OSError, ValueError):
-            return False
+        # Let config read/parse errors propagate so callers surface last_token_persist_error.
+        config = config_store.load_config(initialize=False)
         if config.mode != "mi_fitness_cloud":
             return False
         current_uid, current_token = load_mi_fitness_token(strict=True)
@@ -97,6 +97,9 @@ def persist_default_token_rotation(user_id: str, new_pass_token: str) -> bool:
             return False
         if current_token == new_pass_token:
             return True
+        if expected_old_token is not None and current_token != expected_old_token:
+            logger.warning("Skipped stale passToken rotation persist for account mismatch")
+            return False
         previous = (current_uid, current_token)
         save_mi_fitness_token(user_id, new_pass_token)
         if load_mi_fitness_token(strict=True) != (user_id, new_pass_token):

@@ -124,8 +124,8 @@ jobs:
         with:
           images: ghcr.io/${{ github.repository }}
           tags: |
-            type=match,pattern=^v(\d+\.\d+\.\d+(\.\d+)?)$,group=1,value=${{ github.event.release.tag_name }}
-            type=match,pattern=^v(\d+\.\d+)\.\d+(\.\d+)?$,group=1,value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
+            type=match,pattern=^v(\d+\.\d+\.\d+(?:\.\d+)?(?:(?:a|b|rc)\d+|\.dev\d+)?)$,group=1,value=${{ github.event.release.tag_name }}
+            type=match,pattern=^v(\d+\.\d+)\.\d+(?:\.\d+)?$,group=1,value=${{ github.event.release.tag_name }},enable=${{ !github.event.release.prerelease }}
             type=raw,value=latest,enable=${{ !github.event.release.prerelease }}
       - uses: docker/build-push-action@v7
         with:

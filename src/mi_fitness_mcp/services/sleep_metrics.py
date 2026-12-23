@@ -390,8 +390,17 @@ def _resolve_all_sessions(
     resolved: list[dict[str, Any]] = []
     for item in (*parsed, *invalid_entries):
         row = item["row"]
-        end_at = row.get("end_at") or ""
-        wake_date = str(end_at)[:10] if len(str(end_at)) >= 10 else ""
+        end_at = str(row.get("end_at") or "")
+        wake_date = ""
+        if len(end_at) >= 10:
+            candidate_day = end_at[:10]
+            try:
+                from datetime import date as _date
+
+                _date.fromisoformat(candidate_day)
+                wake_date = candidate_day
+            except ValueError:
+                wake_date = ""
         timeline_item: dict[str, Any] = {
             "sleep_id": row.get("sleep_id"),
             "start_at": row.get("start_at"),
@@ -496,15 +505,15 @@ def aggregate_sleep_days(
 
         overlap_excluded = sum(1 for it in items if it["excluded_as_duplicate"])
         overlap_adjusted_count = sum(1 for it in kept if it["overlap_adjusted"])
-        overlap_uncertain = any(it["overlap_uncertain"] for it in kept)
         mixed_tz = any(it["mixed_timezone_detected"] for it in items)
+        overlap_uncertain = any(it["overlap_uncertain"] for it in kept) or mixed_tz
         conservation_warnings = sum(1 for it in kept if it["conservation_mismatch"])
         unstaged_conflicts = any(it["unstaged_conflict"] for it in kept)
         methods = {it["dedup_method"] for it in items if it["dedup_method"] not in ("none", "invalid_excluded")}
-        if "conservative_non_overlapping_span" in methods:
-            dedup_method = "conservative_non_overlapping_span"
-        elif "mixed_timezone_conservative" in methods:
+        if "mixed_timezone_conservative" in methods:
             dedup_method = "mixed_timezone_conservative"
+        elif "conservative_non_overlapping_span" in methods:
+            dedup_method = "conservative_non_overlapping_span"
         elif "stage_interval_union" in methods:
             dedup_method = "stage_interval_union"
         elif "duplicate_removed" in methods:

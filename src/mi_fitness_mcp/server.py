@@ -641,12 +641,29 @@ def _ensure_cloud_services() -> None:
     from mi_fitness_mcp.services.sync_service import SyncService
 
     if adapter is None:
+        from mi_fitness_mcp.auth import persist_default_token_rotation
+
         built = MiFitnessCloudAdapter(
             user_id=user_id, pass_token=pass_token, region=config.region
         )
         built.http_timeout = config.http_timeout_seconds
         built.request_retries = config.request_retries
         built.max_pages = config.max_pages
+
+        def _on_server_rotated(new_uid: str, new_token: str, *, expected_old_token: str | None = None) -> bool:
+            global _lazy_credentials
+            if new_uid != user_id:
+                return False
+            persisted = persist_default_token_rotation(
+                new_uid, new_token, expected_old_token=expected_old_token
+            )
+            if persisted and _lazy_credentials is not None and _lazy_credentials[0] == new_uid:
+                _lazy_credentials = (new_uid, new_token)
+            return persisted
+
+        setter = getattr(built, "set_token_rotation_handler", None)
+        if callable(setter):
+            setter(_on_server_rotated)
         adapter = built
     if sync_service is None:
         sync_service = SyncService(
@@ -1087,6 +1104,9 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
     if not connected and last_err:
         result["message"] = last_err
         result["last_connection_error"] = last_err
+    persist_err = getattr(adapter, "last_token_persist_error", None)
+    if persist_err:
+        result["last_token_persist_error"] = persist_err
     return result
 
 

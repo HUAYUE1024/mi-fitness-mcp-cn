@@ -56,6 +56,27 @@ SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
 ) WITHOUT ROWID"""
 
 
+def missing_api_key_columns(conn: sqlite3.Connection) -> list[str]:
+    """Return missing v12 api_keys policy columns."""
+    present = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    return [name for name, _ in _API_KEY_POLICY_COLUMNS if name not in present]
+
+
+def _verify_current_schema_integrity(conn: sqlite3.Connection) -> None:
+    missing = missing_required_tables(conn)
+    if missing:
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
+            "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
+        )
+    missing_cols = missing_api_key_columns(conn)
+    if missing_cols:
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记为 v{SCHEMA_VERSION}，但 api_keys 缺少必要列：{', '.join(missing_cols)}。"
+            "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline 检查。"
+        )
+
+
 def _checked_version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     if version > SCHEMA_VERSION:
@@ -173,12 +194,7 @@ class StorageMigrations:
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
             if _checked_version(conn) == SCHEMA_VERSION:
-                missing = missing_required_tables(conn)
-                if missing:
-                    raise sqlite3.DatabaseError(
-                        f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
-                        "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
-                    )
+                _verify_current_schema_integrity(conn)
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return
@@ -188,12 +204,7 @@ class StorageMigrations:
             current_version = begin_write(conn)
             if current_version == SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
-                missing = missing_required_tables(conn)
-                if missing:
-                    raise sqlite3.DatabaseError(
-                        f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
-                        "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
-                    )
+                _verify_current_schema_integrity(conn)
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return

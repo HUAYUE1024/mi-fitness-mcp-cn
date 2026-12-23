@@ -409,7 +409,7 @@ async def cmd_sync_async(args):
     import asyncio
 
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.auth import load_default_account, persist_default_token_rotation
     from mi_fitness_mcp.services.sync_service import SyncInProgressError, SyncService
     from mi_fitness_mcp.storage import Database
 
@@ -425,6 +425,11 @@ async def cmd_sync_async(args):
     adapter.http_timeout = config.http_timeout_seconds
     adapter.request_retries = config.request_retries
     adapter.max_pages = config.max_pages
+    adapter.set_token_rotation_handler(
+        lambda new_uid, new_token, *, expected_old_token=None: persist_default_token_rotation(
+            new_uid, new_token, expected_old_token=expected_old_token
+        ) if new_uid == user_id else False
+    )
     db = None
     try:
         if not await adapter.connect():
@@ -772,8 +777,8 @@ def cmd_database(args):
         raise ValueError("check 不需要 --output；backup 和 restore 必须指定新的 --output 路径")
     try:
         result = maintain(args.source, args.output)
-    except (OSError, sqlite3.Error) as exc:
-        _fail(f"本地数据库操作失败（{type(exc).__name__}），请检查文件、权限和可用空间")
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _fail(f"本地数据库操作失败（{type(exc).__name__}）：{exc}")
     _print_json({"action": args.action, **result})
 
 

@@ -1115,7 +1115,6 @@ class QueryService:
             end_dt = date.fromisoformat(end_date)
             pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
             pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
-            pad_end = max(end_date, min(local_today_str(), pad_end))
             if metric_name in ("total_sleep_minutes", "nap_sleep_minutes"):
                 sessions = self.get_sleep_sessions(
                     pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,

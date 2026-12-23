@@ -57,6 +57,17 @@ async def get_status(request: Request, deep: bool = True) -> dict:
             "message": "Server not configured.",
             "sync_in_progress": False,
         }
+    key_row = getattr(request.state, "_api_key_row", None)
+    narrow_key = False
+    if key_row is not None:
+        scopes = contexts.parse_key_scopes(key_row.get("scopes"))
+        if "read" not in scopes and "sync" not in scopes:
+            narrow_key = True
+            if deep:
+                raise HTTPException(
+                    status_code=403,
+                    detail="API Key 权限不足，deep 健康检查需要 read 或 sync scope",
+                )
     with state.context_lock:
         syncing = bool(
             ctx.sync_running or ctx.user_id in contexts._active_sync_users(state)
@@ -71,7 +82,13 @@ async def get_status(request: Request, deep: bool = True) -> dict:
             )
         except Exception:
             connected = False
-    return {
+    if narrow_key:
+        return {
+            **calendar, "mode": "mi_fitness_cloud",
+            "connected": connected,
+            "sync_in_progress": syncing,
+        }
+    payload = {
         **calendar, "mode": "mi_fitness_cloud",
         "region": ctx.region,
         "user_id": ctx.user_id,
@@ -80,6 +97,10 @@ async def get_status(request: Request, deep: bool = True) -> dict:
         "error": None if connected else adapter.last_error,
         "sync_in_progress": syncing,
     }
+    persist_err = getattr(adapter, "last_token_persist_error", None)
+    if persist_err:
+        payload["last_token_persist_error"] = persist_err
+    return payload
 
 
 class SyncRequest(BaseModel):

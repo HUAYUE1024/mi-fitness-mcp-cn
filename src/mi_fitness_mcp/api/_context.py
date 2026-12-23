@@ -8,7 +8,7 @@ import os
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
@@ -209,7 +209,7 @@ def parse_key_expiry(expires_at: str | None, expires_in_days: int | None) -> str
         return None
     raw = expires_at.strip()
     if not raw:
-        return None
+        raise HTTPException(status_code=400, detail="expires_at 不能为空；不设过期请省略或传 null")
     try:
         dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
@@ -254,8 +254,15 @@ def _check_key_rate_limit(state: Any, identifier: str, rpm: int | None) -> None:
         buckets = getattr(state, "key_rate_buckets", None)
         if buckets is None:
             state.key_rate_buckets = buckets = {}
-        hits = buckets.setdefault(identifier, [])
-        hits[:] = [ts for ts in hits if now - ts < 60.0]
+        if len(buckets) > 128:
+            for k in [key for key, dq in buckets.items() if not dq or now - dq[-1] >= 60.0]:
+                buckets.pop(k, None)
+        hits = buckets.get(identifier)
+        if hits is None:
+            hits = deque()
+            buckets[identifier] = hits
+        while hits and now - hits[0] >= 60.0:
+            hits.popleft()
         if len(hits) >= rpm:
             retry_after = max(1, int(60.0 - (now - hits[0])) + 1)
             raise HTTPException(
@@ -393,38 +400,88 @@ def _make_rotation_handler(
     *,
     is_default: bool = False,
 ):
-    def _on_rotated(new_uid: str, new_token: str) -> None:
+    def _on_rotated(
+        new_uid: str, new_token: str, *, expected_old_token: str | None = None
+    ) -> bool:
         old_uid = ctx.user_id
-        if is_default:
-            persisted = persist_default_token_rotation(new_uid, new_token)
+        if new_uid != old_uid:
+            logger.warning("Refused passToken rotation persistence across mismatched accounts")
+            return False
+        if state is not None:
+            with state.context_lock:
+                is_still_default = is_default and getattr(state, "default_context", None) is ctx
+        else:
+            is_still_default = is_default
+        persisted = True
+        if is_still_default:
+            persisted = persist_default_token_rotation(
+                new_uid, new_token, expected_old_token=expected_old_token
+            )
             if persisted and state is not None:
                 with state.context_lock:
-                    if getattr(state, "default_context", None) is ctx:
+                    cur_creds = getattr(state, "default_credentials", None)
+                    if getattr(state, "default_context", None) is ctx and (
+                        expected_old_token is None
+                        or cur_creds is None
+                        or cur_creds[1] in (expected_old_token, new_token)
+                    ):
                         state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
         if state is None:
-            return
-        with state.context_lock:
-            key_ids = list(ctx.bound_key_ids)
-        if key_ids:
-            secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
-            with db._write_lock:
-                for kid in key_ids:
-                    with db._get_connection() as conn:
+            return persisted
+        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        with db._write_lock:
+            with state.context_lock:
+                if ctx.retired:
+                    return False
+                key_ids = list(ctx.bound_key_ids)
+            updated_any = False
+            if key_ids:
+                with db._get_connection() as conn:
+                    for kid in key_ids:
                         row = conn.execute(
                             "SELECT revoked, user_id FROM api_keys WHERE key = ?", (kid,)
                         ).fetchone()
-                    if row is None or row["revoked"] or row["user_id"] != old_uid:
-                        continue
-                    if store_api_key_secret(kid, new_token) and secret_cache is not None:
-                        secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
-        with state.context_lock:
-            contexts_map = getattr(state, "contexts", None)
-            if contexts_map is not None:
-                for k, v in list(contexts_map.items()):
-                    if v is ctx:
-                        contexts_map.pop(k, None)
-                        contexts_map[_context_cache_key(new_uid, new_token, ctx.region)] = ctx
-                        break
+                        if row is None or row["revoked"] or row["user_id"] != old_uid:
+                            continue
+                        if expected_old_token is not None:
+                            hit, cached = (
+                                secret_cache.get(kid) if secret_cache is not None else (False, None)
+                            )
+                            current_secret = cached if hit else load_api_key_secret(kid)
+                            if current_secret is not None and current_secret not in (
+                                expected_old_token, new_token
+                            ):
+                                continue
+                        if store_api_key_secret(kid, new_token):
+                            updated_any = True
+                            if secret_cache is not None:
+                                secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
+            with state.context_lock:
+                contexts_map = getattr(state, "contexts", None)
+                active_default = getattr(state, "default_context", None) is ctx
+                if (
+                    contexts_map is not None
+                    and not ctx.retired
+                    and (ctx.bound_key_ids or active_default)
+                    and (not is_still_default or persisted)
+                ):
+                    new_key = _context_cache_key(new_uid, new_token, ctx.region)
+                    old_keys = [k for k, v in contexts_map.items() if v is ctx]
+                    if old_keys:
+                        for k in old_keys:
+                            contexts_map.pop(k, None)
+                        colliding = contexts_map.get(new_key)
+                        if colliding is not None and colliding is not ctx:
+                            if colliding.user_id == ctx.user_id and colliding.region == ctx.region:
+                                ctx.bound_key_ids.update(colliding.bound_key_ids)
+                                colliding.retired = True
+                                retired = getattr(state, "retired_contexts", None)
+                                if retired is not None:
+                                    retired.append(colliding)
+                            else:
+                                return persisted
+                        contexts_map[new_key] = ctx
+            return persisted or updated_any
 
     return _on_rotated
 
@@ -613,10 +670,13 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     # 浏览器打开仪表盘壳页面、本机会话引导端点与容器 liveness 探针本身不含健康数据
     if (
         (
+            request.method in ("GET", "HEAD")
+            and request.url.path.startswith("/static/v/")
+        )
+        or (
             request.method == "GET"
             and (
                 request.url.path in ("/dashboard", "/healthz", "/api/auth/session")
-                or request.url.path.startswith("/static/v/")
                 or (request.url.path == "/" and _wants_html(request))
             )
         )
@@ -711,6 +771,10 @@ def _resolve_context(request: Request) -> UserContext:
                 state.contexts.move_to_end(cache_key)
             now_mono = time.monotonic()
             touched = state.key_last_touched
+            if len(touched) > 512:
+                cutoff = now_mono - LAST_USED_TOUCH_INTERVAL_SECONDS * 2
+                for k in [key for key, ts in touched.items() if ts < cutoff]:
+                    touched.pop(k, None)
             should_touch = now_mono - touched.get(identifier, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
             if should_touch:
                 touched[identifier] = now_mono

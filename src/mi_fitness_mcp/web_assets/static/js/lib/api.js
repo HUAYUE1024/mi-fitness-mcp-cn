@@ -10,6 +10,46 @@ const responseCache = new Map();
 const inflight = new Map();
 let cacheEpoch = 0;
 
+const ASSET_VER_MATCH = /\/static\/v\/([a-f0-9]{12})\//.exec(import.meta.url || '');
+export const LOADED_ASSET_VERSION = ASSET_VER_MATCH ? ASSET_VER_MATCH[1] : null;
+const RELOAD_STORAGE_KEY = 'mi_fitness_asset_reload_ver';
+let lastReloadAttempt = '';
+const versionMismatchHandlers = new Set();
+
+export function onAssetVersionMismatch(fn) {
+  versionMismatchHandlers.add(fn);
+  return () => versionMismatchHandlers.delete(fn);
+}
+
+export function handleAssetVersionMismatch(targetVersion) {
+  const target = String(targetVersion || 'stale');
+  if (LOADED_ASSET_VERSION && target === LOADED_ASSET_VERSION) return false;
+  clearCache();
+  versionMismatchHandlers.forEach((fn) => {
+    try { fn(target); } catch { /* ignore listener errors */ }
+  });
+  let alreadyTried = lastReloadAttempt === target;
+  if (!alreadyTried) {
+    try {
+      alreadyTried = globalThis.sessionStorage?.getItem(RELOAD_STORAGE_KEY) === target;
+    } catch { /* fallback to memory guard */ }
+  }
+  if (!alreadyTried) {
+    lastReloadAttempt = target;
+    try { globalThis.sessionStorage?.setItem(RELOAD_STORAGE_KEY, target); } catch { /* memory guard active */ }
+    if (typeof location !== 'undefined' && typeof location.reload === 'function') {
+      location.reload();
+      return true;
+    }
+  }
+  return false;
+}
+
+export function clearAssetReloadGuard() {
+  lastReloadAttempt = '';
+  try { globalThis.sessionStorage?.removeItem(RELOAD_STORAGE_KEY); } catch { /* ignore */ }
+}
+
 export function clearCache() {
   cacheEpoch += 1;
   responseCache.clear();
@@ -136,6 +176,10 @@ export async function request(method, path, { body, params, signal, cache } = {}
       if (signal) init.signal = signal;
       const res = await fetch(url, init);
       status = res.status;
+      const serverAssetVer = res.headers?.get?.('X-Asset-Version');
+      if (LOADED_ASSET_VERSION && serverAssetVer && serverAssetVer !== LOADED_ASSET_VERSION) {
+        handleAssetVersionMismatch(serverAssetVer);
+      }
       text = await res.text();
     } catch (err) {
       error = err?.name === 'AbortError' ? '请求已取消' : '无法连接到仪表盘服务，请确认它仍在运行';

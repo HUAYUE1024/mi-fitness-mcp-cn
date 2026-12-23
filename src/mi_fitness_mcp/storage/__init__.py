@@ -114,6 +114,12 @@ class Database(StorageMigrations, StorageQueries):
             conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
             try:
                 conn.execute("PRAGMA trusted_schema=OFF")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise ValueError(
+                        f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝打开。"
+                        "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+                    )
                 return conn
             except BaseException:
                 conn.close()

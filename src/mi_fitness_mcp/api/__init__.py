@@ -18,10 +18,11 @@ import hashlib
 import logging
 import mimetypes
 import re
-from functools import cache
+import threading
 from pathlib import Path
 from typing import Any
 
+import anyio
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
@@ -63,42 +64,80 @@ _BASE_SECURITY_HEADERS = (
 
 
 _ASSET_VERSION_RE = re.compile(r"^[a-f0-9]{12}$")
-_STATIC_VERSION_CACHE: tuple[tuple[tuple[str, int, int], ...], str, str] | None = None
+_STATIC_VERSION_LOCK = threading.Lock()
+_STATIC_VERSION_CACHE: tuple[tuple[tuple[str, int, int, int, int], ...], str, str] | None = None
+_HTML_TEMPLATE_LOCK = threading.Lock()
+_HTML_TEMPLATE_CACHE: tuple[tuple[int, int, int] | None, bytes] | None = None
+_FILE_ETAG_CACHE: dict[tuple[str, int, int, int], str] = {}
 
 
 def _static_version_and_sig() -> str:
-    """Compute a content-hash version bound to build_commit + all static files (auto-updates on change)."""
+    """Compute a content-hash version bound to build_commit + all static files (thread-safe, TOCTOU-resilient)."""
     global _STATIC_VERSION_CACHE
     static_dir = WEB_ASSETS_DIR / "static"
     commit = build_commit() or __version__
     if not static_dir.is_dir():
         return hashlib.sha256(f"{__version__}:{commit}".encode()).hexdigest()[:12]
-    entries = []
-    for path in sorted(p for p in static_dir.rglob("*") if p.is_file()):
-        st = path.stat()
-        entries.append((path.relative_to(static_dir).as_posix(), st.st_mtime_ns, st.st_size))
-    sig = tuple(entries)
-    cached = _STATIC_VERSION_CACHE
-    if cached is not None and cached[0] == sig and cached[1] == commit:
-        return cached[2]
-    h = hashlib.sha256()
-    h.update(f"{__version__}:{commit}\n".encode())
-    for rel, _, _ in sig:
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update((static_dir / rel).read_bytes())
-        h.update(b"\0")
-    digest = h.hexdigest()[:12]
-    _STATIC_VERSION_CACHE = (sig, commit, digest)
-    return digest
+    with _STATIC_VERSION_LOCK:
+        for _attempt in range(3):
+            entries = []
+            try:
+                for path in sorted(p for p in static_dir.rglob("*") if p.is_file()):
+                    st = path.stat()
+                    entries.append(
+                        (path.relative_to(static_dir).as_posix(), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                    )
+            except OSError:
+                continue
+            sig = tuple(entries)
+            cached = _STATIC_VERSION_CACHE
+            if cached is not None and cached[0] == sig and cached[1] == commit:
+                return cached[2]
+            h = hashlib.sha256()
+            h.update(f"{__version__}:{commit}\n".encode())
+            changed = False
+            try:
+                for rel, ino, ctime_ns, mtime_ns, size in sig:
+                    target = static_dir / rel
+                    data = target.read_bytes()
+                    st_after = target.stat()
+                    if (st_after.st_ino, st_after.st_ctime_ns, st_after.st_mtime_ns, st_after.st_size) != (
+                        ino, ctime_ns, mtime_ns, size
+                    ):
+                        changed = True
+                        break
+                    h.update(rel.encode("utf-8"))
+                    h.update(b"\0")
+                    h.update(data)
+                    h.update(b"\0")
+            except OSError:
+                continue
+            if changed:
+                continue
+            digest = h.hexdigest()[:12]
+            _STATIC_VERSION_CACHE = (sig, commit, digest)
+            return digest
+        cached = _STATIC_VERSION_CACHE
+        if cached is not None and cached[1] == commit:
+            return cached[2]
+        return hashlib.sha256(f"{__version__}:{commit}".encode()).hexdigest()[:12]
 
 
-@cache
 def _dashboard_html_template() -> bytes:
+    global _HTML_TEMPLATE_CACHE
     template = WEB_ASSETS_DIR / "templates" / "index.html"
-    if template.is_file():
-        return template.read_bytes()
-    return b"<h1>Mi Fitness Dashboard</h1>"
+    try:
+        st = template.stat()
+        key: tuple[int, int, int] | None = (st.st_ino, st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    with _HTML_TEMPLATE_LOCK:
+        cached = _HTML_TEMPLATE_CACHE
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        data = template.read_bytes() if key is not None else b"<h1>Mi Fitness Dashboard</h1>"
+        _HTML_TEMPLATE_CACHE = (key, data)
+        return data
 
 
 def _dashboard_html() -> HTMLResponse:
@@ -107,7 +146,37 @@ def _dashboard_html() -> HTMLResponse:
     # Rewrite /static/... URLs to /static/v/<hash>/... so CSS, vendor Chart.js,
     # app.js, and every relative ES module import/lazy view automatically bust cache on upgrade.
     versioned = html.replace('"/static/', f'"/static/v/{version}/')
-    return HTMLResponse(content=versioned)
+    return HTMLResponse(content=versioned, headers={"X-Asset-Version": version})
+
+
+def _weak_etag_for_file(target: Path, asset_version: str) -> str:
+    st = target.stat()
+    cache_key = (str(target), st.st_ino, st.st_mtime_ns, st.st_size)
+    with _STATIC_VERSION_LOCK:
+        etag = _FILE_ETAG_CACHE.get(cache_key)
+        if etag is not None:
+            return etag
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+    # Weak ETag stays valid across identity and middleware-applied gzip representations (RFC 9110).
+    etag = f'W/"{asset_version}-{digest}"'
+    with _STATIC_VERSION_LOCK:
+        if len(_FILE_ETAG_CACHE) > 256:
+            _FILE_ETAG_CACHE.clear()
+        _FILE_ETAG_CACHE[cache_key] = etag
+    return etag
+
+
+def _etag_matches(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target_val = etag.removeprefix("W/").strip()
+    for candidate in if_none_match.split(","):
+        tok = candidate.strip()
+        if tok == "*":
+            return True
+        if tok.removeprefix("W/").strip() == target_val:
+            return True
+    return False
 
 
 app = FastAPI(
@@ -183,13 +252,19 @@ class LocalSecurityMiddleware:
                 await JSONResponse(
                     {"detail": exc.detail},
                     status_code=exc.status_code,
-                    headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+                    headers={
+                        "Cache-Control": "no-store",
+                        "X-Content-Type-Options": "nosniff",
+                        **(exc.headers or {}),
+                    },
                 )(scope, receive, send)
                 return
         no_store = is_docs or path in ("/", "/dashboard") or path.startswith("/api/")
         versioned_static = not no_store and path.startswith("/static/v/")
         immutable_vendor = not no_store and not versioned_static and path.startswith("/static/vendor/")
         revalidate_static = not no_store and not versioned_static and not immutable_vendor and path.startswith("/static/")
+        include_asset_ver = (path in ("/", "/dashboard") or path.startswith("/api/") or versioned_static)
+        asset_ver_bytes = _static_version_and_sig().encode("ascii") if include_asset_ver else b""
 
         async def send_with_headers(message):
             if message["type"] != "http.response.start":
@@ -203,6 +278,9 @@ class LocalSecurityMiddleware:
                     present.add(name)
             if not is_docs and b"content-security-policy" not in present:
                 headers.append((b"content-security-policy", _DASHBOARD_CSP_BYTES))
+            if asset_ver_bytes and b"x-asset-version" not in present:
+                headers.append((b"x-asset-version", asset_ver_bytes))
+                present.add(b"x-asset-version")
             if no_store:
                 if b"cache-control" in present:
                     headers = [(k, v) for k, v in headers if k.lower() != b"cache-control"]
@@ -241,21 +319,41 @@ app.add_middleware(LocalSecurityMiddleware)
 _STATIC_DIR = WEB_ASSETS_DIR / "static"
 
 
-@app.get("/static/v/{asset_version}/{asset_path:path}", include_in_schema=False)
-async def serve_versioned_static(asset_version: str, asset_path: str) -> Response:
-    """Serve static assets under a content-hash path so upgrades load immediately without hard refresh."""
+@app.api_route(
+    "/static/v/{asset_version}/{asset_path:path}",
+    methods=["GET", "HEAD"],
+    include_in_schema=False,
+)
+async def serve_versioned_static(asset_version: str, asset_path: str, request: Request) -> Response:
+    """Serve static assets under a content-hash path; never mix old and new JS/CSS versions."""
+    no_store_hdrs = {"Cache-Control": "no-store"}
     if not _ASSET_VERSION_RE.fullmatch(asset_version) or not _STATIC_DIR.is_dir():
-        raise HTTPException(status_code=404, detail="Not found")
+        return JSONResponse({"detail": "Not found"}, status_code=404, headers=no_store_hdrs)
+    current_version = await anyio.to_thread.run_sync(_static_version_and_sig)
+    if asset_version != current_version:
+        # Never serve newer bytes under an older version prefix (prevents mixed-version ES modules).
+        return JSONResponse(
+            {"detail": "Asset version expired; reload required", "asset_version": current_version},
+            status_code=410,
+            headers={"Cache-Control": "no-store", "X-Asset-Version": current_version},
+        )
     root_dir = _STATIC_DIR.resolve()
     target = (root_dir / asset_path).resolve()
     if not target.is_relative_to(root_dir) or not target.is_file():
-        raise HTTPException(status_code=404, detail="Not found")
-    current_version = _static_version_and_sig()
-    cache_control = (
-        "public, max-age=31536000, immutable"
-        if asset_version == current_version
-        else "public, max-age=0, must-revalidate"
-    )
+        return JSONResponse(
+            {"detail": "Not found"},
+            status_code=404,
+            headers={"Cache-Control": "no-store", "X-Asset-Version": current_version},
+        )
+    etag = await anyio.to_thread.run_sync(_weak_etag_for_file, target, current_version)
+    resp_headers = {
+        "Cache-Control": "public, max-age=31536000, immutable",
+        "ETag": etag,
+        "Vary": "Accept-Encoding",
+        "X-Asset-Version": current_version,
+    }
+    if _etag_matches(request.headers.get("if-none-match"), etag):
+        return Response(status_code=304, headers=resp_headers)
     media_type, _ = mimetypes.guess_type(target.name)
     if target.suffix == ".js":
         media_type = "text/javascript"
@@ -264,7 +362,7 @@ async def serve_versioned_static(asset_version: str, asset_path: str) -> Respons
     return FileResponse(
         path=target,
         media_type=media_type or "application/octet-stream",
-        headers={"Cache-Control": cache_control},
+        headers=resp_headers,
     )
 
 
@@ -296,6 +394,7 @@ def _service_info() -> dict[str, Any]:
         "service": "mi-fitness-api",
         "version": __version__,
         "build_commit": build_commit(),
+        "asset_version": _static_version_and_sig(),
         "schema_version": getattr(app.state, "schema_version", None),
         "target_schema_version": SCHEMA_VERSION,
         "timezone": timezone_name(),

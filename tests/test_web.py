@@ -94,8 +94,12 @@ def test_static_assets_use_gzip_and_layered_cache_control(client):
     assert m is not None
     versioned_vendor = client.get(m.group(1), headers={"Accept-Encoding": "gzip"})
     assert versioned_vendor.status_code == 200
+    assert versioned_vendor.headers.get("content-encoding") == "gzip"
     assert versioned_vendor.headers.get("cache-control") == "public, max-age=31536000, immutable"
+    assert versioned_vendor.headers.get("x-asset-version") == m.group(2)
+    assert versioned_vendor.headers.get("etag", "").startswith('W/"')
     stale_hash = "0" * 12 if m.group(2) != "0" * 12 else "1" * 12
     stale_asset = client.get(f"/static/v/{stale_hash}/js/app.js")
-    assert stale_asset.status_code == 200
-    assert stale_asset.headers.get("cache-control") == "public, max-age=0, must-revalidate"
+    assert stale_asset.status_code == 410
+    assert stale_asset.headers.get("cache-control") == "no-store"
+    assert stale_asset.headers.get("x-asset-version") == m.group(2)

@@ -26,17 +26,13 @@
 
 ---
 
-**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11.** [Changes and migration](CHANGELOG.md)
+**[v1.0.5 RC](CHANGELOG.md) · SQLite v12** — Hardening release candidate (**not yet formally released**): data correctness, CAS-protected `passToken` rotation persistence, scoped API keys, and anti-skew versioned static assets.
 
-Built on `v1.0.4` (sync reliability, read-only diagnostics, and SQLite v11 — **no new schema migration**). This release introduces a unified daily sleep aggregation engine that separates:
-
-- **All-day total sleep** (`sleep_summary.total_sleep_minutes`, `avg_total_sleep_minutes`, `total_sleep_minutes` series, `sleep_scope="total"`): deduplicated net asleep minutes across main, nap, and unknown-classification segments by device-local wake date.
-- **Main sleep** (`sleep_last_night`, `avg_asleep_minutes`, `sleep_minutes`): legacy main-sleep semantics kept strictly intact for backward compatibility.
-- **Naps / short sleep & unknown classification** (`nap_sleep_minutes`, `unknown_sleep_minutes`): records where upstream omits `is_nap` with empty segments and zeroed stage totals are preserved as `is_nap=null` (`sleep_type="unknown"`) instead of being guessed as naps solely from duration `< 180 min`. Historical rows are never bulk-rewritten.
-
-All-day totals retain each distinct tail. With complete stages, net sleep is the union of reported sleep intervals; awake time is the rest of the deduplicated span. Conflicting minutes (`stage_conflict_minutes`) have no assigned stage. `stage_coverage_ratio` measures attributable minutes over that span; stage shares use only attributable minutes. Without complete stages, `min(reported sleep, remaining span)` is a conservative estimate, not a guaranteed lower bound. Both conflicts and estimates set `overlap_uncertain=true`. Without real-device payload verification, parity with the Xiaomi Mi Fitness App is not claimed.
-
-Upgrading from `v1.0.3` (v10) still upgrades atomically to **v11**; rolling back to `v1.0.3` requires restoring the pre-upgrade full backup snapshot.
+> **⚠️ Breaking Upgrade Notice (SQLite v12):**
+> - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
+> - Stop all readers/writers and take a full pre-upgrade snapshot (database + uncheckpointed WAL + config + secret vault). Older `v1.0.4`/`v1.0.4.5` (`v11`) binaries refuse to open or write `v12` databases (including read-only `serve --agent`); rollback requires restoring the pre-upgrade snapshot.
+> - `mi-fitness-mcp database check/backup/restore` now supports `v7–v12`.
+> - **Unverified:** real Xiaomi Cloud long-term `passToken` rotation lifecycle and Issue #9 reporter/App all-day sleep parity remain unverified; **Issue #9 stays open**.
 
 To diagnose missing sleep records without mutating the database or leaking secrets:
 
@@ -46,16 +42,16 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.4.5)
+## 30-second demo (v1.0.5 RC)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
-**Upgrading from 1.0.1 to SQLite schema v10:**
+**Upgrading to SQLite schema v12:**
 
 1. Stop all readers and writers. Keep a consistent full database snapshot including any uncheckpointed WAL, configuration and credential vault. Preserve Docker's `/data` and the matching master key. A health-only `database backup` excludes access keys and is not a downgrade snapshot.
-2. Install `uv tool install --force "mi-fitness-mcp[all]==1.0.3"`. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating. Released 1.0.1 used v9; builds from `082ea32` may already have v10.
-3. Configure access keys and start one instance. The first normal database open upgrades v9 offline, preserving records, cursors and issued keys. It reopens recent sync evidence and adds an Agent sync budget. Existing v10 is not upgraded again. If checkpointing is busy after commit, close other connections and complete the checkpoint; do not delete the WAL.
-4. Confirm both versions are 10 via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
+2. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating.
+3. Configure access keys and start one instance. The first normal database open upgrades `v7–v11` atomically to `v12`, preserving health records, cursors, `sync_failures`, and issued keys (defaulting migrated keys to read-only `["read"]`). Re-issue `["read", "sync"]` keys for integrations that require sync access. If WAL checkpointing is busy after commit, close other connections and let the server retry; do not delete the WAL.
+4. Confirm both versions are `12` via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
 
 **Calendar & timezone migration:** set `MI_FITNESS_TIMEZONE` to an explicit IANA name (e.g., `Asia/Shanghai`), then restart. Otherwise reports use `config.json` → `timezone`, default `UTC`. Compose defaults to `Asia/Shanghai`; demo ignores local config. Changing timezone adjusts date boundaries, coverage, and freshness without guessing the timezone of legacy naive rows or rewriting historical records. When legacy naive and aware sleep records overlap, aggregation deduplicates conservatively and sets `mixed_timezone_detected` / `overlap_uncertain` — re-sync those dates if you need verified offsets.
 
