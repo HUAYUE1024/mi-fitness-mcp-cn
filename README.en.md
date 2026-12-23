@@ -32,7 +32,7 @@
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
 > - Stop all readers/writers and take a full pre-upgrade snapshot (database + uncheckpointed WAL + config + secret vault). Older `v1.0.4`/`v1.0.4.5` (`v11`) binaries refuse to open or write `v12` databases (including read-only `serve --agent`); rollback requires restoring the pre-upgrade snapshot.
 > - `mi-fitness-mcp database check/backup/restore` now supports `v7–v12`.
-> - **Unverified:** real Xiaomi Cloud long-term `passToken` rotation lifecycle and Issue #9 reporter/App all-day sleep parity remain unverified; **Issue #9 stays open**.
+> - **Issue #9 & unverified items:** Reporter `xinge3787` confirmed on `2026-12-23` that `v1.0.4.5` restored short-sleep display and matched Mi Band total sleep duration ([Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) is closed). Long-term real Xiaomi Cloud `passToken` rotation/expiry and exhaustive parity across all devices/App versions remain unverified.
 
 To diagnose missing sleep records without mutating the database or leaking secrets:
 

@@ -34,10 +34,10 @@
 - **趋势页布局与深色模式修复**：修复 `.topbar-tools .seg` Flex 收缩与深色模式双重胶囊背景，修复移动端 `.meta-strip` 圆点换行；保留缺测日期，不把缺失值填成 0。
 - **统计语义与工程细节**：区分 `main_sleep_mean_minutes` 与 `main_sleep_total_minutes`；区分含进行中今日的展示均值与 `closed_day_mean`；修正运动宽限期与历史缺测的 `stale` / 完整性语义；异常检测结合个人波动并尊重上游更长 `Retry-After`；裸安装执行 `dashboard` 友好提示安装 `[web]` 或 `[all]`；修复 `.github/workflows/publish.yml` 对 PEP 440 预发布标签（`a`/`b`/`rc`/`.dev`）的 Docker Tag 正则。
 
-### 尚未验证事项（明确标注）
+### 尚未验证事项与 Issue #9 状态
 
+- **Issue #9 已确认修复并关闭**：报告者 `xinge3787` 已于 `2026-12-23` 确认升级至 `v1.0.4.5` 后睡眠监测恢复正常（可显示短睡眠，总时长可对上小米手环），[Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) 已关闭。但仍不宣称已在所有机型与小米运动健康 App 版本上完成穷举一致性校验。
 - **真实小米云端长期登录与 `passToken` 自动轮换周期**：本轮仅以合成响应与离线测试验证，未在真实账号上进行跨天/跨周长期验证。
-- **Issue #9 报告者与小米运动健康 App 全天睡眠口径一致性**：仍未获得报告者实机复测确认，**Issue #9 继续保持打开**。
 
 ## 1.0.4.5（全天睡眠统计口径修复与全端一致性，2026-12-22）
 

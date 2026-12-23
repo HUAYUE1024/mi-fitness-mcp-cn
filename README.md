@@ -35,7 +35,7 @@
 - **⚠️ 破坏性变更（既有 API Key 迁为只读）**：SQLite 由 `v11` 升至 **`v12`**，为 `api_keys` 新增 `scopes`、`expires_at`、`rate_limit_rpm` 列。所有升级前已存在的未吊销 Key **自动默认为只读 `["read"]`**，调用 `POST /api/sync` 或 `GET /api/sync/{id}` 会立即返回 HTTP `403`（扫码登录同样仅签发只读 Key）。需外部触发同步请吊销旧 Key 后重新签发含 `["read", "sync"]` 的 Key。
 - **停服备份与回退**：升级前请停服并保存完整数据库快照（含未合并 WAL）、配置与凭据库。`v1.0.4` / `v1.0.4.5`（SQLite v11）会拒绝读取或写入 `v12` 数据库（含只读 `serve --agent`），回退必须恢复升级前完整快照；`mi-fitness-mcp database check/backup/restore` 现支持 `v7–v12`。
 - **关键加固**：混合时区睡眠去重与 `±2d` 窗口不变性修复；`passToken` 轮换 CAS 持久化及故障可见性；`POST /api/auth/keys/from-session` 已登录态直接签发受限外部 Key；`/static/v/<hash>/` 防混用静态资源（旧哈希返回 `410`，自动刷新一次）；裸安装执行 `dashboard` 友好提示安装 `[web]` 或 `[all]`。
-- **仍未验证**：真实小米云端长期 `passToken` 轮换周期与 Issue #9 报告者/小米运动健康 App 口径一致性仍待实机复测，**Issue #9 保持打开**。
+- **Issue #9 与未验证事项**：报告者已于 `2026-12-23` 确认 `v1.0.4.5` 恢复短睡眠显示并匹配手环总时长（[Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) 已关闭）；真实小米云端长期 `passToken` 轮换周期与全机型 App 口径仍待持续观察。
 
 **排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 
