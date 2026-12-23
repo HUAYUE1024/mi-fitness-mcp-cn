@@ -26,11 +26,15 @@
 
 ---
 
-**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — 数据正确性、凭据轮换持久化、分级 API Key 权限与版本化防混用静态资源 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.6](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.6) · SQLite v12** — 睡眠时长守恒、分期校验、混合时区加速与逐 Key 续期 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.5（SQLite v12，含破坏性 API Key 权限变更）
+### 升级到 1.0.6
+
+从 1.0.5 升级不改库、不必重同步。统计会排除与净睡、清醒或跨度冲突的分期；主睡眠合计按去重贡献计算，原始记录保留。睡眠异常请先看 `doctor` 的 `invalid_records`。外部 Key 续期未全部保存时，`last_token_persist_error` 会保留到后续登录或刷新确认成功。`GET /api/status` 默认只读本地状态；签发的 Key 深查需 `sync` 权限。
+
+### 从 1.0.4.5 及更早版本升级（SQLite v12，含 1.0.5 的 API Key 权限变更）
 
 - **⚠️ 破坏性变更（既有 API Key 迁为只读）**：SQLite 由 `v11` 升至 **`v12`**，为 `api_keys` 新增 `scopes`、`expires_at`、`rate_limit_rpm` 列。所有升级前已存在的未吊销 Key **自动默认为只读 `["read"]`**，调用 `POST /api/sync` 或 `GET /api/sync/{id}` 会立即返回 HTTP `403`（扫码登录同样仅签发只读 Key）。需外部触发同步请吊销旧 Key 后重新签发含 `["read", "sync"]` 的 Key。
 - **停服备份与回退**：升级前请停服并保存完整数据库快照（含未合并 WAL）、配置与凭据库。`v1.0.4` / `v1.0.4.5`（SQLite v11）会拒绝读取或写入 `v12` 数据库（含只读 `serve --agent`），回退必须恢复升级前完整快照；`mi-fitness-mcp database check/backup/restore` 现支持 `v7–v12`。
@@ -113,6 +117,10 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 **单人本机默认免手动配 Key：直接运行 `mi-fitness-mcp dashboard`。** 未设访问和管理密钥时，默认回环启动会自动打开并解锁浏览器。手动访问首页不会获得权限；用 `dashboard --no-browser` 时，在「接入」输入本次交互终端显示的口令。口令具有本机管理权限，不要转发。锁定或重启使会话失效，最长 24 小时。重定向输出不打印口令。设置任一静态密钥或 `MI_FITNESS_DASHBOARD_NO_SESSION=1` 会关闭此入口；无头服务、反代和 Docker 请按下面的密钥方案配置。
 
 > **反向代理端口隔离提示**：若将本服务部署在反向代理后方，请将服务绑定在仅反代可达的独立回环端口或容器内网端口，避免直连与反代请求共用同一受信来源 IP；**不要**在反代场景开启 `MI_FITNESS_TRUST_LOOPBACK=1`。外部脚本 API Key 现默认只读（`["read"]`），仅显式传入 `scopes: ["read", "sync"]` 才允许触发同步。
+
+**状态查询与限流**：`GET /api/status` 默认 `deep=false`，`connected` 只反映本地会话状态，未连接不代表凭据失效。需要主动检查云端时使用 `?deep=true`；数据库签发的 Key 必须包含 `sync` 权限，否则返回 403。只读 Agent 轮询请保留默认值。
+
+`rate_limit_rpm` 按 Key、按进程统计最近 60 秒的请求，重启清零。N 个 worker 或副本的总额度可能达到 N 倍。要严格限制总量，请使用单进程，或在所有入口共用的网关按 Key 统一限流。
 
 > **远程接入能力边界**：当前端口 `8321` 提供 Web 仪表盘与 REST API，**暂不提供 Streamable HTTP MCP 端点**；MCP 客户端当前仅支持本地 stdio 模式（`mi-fitness-mcp serve`）。
 

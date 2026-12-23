@@ -26,9 +26,11 @@
 
 ---
 
-**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — Hardening release: data correctness, CAS-protected `passToken` rotation persistence, scoped API keys, and anti-skew versioned static assets.
+**[v1.0.6](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.6) · SQLite v12** — Sleep duration and stage validation, faster mixed-timezone queries, and independent credential rotation for each API key.
 
-> **⚠️ Breaking Upgrade Notice (SQLite v12):**
+No migration or re-sync is needed from 1.0.5. Main sleep totals use deduplicated contributions. Inconsistent stages no longer count toward coverage; raw rows are preserved. Check `invalid_records` in `doctor` and `last_token_persist_error` for unconfirmed rotations. `GET /api/status` is local by default. Database-issued keys need `sync` for an explicit cloud check.
+
+> **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
 > - Stop all readers/writers and take a full pre-upgrade snapshot (database + uncheckpointed WAL + config + secret vault). Older `v1.0.4`/`v1.0.4.5` (`v11`) binaries refuse to open or write `v12` databases (including read-only `serve --agent`); rollback requires restoring the pre-upgrade snapshot.
 > - `mi-fitness-mcp database check/backup/restore` now supports `v7–v12`.
@@ -42,7 +44,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.5)
+## 30-second demo (v1.0.6)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -113,6 +115,10 @@ mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -
 **Local single-user unlock (released):** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
 
 > **Reverse-proxy port isolation:** When running behind a reverse proxy, bind the upstream service to a dedicated loopback/internal port reachable only by the proxy so direct and proxied traffic do not share the same trusted peer; **never** enable `MI_FITNESS_TRUST_LOOPBACK=1` behind a proxy. External API keys now default to read-only (`["read"]`); triggering `/api/sync` requires explicit `"sync"` scope.
+
+**Status and rate limits:** `GET /api/status` defaults to `deep=false`. A local `connected: false` does not mean the credentials are invalid. An explicit `?deep=true` can probe the cloud and requires the `sync` scope for database-issued keys (otherwise HTTP 403). Read-only agents should poll with the default.
+
+`rate_limit_rpm` counts requests per key in a rolling 60-second window **per process**. Counters reset on restart. N workers or replicas can allow up to N times the configured rate. Use one process or enforce a shared per-key limit at the gateway across all entry points.
 
 > **Remote integration scope:** Port `8321` serves the Web dashboard and REST API, **not** Streamable HTTP MCP. MCP currently supports local stdio transport only (`mi-fitness-mcp serve`).
 
