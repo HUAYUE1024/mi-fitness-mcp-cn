@@ -194,6 +194,11 @@ def normalize_requested_scopes(scopes: list[str] | None) -> list[str]:
     return cleaned
 
 
+def _expiry_utc(raw: str) -> datetime:
+    dt = datetime.fromisoformat(raw.strip())
+    return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+
 def parse_key_expiry(expires_at: str | None, expires_in_days: int | None) -> str | None:
     """Resolve optional API key expiration to a UTC ISO-8601 timestamp."""
     if expires_at is not None and expires_in_days is not None:
@@ -211,12 +216,9 @@ def parse_key_expiry(expires_at: str | None, expires_in_days: int | None) -> str
     if not raw:
         raise HTTPException(status_code=400, detail="expires_at 不能为空；不设过期请省略或传 null")
     try:
-        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
-    except ValueError:
+        dt = _expiry_utc(raw)
+    except (ValueError, OverflowError):
         raise HTTPException(status_code=400, detail="expires_at 必须是有效的 ISO-8601 时间") from None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    dt = dt.astimezone(UTC)
     if dt <= datetime.now(UTC):
         raise HTTPException(status_code=400, detail="expires_at 必须晚于当前时间")
     return dt.isoformat()
@@ -235,15 +237,12 @@ def normalize_rate_limit(rate_limit_rpm: int | None) -> int | None:
 
 def _is_key_expired(row: dict[str, Any]) -> bool:
     raw = row.get("expires_at")
-    if not raw:
+    if raw is None:
         return False
     try:
-        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
-    except ValueError:
-        return True  # Fail closed on malformed expiration timestamp.
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=UTC)
-    return datetime.now(UTC) >= dt.astimezone(UTC)
+        return not isinstance(raw, str) or datetime.now(UTC) >= _expiry_utc(raw)
+    except (ValueError, OverflowError):
+        return True  # Only SQL NULL means no expiration.
 
 
 def _check_key_rate_limit(state: Any, identifier: str, rpm: int | None) -> None:
@@ -400,62 +399,84 @@ def _make_rotation_handler(
     *,
     is_default: bool = False,
 ):
+    # Each destination can be at a different generation during a partial rotation.
+    default_predecessor: str | None = None
+    predecessors: dict[str, tuple[str, ...]] = {}
+
     def _on_rotated(
         new_uid: str, new_token: str, *, expected_old_token: str | None = None
     ) -> bool:
-        old_uid = ctx.user_id
-        if new_uid != old_uid:
-            logger.warning("Refused passToken rotation persistence across mismatched accounts")
+        nonlocal default_predecessor
+        if new_uid != ctx.user_id or not new_token:
             return False
-        if state is not None:
-            with state.context_lock:
-                is_still_default = is_default and getattr(state, "default_context", None) is ctx
-        else:
-            is_still_default = is_default
-        persisted = True
-        if is_still_default:
-            persisted = persist_default_token_rotation(
+        if state is None:
+            return is_default and persist_default_token_rotation(
                 new_uid, new_token, expected_old_token=expected_old_token
             )
-            if persisted and state is not None:
+        with state.context_lock:
+            if ctx.retired:
+                return False
+            active_default = is_default and getattr(state, "default_context", None) is ctx
+
+        complete = True
+        has_target = active_default
+        if active_default:
+            expected = default_predecessor or expected_old_token
+            try:
+                complete = persist_default_token_rotation(new_uid, new_token, expected_old_token=expected)
+            except Exception as exc:
+                logger.warning("Default credential persistence failed (%s)", type(exc).__name__)
+                complete = False
+            if complete:
+                default_predecessor = new_token
                 with state.context_lock:
                     cur_creds = getattr(state, "default_credentials", None)
                     if getattr(state, "default_context", None) is ctx and (
-                        expected_old_token is None
-                        or cur_creds is None
-                        or cur_creds[1] in (expected_old_token, new_token)
+                        expected is None or cur_creds is None or cur_creds[1] in (expected, new_token)
                     ):
                         state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
-        if state is None:
-            return persisted
+
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
         with db._write_lock:
             with state.context_lock:
                 if ctx.retired:
                     return False
                 key_ids = list(ctx.bound_key_ids)
-            updated_any = False
             if key_ids:
                 with db._get_connection() as conn:
                     for kid in key_ids:
                         row = conn.execute(
-                            "SELECT revoked, user_id FROM api_keys WHERE key = ?", (kid,)
+                            "SELECT revoked, user_id, expires_at FROM api_keys WHERE key = ?", (kid,)
                         ).fetchone()
-                        if row is None or row["revoked"] or row["user_id"] != old_uid:
+                        if row is None or row["revoked"] or row["user_id"] != new_uid or _is_key_expired(dict(row)):
                             continue
-                        if expected_old_token is not None:
-                            hit, cached = (
-                                secret_cache.get(kid) if secret_cache is not None else (False, None)
-                            )
-                            current_secret = cached if hit else load_api_key_secret(kid)
-                            if current_secret is not None and current_secret not in (
-                                expected_old_token, new_token
-                            ):
-                                continue
-                        if store_api_key_secret(kid, new_token):
-                            updated_any = True
+                        has_target = True
+                        try:
+                            # Never use a cached secret to authorize overwriting a newer vault value.
+                            current = load_api_key_secret(kid)
+                            if current != new_token:
+                                allowed = predecessors.get(kid, (expected_old_token,))
+                                if not current or (expected_old_token is not None and current not in allowed):
+                                    if secret_cache is not None:
+                                        secret_cache.delete(kid)
+                                    complete = False
+                                    continue
+                                # A failed acknowledgement can leave either value on disk.
+                                # Re-read on retry; never accept an unrelated third value.
+                                predecessors[kid] = (current, new_token)
+                                if not store_api_key_secret(kid, new_token) or load_api_key_secret(kid) != new_token:
+                                    complete = False
+                                    continue
+                            predecessors[kid] = (new_token,)
                             if secret_cache is not None:
                                 secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
+                        except Exception as exc:
+                            logger.warning("API key credential persistence failed (%s)", type(exc).__name__)
+                            complete = False
+            if not complete or not has_target:
+                return False
+            default_predecessor = None
+            predecessors.clear()
             with state.context_lock:
                 contexts_map = getattr(state, "contexts", None)
                 active_default = getattr(state, "default_context", None) is ctx
@@ -463,7 +484,6 @@ def _make_rotation_handler(
                     contexts_map is not None
                     and not ctx.retired
                     and (ctx.bound_key_ids or active_default)
-                    and (not is_still_default or persisted)
                 ):
                     new_key = _context_cache_key(new_uid, new_token, ctx.region)
                     old_keys = [k for k, v in contexts_map.items() if v is ctx]
@@ -479,9 +499,9 @@ def _make_rotation_handler(
                                 if retired is not None:
                                     retired.append(colliding)
                             else:
-                                return persisted
+                                return False
                         contexts_map[new_key] = ctx
-            return persisted or updated_any
+            return True
 
     return _on_rotated
 
@@ -725,6 +745,8 @@ def _resolve_context(request: Request) -> UserContext:
         if row is None:
             db_row = state.db.api_key_row(header)
             row = dict(db_row) if db_row is not None else None
+            if row is not None and _is_key_expired(row):
+                raise HTTPException(status_code=401, detail="API key expired")
         if row is None or row["revoked"]:
             raise HTTPException(status_code=401, detail="Invalid API key")
         identifier = row["key"]
@@ -748,7 +770,7 @@ def _resolve_context(request: Request) -> UserContext:
             # reading credentials or SQLite under the context-map lock.
             with state.db._write_lock:
                 current = state.db.api_key_row(header)
-                if current is None or current["revoked"]:
+                if current is None or current["revoked"] or _is_key_expired(dict(current)):
                     if secret_cache is not None:
                         secret_cache.delete(identifier)
                     raise HTTPException(status_code=401, detail="Invalid API key")

@@ -449,8 +449,10 @@ class MiFitnessCloudAdapter(
                 return callback(user_id, new_token)
 
             persisted = await asyncio.to_thread(_invoke)
-            if persisted is not False:
-                self._persisted_token = new_token
+            if persisted is False:
+                self.last_token_persist_error = "TokenPersistenceFailed"
+                return
+            self._persisted_token = new_token
             self.last_token_persist_error = None
         except Exception as exc:
             self.last_token_persist_error = type(exc).__name__
@@ -468,13 +470,21 @@ class MiFitnessCloudAdapter(
             await client.aclose()
 
     async def _login_with_token(self, user_id: str, pass_token: str) -> None:
-        if not self._client:
+        client = self._client
+        if not client:
             raise RuntimeError("client not initialized")
+        if self.user_id is not None and self.user_id != user_id:
+            raise RuntimeError("Xiaomi login identity mismatch")
 
         last_exc: Exception | None = None
         for attempt in range(2):
+            # httpx extracts Set-Cookie before returning the response. Stage it in a
+            # fresh jar and restore the prior session if either login step fails.
+            previous = getattr(client, "cookies", None)
+            if isinstance(previous, httpx.Cookies):
+                client.cookies = previous
             try:
-                response = await self._client.get(
+                response = await client.get(
                     "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=miothealth",
                     headers={"Cookie": f"userId={user_id}; passToken={pass_token}"},
                 )
@@ -488,10 +498,12 @@ class MiFitnessCloudAdapter(
                             _LONG_COOLDOWNS.set(self.user_id, self._cooldown_until, MAX_RETRY_AFTER_SECONDS)
                 response.raise_for_status()
                 payload = _read_login_payload(response.text)
+                uid = payload.get("userId")
+                if type(uid) not in (str, int) or str(uid) != user_id:
+                    raise RuntimeError("Xiaomi login identity mismatch")
                 new_token = payload["passToken"]
-                new_user = str(payload["userId"])
                 new_security = base64.b64decode(payload["ssecurity"])
-                redirect = await self._client.get(xiaomi_https_url(payload["location"]))
+                redirect = await client.get(xiaomi_https_url(payload["location"]))
                 redirect.raise_for_status()
                 cookie_parts = [
                     value.split(";", 1)[0]
@@ -500,13 +512,11 @@ class MiFitnessCloudAdapter(
                 ]
                 if not new_token or not new_security or not cookie_parts:
                     raise RuntimeError("Xiaomi login returned incomplete session credentials")
-                needs_persist = new_token != self._persisted_token
+                previous = None
                 old_token = self._persisted_token if self._persisted_token is not None else pass_token
-                self.pass_token, self.user_id, self._ssecurity, self._cookies = (
-                    new_token, new_user, new_security, "; ".join(cookie_parts)
-                )
-                if needs_persist:
-                    await self._notify_token_rotated(new_user, old_token, new_token)
+                self.pass_token, self._ssecurity, self._cookies = new_token, new_security, "; ".join(cookie_parts)
+                if new_token != self._persisted_token or self.last_token_persist_error:
+                    await self._notify_token_rotated(user_id, old_token, new_token)
                 return
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc
@@ -514,6 +524,9 @@ class MiFitnessCloudAdapter(
                     await asyncio.sleep(0.5 + random.random() * 0.2)
                     continue
                 raise
+            finally:
+                if isinstance(previous, httpx.Cookies):
+                    client.cookies = previous
         if last_exc:
             raise last_exc
 

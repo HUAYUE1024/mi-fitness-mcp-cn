@@ -315,3 +315,143 @@ def test_offline_read_serves_local_data_without_cloud_connection(tmp_path, monke
             client.app.state.default_context = ctx
             resp = client.get("/api/summary", params={"start_date": "2026-12-20", "end_date": "2026-12-20"})
             assert resp.status_code == 200 and resp.json()["data"][0]["steps"] == 4200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("next_token,failure", [
+    ("pt_2", "false"), ("pt_3", "false"), ("pt_2", "raise"), ("pt_2", "noop"), ("pt_3", "lost_ack"),
+])
+async def test_rotation_retries_each_key_independently(tmp_path, monkeypatch, next_token, failure):
+    from mi_fitness_mcp.api._auth import _create_key_record
+
+    store = _install_memory_secret_store(monkeypatch)
+    with closing(Database(tmp_path / "rotation.db")) as db:
+        ids = [security_mod.api_key_id(_create_key_record(db, UID, "pt_1", "cn", None)) for _ in range(2)]
+        adapter = MiFitnessCloudAdapter(user_id=UID, pass_token="pt_1", region="cn")
+        ctx = api_context.UserContext(UID, "cn", adapter=adapter, bound_key_ids=set(ids))
+        state = SimpleNamespace(
+            context_lock=api_context.threading.Lock(), contexts={(UID, "pt_1", "cn"): ctx},
+            secret_cache=api_context.TTLCache("test"),
+        )
+        api_context._attach_rotation_handler(adapter, state, db, ctx)
+        writes = []
+        save = api_context.store_api_key_secret
+
+        def flaky(kid, token):
+            writes.append((kid, token))
+            if kid == ids[0] and writes.count((kid, token)) == 1 and token == "pt_2":
+                if failure == "lost_ack":
+                    save(kid, token)  # Write made it to disk but the caller never got confirmation.
+                    raise OSError("simulated lost acknowledgement")
+                if failure == "raise":
+                    raise OSError("simulated vault failure")
+                return failure == "noop"  # Claimed success without writing must fail read-back.
+            return save(kid, token)
+
+        monkeypatch.setattr(api_context, "store_api_key_secret", flaky)
+        responses = [(200, _login_body(UID, tok), {}) for tok in ("pt_2", next_token)]
+        async with httpx.AsyncClient(transport=_fake_login_transport(responses)) as client:
+            adapter._client = client
+            await adapter._login_with_token(UID, "pt_1")
+            assert adapter.last_token_persist_error and adapter._persisted_token == "pt_1"
+            assert store["apikey:" + ids[0]] == ("pt_2" if failure == "lost_ack" else "pt_1")
+            assert store["apikey:" + ids[1]] == "pt_2"
+            assert state.secret_cache.get(ids[0])[1] != "pt_2"
+            assert state.secret_cache.get(ids[1])[1] == "pt_2"
+            await adapter._login_with_token(UID, "pt_2")
+        assert adapter.last_token_persist_error is None and adapter._persisted_token == next_token
+        assert all(store["apikey:" + kid] == next_token for kid in ids)
+        assert writes.count((ids[1], "pt_2")) == 1
+        assert state.contexts == {(UID, next_token, "cn"): ctx}
+
+
+def test_rotation_default_success_cannot_mask_key_failure_or_overwrite_newer_secret(tmp_path, monkeypatch):
+    from mi_fitness_mcp.api._auth import _create_key_record
+
+    store = _install_memory_secret_store(monkeypatch)
+    with closing(Database(tmp_path / "partial.db")) as db:
+        kid = security_mod.api_key_id(_create_key_record(db, UID, "old", "cn", None))
+        ctx = api_context.UserContext(UID, "cn", bound_key_ids={kid})
+        state = SimpleNamespace(
+            context_lock=api_context.threading.Lock(), default_context=ctx,
+            default_credentials=(UID, "old", "cn"), secret_cache=api_context.TTLCache("test"),
+        )
+        monkeypatch.setattr(api_context, "persist_default_token_rotation", lambda *a, **kw: True)
+        handler = api_context._make_rotation_handler(state, db, ctx, is_default=True)
+        with monkeypatch.context() as patch:
+            patch.setattr(api_context, "store_api_key_secret", lambda *_: False)
+            assert handler(UID, "next", expected_old_token="old") is False
+        assert state.default_credentials == (UID, "next", "cn")
+        state.secret_cache.set(kid, "old", 300)
+        store["apikey:" + kid] = "newer"
+        assert handler(UID, "next", expected_old_token="old") is False
+        assert store["apikey:" + kid] == "newer"
+
+
+@pytest.mark.asyncio
+async def test_identity_mismatch_is_rejected_before_redirect_or_session_update():
+    calls = []
+
+    def respond(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text=_login_body("different", "foreign"), headers={"Set-Cookie": "new=foreign"})
+
+    adapter = MiFitnessCloudAdapter(user_id=UID, pass_token="original", region="cn",
+                                    on_token_rotated=lambda *_: calls.append("persist"))
+    adapter._cookies, adapter._ssecurity = "before", b"before"
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond), cookies={"original": "yes"}) as client:
+        adapter._client = client
+        with pytest.raises(RuntimeError, match="identity"):
+            await adapter._login_with_token(UID, "original")
+        assert dict(client.cookies) == {"original": "yes"}
+    assert calls == ["/pass/serviceLogin"]
+    assert (adapter.user_id, adapter.pass_token, adapter._cookies, adapter._ssecurity) == (UID, "original", "before", b"before")
+
+
+@pytest.fixture
+def local_keys(tmp_path, monkeypatch):
+    from mi_fitness_mcp.api._auth import _create_key_record
+
+    _install_memory_secret_store(monkeypatch)
+    monkeypatch.delenv("MI_FITNESS_DEMO", raising=False)
+    monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")
+    cfg = config_mod.Config(mode="mi_fitness_cloud", region="cn", database_path=tmp_path / "keys.db")
+    monkeypatch.setattr(api_context, "load_default_account", lambda: (cfg, UID, "pt"))
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        def key(scope):
+            return {"X-API-Key": _create_key_record(client.app.state.db, UID, "pt", "cn", scope, scopes=[scope])}
+
+        yield client, key
+
+
+def test_cloud_status_needs_explicit_opt_in_and_sync_scope(local_keys, monkeypatch):
+    client, key = local_keys
+    read, sync = key("read"), key("sync")
+    probes = []
+
+    async def check(self):
+        probes.append(True)
+        return True
+
+    monkeypatch.setattr(MiFitnessCloudAdapter, "health_check", check)
+    for headers in (read, sync, {}):
+        assert client.get("/api/status", headers=headers).status_code == 200
+    assert not probes
+    assert client.get("/api/status?deep=true", headers=read).status_code == 403
+    assert not probes
+    assert client.get("/api/status?deep=true", headers=sync).json()["connected"]
+    assert probes == [True]
+
+
+@pytest.mark.parametrize("raw", ["0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", ""])
+def test_expiry_outside_utc_range_or_empty_is_not_unlimited(local_keys, raw):
+    client, key = local_keys
+    response = client.post("/api/auth/keys/from-session", headers={"X-Admin-Key": "test-admin"},
+                           json={"label": "expired", "expires_at": raw})
+    assert response.status_code == 400
+    headers = key("read")
+    with client.app.state.db._write_connection() as conn:
+        conn.execute("UPDATE api_keys SET expires_at=? WHERE label='read'", (raw,))
+    assert client.get("/api/status", headers=headers).status_code == 401

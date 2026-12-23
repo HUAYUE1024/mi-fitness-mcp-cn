@@ -30,8 +30,10 @@ router = APIRouter()
 
 
 @router.get("/api/status")
-async def get_status(request: Request, deep: bool = True) -> dict:
-    """连接状态。deep=true 时真实请求小米云做健康检查。"""
+async def get_status(request: Request, deep: bool = False) -> dict:
+    """默认只读本地连接状态；显式 deep=true 探测云端，签发的 Key 还须具有 sync 权限。"""
+    if deep:
+        contexts.require_key_scopes(request, "sync")
     state = request.app.state
     calendar = {"timezone": timezone_name(), "today": local_today_str()}
     if state.demo:
@@ -61,13 +63,7 @@ async def get_status(request: Request, deep: bool = True) -> dict:
     narrow_key = False
     if key_row is not None:
         scopes = contexts.parse_key_scopes(key_row.get("scopes"))
-        if "read" not in scopes and "sync" not in scopes:
-            narrow_key = True
-            if deep:
-                raise HTTPException(
-                    status_code=403,
-                    detail="API Key 权限不足，deep 健康检查需要 read 或 sync scope",
-                )
+        narrow_key = "read" not in scopes and "sync" not in scopes
     with state.context_lock:
         syncing = bool(
             ctx.sync_running or ctx.user_id in contexts._active_sync_users(state)
