@@ -336,6 +336,27 @@ export default {
         });
         return;
       }
+      if (e.target.id === 'session-key-form') {
+        e.preventDefault();
+        const form = e.target;
+        const f = new FormData(form);
+        const rawScope = String(f.get('scope_preset') ?? 'read');
+        const scopes = rawScope === 'read_sync' ? ['read', 'sync'] : ['read'];
+        const rawDays = String(f.get('expires_in_days') ?? '').trim();
+        const payload = {
+          label: String(f.get('label') ?? '').trim() || 'session-issued',
+          scopes,
+          ...(rawDays ? { expires_in_days: Number(rawDays) } : {}),
+        };
+        busy(form.querySelector('button[type=submit]'), async () => {
+          const res = await post('/api/auth/keys/from-session', payload);
+          if (!root.isConnected) return;
+          if (!res.ok) return toast(res.error, 'error', '发放失败');
+          form.reset?.();
+          this.reveal(root, res.raw.api_key);
+        });
+        return;
+      }
       if (e.target.id !== 'key-form') return;
       e.preventDefault();
       const form = e.target;
@@ -654,7 +675,16 @@ export default {
             <tbody>${keys.map((k) => html`<tr><td>${k.label || '未命名'}${k.revoked ? html` <span class="chip" style="margin-left:6px">已吊销</span>` : ''}</td><td class="mono">${k.key_masked}</td><td class="mono">${k.user_id}</td><td>${regionBadge(k.region)}</td><td class="faint">${when(k.last_used_at)}</td>
               <td class="r">${k.revoked ? '' : html`<button class="btn btn-ghost btn-sm btn-danger" data-revoke="${k.prefix}">${raw(icon('trash'))}吊销</button>`}</td></tr>`)}</tbody></table></div>`
           : empty('还没有为外部程序签发过 Key', demo ? '' : '本地仪表盘与 MCP 无需签发 Key；仅需对外开放脚本接口时再展开下方手动签发。', 'key')}
-        ${demo ? '' : html`<details class="maintenance" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line)">
+        ${demo ? '' : html`${loggedIn ? html`<form id="session-key-form" autocomplete="off" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+          <div class="login-section-head"><div><h3>从当前已登录账号签发 Key</h3><p>默认只读，无需重复粘贴 passToken；仅在确实需要外部触发同步时选择「只读 + 同步」。</p></div></div>
+          <div class="form-row" style="margin-bottom:12px">
+            <div class="field"><label for="sk-lb">标签（可选）</label><input id="sk-lb" class="input" name="label" placeholder="例如：家庭脚本"></div>
+            <div class="field"><label for="sk-scope">权限范围</label><select id="sk-scope" class="select" name="scope_preset"><option value="read">仅只读（推荐）</option><option value="read_sync">只读 + 同步</option></select></div>
+            <div class="field"><label for="sk-days">有效期（天，可选）</label><input id="sk-days" class="input" name="expires_in_days" type="number" min="1" max="3650" placeholder="留空表示不过期"></div>
+          </div>
+          <button class="btn btn-primary btn-sm" type="submit">${raw(icon('key'))}直接签发外部 Key</button>
+        </form>` : ''}
+        <details class="maintenance" style="margin-top:18px;padding-top:14px;border-top:1px solid var(--line)">
           <summary>高级：手动为外部脚本签发独立 API Key</summary>
           <form id="key-form" autocomplete="off" style="margin-top:14px"><div class="form-row" style="margin-bottom:14px">
             <div class="field"><label for="f-uid">userId</label><input id="f-uid" class="input mono" name="user_id" required></div>

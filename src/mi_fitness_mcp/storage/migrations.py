@@ -17,10 +17,35 @@ from .schema import TABLES, Table
 logger = logging.getLogger(__name__)
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 11  # Persistent sync_failures table for gap-safe cursor continuity and atomic partial writes.
+SCHEMA_VERSION = 12  # Persistent API key scopes/expiry/rate limits for fail-closed policy enforcement.
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
+_API_KEY_POLICY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("scopes", 'TEXT NOT NULL DEFAULT \'["read"]\''),
+    ("expires_at", "TEXT"),
+    ("rate_limit_rpm", "INTEGER"),
+)
+REQUIRED_TABLES: frozenset[str] = frozenset(
+    {
+        *(t.name for t in TABLES.values()),
+        "sync_cursor",
+        "api_keys",
+        "sync_days",
+        "agent_sync_limits",
+        "sync_failures",
+        "secret_cleanup",
+    }
+)
+
+
+def missing_required_tables(conn: sqlite3.Connection) -> list[str]:
+    """Return sorted required table names absent from the opened SQLite database."""
+    present = {
+        row[0]
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+    }
+    return sorted(REQUIRED_TABLES - present)
 SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
     user_id TEXT NOT NULL,
     data_type TEXT NOT NULL,
@@ -29,6 +54,27 @@ SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
     failed_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (user_id, data_type, day)
 ) WITHOUT ROWID"""
+
+
+def missing_api_key_columns(conn: sqlite3.Connection) -> list[str]:
+    """Return missing v12 api_keys policy columns."""
+    present = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
+    return [name for name, _ in _API_KEY_POLICY_COLUMNS if name not in present]
+
+
+def _verify_current_schema_integrity(conn: sqlite3.Connection) -> None:
+    missing = missing_required_tables(conn)
+    if missing:
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记为 v{SCHEMA_VERSION}，但缺少必要表：{', '.join(missing)}。"
+            "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline --diagnose sleep 检查。"
+        )
+    missing_cols = missing_api_key_columns(conn)
+    if missing_cols:
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记为 v{SCHEMA_VERSION}，但 api_keys 缺少必要列：{', '.join(missing_cols)}。"
+            "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline 检查。"
+        )
 
 
 def _checked_version(conn: sqlite3.Connection) -> int:
@@ -98,6 +144,26 @@ def reopen_recent_days(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE sync_days SET closed=0 WHERE day > ?", (cutoff.isoformat(),))
 
 
+def retry_pending_secret_cleanup(db) -> bool:
+    """Retry deferred WAL secret truncation if a pending marker still exists.
+
+    Returns True when a pending cleanup completed cleanly, False when idle or still busy.
+    """
+    with db._get_connection() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_cleanup'"
+        ).fetchone():
+            return False
+        if not conn.execute("SELECT 1 FROM secret_cleanup WHERE id=1").fetchone():
+            return False
+        try:
+            finish_secret_cleanup(conn)
+            return True
+        except RuntimeError as exc:
+            logger.warning("%s（将在后台定期重试）", exc)
+            return False
+
+
 class StorageMigrations:
     def _finish_cleanup_if_allowed(self, conn: sqlite3.Connection) -> None:
         try:
@@ -128,6 +194,7 @@ class StorageMigrations:
                 os.close(os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600))
         with self._get_connection() as conn:
             if _checked_version(conn) == SCHEMA_VERSION:
+                _verify_current_schema_integrity(conn)
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return
@@ -137,6 +204,7 @@ class StorageMigrations:
             current_version = begin_write(conn)
             if current_version == SCHEMA_VERSION:
                 conn.rollback()  # Another process migrated while we waited for the writer.
+                _verify_current_schema_integrity(conn)
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return
@@ -165,10 +233,19 @@ class StorageMigrations:
                     region TEXT NOT NULL DEFAULT 'cn',
                     created_at TEXT NOT NULL,
                     last_used_at TEXT,
-                    revoked INTEGER NOT NULL DEFAULT 0
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    scopes TEXT NOT NULL DEFAULT '["read"]',
+                    expires_at TEXT,
+                    rate_limit_rpm INTEGER
                 )
                 """
             )
+            existing_key_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(api_keys)")
+            }
+            for col_name, col_def in _API_KEY_POLICY_COLUMNS:
+                if col_name not in existing_key_cols:
+                    conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col_name} {col_def}")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sync_days (
                     user_id TEXT NOT NULL, data_type TEXT NOT NULL, day TEXT NOT NULL,

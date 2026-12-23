@@ -114,6 +114,12 @@ class Database(StorageMigrations, StorageQueries):
             conn = sqlite3.connect(self.db_path, timeout=30, check_same_thread=False)
             try:
                 conn.execute("PRAGMA trusted_schema=OFF")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if version > SCHEMA_VERSION:
+                    raise ValueError(
+                        f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝打开。"
+                        "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+                    )
                 return conn
             except BaseException:
                 conn.close()
@@ -280,8 +286,9 @@ class Database(StorageMigrations, StorageQueries):
                     self._observer = conn
                     self._connections.add(conn)
             version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
-            if self._last_data_version is not None and version != self._last_data_version:
-                # Re-verify schema version when another process commits so older binaries never read newer schemas.
+            if self._last_data_version is None or version != self._last_data_version:
+                # Re-verify schema version on the first check and whenever another commit lands
+                # so older binaries never read newer schemas after an external upgrade.
                 schema_ver = int(self._observer.execute("PRAGMA user_version").fetchone()[0])
                 if self._read_only and schema_ver != SCHEMA_VERSION:
                     raise DatabaseNotReadyError(
@@ -292,8 +299,9 @@ class Database(StorageMigrations, StorageQueries):
                         f"数据库版本 v{schema_ver} 高于当前支持的 v{SCHEMA_VERSION}。"
                         "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
                     )
-                # This includes commits by our own thread connections as well as other processes.
-                self._external_version += 1
+                if self._last_data_version is not None:
+                    # This includes commits by our own thread connections as well as other processes.
+                    self._external_version += 1
             self._last_data_version = version
             return self._write_seq, self._external_version
 
@@ -488,24 +496,37 @@ class Database(StorageMigrations, StorageQueries):
         with self._write_connection() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_failures "
                          "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_cooldowns "
+                         "(user_id TEXT PRIMARY KEY, retry_until INTEGER NOT NULL)")
             deadline = conn.execute(
-                "SELECT MAX(deadline) FROM (SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits "
-                "WHERE user_id=? UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=?)",
-                (user_id, user_id),
+                "SELECT MAX(deadline) FROM ("
+                "SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits WHERE user_id=? "
+                "UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=? "
+                "UNION ALL SELECT retry_until FROM agent_sync_cooldowns WHERE user_id=?"
+                ")",
+                (user_id, user_id, user_id),
             ).fetchone()[0]
             return max(0, (deadline or 0) - int(time.time()))
 
-    def finish_recent_sync(self, user_id: str, success: bool) -> None:
+    def finish_recent_sync(self, user_id: str, success: bool, *, retry_after_seconds: int = 60) -> None:
+        now = int(time.time())
+        wait_seconds = max(60, min(int(retry_after_seconds), 86400))
         with self._write_connection() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_sync_failures "
                 "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_sync_cooldowns "
+                "(user_id TEXT PRIMARY KEY, retry_until INTEGER NOT NULL)"
+            )
             if success:
-                conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, int(time.time())))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, now))
                 conn.execute("DELETE FROM agent_sync_failures WHERE user_id=?", (user_id,))
+                conn.execute("DELETE FROM agent_sync_cooldowns WHERE user_id=?", (user_id,))
             else:
-                conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, int(time.time())))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, now))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_cooldowns VALUES (?, ?)", (user_id, now + wait_seconds))
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None

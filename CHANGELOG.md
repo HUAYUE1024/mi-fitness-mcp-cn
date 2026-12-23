@@ -1,5 +1,44 @@
 # Changelog
 
+## 1.0.5（数据正确性、凭据轮换持久化、SQLite v12 分级权限与版本化资源，2026-12-23）
+
+基于 `v1.0.4.5` 的纯修复加固版，无新增业务功能。本版包含 **SQLite v11 → v12** 结构升级与一项 **API Key 默认只读迁移的破坏性兼容性变更**，升级前请务必阅读下方说明。
+
+### ⚠️ 破坏性兼容性变更与升级须知（SQLite v12）
+
+- **既有 API Key 迁移为只读（`scopes = ["read"]`）**：从 `v11` 及更早版本升级时，数据库 `api_keys` 新增 `scopes`、`expires_at`、`rate_limit_rpm` 三列，**所有既有未吊销 Key 自动默认迁为 `["read"]`**。依赖旧 Key 调用 `POST /api/sync` 或 `GET /api/sync/{id}` 的外部应用升级后会立即收到 HTTP `403`（当前无 `PATCH` 改权接口）；请吊销旧 Key 后使用 `POST /api/auth/keys` 或 `POST /api/auth/keys/from-session` 重新签发带 `["read", "sync"]` 的 Key。扫码登录也仅签发只读 Key。
+- **降级回退要求**：`v1.0.4` / `v1.0.4.5`（SQLite v11）会拒绝打开或写入 v12 数据库（包括只读 `serve --agent`）。升级前请停服备份完整数据库快照（含未合并 WAL）、配置与凭据库；回退必须恢复升级前完整快照。
+- **数据库维护工具**：`mi-fitness-mcp database check/backup/restore` 现支持 `v7–v12`（含升级前 `v11` 快照检查与备份），`export_rows` 与非只读重连均强制校验 `PRAGMA user_version`。
+
+### 数据正确性与诊断加固
+
+- **混合时区睡眠去重与窗口不变性**：
+  - `_intervals_match_mixed` 优先判定精确 UTC 相等，防止 `|offset| < duration` 的旧版 UTC 无时区记录被误移；同 `sleep_id` 匹配限制在合理时区跨度（`<= 14h`），防止复用 ID（如 `"0"`）跨天误合并；异 ID 的显示墙钟匹配要求至少半数最大时长重叠（`2 * wall_ov >= max_dur`），防止短小睡或局部重叠吞并独立主睡眠。
+  - `_align_mixed_group` 按确定性顺序锚定遍历（消除输入顺序依赖），将已对齐无时区节点的偏移传播至重叠无时区兄弟节点（避免撕裂双算或假碰撞），并按伴侣的入睡/起床各自偏移对齐夏令时跳变（消除多算 1 小时伪尾）。
+  - 仍保留并明确告知数学边界：当无时区记录与带时区记录显示墙钟高度一致且无法得知旧记录原始时区时，仍会保守去重并标记 `mixed_timezone_detected=true`、`overlap_uncertain=true`（并在 `sleep_last_night`、`overlap_note` 及 `dedup_method="mixed_timezone_conservative"` 中透出，跨天被排除日亦不再丢失不确定性标记）。
+  - 移除 `_sleep_padded_bounds` 与 `QueryService._daily_values` 对 `pad_end` 的 `today` 截断，保证 `±2d` 去重窗口不变性。
+- **记录校验与异常容错**：隔离非法时间、倒置起止、超长时长（`select_main_sleep` 与 `_validate_sleep_row` 统一）、非法数值（文本/NaN/bool/NULL）及守恒违反记录；非法 `end_at` 不再生成伪日期桶；修复未分期与已分期记录重叠冲突的 `overlap_uncertain` 误判与亚分钟边界虚增。
+- **存储与诊断保护**：`cache_token()` 首次调用即校验 `PRAGMA user_version`；v12 启动时校验全部必需表及 `api_keys` 策略列；`doctor --diagnose sleep` 准确区分版本不兼容、损坏、缺表、云端异常与真正的空库，并校验 `region` 格式；离线账号探测覆盖 `sync_failures` 和 `api_keys`；`cmd_database` 正确输出 `ValueError` 提示。
+
+### 鉴权、凭据轮换持久化与细粒度 API Key 权限
+
+- **passToken 轮换持久化与 CAS 防覆盖**：
+  - `MiFitnessCloudAdapter`、`api`、`server.py` 与 `main.py` 均挂载轮换回调，并携带 `expected_old_token` 执行比较并交换（CAS），防止并发或多进程旧刷新覆盖较新凭据，同时拦截跨账号误写与同一账号重登录后的旧 `default_context` 误写。
+  - 配置读取错误不再静默吞掉，适配器通过 `_persisted_token` 记录已落盘凭据以便失败后重试，并在 `GET /api/status` 与 MCP `get_connection_status` 暴露 `last_token_persist_error`。
+  - 修复 `revoke_key` 与 `_on_rotated` 的上下文逐出/重插竞态（统一 `db._write_lock -> state.context_lock` 锁序并按 `bound_key_ids` 精确回收），修复 `POST /api/auth/keys/from-session` 快照与绑定 TOCTOU。
+- **细粒度权限与安全加固**：支持默认只读 `["read"]`、指标级 `read:<metric>`、`sync`、`expires_at`/`expires_in_days`（拒绝空字符串）及 `rate_limit_rpm`（`deque` + 惰性清理）；`GET /api/status` 对仅含窄指标权限的 Key 禁止 `deep=true` 并精简敏感字段；`LocalSecurityMiddleware` 在 `/docs`、`/redoc`、`/openapi.json` 的 `429` 响应中保留 `Retry-After`；远程未鉴权 `GET /api/auth/session` 最小化部署信息披露；后台周期重试未完成的 WAL `secret_cleanup`。
+
+### 前端版本化资源、统计语义与部署体验
+
+- **内容哈希版本化资源（杜绝新旧 JS/CSS 混用）**：所有静态资源与 `logo.svg` 经 `/static/v/<12-hex>/` 下发并带 `X-Asset-Version`；旧哈希请求返回 **`410 Gone`（`Cache-Control: no-store`）**，不再以旧 URL 返回新版代码；支持 `HEAD`、弱 ETag `If-None-Match` → `304` 与线程安全 TOCTOU 保护；前端检测 `X-Asset-Version` 不匹配或懒加载分片失败时清空 `VIEW_CACHE` 并带防死循环保护单次刷新。
+- **趋势页布局与深色模式修复**：修复 `.topbar-tools .seg` Flex 收缩与深色模式双重胶囊背景，修复移动端 `.meta-strip` 圆点换行；保留缺测日期，不把缺失值填成 0。
+- **统计语义与工程细节**：区分 `main_sleep_mean_minutes` 与 `main_sleep_total_minutes`；区分含进行中今日的展示均值与 `closed_day_mean`；修正运动宽限期与历史缺测的 `stale` / 完整性语义；异常检测结合个人波动并尊重上游更长 `Retry-After`；裸安装执行 `dashboard` 友好提示安装 `[web]` 或 `[all]`；修复 `.github/workflows/publish.yml` 对 PEP 440 预发布标签（`a`/`b`/`rc`/`.dev`）的 Docker Tag 正则。
+
+### 尚未验证事项与 Issue #9 状态
+
+- **Issue #9 已确认修复并关闭**：报告者 `xinge3787` 已于 `2026-12-23` 确认升级至 `v1.0.4.5` 后睡眠监测恢复正常（可显示短睡眠，总时长可对上小米手环），[Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) 已关闭。但仍不宣称已在所有机型与小米运动健康 App 版本上完成穷举一致性校验。
+- **真实小米云端长期登录与 `passToken` 自动轮换周期**：本轮仅以合成响应与离线测试验证，未在真实账号上进行跨天/跨周长期验证。
+
 ## 1.0.4.5（全天睡眠统计口径修复与全端一致性，2026-12-22）
 
 基于 `v1.0.4` 开发，**保留 SQLite v11**（无需再次迁移，完整保留 `v1.0.4` 的同步可靠性、`sync_failures` 单事务原子性、游标连续性、诊断机制与安全修复）。本版重点解决睡眠统计口径仅计主睡眠导致短睡眠漏计或无主睡眠日整天不显示的问题；**不宣称已解决 Issue #9 的全部线上原因，仍保留 Issue #9 待报告者实机复测确认**。

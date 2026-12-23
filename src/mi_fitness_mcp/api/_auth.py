@@ -41,6 +41,7 @@ from mi_fitness_mcp.services.sync_service import (
 )
 from mi_fitness_mcp.storage import Database
 from mi_fitness_mcp.storage.migrations import (
+    begin_write,
     finish_secret_cleanup,
     mark_secret_cleanup,
     pending_credential_migrations,
@@ -78,12 +79,20 @@ def _set_dashboard_cookie(response: Response, session_id: str) -> None:
 async def get_dashboard_session_state(request: Request) -> dict[str, bool]:
     """返回不含任何密钥或账号信息的访问鉴权能力标记，用于前端准确引导解锁或登录。"""
     direct_local = contexts._direct_local(request)
+    if not direct_local:
+        # Minimize deployment capability disclosure for remote/unauthenticated callers.
+        return {
+            "unlocked": False,
+            "can_unlock": False,
+            "direct_local": False,
+            "auth_required": True,
+        }
     demo = bool(getattr(request.app.state, "demo", False))
     env_api_key = bool((os.environ.get("MI_FITNESS_API_KEY") or "").strip())
     env_admin_key = bool((os.environ.get("MI_FITNESS_ADMIN_KEY") or "").strip())
     default_trust = "1" if demo else "0"
-    trust_loopback = os.getenv("MI_FITNESS_TRUST_LOOPBACK", default_trust) == "1" and direct_local
-    can_unlock = bool(contexts.local_dashboard_token()) and direct_local
+    trust_loopback = os.getenv("MI_FITNESS_TRUST_LOOPBACK", default_trust) == "1"
+    can_unlock = bool(contexts.local_dashboard_token())
     unlocked = contexts._has_valid_dashboard_session(request)
     stale_api_key = False
     header = request.headers.get("x-api-key")
@@ -157,6 +166,18 @@ class CreateKeyRequest(BaseModel):
     pass_token: str = Field(repr=False)
     region: str = "cn"
     label: str | None = None
+    scopes: list[str] | None = None
+    expires_at: str | None = None
+    expires_in_days: int | None = None
+    rate_limit_rpm: int | None = None
+
+
+class CreateSessionKeyRequest(BaseModel):
+    label: str | None = None
+    scopes: list[str] | None = None
+    expires_at: str | None = None
+    expires_in_days: int | None = None
+    rate_limit_rpm: int | None = None
 
 
 class TokenLoginRequest(BaseModel):
@@ -172,6 +193,10 @@ class PasswordLoginRequest(BaseModel):
     region: str = "cn"
     label: str | None = None
     issue_key: bool = True
+    scopes: list[str] | None = None
+    expires_at: str | None = None
+    expires_in_days: int | None = None
+    rate_limit_rpm: int | None = None
 
 
 def _require_real_login(state: Any) -> None:
@@ -186,8 +211,18 @@ def _require_default_access(request: Request) -> None:
 
 
 def _create_key_record(
-    db: Database, user_id: str, pass_token: str, region: str, label: str | None
+    db: Database,
+    user_id: str,
+    pass_token: str,
+    region: str,
+    label: str | None,
+    *,
+    scopes: list[str] | tuple[str, ...] | None = None,
+    expires_at: str | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> str:
+    effective_scopes = contexts.normalize_requested_scopes(list(scopes) if scopes is not None else None)
+    checked_rpm = contexts.normalize_rate_limit(rate_limit_rpm)
     key = "mif_sk_" + secrets.token_hex(20)
     identifier = api_key_id(key)
     if not contexts.store_api_key_secret(identifier, pass_token):
@@ -195,9 +230,18 @@ def _create_key_record(
     try:
         with db._write_connection() as conn:
             conn.execute(
-                "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at) "
-                "VALUES (?,?,?,'',?,?)",
-                (identifier, label, user_id, region, datetime.now(UTC).isoformat()),
+                "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at, scopes, expires_at, rate_limit_rpm) "
+                "VALUES (?,?,?,'',?,?,?,?,?)",
+                (
+                    identifier,
+                    label,
+                    user_id,
+                    region,
+                    datetime.now(UTC).isoformat(),
+                    json.dumps(effective_scopes, separators=(",", ":")),
+                    expires_at,
+                    checked_rpm,
+                ),
             )
     except Exception:
         contexts.delete_api_key_secret(identifier)
@@ -271,9 +315,11 @@ async def _activate_default_account(
                     ),
                     query_service=AnalyticsService(state.db, uid),
                 )
+                contexts._attach_rotation_handler(adapter, state, state.db, new_ctx, is_default=True)
                 adopted = True
             else:
                 new_ctx = contexts._build_context(state.db, config, uid, token, config.region)
+                contexts._attach_rotation_handler(new_ctx.adapter, state, state.db, new_ctx, is_default=True)
 
             with state.context_lock:
                 old_default = getattr(state, "default_context", None)
@@ -301,7 +347,16 @@ async def _activate_default_account(
 
 
 async def _issue_verified_key(
-    state: Any, user_id: str, pass_token: str, region: str, label: str | None, *, bind_user: bool = False
+    state: Any,
+    user_id: str,
+    pass_token: str,
+    region: str,
+    label: str | None,
+    *,
+    bind_user: bool = False,
+    scopes: list[str] | None = None,
+    expires_at: str | None = None,
+    rate_limit_rpm: int | None = None,
 ) -> tuple[str, str, str]:
     """Validate `(user_id, pass_token)` against Xiaomi Cloud, issue an API key, and warm a context."""
     adapter, canonical_uid, canonical_token, region = await _verify_xiaomi_adapter(
@@ -310,8 +365,18 @@ async def _issue_verified_key(
     kept = False
     try:
         key = await anyio.to_thread.run_sync(
-            _create_key_record, state.db, canonical_uid, canonical_token, region, label
+            lambda: _create_key_record(
+                state.db,
+                canonical_uid,
+                canonical_token,
+                region,
+                label,
+                scopes=scopes,
+                expires_at=expires_at,
+                rate_limit_rpm=rate_limit_rpm,
+            )
         )
+        key_id = api_key_id(key)
 
         # Serialize warm-context publication with revocation so a concurrent DELETE never misses it.
         def _publish_warm_context() -> bool:
@@ -321,9 +386,11 @@ async def _issue_verified_key(
                 if row is None or row["revoked"]:
                     return False
                 with state.context_lock:
-                    if cache_key in state.contexts:
+                    existing = state.contexts.get(cache_key)
+                    if existing is not None:
+                        existing.bound_key_ids.add(key_id)
                         return False
-                    state.contexts[cache_key] = contexts.UserContext(
+                    new_ctx = contexts.UserContext(
                         user_id=canonical_uid,
                         region=region,
                         adapter=adapter,
@@ -331,7 +398,10 @@ async def _issue_verified_key(
                             adapter, state.db, state.config.default_lookback_days, state.config.sync_chunk_days
                         ),
                         query_service=AnalyticsService(state.db, canonical_uid),
+                        bound_key_ids={key_id},
                     )
+                    contexts._attach_rotation_handler(adapter, state, state.db, new_ctx)
+                    state.contexts[cache_key] = new_ctx
                     contexts._evict_excess_contexts_locked(state)
                     return True
 
@@ -368,8 +438,14 @@ async def _maybe_save_first_default_account(
                 with state.context_lock:
                     warm = state.contexts.get(default_key)
                     state.default_context = (
-                        warm if warm is not None else contexts._build_context(state.db, config, uid, token, config.region)
+                        warm
+                        if warm is not None
+                        else contexts._build_context(state.db, config, uid, token, config.region)
                     )
+                    if state.default_context.adapter is not None:
+                        contexts._attach_rotation_handler(
+                            state.default_context.adapter, state, state.db, state.default_context, is_default=True
+                        )
                     state.default_credentials = default_key
 
 
@@ -396,16 +472,96 @@ async def token_login(body: TokenLoginRequest, request: Request) -> dict:
 
 @router.post("/api/auth/keys")
 async def create_key(body: CreateKeyRequest, request: Request) -> dict:
-    """用小米凭据换取 API Key。会真实登录一次验证凭据有效性。"""
+    """用小米凭据换取 API Key（默认只读）。会真实登录一次验证凭据有效性。"""
     state = request.app.state
     _require_real_login(state)
     region = _normalize_region(body.region)
-    key, canonical_uid, _ = await _issue_verified_key(state, body.user_id, body.pass_token, region, body.label)
+    scopes = contexts.normalize_requested_scopes(body.scopes)
+    expires_at = contexts.parse_key_expiry(body.expires_at, body.expires_in_days)
+    rate_limit_rpm = contexts.normalize_rate_limit(body.rate_limit_rpm)
+    key, canonical_uid, _ = await _issue_verified_key(
+        state,
+        body.user_id,
+        body.pass_token,
+        region,
+        body.label,
+        scopes=scopes,
+        expires_at=expires_at,
+        rate_limit_rpm=rate_limit_rpm,
+    )
     return {
         "api_key": key,
         "user_id": canonical_uid,
         "region": region,
         "label": body.label,
+        "scopes": scopes,
+        "expires_at": expires_at,
+        "rate_limit_rpm": rate_limit_rpm,
+        "note": "完整 Key 只显示这一次，请妥善保存",
+    }
+
+
+@router.post("/api/auth/keys/from-session")
+async def create_key_from_session(body: CreateSessionKeyRequest, request: Request) -> dict:
+    """使用当前已登录的本机默认账号直接签发受限外部 API Key（默认只读，无需重复提交 passToken）。"""
+    state = request.app.state
+    _require_real_login(state)
+    _require_default_access(request)
+    scopes = contexts.normalize_requested_scopes(body.scopes)
+    expires_at = contexts.parse_key_expiry(body.expires_at, body.expires_in_days)
+    rate_limit_rpm = contexts.normalize_rate_limit(body.rate_limit_rpm)
+
+    with state.context_lock:
+        default_ctx = getattr(state, "default_context", None)
+        default_creds = getattr(state, "default_credentials", None)
+    if default_ctx is not None and default_creds is not None:
+        uid, pass_token, region = default_creds
+    else:
+        cfg, uid, pass_token = await anyio.to_thread.run_sync(contexts.load_default_account)
+        region = cfg.region
+    if not uid or not pass_token:
+        raise HTTPException(status_code=409, detail="当前未登录小米账号，请先扫码、密码或 passToken 登录")
+
+    key = await anyio.to_thread.run_sync(
+        lambda: _create_key_record(
+            state.db,
+            uid,
+            pass_token,
+            region,
+            body.label,
+            scopes=scopes,
+            expires_at=expires_at,
+            rate_limit_rpm=rate_limit_rpm,
+        )
+    )
+    key_id = api_key_id(key)
+
+    def _bind_session_key() -> None:
+        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        with state.db._write_lock:
+            row = state.db.api_key_row(key)
+            if row is None or row["revoked"] or row["user_id"] != uid:
+                return
+            with state.context_lock:
+                cur_default = getattr(state, "default_context", None)
+                cur_creds = getattr(state, "default_credentials", None)
+                if cur_default is not None and cur_default is default_ctx and cur_creds is not None:
+                    cur_uid, cur_token, _ = cur_creds
+                    if cur_uid == uid:
+                        if cur_token != pass_token and contexts.store_api_key_secret(key_id, cur_token) and secret_cache is not None:
+                            secret_cache.set(key_id, cur_token, contexts.API_KEY_SECRET_TTL_SECONDS)
+                        cur_default.bound_key_ids.add(key_id)
+
+    if default_ctx is not None:
+        await anyio.to_thread.run_sync(_bind_session_key)
+    return {
+        "api_key": key,
+        "user_id": uid,
+        "region": region,
+        "label": body.label,
+        "scopes": scopes,
+        "expires_at": expires_at,
+        "rate_limit_rpm": rate_limit_rpm,
         "note": "完整 Key 只显示这一次，请妥善保存",
     }
 
@@ -512,8 +668,19 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             "message": "已登录小米账号。已运行的 MCP 客户端需重启才能切换账号。",
         }
     label = (body.label or "").strip() or "password-login"
+    scopes = contexts.normalize_requested_scopes(body.scopes)
+    expires_at = contexts.parse_key_expiry(body.expires_at, body.expires_in_days)
+    rate_limit_rpm = contexts.normalize_rate_limit(body.rate_limit_rpm)
     key, canonical_uid, canonical_token = await _issue_verified_key(
-        state, result.user_id, result.pass_token, region, label, bind_user=True
+        state,
+        result.user_id,
+        result.pass_token,
+        region,
+        label,
+        bind_user=True,
+        scopes=scopes,
+        expires_at=expires_at,
+        rate_limit_rpm=rate_limit_rpm,
     )
     await _maybe_save_first_default_account(
         state, canonical_uid, canonical_token, region, source="账号密码登录"
@@ -524,6 +691,9 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
         "user_id": canonical_uid,
         "region": region,
         "label": label,
+        "scopes": scopes,
+        "expires_at": expires_at,
+        "rate_limit_rpm": rate_limit_rpm,
         "note": "完整 Key 只显示这一次，请妥善保存",
     }
 
@@ -533,7 +703,7 @@ def list_keys(request: Request) -> dict:
     with request.app.state.db._get_connection() as conn:
         pending = pending_credential_migrations(conn)
         rows = conn.execute(
-            "SELECT key, label, user_id, region, created_at, last_used_at, revoked "
+            "SELECT key, label, user_id, region, created_at, last_used_at, revoked, scopes, expires_at, rate_limit_rpm "
             "FROM api_keys ORDER BY created_at DESC"
         ).fetchall()
     listing = _listing(
@@ -547,6 +717,9 @@ def list_keys(request: Request) -> dict:
                 "created_at": r["created_at"],
                 "last_used_at": r["last_used_at"],
                 "revoked": bool(r["revoked"]),
+                "scopes": sorted(contexts.parse_key_scopes(r["scopes"])),
+                "expires_at": r["expires_at"],
+                "rate_limit_rpm": r["rate_limit_rpm"],
             }
             for r in rows
         ]
@@ -565,29 +738,45 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
     db = state.db
 
     def _revoke_sync() -> tuple[str, list[contexts.UserContext]]:
-        with db._write_connection() as conn:
-            active_rows = conn.execute(
-                "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
-            ).fetchall()
-            identifier = api_key_id(key_prefix)
-            matches = [r for r in active_rows if r["key"][:16].startswith(key_prefix) or r["key"] == identifier]
-            if not matches:
-                conn.rollback()
-                raise HTTPException(status_code=404, detail="没有匹配的 Key")
-            if len(matches) > 1:
-                conn.rollback()
-                raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
-            target = matches[0]
-            target_key = target["key"]
-            if target["pass_token"]:
-                mark_secret_cleanup(conn)
-            conn.execute("UPDATE api_keys SET revoked = 1, pass_token = '' WHERE key = ?", (target_key,))
-            if target["pass_token"]:
-                conn.commit()
+        # Hold db._write_lock across DB revocation, secret deletion, and context eviction
+        # (matching _make_rotation_handler's db._write_lock -> state.context_lock ordering).
+        with db._write_lock:
+            with db._get_connection() as conn:
+                begin_write(conn)
                 try:
-                    finish_secret_cleanup(conn)
-                except RuntimeError:
-                    logger.warning("已吊销旧 Key，WAL 清理待重试。请关闭其他连接并重启。")
+                    active_rows = conn.execute(
+                        "SELECT key, user_id, pass_token, region FROM api_keys WHERE revoked = 0"
+                    ).fetchall()
+                    identifier = api_key_id(key_prefix)
+                    matches = [
+                        r for r in active_rows
+                        if r["key"][:16].startswith(key_prefix) or r["key"] == identifier
+                    ]
+                    if not matches:
+                        conn.rollback()
+                        raise HTTPException(status_code=404, detail="没有匹配的 Key")
+                    if len(matches) > 1:
+                        conn.rollback()
+                        raise HTTPException(status_code=409, detail="前缀匹配了多个 Key，请提供更长的前缀")
+                    target = matches[0]
+                    target_key = target["key"]
+                    if target["pass_token"]:
+                        mark_secret_cleanup(conn)
+                    conn.execute(
+                        "UPDATE api_keys SET revoked = 1, pass_token = '' WHERE key = ?",
+                        (target_key,),
+                    )
+                    conn.commit()
+                    if target["pass_token"]:
+                        try:
+                            finish_secret_cleanup(conn)
+                        except RuntimeError:
+                            logger.warning("已吊销旧 Key，WAL 清理待重试。请关闭其他连接并重启。")
+                except BaseException:
+                    with suppress(Exception):
+                        if conn.in_transaction:
+                            conn.rollback()
+                    raise
             remaining_rows = [
                 r
                 for r in active_rows
@@ -596,42 +785,65 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
                 and r["region"] == target["region"]
             ]
 
-        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
-        revoked_token: str | None = None
-        if secret_cache is not None:
-            hit, cached = secret_cache.get(target_key)
-            if hit:
-                revoked_token = cached
-        if not revoked_token:
-            revoked_token = contexts.load_api_key_secret(target_key) or target["pass_token"] or None
+            secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+            revoked_token: str | None = None
+            if secret_cache is not None:
+                hit, cached = secret_cache.get(target_key)
+                if hit:
+                    revoked_token = cached
+            if not revoked_token:
+                revoked_token = contexts.load_api_key_secret(target_key) or target["pass_token"] or None
 
-        contexts.delete_api_key_secret(target_key)
-        if secret_cache is not None:
-            secret_cache.delete(target_key)
+            contexts.delete_api_key_secret(target_key)
+            if secret_cache is not None:
+                secret_cache.delete(target_key)
 
-        other_tokens = set()
-        if revoked_token:
-            for other in remaining_rows:
-                hit, token = secret_cache.get(other["key"]) if secret_cache is not None else (False, None)
-                other_tokens.add(token if hit else contexts.load_api_key_secret(other["key"]) or other["pass_token"])
-
-        evicted: list[contexts.UserContext] = []
-        cached_contexts = getattr(state, "contexts", None)
-        lock = getattr(state, "context_lock", None)
-        if lock is not None:
-            with lock:
-                touched = getattr(state, "key_last_touched", None)
-                if touched is not None:
-                    touched.pop(target_key, None)
-                if cached_contexts is not None and revoked_token and revoked_token not in other_tokens:
-                    ctx = cached_contexts.pop(
-                        contexts._context_cache_key(target["user_id"], revoked_token, target["region"]),
-                        None,
+            # Read sibling secrets under db._write_lock (never under state.context_lock)
+            # so manually seeded contexts with empty bound_key_ids still evict safely without races.
+            other_tokens: set[str] = set()
+            if revoked_token:
+                for other in remaining_rows:
+                    hit, token = secret_cache.get(other["key"]) if secret_cache is not None else (False, None)
+                    other_tokens.add(
+                        token if hit else contexts.load_api_key_secret(other["key"]) or other["pass_token"]
                     )
-                    if ctx is not None and ctx is not getattr(state, "default_context", None):
-                        ctx.retired = True
-                        evicted.append(ctx)
-        return target_key, evicted
+
+            evicted: list[contexts.UserContext] = []
+            cached_contexts = getattr(state, "contexts", None)
+            lock = getattr(state, "context_lock", None)
+            if lock is not None:
+                with lock:
+                    touched = getattr(state, "key_last_touched", None)
+                    if touched is not None:
+                        touched.pop(target_key, None)
+                    rate_buckets = getattr(state, "key_rate_buckets", None)
+                    if rate_buckets is not None:
+                        rate_buckets.pop(target_key, None)
+                    default_ctx = getattr(state, "default_context", None)
+                    if default_ctx is not None:
+                        default_ctx.bound_key_ids.discard(target_key)
+                    if cached_contexts is not None:
+                        for ck, ctx_val in list(cached_contexts.items()):
+                            if target_key in ctx_val.bound_key_ids:
+                                ctx_val.bound_key_ids.discard(target_key)
+                                if not ctx_val.bound_key_ids and ctx_val is not default_ctx:
+                                    cached_contexts.pop(ck, None)
+                                    ctx_val.retired = True
+                                    evicted.append(ctx_val)
+                        if revoked_token and revoked_token not in other_tokens:
+                            ck_legacy = contexts._context_cache_key(
+                                target["user_id"], revoked_token, target["region"]
+                            )
+                            legacy_ctx = cached_contexts.get(ck_legacy)
+                            if (
+                                legacy_ctx is not None
+                                and not legacy_ctx.bound_key_ids
+                                and legacy_ctx is not default_ctx
+                            ):
+                                cached_contexts.pop(ck_legacy, None)
+                                legacy_ctx.retired = True
+                                evicted.append(legacy_ctx)
+            return target_key, evicted
 
     revoked_key, evicted_contexts = await anyio.to_thread.run_sync(_revoke_sync)
     await contexts._close_contexts(state, evicted_contexts)

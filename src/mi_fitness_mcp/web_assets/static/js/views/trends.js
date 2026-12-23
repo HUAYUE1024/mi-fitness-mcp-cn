@@ -205,6 +205,7 @@ export default {
         </div>
         ${coverage ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>有效 ${coverage.observed_days} / ${covDenom} 天 · 缺 ${coverage.missing_days} 天${covExtra ? ` · ${covExtra}` : ''}${evidence.data_through ? ` · 最后记录 ${evidence.data_through}` : ''}</span></div>` : ''}
         ${metric === 'resting_heart_rate' && evidence?.source === 'none' ? html`<p class="muted trend-note">没有静息心率记录。如需查看全部样本，请选择「平均心率」。</p>` : ''}
+        ${evidence?.includes_in_progress_day && evidence?.closed_day_mean != null ? html`<p class="muted trend-note">当前均值含进行中的今日数据；仅统计完整历史日均值：${fmt(evidence.closed_day_mean)}。</p>` : ''}
         ${evidence?.weighting && data.length ? html`<p class="muted trend-note">${['resting_heart_rate', 'stress'].includes(metric) ? '每日按样本平均，汇总与区间报告均按有效日等权。' : '每日按样本平均，汇总时各有效日等权。区间报告按样本等权。'}</p>` : ''}
         ${evidence?.note ? html`<p class="muted trend-note">${evidence.note}${evidence.field_coverage?.total_records ? `（${evidence.field_coverage.observed_records} / ${evidence.field_coverage.total_records} 次）。` : ''}</p>` : ''}
         ${aggregation === 'avg' ? html`<p class="muted trend-note">日均按有记录的天数计算，含 0，不补缺测。</p>` : ''}

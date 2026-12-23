@@ -130,9 +130,20 @@ def metric_evidence(
     historical = (today - last).days > 1
     reference = last if historical else today
     age = (reference - date.fromisoformat(data_through)).days if data_through else None
+    quality = _quality_label(coverage)
+    if coverage.get("future_days") == coverage["days_in_range"]:
+        completeness = "future"
+    elif not coverage["observed_days"]:
+        completeness = "empty"
+    else:
+        eligible = coverage["days_in_range"] - coverage.get("not_applicable_days", 0)
+        completeness = "complete" if coverage["observed_days"] == eligible else "partial"
+    is_stale = first <= today and not historical and (age is None or age > 1 or age < 0)
+    freshness = "historical" if historical else ("stale" if is_stale else "fresh")
     ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-          "staleness_days": age, "stale": first <= today and not historical and (age is None or age > 1 or age < 0),
-          "coverage": coverage, "quality": _quality_label(coverage),
+          "staleness_days": age, "stale": is_stale, "freshness": freshness,
+          "completeness": completeness,
+          "coverage": coverage, "quality": quality,
           "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
     if not observed:
         ev["source"] = "none"
@@ -164,7 +175,7 @@ def workout_cutoff() -> date:
 
 def workout_evidence(
     start: str, end: str, unit: str, synced: set[str] | None, recorded: set[str], observed: set[str],
-    *, total: int, measured: int, additive: bool = True,
+    *, total: int, measured: int, additive: bool = True, grace_synced: bool = False,
 ) -> dict:
     """Closed days without a session prove a zero total, never a latest/min/max reading."""
     empty = synced - recorded if synced is not None else set()
@@ -183,8 +194,15 @@ def workout_evidence(
                        provisional_recorded_days=len(observed) - sum(d <= cutoff.isoformat() for d in observed),
                        observed_days=complete, missing_days=mature - complete,
                        ratio=complete / mature if mature else 0.0)
-            if not mature or days and cutoff.isoformat() <= max(days) <= local_today_str():
+            if (synced or days or (grace_synced and not mature)) and (
+                not mature or days and cutoff.isoformat() <= max(days) <= local_today_str()
+            ):
                 ev["stale"] = False
+                ev["freshness"] = "fresh"
+            elif not synced and not days and not cov.get("future_days"):
+                # Never-synced grace window has no evidence of freshness or absence.
+                ev["stale"] = True
+                ev["freshness"] = "unknown"
             eligible = mature
     if not additive and empty:
         denominator = cov.get("denominator_days", cov["days_in_range"]) - len(empty)
@@ -192,12 +210,26 @@ def workout_evidence(
         cov.update(not_applicable_days=len(empty), denominator_days=denominator, missing_days=missing,
                    ratio=(denominator - missing) / denominator if denominator else 0.0)
     ev["quality"] = _quality_label(cov)
+    if cov.get("future_days") == cov["days_in_range"]:
+        ev["completeness"] = "future"
+    elif not cov["observed_days"]:
+        ev["completeness"] = "empty"
+    else:
+        denom = cov.get("denominator_days", cov["days_in_range"]) - cov.get("not_applicable_days", 0)
+        ev["completeness"] = "complete" if denom > 0 and cov["observed_days"] >= denom else "partial"
     ev["field_coverage"] = field_coverage(total, measured)
     if not total and synced is None:
         ev["source"] = "no_matching_records"
     elif not total:
         proven = eligible > 0 and len(synced) == eligible and not cov.get("future_days")
-        ev["source"] = "synced_empty" if proven else ("partial_sync" if synced else "no_sync_evidence")
+        if proven:
+            ev["source"] = "synced_empty"
+        elif synced:
+            ev["source"] = "partial_sync"
+        elif grace_synced and not eligible and not cov.get("future_days"):
+            ev["source"] = "upload_grace"
+        else:
+            ev["source"] = "no_sync_evidence"
         if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
             ev.update(quality="in_progress", note="仅已确认日期为零；近期日期仍可补传，不代表全期无运动。")
     elif not measured:
@@ -226,9 +258,20 @@ def workout_total(values: Iterable[float], evidence: dict) -> float | None:
 
 def main_sleep_by_day(sessions: list[dict], field: str = "time_asleep_minutes") -> dict[str, int]:
     """Mean per wake date, after resolving overlaps and excluding naps."""
-    nights: dict[str, list[int]] = {}
+    nights: dict[str, list[float]] = {}
     for session in sessions:
-        nights.setdefault(session["end_at"][:10], []).append(session[field])
+        val = session.get(field)
+        end_at = session.get("end_at")
+        if (
+            not isinstance(end_at, str)
+            or len(end_at) < 10
+            or isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val < 0
+        ):
+            continue
+        nights.setdefault(end_at[:10], []).append(val)
     return {day: round(sum(v) / len(v)) for day, v in nights.items()}
 
 
@@ -959,6 +1002,16 @@ class QueryService:
                 # A one-day partial week must not weigh like seven observed days.
                 usable = daily and evidence.get("source") not in ("field_missing", "partial_sync")
                 evidence["day_mean"] = _combine([v for _, v in daily], "avg") if usable else None
+                if usable and evidence.get("includes_in_progress_day"):
+                    today_s = local_today_str()
+                    closed_vals = [v for d, v in daily if d < today_s]
+                    evidence["closed_day_mean"] = _combine(closed_vals, "avg") if closed_vals else None
+                    evidence["day_mean_includes_in_progress_day"] = True
+            elif granularity == "day" and daily and evidence.get("includes_in_progress_day"):
+                today_s = local_today_str()
+                closed_vals = [v for d, v in daily if d < today_s]
+                evidence["closed_day_mean"] = _combine(closed_vals, "avg") if closed_vals else None
+                evidence["day_mean_includes_in_progress_day"] = True
             if metric == "sleep_minutes":
                 evidence.update(aggregation="mean_main_sleep_by_wake_date", sleep_scope="main", wake_date_basis=SLEEP_WAKE_DATE_BASIS)
             elif metric == "total_sleep_minutes":
@@ -1058,23 +1111,26 @@ class QueryService:
                 if s[column] is not None
             ]
         if data_type == "sleep" and column == "time_asleep_minutes":
+            start_dt = date.fromisoformat(start_date)
+            end_dt = date.fromisoformat(end_date)
+            pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
+            pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
             if metric_name in ("total_sleep_minutes", "nap_sleep_minutes"):
-                start_dt = date.fromisoformat(start_date)
-                end_dt = date.fromisoformat(end_date)
-                pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
-                pad_end = min(local_today_str(), (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date)
-                pad_end = max(pad_end, end_date)
                 sessions = self.get_sleep_sessions(
                     pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
                 )
                 days = aggregate_sleep_days(sessions, start_date=start_date, end_date=end_date)
                 if metric_name == "total_sleep_minutes":
-                    return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"]]
-                return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0]
+                    return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"] and d["total_sleep_minutes"] is not None]
+                return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0 and d["nap_sleep_minutes"] is not None]
             sessions = self.get_sleep_sessions(
-                start_date, end_date, include_naps=False, force_refresh=force_refresh,
+                pad_start, pad_end, include_naps=False, force_refresh=force_refresh,
             )
-            return sorted(main_sleep_by_day(select_main_sleep(sessions)).items())
+            selected = [
+                s for s in select_main_sleep(sessions)
+                if start_date <= str(s.get("end_at") or "")[:10] <= end_date
+            ]
+            return sorted(main_sleep_by_day(selected).items())
         if how == "latest":
             where = {"sample_type": "resting"} if is_resting else None
             params = {"t": data_type, "c": column, "s": start_date, "e": end_date, "resting": is_resting}

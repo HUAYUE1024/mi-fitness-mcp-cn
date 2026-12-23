@@ -191,7 +191,13 @@ class AnalyticsService(QueryService):
             if avg_bed is not None
             else []
         )
-        scores = [s["sleep_score"] for s in sessions if s.get("sleep_score") is not None]
+        scores = [
+            s["sleep_score"]
+            for s in sessions
+            if isinstance(s.get("sleep_score"), (int, float))
+            and not isinstance(s.get("sleep_score"), bool)
+            and math.isfinite(s["sleep_score"])
+        ]
         nightly = main_sleep_by_day(sessions)
         return {
             "nights": len(nightly),
@@ -216,10 +222,10 @@ class AnalyticsService(QueryService):
     def _sleep_padded_bounds(self, start_date: str, end_date: str) -> tuple[str, str]:
         start_dt = date.fromisoformat(start_date)
         end_dt = date.fromisoformat(end_date)
-        pad_start = (start_dt - timedelta(days=1)).isoformat() if start_dt > date.min else start_date
-        today = local_today_str()
-        pad_end = (end_dt + timedelta(days=1)).isoformat() if end_dt < date.max else end_date
-        return pad_start, max(end_date, min(pad_end, today))
+        # Offsets span up to 26h (-12 to +14) plus overnight sleep up to 24h -> +/-2 days keeps dedup window-invariant.
+        pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
+        pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
+        return pad_start, pad_end
 
     def get_sleep_summary(
         self,
@@ -336,8 +342,15 @@ class AnalyticsService(QueryService):
                             bounds = {"start_date": first.isoformat(),
                                       "end_date": (first + timedelta(days=length - skip - 1)).isoformat()}
                             pair[field] = {**bounds, "days": length - skip}
-                            part = self._period_metrics(**bounds, wanted=groups, activity=all_activity,
-                                                        force_refresh=force_refresh, summary=False, sleep_scope=sleep_scope)
+                            part = self._period_metrics(
+                                **bounds,
+                                wanted=groups,
+                                activity=all_activity,
+                                force_refresh=force_refresh,
+                                summary=False,
+                                sleep_scope=sleep_scope,
+                                daily_samples=for_dashboard and field == "period" and skip == 0,
+                            )
                             for k in target:
                                 target[k].update(part[k])
                         windows[skip] = pair
@@ -561,6 +574,16 @@ class AnalyticsService(QueryService):
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
             rows, synced = ({}, set()) if future else self._workout_days(start, end, force_refresh=force_refresh)
+            grace_synced = False
+            if not future and not synced and not rows:
+                with self.db._get_connection() as conn:
+                    grace_synced = (
+                        conn.execute(
+                            "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
+                            (uid, start, end),
+                        ).fetchone()
+                        is not None
+                    )
             recorded = set(rows)
             count = sum(r["sessions"] for r in rows.values())
             kcal_count = sum(r["kcal_count"] for r in rows.values())
@@ -571,7 +594,10 @@ class AnalyticsService(QueryService):
                                       ("workout_kcal", "calories_kcal", "kcal")):
                 observed = {d: row[column] for d, row in rows.items() if row[column] is not None}
                 measured = kcal_count if key == "workout_kcal" else count
-                ev = workout_evidence(start, end_date, unit, synced, recorded, set(observed), total=count, measured=measured)
+                ev = workout_evidence(
+                    start, end_date, unit, synced, recorded, set(observed),
+                    total=count, measured=measured, grace_synced=grace_synced,
+                )
                 evidence[key] = ev
                 values[key] = workout_total(observed.values(), ev)
         if "weight" in wanted:
@@ -619,11 +645,18 @@ class AnalyticsService(QueryService):
                     pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
                 )
                 main_sessions = [s for s in all_sessions if s.get("is_nap") is False]
-                night = next((s for s in reversed(select_main_sleep(main_sessions)) if s["end_at"][:10] == day), None)
+                selected_mains = select_main_sleep(main_sessions)
+                night = next((s for s in reversed(selected_mains) if str(s.get("end_at") or "")[:10] == day), None)
                 if night is not None and night.get("stages"):
                     night = {**night, "stages": aggregate_sleep_stages(night["stages"])}
                 day_buckets = aggregate_sleep_days(all_sessions, start_date=day, end_date=day)
                 sleep_day = day_buckets[0] if day_buckets else empty_sleep_day(day)
+                if night is not None and (sleep_day["mixed_timezone_detected"] or sleep_day["overlap_uncertain"]):
+                    night = {
+                        **night,
+                        "mixed_timezone_detected": sleep_day["mixed_timezone_detected"],
+                        "overlap_uncertain": sleep_day["overlap_uncertain"],
+                    }
             else:
                 night = None
                 sleep_day = empty_sleep_day(day)
@@ -713,6 +746,7 @@ class AnalyticsService(QueryService):
             values = [p["value"] for p in points]
             value = _round(statistics.fmean(values)) if values else None
             prior = baseline["baseline"][metric]["mean"]
+            prior_std = baseline["baseline"][metric].get("std")
             history = baseline["evidence"][metric]
             reason = None
             if ongoing and days == 1:
@@ -727,11 +761,19 @@ class AnalyticsService(QueryService):
             level, count = _deviation_level(name, values, prior) if reason is None else (None, 0)
             if count == 1 and not level:
                 reason = "needs_repeated_deviation"
+            z_score = (
+                round((value - prior) / prior_std, 2)
+                if value is not None and prior is not None and prior_std is not None and prior_std > 0
+                else None
+            )
             item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
-                    "baseline_mean": prior, "baseline_days": history["coverage"]["observed_days"],
+                    "baseline_mean": prior, "baseline_std": prior_std, "z_score": z_score,
+                    "baseline_days": history["coverage"]["observed_days"],
                     "baseline_delta": _round(value - prior) if value is not None and prior is not None and reason != "insufficient_observations" else None,
                     "deviation_pct": pct, "reason": reason, "level": level, "supporting_days": count,
                     "threshold": dict(DEVIATION_RULES[name])}
+            if level and z_score is not None and abs(z_score) < 1.5:
+                item["variance_note"] = "high_baseline_variability"
             results[name] = item
             if name == "heart_rate":
                 ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
@@ -786,8 +828,9 @@ class AnalyticsService(QueryService):
                 if metric == "sleep_minutes":
                     evidence[metric]["aggregation"] = REPORT_CHARTS[metric]
                 mean = statistics.fmean(values.values()) if len(values) >= minimum else None
+                std = statistics.stdev(values.values()) if len(values) >= max(2, minimum) else None
                 baseline[metric] = {
-                    "value": current, "mean": _round(mean),
+                    "value": current, "mean": _round(mean), "std": _round(std, 2),
                     "delta": _round(current - mean) if closed and current is not None and mean is not None else None,
                 }
                 if not closed:

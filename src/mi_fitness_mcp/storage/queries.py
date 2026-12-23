@@ -299,7 +299,19 @@ class StorageQueries:
             try:
                 if as_csv:
                     conn.create_function("csv_text", 1, _csv_text, deterministic=True)
+                from . import SCHEMA_VERSION, DatabaseNotReadyError
+
                 conn.execute("BEGIN")
+                version = conn.execute("PRAGMA user_version").fetchone()[0]
+                if self._read_only and version != SCHEMA_VERSION:
+                    raise DatabaseNotReadyError(
+                        f"只读导出需要 v{SCHEMA_VERSION} 数据库，当前为 v{version}。请运行 doctor --offline 检查版本。"
+                    )
+                if version > SCHEMA_VERSION:
+                    raise ValueError(
+                        f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝读取。"
+                        "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+                    )
                 count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
                 sql = f"SELECT {select} {source} ORDER BY {table.time_col} ASC, rowid ASC"
                 with contextlib.closing(conn.execute(sql, params)) as cursor:

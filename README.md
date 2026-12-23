@@ -26,20 +26,20 @@
 
 ---
 
-**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11** — 全天睡眠统计口径修复（区分全天总睡眠、主睡眠、小睡与分类未知）与全端一致性（基于 `v1.0.4` 同步可靠性修复） · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — 数据正确性、凭据轮换持久化、分级 API Key 权限与版本化防混用静态资源 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.4.5（SQLite v11，无新迁移）
+### 升级到 1.0.5（SQLite v12，含破坏性 API Key 权限变更）
 
-- **全天睡眠口径**：总览首页、`get_health_overview.sleep_summary`、`get_sleep_summary`、`total_sleep_minutes` 及睡眠时间线现按设备本地醒来日汇总**全部有效睡眠（主睡眠 + 小睡 + 分类未知）的去重净睡眠**。既有 `sleep_last_night`、`avg_sleep_minutes` 与 `sleep_minutes` 仍保持主睡眠语义以兼容旧客户端；MCP/REST 可通过 `sleep_scope=total` 显式切换为全天口径。未经真机载荷核验，不宣称与小米运动健康 App 完全一致。
-- **全天睡眠去重**：只扣重叠时间，保留每段独有的首尾。分期完整时，净睡取设备报告的睡眠区间并集，清醒为去重跨度减净睡；这不表示设备对每分钟都达成一致。冲突分钟（`stage_conflict_minutes`）不归入任何阶段，分期覆盖率（`stage_coverage_ratio`）按可归类分钟占去重跨度计算，分期占比仅在可归类分钟内计算。分期不足时，裁剪后的净睡按 `min(该段净睡, 剩余跨度)` 保守估计，并非保证成立的下界。冲突和估计均标记 `overlap_uncertain=true`。
-- **从 `v1.0.4` 升级**：仍为 SQLite v11，无数据库迁移；更新 `uv tool install --force "mi-fitness-mcp[all]==1.0.4.5"` 或 `python -m pip install -U "mi-fitness-mcp[all]==1.0.4.5"` 并重启服务即可。
-- **从 `v1.0.3`（SQLite v10）升级**：请先停服并保存升级前完整数据库快照（含未合并 WAL）、配置与凭据库，单进程启动自动无损升至 v11；回退 `v1.0.3` 必须恢复升级前完整快照（旧版拒绝直接打开 v11）。
+- **⚠️ 破坏性变更（既有 API Key 迁为只读）**：SQLite 由 `v11` 升至 **`v12`**，为 `api_keys` 新增 `scopes`、`expires_at`、`rate_limit_rpm` 列。所有升级前已存在的未吊销 Key **自动默认为只读 `["read"]`**，调用 `POST /api/sync` 或 `GET /api/sync/{id}` 会立即返回 HTTP `403`（扫码登录同样仅签发只读 Key）。需外部触发同步请吊销旧 Key 后重新签发含 `["read", "sync"]` 的 Key。
+- **停服备份与回退**：升级前请停服并保存完整数据库快照（含未合并 WAL）、配置与凭据库。`v1.0.4` / `v1.0.4.5`（SQLite v11）会拒绝读取或写入 `v12` 数据库（含只读 `serve --agent`），回退必须恢复升级前完整快照；`mi-fitness-mcp database check/backup/restore` 现支持 `v7–v12`。
+- **关键加固**：混合时区睡眠去重与 `±2d` 窗口不变性修复；`passToken` 轮换 CAS 持久化及故障可见性；`POST /api/auth/keys/from-session` 已登录态直接签发受限外部 Key；`/static/v/<hash>/` 防混用静态资源（旧哈希返回 `410`，自动刷新一次）；裸安装执行 `dashboard` 友好提示安装 `[web]` 或 `[all]`。
+- **Issue #9 与未验证事项**：报告者已于 `2026-12-23` 确认 `v1.0.4.5` 恢复短睡眠显示并匹配手环总时长（[Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) 已关闭）；真实小米云端长期 `passToken` 轮换周期与全机型 App 口径仍待持续观察。
 
 **排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 
-**今天按哪个时区？** 报表使用 `MI_FITNESS_TIMEZONE`，其次是 `config.json` 的 `timezone`，默认 `UTC`；Compose 默认 `Asia/Shanghai`。使用 IANA 名称，设置后重启。演示模式忽略真实配置，用环境变量或 UTC。访问 `/api/status?deep=false` 查看 `today` 和 `timezone`。切换时区会改变相对日期、日界和新鲜度，不会重分桶历史记录，也不会拆分设备按日汇总的步数。
+**今天按哪个时区？（配置与迁移说明）** 报表使用 `MI_FITNESS_TIMEZONE`，其次是 `config.json` 的 `timezone`，默认 `UTC`（Compose 默认 `Asia/Shanghai`）。请显式设置为 IANA 时区名称（例如 `Asia/Shanghai`）后重启；演示模式忽略真实配置，用环境变量或 `UTC`。访问 `/api/status?deep=false` 查看 `today` 和 `timezone`。切换时区会改变相对日期、日界和新鲜度，**不会**猜测旧版无时区记录的原始时区，也不会重写或重分桶历史记录；若库内混有旧版无时区与新版带时区睡眠记录，聚合器会保守去重并标记 `mixed_timezone_detected` / `overlap_uncertain`，建议按需重新同步对应日期。
 
 ## 零配置体验（不需要小米账号）
 
@@ -110,7 +110,11 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 ### 第二步：选择一种登录方式
 
-**main 源码（未发布）：单人本机可直接运行 `mi-fitness-mcp dashboard`。** 未设访问和管理密钥时，默认回环启动会自动打开并解锁浏览器。手动访问首页不会获得权限；用 `dashboard --no-browser` 时，在「接入」输入本次交互终端显示的口令。口令具有本机管理权限，不要转发。锁定或重启使会话失效，最长 24 小时。重定向输出不打印口令。设置任一静态密钥或 `MI_FITNESS_DASHBOARD_NO_SESSION=1` 会关闭此入口；无头服务、反代和 Docker 请按下面的密钥方案配置。
+**单人本机默认免手动配 Key：直接运行 `mi-fitness-mcp dashboard`。** 未设访问和管理密钥时，默认回环启动会自动打开并解锁浏览器。手动访问首页不会获得权限；用 `dashboard --no-browser` 时，在「接入」输入本次交互终端显示的口令。口令具有本机管理权限，不要转发。锁定或重启使会话失效，最长 24 小时。重定向输出不打印口令。设置任一静态密钥或 `MI_FITNESS_DASHBOARD_NO_SESSION=1` 会关闭此入口；无头服务、反代和 Docker 请按下面的密钥方案配置。
+
+> **反向代理端口隔离提示**：若将本服务部署在反向代理后方，请将服务绑定在仅反代可达的独立回环端口或容器内网端口，避免直连与反代请求共用同一受信来源 IP；**不要**在反代场景开启 `MI_FITNESS_TRUST_LOOPBACK=1`。外部脚本 API Key 现默认只读（`["read"]`），仅显式传入 `scopes: ["read", "sync"]` 才允许触发同步。
+
+> **远程接入能力边界**：当前端口 `8321` 提供 Web 仪表盘与 REST API，**暂不提供 Streamable HTTP MCP 端点**；MCP 客户端当前仅支持本地 stdio 模式（`mi-fitness-mcp serve`）。
 
 **已发布 v1.0.3 和静态密钥模式：本地 Web 访问也需要密钥。** 启动前配置 `MI_FITNESS_API_KEY`，在「接入 → 此浏览器」输入相同的访问密钥。扫码、密码登录、Key 管理另需 `MI_FITNESS_ADMIN_KEY`，两者用不同的强随机值。CLI 登录不走 Web 门禁。PowerShell 7 示例：
 

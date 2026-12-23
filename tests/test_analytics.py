@@ -503,7 +503,7 @@ def test_personal_baseline_excludes_target_and_pairs_only_shared_days(tmp_path):
         for i in range(2, 10)
     ])
     result = svc.get_personal_insights(LAST)
-    assert result["baseline"]["steps"] == {"value": 2900, "mean": 350, "delta": 2550}
+    assert result["baseline"]["steps"] == {"value": 2900, "mean": 350, "std": 244.95, "delta": 2550}
     assert {k: result["evidence"]["steps"][k] for k in ("start_date", "end_date", "data_through", "unit", "coverage")} == {
         "start_date": "2025-05-31", "end_date": "2025-06-29", "data_through": "2025-06-08",
         "unit": "steps", "coverage": {"days_in_range": 30, "observed_days": 8, "missing_days": 22, "ratio": 8 / 30},

@@ -1144,7 +1144,9 @@ async def test_same_account_sync_and_status_share_reservation_across_credentials
     monkeypatch.setattr(api_context.MiFitnessCloudAdapter, "health_check", unexpected_health_check)
     async with api_context.lifespan(api_module.app):
         state = api_module.app.state
-        key = auth_routes._create_key_record(state.db, "fixture", "issued-token", "cn", None)
+        key = auth_routes._create_key_record(
+            state.db, "fixture", "issued-token", "cn", None, scopes=("read", "sync")
+        )
         keyed = {"X-API-Key": key}
         first, second = (keyed, {}) if keyed_first else ({}, keyed)
         async with httpx.AsyncClient(

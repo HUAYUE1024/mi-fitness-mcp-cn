@@ -81,6 +81,33 @@ def load_default_account(*, local_only: bool = False) -> tuple[config_store.Conf
         return config, *load_mi_fitness_token()
 
 
+def persist_default_token_rotation(
+    user_id: str, new_pass_token: str, *, expected_old_token: str | None = None
+) -> bool:
+    """Persist a rotated passToken only if the default account still matches (CAS on old token)."""
+    if not user_id or not new_pass_token:
+        return False
+    with config_store.config_lock():
+        # Let config read/parse errors propagate so callers surface last_token_persist_error.
+        config = config_store.load_config(initialize=False)
+        if config.mode != "mi_fitness_cloud":
+            return False
+        current_uid, current_token = load_mi_fitness_token(strict=True)
+        if current_uid != user_id:
+            return False
+        if current_token == new_pass_token:
+            return True
+        if expected_old_token is not None and current_token != expected_old_token:
+            logger.warning("Skipped stale passToken rotation persist for account mismatch")
+            return False
+        previous = (current_uid, current_token)
+        save_mi_fitness_token(user_id, new_pass_token)
+        if load_mi_fitness_token(strict=True) != (user_id, new_pass_token):
+            _restore_default_tokens(previous)
+            raise RuntimeError("Rotated passToken verification failed")
+        return True
+
+
 def _restore_default_tokens(previous: tuple[str | None, str | None]) -> None:
     present = {key: value for key, value in zip((_USER_KEY, _TOKEN_KEY), previous, strict=True) if value is not None}
     if present and not store_secrets(present):
@@ -140,6 +167,7 @@ __all__ = [
     "ensure_secret_storage_ready",
     "load_default_account",
     "load_mi_fitness_token",
+    "persist_default_token_rotation",
     "save_default_account",
     "save_mi_fitness_token",
 ]

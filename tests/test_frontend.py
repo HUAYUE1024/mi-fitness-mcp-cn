@@ -328,7 +328,7 @@ def test_all_assets_referenced_by_the_page_are_served(client):
     page = client.get("/", headers={"Accept": "text/html"}).text
     urls = re.findall(r'(?:src|href)="(/static/[^"]+)"', page)
     assert len(urls) >= 8
-    assert "/static/vendor/chart.umd.min.js" in urls
+    assert any(re.fullmatch(r"/static/v/[a-f0-9]{12}/vendor/chart\.umd\.min\.js", u) for u in urls)
     for url in urls:
         assert client.get(url).status_code == 200, url
     for view in VIEWS:

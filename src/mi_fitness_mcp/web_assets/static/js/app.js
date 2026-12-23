@@ -1,7 +1,17 @@
 import { html, mount } from './lib/dom.js';
 import { destroyChartsIn } from './lib/charts.js';
 import { icon } from './lib/icons.js';
-import { clearCache, get, getKey, onResponse, setKey, unlockFromFragment } from './lib/api.js';
+import {
+  clearAssetReloadGuard,
+  clearCache,
+  get,
+  getKey,
+  handleAssetVersionMismatch,
+  onAssetVersionMismatch,
+  onResponse,
+  setKey,
+  unlockFromFragment,
+} from './lib/api.js';
 import { setReportingZone, todayStr } from './lib/format.js';
 import { seg, on, skeleton, toast } from './lib/ui.js';
 import { state, setRange, subscribe, PRESETS } from './state.js';
@@ -56,11 +66,22 @@ function syncThemeChrome(theme) {
   document.querySelectorAll?.('meta[name="theme-color"]').forEach((m) => m.setAttribute?.('content', color));
 }
 
+const LOGO_URL = new URL('../logo.svg', import.meta.url).pathname;
+let assetReloadNotified = false;
+
+onAssetVersionMismatch(() => {
+  VIEW_CACHE.clear();
+  if (!assetReloadNotified) {
+    assetReloadNotified = true;
+    toast('检测到新版前端资源，正在尝试刷新。如未更新请手动刷新页面。', 'info', '页面版本已更新');
+  }
+});
+
 function renderShell() {
   const initialIdx = Math.max(0, NAV.findIndex(([id]) => id === routeId()));
   mount($('#app'), html`
     <header class="mast">
-      <a class="brand" href="#overview" aria-label="Mi Fitness 首页"><img src="/static/logo.svg" width="38" height="38" alt="">Mi Fitness</a>
+      <a class="brand" href="#overview" aria-label="Mi Fitness 首页"><img src="${LOGO_URL}" width="38" height="38" alt="">Mi Fitness</a>
       <nav class="dock glass" aria-label="主导航" style="--active:${initialIdx}">
         ${NAV.map(([id, ic, title]) => html`<a href="#${id}" data-nav="${id}">${icon(ic)}<span>${title}</span></a>`)}
       </nav>
@@ -167,11 +188,13 @@ async function show(id) {
   } catch (err) {
     if (mine !== token) return;
     console.error(err);
+    VIEW_CACHE.delete(id);
+    if (handleAssetVersionMismatch('chunk-reload')) return;
     const box = $('#view');
     if (box) {
       destroyChartsIn(box);
-      mount(box, html`<div class="card"><div class="empty"><b>页面模块加载失败</b><p>${String(err.message || err)}</p><button type="button" class="btn btn-sm" data-retry-view>重试</button></div></div>`);
-      box.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { void show(id); });
+      mount(box, html`<div class="card"><div class="empty"><b>页面模块加载失败</b><p>检测到前端版本可能已升级，请手动刷新页面后重试。（${String(err.message || err)}）</p><button type="button" class="btn btn-sm" data-retry-view>刷新页面</button></div></div>`);
+      box.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { clearAssetReloadGuard(); location.reload(); });
     }
     return;
   }

@@ -483,4 +483,5 @@ def test_cross_day_overlap_uses_same_winner_among_unrelated_nights():
     naive = night("naive", base.replace(tzinfo=None), 240)
     rows = [night(str(i), base + timedelta(days=i), 420) for i in range(1, 401)]
     for seq in ([fragment, naive, other, most, *rows], [*rows, most, naive, fragment, other]):
-        assert select_main_sleep(seq) == [row for row in seq if row is not fragment]
+        # Mixed naive/aware with identical display wall clock reconciles to the aware record (no double-count).
+        assert select_main_sleep(seq) == [row for row in seq if row not in (fragment, naive)]

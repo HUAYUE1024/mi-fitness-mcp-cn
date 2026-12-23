@@ -26,17 +26,13 @@
 
 ---
 
-**[v1.0.4.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.4.5) · SQLite v11.** [Changes and migration](CHANGELOG.md)
+**[v1.0.5](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.5) · SQLite v12** — Hardening release: data correctness, CAS-protected `passToken` rotation persistence, scoped API keys, and anti-skew versioned static assets.
 
-Built on `v1.0.4` (sync reliability, read-only diagnostics, and SQLite v11 — **no new schema migration**). This release introduces a unified daily sleep aggregation engine that separates:
-
-- **All-day total sleep** (`sleep_summary.total_sleep_minutes`, `avg_total_sleep_minutes`, `total_sleep_minutes` series, `sleep_scope="total"`): deduplicated net asleep minutes across main, nap, and unknown-classification segments by device-local wake date.
-- **Main sleep** (`sleep_last_night`, `avg_asleep_minutes`, `sleep_minutes`): legacy main-sleep semantics kept strictly intact for backward compatibility.
-- **Naps / short sleep & unknown classification** (`nap_sleep_minutes`, `unknown_sleep_minutes`): records where upstream omits `is_nap` with empty segments and zeroed stage totals are preserved as `is_nap=null` (`sleep_type="unknown"`) instead of being guessed as naps solely from duration `< 180 min`. Historical rows are never bulk-rewritten.
-
-All-day totals retain each distinct tail. With complete stages, net sleep is the union of reported sleep intervals; awake time is the rest of the deduplicated span. Conflicting minutes (`stage_conflict_minutes`) have no assigned stage. `stage_coverage_ratio` measures attributable minutes over that span; stage shares use only attributable minutes. Without complete stages, `min(reported sleep, remaining span)` is a conservative estimate, not a guaranteed lower bound. Both conflicts and estimates set `overlap_uncertain=true`. Without real-device payload verification, parity with the Xiaomi Mi Fitness App is not claimed.
-
-Upgrading from `v1.0.3` (v10) still upgrades atomically to **v11**; rolling back to `v1.0.3` requires restoring the pre-upgrade full backup snapshot.
+> **⚠️ Breaking Upgrade Notice (SQLite v12):**
+> - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
+> - Stop all readers/writers and take a full pre-upgrade snapshot (database + uncheckpointed WAL + config + secret vault). Older `v1.0.4`/`v1.0.4.5` (`v11`) binaries refuse to open or write `v12` databases (including read-only `serve --agent`); rollback requires restoring the pre-upgrade snapshot.
+> - `mi-fitness-mcp database check/backup/restore` now supports `v7–v12`.
+> - **Issue #9 & unverified items:** Reporter `xinge3787` confirmed on `2026-12-23` that `v1.0.4.5` restored short-sleep display and matched Mi Band total sleep duration ([Issue #9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/9) is closed). Long-term real Xiaomi Cloud `passToken` rotation/expiry and exhaustive parity across all devices/App versions remain unverified.
 
 To diagnose missing sleep records without mutating the database or leaking secrets:
 
@@ -46,18 +42,18 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.4.5)
+## 30-second demo (v1.0.5)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
-**Upgrading from 1.0.1 to SQLite schema v10:**
+**Upgrading to SQLite schema v12:**
 
 1. Stop all readers and writers. Keep a consistent full database snapshot including any uncheckpointed WAL, configuration and credential vault. Preserve Docker's `/data` and the matching master key. A health-only `database backup` excludes access keys and is not a downgrade snapshot.
-2. Install `uv tool install --force "mi-fitness-mcp[all]==1.0.3"`. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating. Released 1.0.1 used v9; builds from `082ea32` may already have v10.
-3. Configure access keys and start one instance. The first normal database open upgrades v9 offline, preserving records, cursors and issued keys. It reopens recent sync evidence and adds an Agent sync budget. Existing v10 is not upgraded again. If checkpointing is busy after commit, close other connections and complete the checkpoint; do not delete the WAL.
-4. Confirm both versions are 10 via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
+2. With your existing configuration, run `mi-fitness-mcp doctor --offline` to inspect the build commit and actual/target schema without using credentials, going online or migrating.
+3. Configure access keys and start one instance. The first normal database open upgrades `v7–v11` atomically to `v12`, preserving health records, cursors, `sync_failures`, and issued keys (defaulting migrated keys to read-only `["read"]`). Re-issue `["read", "sync"]` keys for integrations that require sync access. If WAL checkpointing is busy after commit, close other connections and let the server retry; do not delete the WAL.
+4. Confirm both versions are `12` via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
 
-**Calendar:** set `MI_FITNESS_TIMEZONE` to an IANA name, then restart. Otherwise reports use `config.json` → `timezone`, default UTC. Compose defaults to Asia/Shanghai; demo ignores local config. This changes date boundaries, coverage and freshness, not stored device dates or daily totals.
+**Calendar & timezone migration:** set `MI_FITNESS_TIMEZONE` to an explicit IANA name (e.g., `Asia/Shanghai`), then restart. Otherwise reports use `config.json` → `timezone`, default `UTC`. Compose defaults to `Asia/Shanghai`; demo ignores local config. Changing timezone adjusts date boundaries, coverage, and freshness without guessing the timezone of legacy naive rows or rewriting historical records. When legacy naive and aware sleep records overlap, aggregation deduplicates conservatively and sets `mixed_timezone_detected` / `overlap_uncertain` — re-sync those dates if you need verified offsets.
 
 To run without a checkout:
 
@@ -114,7 +110,11 @@ uv tool install --force "mi-fitness-mcp[all]==1.0.3"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
-**Unreleased main only:** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
+**Local single-user unlock (released):** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
+
+> **Reverse-proxy port isolation:** When running behind a reverse proxy, bind the upstream service to a dedicated loopback/internal port reachable only by the proxy so direct and proxied traffic do not share the same trusted peer; **never** enable `MI_FITNESS_TRUST_LOOPBACK=1` behind a proxy. External API keys now default to read-only (`["read"]`); triggering `/api/sync` requires explicit `"sync"` scope.
+
+> **Remote integration scope:** Port `8321` serves the Web dashboard and REST API, **not** Streamable HTTP MCP. MCP currently supports local stdio transport only (`mi-fitness-mcp serve`).
 
 **v1.0.3 and static-key mode:** set a strong `MI_FITNESS_API_KEY` and enter it in Access. A valid issued key is also accepted via `X-API-Key`. Non-loopback binds (including Docker) require the static key at startup. Data, docs and OpenAPI are gated even on localhost. Only on a single-user machine **without a proxy** and no static key, `MI_FITNESS_TRUST_LOOPBACK=1` opts into headerless direct loopback (default only for `--demo` or `MI_FITNESS_DEMO=1`, disabled with explicit `MI_FITNESS_TRUST_LOOPBACK=0`). Both peer and Host must be local, with no Forwarded, X-Forwarded-*, Via, X-Real-IP, CF-Connecting-IP or True-Client-IP. A headerless local proxy may look identical; never enable this exception behind one.
 
@@ -127,11 +127,11 @@ Alternatively, choose password login on your own local dashboard, or use the CLI
 ```bash
 mi-fitness-mcp login --region cn        # Choose the region used by your account
 mi-fitness-mcp doctor                   # Verify connectivity
-mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Unreleased main: read-only privacy-safe sleep diagnostic
+mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Read-only privacy-safe sleep diagnostic
 mi-fitness-mcp sync --start-date 2026-01-01 -v
 ```
 
-**Unreleased `main` additions (not in v1.0.3):** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, and `stored_but_filtered` (nap-only or UTC timezone skew).
+**Diagnostics & coverage:** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, `cloud_error`, `schema_incompatible`, `database_corrupted`, `missing_tables`, and `stored_but_filtered`. Evidence separates recency (`stale` / `freshness`) from coverage (`completeness`).
 
 ---
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -30,7 +32,7 @@ def test_root_serves_dashboard_html_to_browsers(client):
     assert response.status_code == 200
     assert "text/html" in response.headers["content-type"]
     assert "Mi Fitness" in response.text
-    assert "/static/vendor/chart.umd.min.js" in response.text
+    assert re.search(r"/static/v/[a-f0-9]{12}/vendor/chart\.umd\.min\.js", response.text)
     assert response.headers["Cache-Control"] == "no-store"
 
 
@@ -88,4 +90,16 @@ def test_static_assets_use_gzip_and_layered_cache_control(client):
     html = client.get("/", headers={"Accept": "text/html"})
     assert html.status_code == 200
     assert html.headers.get("cache-control") == "no-store"
-    assert '<script defer src="/static/vendor/chart.umd.min.js"></script>' in html.text
+    m = re.search(r'<script defer src="(/static/v/([a-f0-9]{12})/vendor/chart\.umd\.min\.js)"></script>', html.text)
+    assert m is not None
+    versioned_vendor = client.get(m.group(1), headers={"Accept-Encoding": "gzip"})
+    assert versioned_vendor.status_code == 200
+    assert versioned_vendor.headers.get("content-encoding") == "gzip"
+    assert versioned_vendor.headers.get("cache-control") == "public, max-age=31536000, immutable"
+    assert versioned_vendor.headers.get("x-asset-version") == m.group(2)
+    assert versioned_vendor.headers.get("etag", "").startswith('W/"')
+    stale_hash = "0" * 12 if m.group(2) != "0" * 12 else "1" * 12
+    stale_asset = client.get(f"/static/v/{stale_hash}/js/app.js")
+    assert stale_asset.status_code == 410
+    assert stale_asset.headers.get("cache-control") == "no-store"
+    assert stale_asset.headers.get("x-asset-version") == m.group(2)

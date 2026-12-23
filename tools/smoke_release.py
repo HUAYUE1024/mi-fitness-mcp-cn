@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -97,26 +98,37 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
             else:
                 raise TimeoutError("Demo dashboard did not start")
             html = client.get("/", headers={"Accept": "text/html"}).raise_for_status()
-            assert html.headers["Content-Type"].startswith("text/html") and "/static/js/app.js" in html.text
+            match = re.search(r"/static/v/([a-f0-9]{12})/js/app\.js", html.text)
+            assert html.headers["Content-Type"].startswith("text/html") and match is not None
             assert html.headers.get("Cache-Control") == "no-store"
+            ver = match.group(1)
+            ver_app = client.get(match.group(0), headers={"Accept-Encoding": "gzip"}).raise_for_status()
+            assert ver_app.headers.get("Cache-Control") == "public, max-age=31536000, immutable"
+            assert ver_app.headers.get("X-Asset-Version") == ver
             assert "script-src 'self'" in html.headers.get("Content-Security-Policy", "")
             for asset in (
-                "/static/logo.svg",
-                "/static/js/theme-init.js",
-                "/static/css/tokens.css",
-                "/static/css/base.css",
-                "/static/css/layout.css",
-                "/static/css/components.css",
-                "/static/css/charts.css",
-                "/static/js/views/overview.js",
-                "/static/js/views/trends.js",
-                "/static/js/views/sleep.js",
-                "/static/js/views/insights.js",
-                "/static/js/views/data.js",
-                "/static/js/views/sync.js",
-                "/static/js/views/access.js",
+                "/logo.svg",
+                "/js/theme-init.js",
+                "/css/tokens.css",
+                "/css/base.css",
+                "/css/layout.css",
+                "/css/components.css",
+                "/css/charts.css",
+                "/js/views/overview.js",
+                "/js/views/trends.js",
+                "/js/views/sleep.js",
+                "/js/views/insights.js",
+                "/js/views/data.js",
+                "/js/views/sync.js",
+                "/js/views/access.js",
+                "/js/views/report.js",
             ):
-                client.get(asset).raise_for_status()
+                r = client.get(f"/static/v/{ver}{asset}").raise_for_status()
+                assert r.headers.get("Cache-Control") == "public, max-age=31536000, immutable"
+                assert r.headers.get("X-Asset-Version") == ver
+            stale = "0" * 12 if ver != "0" * 12 else "1" * 12
+            assert client.get(f"/static/v/{stale}/js/app.js").status_code == 410
+            assert client.head(f"/static/v/{ver}/js/app.js").status_code == 200
             app_js = client.get("/static/js/app.js", headers={"Accept-Encoding": "gzip"}).raise_for_status()
             assert app_js.headers.get("Content-Encoding") == "gzip"
             assert app_js.headers.get("Cache-Control") == "public, max-age=0, must-revalidate"

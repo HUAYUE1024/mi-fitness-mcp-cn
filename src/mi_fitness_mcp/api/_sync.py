@@ -57,6 +57,17 @@ async def get_status(request: Request, deep: bool = True) -> dict:
             "message": "Server not configured.",
             "sync_in_progress": False,
         }
+    key_row = getattr(request.state, "_api_key_row", None)
+    narrow_key = False
+    if key_row is not None:
+        scopes = contexts.parse_key_scopes(key_row.get("scopes"))
+        if "read" not in scopes and "sync" not in scopes:
+            narrow_key = True
+            if deep:
+                raise HTTPException(
+                    status_code=403,
+                    detail="API Key 权限不足，deep 健康检查需要 read 或 sync scope",
+                )
     with state.context_lock:
         syncing = bool(
             ctx.sync_running or ctx.user_id in contexts._active_sync_users(state)
@@ -71,7 +82,13 @@ async def get_status(request: Request, deep: bool = True) -> dict:
             )
         except Exception:
             connected = False
-    return {
+    if narrow_key:
+        return {
+            **calendar, "mode": "mi_fitness_cloud",
+            "connected": connected,
+            "sync_in_progress": syncing,
+        }
+    payload = {
         **calendar, "mode": "mi_fitness_cloud",
         "region": ctx.region,
         "user_id": ctx.user_id,
@@ -80,6 +97,10 @@ async def get_status(request: Request, deep: bool = True) -> dict:
         "error": None if connected else adapter.last_error,
         "sync_in_progress": syncing,
     }
+    persist_err = getattr(adapter, "last_token_persist_error", None)
+    if persist_err:
+        payload["last_token_persist_error"] = persist_err
+    return payload
 
 
 class SyncRequest(BaseModel):
@@ -162,6 +183,7 @@ async def _background_sync(app: FastAPI, sync_id: str, ctx: contexts.UserContext
 @router.post("/api/sync")
 async def post_sync(req: SyncRequest, request: Request) -> dict:
     """触发一次同步。不传日期则按增量游标/最近30天回溯；长任务建议 background=true。"""
+    contexts.require_key_scopes(request, "sync")
     for value, name in ((req.start_date, "start_date"), (req.end_date, "end_date")):
         if value is not None:
             validate_date(value, name)
@@ -215,6 +237,7 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
 
 @router.get("/api/sync/{sync_id}")
 async def get_sync_status(sync_id: str, request: Request) -> dict:
+    contexts.require_key_scopes(request, "sync")
     entry = request.app.state.sync_tasks.get(sync_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="Unknown sync_id")

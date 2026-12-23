@@ -2,28 +2,31 @@
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import secrets
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from contextlib import asynccontextmanager, suppress
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import anyio
 from fastapi import FastAPI, Header, HTTPException, Request
 
 from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-from mi_fitness_mcp.auth import load_default_account
+from mi_fitness_mcp.auth import load_default_account, persist_default_token_rotation
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.config import Config
+from mi_fitness_mcp.constants import DATA_TYPES, HEALTH_CONTEXT_METRICS
 from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.reporting import reporting_time
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
+    api_key_id,
     delete_api_key_secret,
     host_allowed,
     load_api_key_secret,
@@ -39,12 +42,20 @@ from mi_fitness_mcp.storage.migrations import (
     mark_secret_cleanup,
     migrate_key_ids,
     pending_credential_migrations,
+    retry_pending_secret_cleanup,
 )
 
 logger = logging.getLogger(__name__)
 MAX_USER_CONTEXTS = 64
 API_KEY_SECRET_TTL_SECONDS = 300.0
 LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
+WAL_CLEANUP_RETRY_INTERVAL_SECONDS = 300.0
+DEFAULT_API_KEY_SCOPES: tuple[str, ...] = ("read",)
+ALLOWED_KEY_SCOPES: frozenset[str] = frozenset(
+    {"read", "sync", *(f"read:{dt}" for dt in DATA_TYPES)}
+)
+MAX_API_KEY_EXPIRY_DAYS = 3650
+MAX_API_KEY_RPM = 6000
 _API_CACHE_MAX_BYTES = 16 * 1024 * 1024
 _API_CACHE_MAX_ENTRY_BYTES = 512 * 1024
 _DASHBOARD_SESSION_COOKIE = "mif_dash_session"
@@ -144,6 +155,172 @@ def _wants_html(request: Request) -> bool:
     return "text/html" in accept.lower()
 
 
+def parse_key_scopes(raw: Any) -> frozenset[str]:
+    """Parse stored JSON scopes fail-closed (invalid data grants zero scopes)."""
+    if isinstance(raw, (list, tuple, set, frozenset)):
+        return frozenset(s for s in raw if isinstance(s, str) and s in ALLOWED_KEY_SCOPES)
+    if not isinstance(raw, str) or not raw.strip():
+        return frozenset()
+    try:
+        parsed = json.loads(raw)
+    except (TypeError, ValueError):
+        return frozenset()
+    if not isinstance(parsed, list):
+        return frozenset()
+    return frozenset(s for s in parsed if isinstance(s, str) and s in ALLOWED_KEY_SCOPES)
+
+
+def normalize_requested_scopes(scopes: list[str] | None) -> list[str]:
+    """Validate requested API key scopes; defaults strictly to read-only ['read']."""
+    if scopes is None:
+        return list(DEFAULT_API_KEY_SCOPES)
+    if not scopes:
+        raise HTTPException(status_code=400, detail="scopes 不能为空；默认只读请省略或传 ['read']")
+    cleaned: list[str] = []
+    unknown: list[str] = []
+    for item in scopes:
+        if not isinstance(item, str):
+            raise HTTPException(status_code=400, detail="scopes 项必须为字符串")
+        s = item.strip()
+        if s not in ALLOWED_KEY_SCOPES:
+            unknown.append(s)
+        elif s not in cleaned:
+            cleaned.append(s)
+    if unknown:
+        raise HTTPException(
+            status_code=400,
+            detail=f"不支持的 scope: {', '.join(unknown)}；可选 {', '.join(sorted(ALLOWED_KEY_SCOPES))}",
+        )
+    return cleaned
+
+
+def parse_key_expiry(expires_at: str | None, expires_in_days: int | None) -> str | None:
+    """Resolve optional API key expiration to a UTC ISO-8601 timestamp."""
+    if expires_at is not None and expires_in_days is not None:
+        raise HTTPException(status_code=400, detail="expires_at 与 expires_in_days 不能同时传入")
+    if expires_in_days is not None:
+        if type(expires_in_days) is not int or not 1 <= expires_in_days <= MAX_API_KEY_EXPIRY_DAYS:
+            raise HTTPException(
+                status_code=400,
+                detail=f"expires_in_days 必须是 1 至 {MAX_API_KEY_EXPIRY_DAYS} 之间的整数",
+            )
+        return (datetime.now(UTC) + timedelta(days=expires_in_days)).isoformat()
+    if expires_at is None:
+        return None
+    raw = expires_at.strip()
+    if not raw:
+        raise HTTPException(status_code=400, detail="expires_at 不能为空；不设过期请省略或传 null")
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="expires_at 必须是有效的 ISO-8601 时间") from None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    dt = dt.astimezone(UTC)
+    if dt <= datetime.now(UTC):
+        raise HTTPException(status_code=400, detail="expires_at 必须晚于当前时间")
+    return dt.isoformat()
+
+
+def normalize_rate_limit(rate_limit_rpm: int | None) -> int | None:
+    if rate_limit_rpm is None:
+        return None
+    if type(rate_limit_rpm) is not int or not 1 <= rate_limit_rpm <= MAX_API_KEY_RPM:
+        raise HTTPException(
+            status_code=400,
+            detail=f"rate_limit_rpm 必须是 1 至 {MAX_API_KEY_RPM} 之间的整数",
+        )
+    return rate_limit_rpm
+
+
+def _is_key_expired(row: dict[str, Any]) -> bool:
+    raw = row.get("expires_at")
+    if not raw:
+        return False
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+    except ValueError:
+        return True  # Fail closed on malformed expiration timestamp.
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return datetime.now(UTC) >= dt.astimezone(UTC)
+
+
+def _check_key_rate_limit(state: Any, identifier: str, rpm: int | None) -> None:
+    if rpm is None or rpm <= 0:
+        return
+    now = time.monotonic()
+    with state.context_lock:
+        buckets = getattr(state, "key_rate_buckets", None)
+        if buckets is None:
+            state.key_rate_buckets = buckets = {}
+        if len(buckets) > 128:
+            for k in [key for key, dq in buckets.items() if not dq or now - dq[-1] >= 60.0]:
+                buckets.pop(k, None)
+        hits = buckets.get(identifier)
+        if hits is None:
+            hits = deque()
+            buckets[identifier] = hits
+        while hits and now - hits[0] >= 60.0:
+            hits.popleft()
+        if len(hits) >= rpm:
+            retry_after = max(1, int(60.0 - (now - hits[0])) + 1)
+            raise HTTPException(
+                status_code=429,
+                detail="API Key 请求过于频繁，已触发限流",
+                headers={"Retry-After": str(retry_after)},
+            )
+        hits.append(now)
+
+
+def require_key_scopes(
+    request: Request,
+    *required: str,
+    allow_read_all: bool = False,
+) -> None:
+    """Enforce API key scopes fail-closed for DB-issued X-API-Key requests."""
+    row = getattr(request.state, "_api_key_row", None)
+    if row is None:
+        # Static env key, unlocked local dashboard session, or explicitly trusted loopback.
+        return
+    scopes = parse_key_scopes(row.get("scopes"))
+    if allow_read_all and "read" in scopes:
+        return
+    missing = [s for s in required if s not in scopes]
+    if missing:
+        raise HTTPException(
+            status_code=403,
+            detail=f"API Key 权限不足，缺少 scope: {', '.join(missing)}",
+        )
+
+
+def require_report_scopes(request: Request, metrics: list[str] | None) -> None:
+    row = getattr(request.state, "_api_key_row", None)
+    if row is None:
+        return
+    scopes = parse_key_scopes(row.get("scopes"))
+    if "read" in scopes:
+        return
+    wanted = list(HEALTH_CONTEXT_METRICS) if metrics is None else [m for m in metrics if m in HEALTH_CONTEXT_METRICS]
+    needed = [f"read:{HEALTH_CONTEXT_METRICS[m][2]}" for m in wanted]
+    if not needed or not all(s in scopes for s in needed):
+        raise HTTPException(status_code=403, detail="API Key 权限不足，缺少请求指标对应的只读权限")
+
+
+def require_data_types_scopes(request: Request, data_types: list[str] | None, fallback_types: tuple[str, ...]) -> None:
+    row = getattr(request.state, "_api_key_row", None)
+    if row is None:
+        return
+    scopes = parse_key_scopes(row.get("scopes"))
+    if "read" in scopes:
+        return
+    wanted = list(fallback_types) if data_types is None else data_types
+    needed = [f"read:{dt}" for dt in wanted]
+    missing = [s for s in needed if s not in scopes]
+    if missing:
+        raise HTTPException(status_code=403, detail=f"API Key 权限不足，缺少 scope: {', '.join(missing)}")
+
+
 @dataclass
 class UserContext:
     """一套小米凭据对应的运行时上下文（适配器/服务/同步状态），按凭据缓存。"""
@@ -156,6 +333,7 @@ class UserContext:
     sync_running: bool = False
     close_on_idle: bool = False
     retired: bool = False
+    bound_key_ids: set[str] = field(default_factory=set)
 
 
 def _active_sync_users(state: Any) -> set[str]:
@@ -215,6 +393,112 @@ async def _drain_retired_contexts(state: Any) -> None:
     await _close_contexts(state, to_close)
 
 
+def _make_rotation_handler(
+    state: Any | None,
+    db: Database,
+    ctx: UserContext,
+    *,
+    is_default: bool = False,
+):
+    def _on_rotated(
+        new_uid: str, new_token: str, *, expected_old_token: str | None = None
+    ) -> bool:
+        old_uid = ctx.user_id
+        if new_uid != old_uid:
+            logger.warning("Refused passToken rotation persistence across mismatched accounts")
+            return False
+        if state is not None:
+            with state.context_lock:
+                is_still_default = is_default and getattr(state, "default_context", None) is ctx
+        else:
+            is_still_default = is_default
+        persisted = True
+        if is_still_default:
+            persisted = persist_default_token_rotation(
+                new_uid, new_token, expected_old_token=expected_old_token
+            )
+            if persisted and state is not None:
+                with state.context_lock:
+                    cur_creds = getattr(state, "default_credentials", None)
+                    if getattr(state, "default_context", None) is ctx and (
+                        expected_old_token is None
+                        or cur_creds is None
+                        or cur_creds[1] in (expected_old_token, new_token)
+                    ):
+                        state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
+        if state is None:
+            return persisted
+        secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        with db._write_lock:
+            with state.context_lock:
+                if ctx.retired:
+                    return False
+                key_ids = list(ctx.bound_key_ids)
+            updated_any = False
+            if key_ids:
+                with db._get_connection() as conn:
+                    for kid in key_ids:
+                        row = conn.execute(
+                            "SELECT revoked, user_id FROM api_keys WHERE key = ?", (kid,)
+                        ).fetchone()
+                        if row is None or row["revoked"] or row["user_id"] != old_uid:
+                            continue
+                        if expected_old_token is not None:
+                            hit, cached = (
+                                secret_cache.get(kid) if secret_cache is not None else (False, None)
+                            )
+                            current_secret = cached if hit else load_api_key_secret(kid)
+                            if current_secret is not None and current_secret not in (
+                                expected_old_token, new_token
+                            ):
+                                continue
+                        if store_api_key_secret(kid, new_token):
+                            updated_any = True
+                            if secret_cache is not None:
+                                secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
+            with state.context_lock:
+                contexts_map = getattr(state, "contexts", None)
+                active_default = getattr(state, "default_context", None) is ctx
+                if (
+                    contexts_map is not None
+                    and not ctx.retired
+                    and (ctx.bound_key_ids or active_default)
+                    and (not is_still_default or persisted)
+                ):
+                    new_key = _context_cache_key(new_uid, new_token, ctx.region)
+                    old_keys = [k for k, v in contexts_map.items() if v is ctx]
+                    if old_keys:
+                        for k in old_keys:
+                            contexts_map.pop(k, None)
+                        colliding = contexts_map.get(new_key)
+                        if colliding is not None and colliding is not ctx:
+                            if colliding.user_id == ctx.user_id and colliding.region == ctx.region:
+                                ctx.bound_key_ids.update(colliding.bound_key_ids)
+                                colliding.retired = True
+                                retired = getattr(state, "retired_contexts", None)
+                                if retired is not None:
+                                    retired.append(colliding)
+                            else:
+                                return persisted
+                        contexts_map[new_key] = ctx
+            return persisted or updated_any
+
+    return _on_rotated
+
+
+def _attach_rotation_handler(
+    adapter: Any,
+    state: Any | None,
+    db: Database,
+    ctx: UserContext,
+    *,
+    is_default: bool = False,
+) -> None:
+    setter = getattr(adapter, "set_token_rotation_handler", None)
+    if callable(setter):
+        setter(_make_rotation_handler(state, db, ctx, is_default=is_default))
+
+
 def _build_context(db: Database, config, user_id: str, pass_token: str, region: str) -> UserContext:
     adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=region)
     adapter.http_timeout = config.http_timeout_seconds
@@ -227,6 +511,17 @@ def _build_context(db: Database, config, user_id: str, pass_token: str, region: 
         sync_service=SyncService(adapter, db, config.default_lookback_days, config.sync_chunk_days),
         query_service=AnalyticsService(db, user_id),
     )
+
+
+async def _wal_cleanup_retry_loop(db: Database, stop_event: asyncio.Event, interval: float) -> None:
+    while not stop_event.is_set():
+        try:
+            await asyncio.wait_for(stop_event.wait(), timeout=interval)
+            return
+        except TimeoutError:
+            pass
+        with suppress(Exception):
+            await asyncio.to_thread(retry_pending_secret_cleanup, db)
 
 
 def _migrate_key_secrets(db: Database) -> None:
@@ -275,6 +570,7 @@ async def lifespan(app: FastAPI):
         default_context = UserContext(DEMO_USER_ID, "cn", query_service=AnalyticsService(db, DEMO_USER_ID))
     elif user_id and pass_token:
         default_context = _build_context(db, config, user_id, pass_token, config.region)
+        _attach_rotation_handler(default_context.adapter, app.state, db, default_context, is_default=True)
         default_credentials = _context_cache_key(user_id, pass_token, config.region)
 
     app.state.config = config
@@ -298,9 +594,23 @@ async def lifespan(app: FastAPI):
     app.state.secret_cache = TTLCache("api_secrets", max_entries=128)
     app.state.response_cache = _new_response_cache()
     app.state.key_last_touched = {}
+    app.state.key_rate_buckets = {}
+    cleanup_stop = asyncio.Event()
+    cleanup_task = (
+        None
+        if demo
+        else asyncio.create_task(
+            _wal_cleanup_retry_loop(db, cleanup_stop, WAL_CLEANUP_RETRY_INTERVAL_SECONDS)
+        )
+    )
     try:
         yield
     finally:
+        cleanup_stop.set()
+        if cleanup_task is not None:
+            cleanup_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await cleanup_task
         try:
             tasks = [e.get("task") for e in app.state.sync_tasks.values() if e.get("task")]
             for task in tasks:
@@ -360,6 +670,10 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     # 浏览器打开仪表盘壳页面、本机会话引导端点与容器 liveness 探针本身不含健康数据
     if (
         (
+            request.method in ("GET", "HEAD")
+            and request.url.path.startswith("/static/v/")
+        )
+        or (
             request.method == "GET"
             and (
                 request.url.path in ("/dashboard", "/healthz", "/api/auth/session")
@@ -394,7 +708,11 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, x_api_key)
     if row is None or row["revoked"]:
         raise HTTPException(status_code=401, detail="Invalid API key")
-    request.state._api_key_row = dict(row)
+    row_dict = dict(row)
+    if _is_key_expired(row_dict):
+        raise HTTPException(status_code=401, detail="API key expired")
+    _check_key_rate_limit(request.app.state, row_dict.get("key") or api_key_id(x_api_key), row_dict.get("rate_limit_rpm"))
+    request.state._api_key_row = row_dict
 
 
 def _resolve_context(request: Request) -> UserContext:
@@ -440,15 +758,23 @@ def _resolve_context(request: Request) -> UserContext:
                         default_ctx = getattr(state, "default_context", None)
                         if default_ctx is not None and getattr(state, "default_credentials", None) == cache_key:
                             ctx = default_ctx
+                            ctx.bound_key_ids.add(identifier)
                         else:
                             ctx = _build_context(state.db, state.config, row["user_id"], pass_token, row["region"])
+                            ctx.bound_key_ids.add(identifier)
+                            _attach_rotation_handler(ctx.adapter, state, state.db, ctx)
                         state.contexts[cache_key] = ctx
                         _evict_excess_contexts_locked(state)
         with state.context_lock:
+            ctx.bound_key_ids.add(identifier)
             if isinstance(state.contexts, OrderedDict) and state.contexts.get(cache_key) is ctx:
                 state.contexts.move_to_end(cache_key)
             now_mono = time.monotonic()
             touched = state.key_last_touched
+            if len(touched) > 512:
+                cutoff = now_mono - LAST_USED_TOUCH_INTERVAL_SECONDS * 2
+                for k in [key for key, ts in touched.items() if ts < cutoff]:
+                    touched.pop(k, None)
             should_touch = now_mono - touched.get(identifier, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
             if should_touch:
                 touched[identifier] = now_mono

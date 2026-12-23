@@ -24,12 +24,12 @@
 .trend-toolbar { display: flex; flex-wrap: wrap; gap: 14px 18px; align-items: end; margin-bottom: 16px; }
 .trend-note { font-size: 12.5px; margin-top: 8px; }
 .meta-strip {
-  display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap;
-  padding: 5px 12px; border-radius: 999px; font-size: 12px; color: var(--text-2);
+  display: inline-flex; align-items: flex-start; gap: 8px; flex-wrap: nowrap; max-width: 100%;
+  padding: 6px 12px; border-radius: 16px; font-size: 12px; line-height: 1.45; color: var(--text-2);
   background: color-mix(in srgb, var(--surface-2) 84%, var(--line)); border: 1px solid var(--line);
 }
 .meta-dot {
-  width: 7px; height: 7px; border-radius: 50%; flex: none;
+  width: 7px; height: 7px; border-radius: 50%; flex: none; margin-top: 5px;
   background: var(--c, var(--accent)); box-shadow: 0 0 0 3px color-mix(in srgb, var(--c, var(--accent)) 18%, transparent);
 }
 .trend-stats {
@@ -189,6 +189,8 @@
 .seg button:active { transform: scale(.95); }
 .seg button[aria-pressed="true"] { background: var(--lens); color: var(--accent); box-shadow: var(--bevel), 0 2px 6px rgba(23, 39, 72, .12); }
 :root[data-theme="dark"] .seg button[aria-pressed="true"] { background: color-mix(in srgb, var(--surface-3) 86%, var(--accent) 14%); color: #ffb387; }
+/* The topbar range selector renders its own sliding ::before lens; never stack a second pill background on top. */
+:root[data-theme="dark"] .topbar-tools .seg button[aria-pressed="true"] { background: none; box-shadow: none; color: #ffb387; }
 .maintenance summary {
   cursor: pointer; font-weight: 620; list-style: none; display: flex; align-items: center; justify-content: space-between;
 }

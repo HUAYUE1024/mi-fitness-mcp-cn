@@ -617,7 +617,7 @@ def test_v10_to_v11_upgrade_preserves_multi_account_data_and_creates_sync_failur
         assert reader.execute("SELECT COUNT(*) FROM daily_activity").fetchone()[0] == 2
         with closing(Database(db_path)) as db:
             with db._get_connection() as conn:
-                assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 11
+                assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
                 assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sync_failures'").fetchone()
             assert db.count("daily_activity", "acct_a", "2026-12-01", "2026-12-31") == 1
             assert db.count("daily_activity", "acct_b", "2026-12-01", "2026-12-31") == 1

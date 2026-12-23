@@ -270,10 +270,14 @@ class MiFitnessCloudAdapter(
         region: str = "ru",
         *,
         max_concurrency: int | None = None,
+        on_token_rotated: Callable[[str, str], None] | None = None,
     ):
         self.user_id = user_id
         self.pass_token = pass_token
         self.region = region.strip().lower() if isinstance(region, str) else region
+        self._on_token_rotated = on_token_rotated
+        self._persisted_token: str | None = pass_token
+        self.last_token_persist_error: str | None = None
         self._cookies = ""
         self._ssecurity = b""
         self._client: httpx.AsyncClient | None = None
@@ -284,6 +288,7 @@ class MiFitnessCloudAdapter(
         self._reauth_lock = asyncio.Lock()
         self._auth_epoch = 0
         self._cooldown_until = _LONG_COOLDOWNS.get(user_id or "")[1] or 0.0
+        self.last_retry_after: float | None = None
         self._max_concurrency = max_concurrency or _env_concurrency()
         self._request_sem: tuple[int, asyncio.Semaphore] | None = None
         self._cloud_cache = TTLCache("cloud", budget=(_RAW_PAGE_CACHE_BYTES, _raw_page_weight))
@@ -421,6 +426,36 @@ class MiFitnessCloudAdapter(
         async with self._reauth_lock:
             return self.is_connected()
 
+    def set_token_rotation_handler(self, callback: Callable[..., Any] | None) -> None:
+        self._on_token_rotated = callback
+
+    async def _notify_token_rotated(self, user_id: str, old_token: str, new_token: str) -> None:
+        callback = self._on_token_rotated
+        if callback is None:
+            return
+        try:
+            import inspect
+
+            def _invoke() -> Any:
+                try:
+                    sig = inspect.signature(callback)
+                except (TypeError, ValueError):
+                    return callback(user_id, new_token)
+                params = sig.parameters
+                if "expected_old_token" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    return callback(user_id, new_token, expected_old_token=old_token)
+                return callback(user_id, new_token)
+
+            persisted = await asyncio.to_thread(_invoke)
+            if persisted is not False:
+                self._persisted_token = new_token
+            self.last_token_persist_error = None
+        except Exception as exc:
+            self.last_token_persist_error = type(exc).__name__
+            logger.warning("Failed to persist rotated passToken (%s)", type(exc).__name__)
+
     def get_user_id(self) -> str | None:
         return self.user_id
 
@@ -465,9 +500,13 @@ class MiFitnessCloudAdapter(
                 ]
                 if not new_token or not new_security or not cookie_parts:
                     raise RuntimeError("Xiaomi login returned incomplete session credentials")
+                needs_persist = new_token != self._persisted_token
+                old_token = self._persisted_token if self._persisted_token is not None else pass_token
                 self.pass_token, self.user_id, self._ssecurity, self._cookies = (
                     new_token, new_user, new_security, "; ".join(cookie_parts)
                 )
+                if needs_persist:
+                    await self._notify_token_rotated(new_user, old_token, new_token)
                 return
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc
@@ -516,7 +555,13 @@ class MiFitnessCloudAdapter(
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             return
+        self.last_retry_after = seconds
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + min(seconds, MAX_RETRY_AFTER_SECONDS))
+
+    def cooldown_remaining_seconds(self) -> float:
+        long_until = _LONG_COOLDOWNS.get(self.user_id or "")[1] or 0.0
+        until = max(self._cooldown_until, long_until)
+        return max(0.0, until - time.monotonic())
 
     async def _wait_for_request_session(self, epoch: int) -> bool:
         """Wait for cooldown and pending refresh before signing a new request."""
@@ -623,7 +668,8 @@ class MiFitnessCloudAdapter(
                         except OverflowError:
                             resume = "beyond representable UTC dates"
                         raise MiFitnessRateLimitError(
-                            f"Retry-After exceeds 300s; retry no earlier than {resume}"
+                            f"Retry-After exceeds 300s; retry no earlier than {resume}",
+                            retry_after=retry_after,
                         ) from None
                     base_wait = (
                         retry_after
