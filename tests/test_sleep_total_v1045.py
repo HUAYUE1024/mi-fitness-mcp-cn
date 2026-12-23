@@ -517,7 +517,7 @@ def test_legacy_v11_rows_are_not_rewritten_and_stay_compatible(tmp_path):
     db_path = tmp_path / "legacy.db"
     with closing(Database(db_path)) as db:
         with db._get_connection() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 11
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
         # Simulate legacy DB rows stored by v1.0.4: one main (is_nap=0) + one heuristic nap (is_nap=1).
         db.upsert(
             "sleep",

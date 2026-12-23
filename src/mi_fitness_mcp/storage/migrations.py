@@ -17,10 +17,15 @@ from .schema import TABLES, Table
 logger = logging.getLogger(__name__)
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 11  # Persistent sync_failures table for gap-safe cursor continuity and atomic partial writes.
+SCHEMA_VERSION = 12  # Persistent API key scopes/expiry/rate limits for fail-closed policy enforcement.
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
+_API_KEY_POLICY_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("scopes", 'TEXT NOT NULL DEFAULT \'["read"]\''),
+    ("expires_at", "TEXT"),
+    ("rate_limit_rpm", "INTEGER"),
+)
 REQUIRED_TABLES: frozenset[str] = frozenset(
     {
         *(t.name for t in TABLES.values()),
@@ -118,6 +123,26 @@ def reopen_recent_days(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE sync_days SET closed=0 WHERE day > ?", (cutoff.isoformat(),))
 
 
+def retry_pending_secret_cleanup(db) -> bool:
+    """Retry deferred WAL secret truncation if a pending marker still exists.
+
+    Returns True when a pending cleanup completed cleanly, False when idle or still busy.
+    """
+    with db._get_connection() as conn:
+        if not conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='secret_cleanup'"
+        ).fetchone():
+            return False
+        if not conn.execute("SELECT 1 FROM secret_cleanup WHERE id=1").fetchone():
+            return False
+        try:
+            finish_secret_cleanup(conn)
+            return True
+        except RuntimeError as exc:
+            logger.warning("%s（将在后台定期重试）", exc)
+            return False
+
+
 class StorageMigrations:
     def _finish_cleanup_if_allowed(self, conn: sqlite3.Connection) -> None:
         try:
@@ -197,10 +222,19 @@ class StorageMigrations:
                     region TEXT NOT NULL DEFAULT 'cn',
                     created_at TEXT NOT NULL,
                     last_used_at TEXT,
-                    revoked INTEGER NOT NULL DEFAULT 0
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    scopes TEXT NOT NULL DEFAULT '["read"]',
+                    expires_at TEXT,
+                    rate_limit_rpm INTEGER
                 )
                 """
             )
+            existing_key_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(api_keys)")
+            }
+            for col_name, col_def in _API_KEY_POLICY_COLUMNS:
+                if col_name not in existing_key_cols:
+                    conn.execute(f"ALTER TABLE api_keys ADD COLUMN {col_name} {col_def}")
             conn.execute("""
                 CREATE TABLE IF NOT EXISTS sync_days (
                     user_id TEXT NOT NULL, data_type TEXT NOT NULL, day TEXT NOT NULL,

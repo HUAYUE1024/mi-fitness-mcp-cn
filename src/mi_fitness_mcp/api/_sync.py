@@ -162,6 +162,7 @@ async def _background_sync(app: FastAPI, sync_id: str, ctx: contexts.UserContext
 @router.post("/api/sync")
 async def post_sync(req: SyncRequest, request: Request) -> dict:
     """触发一次同步。不传日期则按增量游标/最近30天回溯；长任务建议 background=true。"""
+    contexts.require_key_scopes(request, "sync")
     for value, name in ((req.start_date, "start_date"), (req.end_date, "end_date")):
         if value is not None:
             validate_date(value, name)
@@ -215,6 +216,7 @@ async def post_sync(req: SyncRequest, request: Request) -> dict:
 
 @router.get("/api/sync/{sync_id}")
 async def get_sync_status(sync_id: str, request: Request) -> dict:
+    contexts.require_key_scopes(request, "sync")
     entry = request.app.state.sync_tasks.get(sync_id)
     if entry is None:
         raise HTTPException(status_code=404, detail="Unknown sync_id")

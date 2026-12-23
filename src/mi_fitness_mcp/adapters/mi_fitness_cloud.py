@@ -270,10 +270,13 @@ class MiFitnessCloudAdapter(
         region: str = "ru",
         *,
         max_concurrency: int | None = None,
+        on_token_rotated: Callable[[str, str], None] | None = None,
     ):
         self.user_id = user_id
         self.pass_token = pass_token
         self.region = region.strip().lower() if isinstance(region, str) else region
+        self._on_token_rotated = on_token_rotated
+        self.last_token_persist_error: str | None = None
         self._cookies = ""
         self._ssecurity = b""
         self._client: httpx.AsyncClient | None = None
@@ -421,6 +424,20 @@ class MiFitnessCloudAdapter(
         async with self._reauth_lock:
             return self.is_connected()
 
+    def set_token_rotation_handler(self, callback: Callable[[str, str], None] | None) -> None:
+        self._on_token_rotated = callback
+
+    async def _notify_token_rotated(self, user_id: str, new_token: str) -> None:
+        callback = self._on_token_rotated
+        if callback is None:
+            return
+        try:
+            await asyncio.to_thread(callback, user_id, new_token)
+            self.last_token_persist_error = None
+        except Exception as exc:
+            self.last_token_persist_error = type(exc).__name__
+            logger.warning("Failed to persist rotated passToken (%s)", type(exc).__name__)
+
     def get_user_id(self) -> str | None:
         return self.user_id
 
@@ -465,9 +482,12 @@ class MiFitnessCloudAdapter(
                 ]
                 if not new_token or not new_security or not cookie_parts:
                     raise RuntimeError("Xiaomi login returned incomplete session credentials")
+                rotated = new_token != pass_token
                 self.pass_token, self.user_id, self._ssecurity, self._cookies = (
                     new_token, new_user, new_security, "; ".join(cookie_parts)
                 )
+                if rotated:
+                    await self._notify_token_rotated(new_user, new_token)
                 return
             except (httpx.TimeoutException, httpx.NetworkError) as exc:
                 last_exc = exc

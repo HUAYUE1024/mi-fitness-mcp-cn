@@ -12,7 +12,7 @@ from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
 from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
-from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
+from mi_fitness_mcp.constants import DATA_TYPES, MAX_SQLITE_LIMIT
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -107,6 +107,7 @@ Date = Annotated[str, Query(description="YYYY-MM-DD", pattern=r"^\d{4}-\d{2}-\d{
 
 @router.get("/api/summary")
 async def get_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    contexts.require_key_scopes(request, "read:daily_activity", allow_read_all=True)
     return await _cached_json(
         request,
         "summary",
@@ -131,6 +132,7 @@ async def get_metric_series(
         raise HTTPException(status_code=400, detail=f"granularity 必须是 {list(GRANULARITIES)} 之一")
     if aggregation is not None and aggregation not in AGGREGATIONS:
         raise HTTPException(status_code=400, detail=f"aggregation 必须是 {list(AGGREGATIONS)} 之一")
+    contexts.require_key_scopes(request, f"read:{SERIES_METRICS[metric][0]}", allow_read_all=True)
 
     def compute(qs: AnalyticsService) -> dict:
         series, evidence = qs.get_metric_series_with_evidence(metric, start_date, end_date, granularity, aggregation)
@@ -155,6 +157,7 @@ async def get_metric_series(
 async def get_heart_rate(
     request: Request, start_date: Date, end_date: Date, sample_type: str | None = None, limit: int | None = None
 ) -> Response:
+    contexts.require_key_scopes(request, "read:heart_rate", allow_read_all=True)
     checked_limit = _check_limit(limit)
     return await _cached_json(
         request,
@@ -167,6 +170,7 @@ async def get_heart_rate(
 
 @router.get("/api/sleep")
 async def get_sleep(request: Request, start_date: Date, end_date: Date, include_naps: bool = True) -> Response:
+    contexts.require_key_scopes(request, "read:sleep", allow_read_all=True)
     return await _cached_json(
         request,
         "sleep",
@@ -185,6 +189,7 @@ async def get_workouts(
     min_duration: int | None = None,
     min_distance_km: float | None = None,
 ) -> Response:
+    contexts.require_key_scopes(request, "read:workouts", allow_read_all=True)
     return await _cached_json(
         request,
         "workouts",
@@ -210,6 +215,7 @@ async def get_body_measurements(
     metrics: Annotated[list[str] | None, Query()] = None,
     latest_only: bool = False,
 ) -> Response:
+    contexts.require_key_scopes(request, "read:body_measurements", allow_read_all=True)
     return await _cached_json(
         request,
         "body_measurements",
@@ -221,6 +227,7 @@ async def get_body_measurements(
 
 @router.get("/api/spo2")
 async def get_spo2(request: Request, start_date: Date, end_date: Date, limit: int | None = None) -> Response:
+    contexts.require_key_scopes(request, "read:spo2", allow_read_all=True)
     checked_limit = _check_limit(limit)
     return await _cached_json(
         request,
@@ -237,6 +244,7 @@ async def get_stress(
 ) -> Response:
     if level and level not in STRESS_LEVELS:
         raise HTTPException(status_code=400, detail=f"level 必须是 {STRESS_LEVELS} 之一")
+    contexts.require_key_scopes(request, "read:stress", allow_read_all=True)
     checked_limit = _check_limit(limit)
     return await _cached_json(
         request,
@@ -251,6 +259,7 @@ async def get_stress(
 async def get_abnormal_heart_beat(
     request: Request, start_date: Date, end_date: Date, limit: int | None = None
 ) -> Response:
+    contexts.require_key_scopes(request, "read:abnormal_heart_beat", allow_read_all=True)
     checked_limit = _check_limit(limit)
     return await _cached_json(
         request,
@@ -266,6 +275,7 @@ async def get_coverage(
     request: Request, data_types: Annotated[list[str] | None, Query()] = None, include_fields: bool = False,
     start_date: Date | None = None, end_date: Date | None = None,
 ) -> Response:
+    contexts.require_data_types_scopes(request, data_types, DATA_TYPES)
     params = {"data_types": data_types, "include_fields": include_fields, "start_date": start_date, "end_date": end_date}
     cache_params = {**params, **({"_today": local_today_str()} if end_date is None else {})}
     return await _cached_json(request, "coverage", cache_params, end_date, lambda qs: _listing(qs.get_data_coverage(**params)))
@@ -277,6 +287,7 @@ async def get_coverage(
 @router.get("/api/overview")
 async def get_overview(request: Request, date: str | None = None) -> Response:
     """某天（默认今天）的健康快照：当日数据、昨晚睡眠、最新心率/血氧/压力/体重与近 7 天均值。"""
+    contexts.require_key_scopes(request, "read")
     if date is not None:
         validate_date(date, "date")
     target_date = date or local_today_str()
@@ -292,6 +303,7 @@ async def get_overview(request: Request, date: str | None = None) -> Response:
 @router.get("/api/dashboard")
 async def get_dashboard(request: Request, start_date: Date, end_date: Date, compact: bool = False) -> Response:
     """总览页一次读取。compact 仅保留首页展示的报告指标和步数基线。"""
+    contexts.require_key_scopes(request, "read")
     def compute(qs: AnalyticsService) -> dict:
         report = (
             {"metrics": qs.get_dashboard_metrics(start_date, end_date)}
@@ -324,6 +336,7 @@ async def get_dashboard(request: Request, start_date: Date, end_date: Date, comp
 @router.get("/api/personal-insights")
 async def personal_insights(request: Request, end_date: Date | None = None, window: int = 30) -> Response:
     """指定日（默认昨天）与此前 30 或 90 天个人均值比较，并返回配对天数和本地相关性。"""
+    contexts.require_key_scopes(request, "read")
     cache_params = {"end_date": end_date, "window": window, **({"_today": local_today_str()} if end_date is None else {})}
     return await _cached_json(
         request, "personal_insights", cache_params, end_date,
@@ -341,6 +354,7 @@ async def get_report(
         raise HTTPException(400, "unknown report parameter")
     if sleep_scope not in ("main", "total"):
         raise HTTPException(400, "sleep_scope 必须是 main 或 total")
+    contexts.require_report_scopes(request, [m.strip() for m in metrics.split(",")] if metrics is not None else None)
     return await _cached_json(
         request,
         "report",
@@ -359,6 +373,7 @@ async def get_sleep_summary(
     request: Request, start_date: Date, end_date: Date, include_daily: bool = False,
     include_timeline: bool = False,
 ) -> Response:
+    contexts.require_key_scopes(request, "read:sleep", allow_read_all=True)
     return await _cached_json(
         request,
         "sleep_summary",
@@ -370,6 +385,7 @@ async def get_sleep_summary(
 
 @router.get("/api/heart-rate-summary")
 async def get_heart_rate_summary(request: Request, start_date: Date, end_date: Date) -> Response:
+    contexts.require_key_scopes(request, "read:heart_rate", allow_read_all=True)
     return await _cached_json(
         request,
         "heart_rate_summary",
@@ -382,6 +398,7 @@ async def get_heart_rate_summary(request: Request, start_date: Date, end_date: D
 @router.get("/api/records")
 async def get_records(request: Request, step_goal: int = Query(8000, ge=1)) -> Response:
     """历史个人纪录与步数目标连续达成天数。"""
+    contexts.require_key_scopes(request, "read")
     return await _cached_json(
         request,
         "records",
@@ -399,6 +416,7 @@ async def get_gaps(
     data_types: Annotated[list[str] | None, Query()] = None,
 ) -> Response:
     """区间内缺数据的日期（合并为连续区间）。"""
+    contexts.require_data_types_scopes(request, data_types, ("daily_activity", "heart_rate", "sleep", "spo2", "stress"))
     return await _cached_json(
         request,
         "gaps",
@@ -489,6 +507,7 @@ async def export_data(
         raise HTTPException(status_code=400, detail=f"data_type 必须是 {sorted(EXPORT_SOURCES)} 之一")
     if format not in ("json", "csv"):
         raise HTTPException(status_code=400, detail="format 必须是 json 或 csv")
+    contexts.require_key_scopes(request, f"read:{data_type}", allow_read_all=True)
     ctx = await contexts._resolve_context_async(request)
     qs = ctx.query_service
     if qs is None:
