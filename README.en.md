@@ -57,7 +57,7 @@ Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this direct
 3. Configure access keys and start one instance. The first normal database open upgrades v9 offline, preserving records, cursors and issued keys. It reopens recent sync evidence and adds an Agent sync budget. Existing v10 is not upgraded again. If checkpointing is busy after commit, close other connections and complete the checkpoint; do not delete the WAL.
 4. Confirm both versions are 10 via `doctor --offline` or `/api/info`. To downgrade, stop services and restore the matching pre-upgrade snapshot. [All changes](CHANGELOG.md).
 
-**Calendar:** set `MI_FITNESS_TIMEZONE` to an IANA name, then restart. Otherwise reports use `config.json` → `timezone`, default UTC. Compose defaults to Asia/Shanghai; demo ignores local config. This changes date boundaries, coverage and freshness, not stored device dates or daily totals.
+**Calendar & timezone migration:** set `MI_FITNESS_TIMEZONE` to an explicit IANA name (e.g., `Asia/Shanghai`), then restart. Otherwise reports use `config.json` → `timezone`, default `UTC`. Compose defaults to `Asia/Shanghai`; demo ignores local config. Changing timezone adjusts date boundaries, coverage, and freshness without guessing the timezone of legacy naive rows or rewriting historical records. When legacy naive and aware sleep records overlap, aggregation deduplicates conservatively and sets `mixed_timezone_detected` / `overlap_uncertain` — re-sync those dates if you need verified offsets.
 
 To run without a checkout:
 
@@ -114,7 +114,11 @@ uv tool install --force "mi-fitness-mcp[all]==1.0.3"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
-**Unreleased main only:** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
+**Local single-user unlock (released):** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
+
+> **Reverse-proxy port isolation:** When running behind a reverse proxy, bind the upstream service to a dedicated loopback/internal port reachable only by the proxy so direct and proxied traffic do not share the same trusted peer; **never** enable `MI_FITNESS_TRUST_LOOPBACK=1` behind a proxy. External API keys now default to read-only (`["read"]`); triggering `/api/sync` requires explicit `"sync"` scope.
+
+> **Remote integration scope:** Port `8321` serves the Web dashboard and REST API, **not** Streamable HTTP MCP. MCP currently supports local stdio transport only (`mi-fitness-mcp serve`).
 
 **v1.0.3 and static-key mode:** set a strong `MI_FITNESS_API_KEY` and enter it in Access. A valid issued key is also accepted via `X-API-Key`. Non-loopback binds (including Docker) require the static key at startup. Data, docs and OpenAPI are gated even on localhost. Only on a single-user machine **without a proxy** and no static key, `MI_FITNESS_TRUST_LOOPBACK=1` opts into headerless direct loopback (default only for `--demo` or `MI_FITNESS_DEMO=1`, disabled with explicit `MI_FITNESS_TRUST_LOOPBACK=0`). Both peer and Host must be local, with no Forwarded, X-Forwarded-*, Via, X-Real-IP, CF-Connecting-IP or True-Client-IP. A headerless local proxy may look identical; never enable this exception behind one.
 
@@ -127,11 +131,11 @@ Alternatively, choose password login on your own local dashboard, or use the CLI
 ```bash
 mi-fitness-mcp login --region cn        # Choose the region used by your account
 mi-fitness-mcp doctor                   # Verify connectivity
-mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Unreleased main: read-only privacy-safe sleep diagnostic
+mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Read-only privacy-safe sleep diagnostic
 mi-fitness-mcp sync --start-date 2026-01-01 -v
 ```
 
-**Unreleased `main` additions (not in v1.0.3):** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, and `stored_but_filtered` (nap-only or UTC timezone skew).
+**Diagnostics & coverage:** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, `cloud_error`, `schema_incompatible`, `database_corrupted`, `missing_tables`, and `stored_but_filtered`. Evidence separates recency (`stale` / `freshness`) from coverage (`completeness`).
 
 ---
 

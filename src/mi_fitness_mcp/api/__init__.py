@@ -14,7 +14,10 @@
 POST /api/auth/qr/start 生成二维码 → 扫码确认 → GET /api/auth/qr/poll 轮询到 confirmed 并自动发放 Key。
 """
 
+import hashlib
 import logging
+import mimetypes
+import re
 from functools import cache
 from pathlib import Path
 from typing import Any
@@ -22,7 +25,7 @@ from typing import Any
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.middleware.gzip import GZipMiddleware
@@ -59,8 +62,39 @@ _BASE_SECURITY_HEADERS = (
 )
 
 
+_ASSET_VERSION_RE = re.compile(r"^[a-f0-9]{12}$")
+_STATIC_VERSION_CACHE: tuple[tuple[tuple[str, int, int], ...], str, str] | None = None
+
+
+def _static_version_and_sig() -> str:
+    """Compute a content-hash version bound to build_commit + all static files (auto-updates on change)."""
+    global _STATIC_VERSION_CACHE
+    static_dir = WEB_ASSETS_DIR / "static"
+    commit = build_commit() or __version__
+    if not static_dir.is_dir():
+        return hashlib.sha256(f"{__version__}:{commit}".encode()).hexdigest()[:12]
+    entries = []
+    for path in sorted(p for p in static_dir.rglob("*") if p.is_file()):
+        st = path.stat()
+        entries.append((path.relative_to(static_dir).as_posix(), st.st_mtime_ns, st.st_size))
+    sig = tuple(entries)
+    cached = _STATIC_VERSION_CACHE
+    if cached is not None and cached[0] == sig and cached[1] == commit:
+        return cached[2]
+    h = hashlib.sha256()
+    h.update(f"{__version__}:{commit}\n".encode())
+    for rel, _, _ in sig:
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update((static_dir / rel).read_bytes())
+        h.update(b"\0")
+    digest = h.hexdigest()[:12]
+    _STATIC_VERSION_CACHE = (sig, commit, digest)
+    return digest
+
+
 @cache
-def _dashboard_html_bytes() -> bytes:
+def _dashboard_html_template() -> bytes:
     template = WEB_ASSETS_DIR / "templates" / "index.html"
     if template.is_file():
         return template.read_bytes()
@@ -68,7 +102,12 @@ def _dashboard_html_bytes() -> bytes:
 
 
 def _dashboard_html() -> HTMLResponse:
-    return HTMLResponse(content=_dashboard_html_bytes())
+    version = _static_version_and_sig()
+    html = _dashboard_html_template().decode("utf-8")
+    # Rewrite /static/... URLs to /static/v/<hash>/... so CSS, vendor Chart.js,
+    # app.js, and every relative ES module import/lazy view automatically bust cache on upgrade.
+    versioned = html.replace('"/static/', f'"/static/v/{version}/')
+    return HTMLResponse(content=versioned)
 
 
 app = FastAPI(
@@ -148,8 +187,9 @@ class LocalSecurityMiddleware:
                 )(scope, receive, send)
                 return
         no_store = is_docs or path in ("/", "/dashboard") or path.startswith("/api/")
-        immutable_vendor = not no_store and path.startswith("/static/vendor/")
-        revalidate_static = not no_store and not immutable_vendor and path.startswith("/static/")
+        versioned_static = not no_store and path.startswith("/static/v/")
+        immutable_vendor = not no_store and not versioned_static and path.startswith("/static/vendor/")
+        revalidate_static = not no_store and not versioned_static and not immutable_vendor and path.startswith("/static/")
 
         async def send_with_headers(message):
             if message["type"] != "http.response.start":
@@ -199,6 +239,35 @@ app.add_middleware(_SelectiveGZipMiddleware, minimum_size=500, compresslevel=5)
 app.add_middleware(LocalSecurityMiddleware)
 
 _STATIC_DIR = WEB_ASSETS_DIR / "static"
+
+
+@app.get("/static/v/{asset_version}/{asset_path:path}", include_in_schema=False)
+async def serve_versioned_static(asset_version: str, asset_path: str) -> Response:
+    """Serve static assets under a content-hash path so upgrades load immediately without hard refresh."""
+    if not _ASSET_VERSION_RE.fullmatch(asset_version) or not _STATIC_DIR.is_dir():
+        raise HTTPException(status_code=404, detail="Not found")
+    root_dir = _STATIC_DIR.resolve()
+    target = (root_dir / asset_path).resolve()
+    if not target.is_relative_to(root_dir) or not target.is_file():
+        raise HTTPException(status_code=404, detail="Not found")
+    current_version = _static_version_and_sig()
+    cache_control = (
+        "public, max-age=31536000, immutable"
+        if asset_version == current_version
+        else "public, max-age=0, must-revalidate"
+    )
+    media_type, _ = mimetypes.guess_type(target.name)
+    if target.suffix == ".js":
+        media_type = "text/javascript"
+    elif target.suffix == ".svg":
+        media_type = "image/svg+xml"
+    return FileResponse(
+        path=target,
+        media_type=media_type or "application/octet-stream",
+        headers={"Cache-Control": cache_control},
+    )
+
+
 if _STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
 

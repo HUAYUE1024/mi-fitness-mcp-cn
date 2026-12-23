@@ -287,6 +287,7 @@ class MiFitnessCloudAdapter(
         self._reauth_lock = asyncio.Lock()
         self._auth_epoch = 0
         self._cooldown_until = _LONG_COOLDOWNS.get(user_id or "")[1] or 0.0
+        self.last_retry_after: float | None = None
         self._max_concurrency = max_concurrency or _env_concurrency()
         self._request_sem: tuple[int, asyncio.Semaphore] | None = None
         self._cloud_cache = TTLCache("cloud", budget=(_RAW_PAGE_CACHE_BYTES, _raw_page_weight))
@@ -536,7 +537,13 @@ class MiFitnessCloudAdapter(
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             return
+        self.last_retry_after = seconds
         self._cooldown_until = max(self._cooldown_until, time.monotonic() + min(seconds, MAX_RETRY_AFTER_SECONDS))
+
+    def cooldown_remaining_seconds(self) -> float:
+        long_until = _LONG_COOLDOWNS.get(self.user_id or "")[1] or 0.0
+        until = max(self._cooldown_until, long_until)
+        return max(0.0, until - time.monotonic())
 
     async def _wait_for_request_session(self, epoch: int) -> bool:
         """Wait for cooldown and pending refresh before signing a new request."""
@@ -643,7 +650,8 @@ class MiFitnessCloudAdapter(
                         except OverflowError:
                             resume = "beyond representable UTC dates"
                         raise MiFitnessRateLimitError(
-                            f"Retry-After exceeds 300s; retry no earlier than {resume}"
+                            f"Retry-After exceeds 300s; retry no earlier than {resume}",
+                            retry_after=retry_after,
                         ) from None
                     base_wait = (
                         retry_after

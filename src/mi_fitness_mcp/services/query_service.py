@@ -130,9 +130,20 @@ def metric_evidence(
     historical = (today - last).days > 1
     reference = last if historical else today
     age = (reference - date.fromisoformat(data_through)).days if data_through else None
+    quality = _quality_label(coverage)
+    if coverage.get("future_days") == coverage["days_in_range"]:
+        completeness = "future"
+    elif not coverage["observed_days"]:
+        completeness = "empty"
+    else:
+        eligible = coverage["days_in_range"] - coverage.get("not_applicable_days", 0)
+        completeness = "complete" if coverage["observed_days"] == eligible else "partial"
+    is_stale = first <= today and not historical and (age is None or age > 1 or age < 0)
+    freshness = "historical" if historical else ("stale" if is_stale else "fresh")
     ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
-          "staleness_days": age, "stale": first <= today and not historical and (age is None or age > 1 or age < 0),
-          "coverage": coverage, "quality": _quality_label(coverage),
+          "staleness_days": age, "stale": is_stale, "freshness": freshness,
+          "completeness": completeness,
+          "coverage": coverage, "quality": quality,
           "includes_in_progress_day": bool(ongoing and data_through == today.isoformat())}
     if not observed:
         ev["source"] = "none"
@@ -164,7 +175,7 @@ def workout_cutoff() -> date:
 
 def workout_evidence(
     start: str, end: str, unit: str, synced: set[str] | None, recorded: set[str], observed: set[str],
-    *, total: int, measured: int, additive: bool = True,
+    *, total: int, measured: int, additive: bool = True, grace_synced: bool = False,
 ) -> dict:
     """Closed days without a session prove a zero total, never a latest/min/max reading."""
     empty = synced - recorded if synced is not None else set()
@@ -183,8 +194,15 @@ def workout_evidence(
                        provisional_recorded_days=len(observed) - sum(d <= cutoff.isoformat() for d in observed),
                        observed_days=complete, missing_days=mature - complete,
                        ratio=complete / mature if mature else 0.0)
-            if not mature or days and cutoff.isoformat() <= max(days) <= local_today_str():
+            if (synced or days or (grace_synced and not mature)) and (
+                not mature or days and cutoff.isoformat() <= max(days) <= local_today_str()
+            ):
                 ev["stale"] = False
+                ev["freshness"] = "fresh"
+            elif not synced and not days and not cov.get("future_days"):
+                # Never-synced grace window has no evidence of freshness or absence.
+                ev["stale"] = True
+                ev["freshness"] = "unknown"
             eligible = mature
     if not additive and empty:
         denominator = cov.get("denominator_days", cov["days_in_range"]) - len(empty)
@@ -192,12 +210,26 @@ def workout_evidence(
         cov.update(not_applicable_days=len(empty), denominator_days=denominator, missing_days=missing,
                    ratio=(denominator - missing) / denominator if denominator else 0.0)
     ev["quality"] = _quality_label(cov)
+    if cov.get("future_days") == cov["days_in_range"]:
+        ev["completeness"] = "future"
+    elif not cov["observed_days"]:
+        ev["completeness"] = "empty"
+    else:
+        denom = cov.get("denominator_days", cov["days_in_range"]) - cov.get("not_applicable_days", 0)
+        ev["completeness"] = "complete" if denom > 0 and cov["observed_days"] >= denom else "partial"
     ev["field_coverage"] = field_coverage(total, measured)
     if not total and synced is None:
         ev["source"] = "no_matching_records"
     elif not total:
         proven = eligible > 0 and len(synced) == eligible and not cov.get("future_days")
-        ev["source"] = "synced_empty" if proven else ("partial_sync" if synced else "no_sync_evidence")
+        if proven:
+            ev["source"] = "synced_empty"
+        elif synced:
+            ev["source"] = "partial_sync"
+        elif grace_synced and not eligible and not cov.get("future_days"):
+            ev["source"] = "upload_grace"
+        else:
+            ev["source"] = "no_sync_evidence"
         if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
             ev.update(quality="in_progress", note="仅已确认日期为零；近期日期仍可补传，不代表全期无运动。")
     elif not measured:
@@ -970,6 +1002,16 @@ class QueryService:
                 # A one-day partial week must not weigh like seven observed days.
                 usable = daily and evidence.get("source") not in ("field_missing", "partial_sync")
                 evidence["day_mean"] = _combine([v for _, v in daily], "avg") if usable else None
+                if usable and evidence.get("includes_in_progress_day"):
+                    today_s = local_today_str()
+                    closed_vals = [v for d, v in daily if d < today_s]
+                    evidence["closed_day_mean"] = _combine(closed_vals, "avg") if closed_vals else None
+                    evidence["day_mean_includes_in_progress_day"] = True
+            elif granularity == "day" and daily and evidence.get("includes_in_progress_day"):
+                today_s = local_today_str()
+                closed_vals = [v for d, v in daily if d < today_s]
+                evidence["closed_day_mean"] = _combine(closed_vals, "avg") if closed_vals else None
+                evidence["day_mean_includes_in_progress_day"] = True
             if metric == "sleep_minutes":
                 evidence.update(aggregation="mean_main_sleep_by_wake_date", sleep_scope="main", wake_date_basis=SLEEP_WAKE_DATE_BASIS)
             elif metric == "total_sleep_minutes":

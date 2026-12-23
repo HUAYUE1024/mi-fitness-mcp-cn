@@ -804,7 +804,13 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
 
 
 def cmd_api(args):
-    import uvicorn
+    try:
+        import uvicorn
+    except ModuleNotFoundError:
+        _fail(
+            "缺少 REST API 服务依赖（fastapi / uvicorn）",
+            '请安装扩展：pip install "mi-fitness-mcp[web]" 或 "mi-fitness-mcp[all]"',
+        )
 
     if args.demo:
         os.environ["MI_FITNESS_DEMO"] = "1"
@@ -827,7 +833,14 @@ def cmd_dashboard(args):
     import threading
     import webbrowser
 
-    import uvicorn
+    try:
+        import fastapi  # noqa: F401
+        import uvicorn
+    except ModuleNotFoundError:
+        _fail(
+            "缺少 Web 仪表盘依赖（fastapi / uvicorn）",
+            '请安装扩展：pip install "mi-fitness-mcp[web]" 或 "mi-fitness-mcp[all]"',
+        )
 
     from mi_fitness_mcp.api._context import (
         clear_local_dashboard_session,

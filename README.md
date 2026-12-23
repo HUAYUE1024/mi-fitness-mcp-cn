@@ -39,7 +39,7 @@
 
 **排查睡眠缺失（只读脱敏诊断）：** `mi-fitness-mcp doctor --diagnose sleep --days 14 --json`（可加 `--offline` 离线仅查本地库，不触碰凭据库）。
 
-**今天按哪个时区？** 报表使用 `MI_FITNESS_TIMEZONE`，其次是 `config.json` 的 `timezone`，默认 `UTC`；Compose 默认 `Asia/Shanghai`。使用 IANA 名称，设置后重启。演示模式忽略真实配置，用环境变量或 UTC。访问 `/api/status?deep=false` 查看 `today` 和 `timezone`。切换时区会改变相对日期、日界和新鲜度，不会重分桶历史记录，也不会拆分设备按日汇总的步数。
+**今天按哪个时区？（配置与迁移说明）** 报表使用 `MI_FITNESS_TIMEZONE`，其次是 `config.json` 的 `timezone`，默认 `UTC`（Compose 默认 `Asia/Shanghai`）。请显式设置为 IANA 时区名称（例如 `Asia/Shanghai`）后重启；演示模式忽略真实配置，用环境变量或 `UTC`。访问 `/api/status?deep=false` 查看 `today` 和 `timezone`。切换时区会改变相对日期、日界和新鲜度，**不会**猜测旧版无时区记录的原始时区，也不会重写或重分桶历史记录；若库内混有旧版无时区与新版带时区睡眠记录，聚合器会保守去重并标记 `mixed_timezone_detected` / `overlap_uncertain`，建议按需重新同步对应日期。
 
 ## 零配置体验（不需要小米账号）
 
@@ -110,7 +110,11 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 ### 第二步：选择一种登录方式
 
-**main 源码（未发布）：单人本机可直接运行 `mi-fitness-mcp dashboard`。** 未设访问和管理密钥时，默认回环启动会自动打开并解锁浏览器。手动访问首页不会获得权限；用 `dashboard --no-browser` 时，在「接入」输入本次交互终端显示的口令。口令具有本机管理权限，不要转发。锁定或重启使会话失效，最长 24 小时。重定向输出不打印口令。设置任一静态密钥或 `MI_FITNESS_DASHBOARD_NO_SESSION=1` 会关闭此入口；无头服务、反代和 Docker 请按下面的密钥方案配置。
+**单人本机默认免手动配 Key：直接运行 `mi-fitness-mcp dashboard`。** 未设访问和管理密钥时，默认回环启动会自动打开并解锁浏览器。手动访问首页不会获得权限；用 `dashboard --no-browser` 时，在「接入」输入本次交互终端显示的口令。口令具有本机管理权限，不要转发。锁定或重启使会话失效，最长 24 小时。重定向输出不打印口令。设置任一静态密钥或 `MI_FITNESS_DASHBOARD_NO_SESSION=1` 会关闭此入口；无头服务、反代和 Docker 请按下面的密钥方案配置。
+
+> **反向代理端口隔离提示**：若将本服务部署在反向代理后方，请将服务绑定在仅反代可达的独立回环端口或容器内网端口，避免直连与反代请求共用同一受信来源 IP；**不要**在反代场景开启 `MI_FITNESS_TRUST_LOOPBACK=1`。外部脚本 API Key 现默认只读（`["read"]`），仅显式传入 `scopes: ["read", "sync"]` 才允许触发同步。
+
+> **远程接入能力边界**：当前端口 `8321` 提供 Web 仪表盘与 REST API，**暂不提供 Streamable HTTP MCP 端点**；MCP 客户端当前仅支持本地 stdio 模式（`mi-fitness-mcp serve`）。
 
 **已发布 v1.0.3 和静态密钥模式：本地 Web 访问也需要密钥。** 启动前配置 `MI_FITNESS_API_KEY`，在「接入 → 此浏览器」输入相同的访问密钥。扫码、密码登录、Key 管理另需 `MI_FITNESS_ADMIN_KEY`，两者用不同的强随机值。CLI 登录不走 Web 门禁。PowerShell 7 示例：
 

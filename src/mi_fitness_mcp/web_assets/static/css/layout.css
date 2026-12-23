@@ -62,10 +62,12 @@
 .dock a:hover, .source:hover { color: var(--accent); }
 .dock a:active, .topbar-tools .seg button:active { transform: scale(.94); }
 .topbar { margin: 21px 0 26px; }
+.page-title { flex: 1 1 auto; min-width: 0; }
 .page-title h1 { font-size: 34px; letter-spacing: -.03em; line-height: 1.25; font-weight: 700; }
 .page-title p { margin-top: 6px; color: var(--text-2); }
-.topbar-tools .seg { --count: 6; position: relative; width: min(418px, 100%); overflow: hidden; }
-.topbar-tools .seg button { min-height: 34px; font-size: 13px; padding: 0 4px; }
+.topbar-tools { flex: 0 1 418px; min-width: 0; display: flex; justify-content: flex-end; }
+.topbar-tools .seg { --count: 6; position: relative; width: 100%; max-width: 418px; overflow: hidden; }
+.topbar-tools .seg button { min-height: 34px; font-size: 13px; padding: 0 6px; white-space: nowrap; }
 .topbar-tools .seg button:focus-visible, .seg button:focus-visible { outline-offset: -3px; }
 .dates {
   width: min(380px, 92vw); border-radius: var(--r-lg); background: var(--surface); color: var(--text);
@@ -105,7 +107,7 @@ tr[data-night]:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .topbar { margin: 12px 0 18px; }
   .page-title h1 { font-size: 28px; }
   .page-title p { font-size: 13px; }
-  .topbar-tools { max-width: 56%; }
+  .topbar-tools { flex: 0 1 418px; max-width: 56%; }
 }
 @media (max-width: 700px) {
   :root { --pad: 17px; --gap: 12px; --page-x: 15px; }
@@ -117,8 +119,8 @@ tr[data-night]:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .topbar-theme { width: 38px; height: 38px; }
   .topbar { align-items: stretch; flex-direction: column; gap: 13px; }
   .page-title p { margin-top: 3px; }
-  .topbar-tools { max-width: none; }
-  .topbar-tools .seg { width: 100%; }
+  .topbar-tools { flex: 1 1 auto; max-width: none; width: 100%; }
+  .topbar-tools .seg { width: 100%; max-width: none; }
   .topbar-tools .seg button { font-size: 12px; min-height: 36px; }
 }
 @media (max-width: 360px) {

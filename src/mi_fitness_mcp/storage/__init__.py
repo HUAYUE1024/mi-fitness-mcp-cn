@@ -490,24 +490,37 @@ class Database(StorageMigrations, StorageQueries):
         with self._write_connection() as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_failures "
                          "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_cooldowns "
+                         "(user_id TEXT PRIMARY KEY, retry_until INTEGER NOT NULL)")
             deadline = conn.execute(
-                "SELECT MAX(deadline) FROM (SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits "
-                "WHERE user_id=? UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=?)",
-                (user_id, user_id),
+                "SELECT MAX(deadline) FROM ("
+                "SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits WHERE user_id=? "
+                "UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=? "
+                "UNION ALL SELECT retry_until FROM agent_sync_cooldowns WHERE user_id=?"
+                ")",
+                (user_id, user_id, user_id),
             ).fetchone()[0]
             return max(0, (deadline or 0) - int(time.time()))
 
-    def finish_recent_sync(self, user_id: str, success: bool) -> None:
+    def finish_recent_sync(self, user_id: str, success: bool, *, retry_after_seconds: int = 60) -> None:
+        now = int(time.time())
+        wait_seconds = max(60, min(int(retry_after_seconds), 86400))
         with self._write_connection() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_sync_failures "
                 "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)"
             )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS agent_sync_cooldowns "
+                "(user_id TEXT PRIMARY KEY, retry_until INTEGER NOT NULL)"
+            )
             if success:
-                conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, int(time.time())))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_limits VALUES (?, ?)", (user_id, now))
                 conn.execute("DELETE FROM agent_sync_failures WHERE user_id=?", (user_id,))
+                conn.execute("DELETE FROM agent_sync_cooldowns WHERE user_id=?", (user_id,))
             else:
-                conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, int(time.time())))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, now))
+                conn.execute("INSERT OR REPLACE INTO agent_sync_cooldowns VALUES (?, ?)", (user_id, now + wait_seconds))
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None

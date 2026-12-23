@@ -417,7 +417,11 @@ def _compact_context(data: dict) -> dict:
 
     result["evidence"] = {}
     for name, evidence in data["evidence"].items():
-        ev = {k: v for k, v in evidence.items() if k not in ("stale", "staleness_days")}
+        ev = {k: v for k, v in evidence.items() if k not in ("stale", "staleness_days", "freshness")}
+        if ev.get("completeness") == ev.get("quality") or (
+            ev.get("quality") == "in_progress" and ev.get("completeness") == "complete"
+        ):
+            ev.pop("completeness", None)
         if not ev.get("includes_in_progress_day"):
             ev.pop("includes_in_progress_day", None)
         # Calendar boundaries apply to every metric; leave metric-specific counts in place.
@@ -1364,17 +1368,32 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
     }
 
 
+_last_recent_retry_after: int = 60
+
+
 async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: str, end: str) -> bool:
-    global _lazy_credentials, adapter, sync_service
+    global _lazy_credentials, adapter, sync_service, _last_recent_retry_after
     from mi_fitness_mcp.auth import load_default_account
 
+    _last_recent_retry_after = 60
     current, uid, token = await asyncio.to_thread(load_default_account)
     if not token or uid != query.user_id or current.database_path != config.database_path or current.region != config.region:
         return False
     _lazy_credentials = (uid, token)
     try:
         result = await _run_sync_data({"data_types": types, "start_date": start, "end_date": end})
-        return result.get("status") == "ok"
+        ok = result.get("status") == "ok"
+        if not ok and adapter is not None:
+            raw_wait = getattr(adapter, "last_retry_after", None)
+            rem_fn = getattr(adapter, "cooldown_remaining_seconds", None)
+            rem = rem_fn() if callable(rem_fn) else 0.0
+            candidates = [60.0]
+            if isinstance(raw_wait, (int, float)) and raw_wait > 0:
+                candidates.append(float(raw_wait))
+            if isinstance(rem, (int, float)) and rem > 0:
+                candidates.append(float(rem))
+            _last_recent_retry_after = min(86400, int(max(candidates) + 0.999))
+        return ok
     finally:
         client = adapter
         adapter = sync_service = _lazy_credentials = None
@@ -1430,13 +1449,22 @@ async def _handle_sync_recent(arguments: dict) -> dict:
                         "retry_after_seconds": wait}
             before = await asyncio.to_thread(recorded)
             success = False
+            retry_after_seconds = 60
             try:
-                success = await _recent_cloud_sync(query, types, start, end)
+                success = bool(await _recent_cloud_sync(query, types, start, end))
+                if not success:
+                    retry_after_seconds = max(60, _last_recent_retry_after)
             finally:
                 with suppress(Exception):
-                    await asyncio.shield(asyncio.to_thread(query.db.finish_recent_sync, query.user_id, success))
+                    def _finish() -> None:
+                        try:
+                            query.db.finish_recent_sync(query.user_id, success, retry_after_seconds=retry_after_seconds)
+                        except TypeError:
+                            query.db.finish_recent_sync(query.user_id, success)
+
+                    await asyncio.shield(asyncio.to_thread(_finish))
             if not success:
-                return {**failure, "retry_after_seconds": 60}
+                return {**failure, "retry_after_seconds": retry_after_seconds}
             after = await asyncio.to_thread(recorded)
     except FileLockBusyError:
         return {**_error("同步进行中", code="sync_in_progress", retryable=True), "retry_after_seconds": 60}

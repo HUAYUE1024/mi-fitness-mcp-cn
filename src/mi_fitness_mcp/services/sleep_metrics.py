@@ -206,6 +206,8 @@ def empty_sleep_day(day: str) -> dict[str, Any]:
         "total_duration_minutes": None,
         "total_awake_minutes": None,
         "main_sleep_minutes": None,
+        "main_sleep_mean_minutes": None,
+        "main_sleep_total_minutes": None,
         "main_sleep_present": False,
         "main_sleep_count": 0,
         "main_sleep_score": None,
@@ -529,7 +531,9 @@ def aggregate_sleep_days(
             v for s in selected_mains
             if (v := _safe_nonneg_int(s.get("time_asleep_minutes"))) is not None
         ]
+        # Keep legacy main_sleep_minutes (per-night mean) while exposing unambiguous mean & total fields.
         main_minutes = round(statistics.fmean(main_asleep_vals)) if main_asleep_vals else None
+        main_total_minutes = sum(main_asleep_vals) if main_asleep_vals else None
 
         overlap_note: str | None = None
         if overlap_uncertain:
@@ -566,6 +570,8 @@ def aggregate_sleep_days(
                 "total_duration_minutes": total_dur,
                 "total_awake_minutes": total_awake,
                 "main_sleep_minutes": main_minutes,
+                "main_sleep_mean_minutes": main_minutes,
+                "main_sleep_total_minutes": main_total_minutes,
                 "main_sleep_present": bool(selected_mains),
                 "main_sleep_count": len(selected_mains),
                 "main_sleep_score": main_scores[-1] if main_scores else None,
@@ -721,6 +727,8 @@ def summarize_sleep_days(
                     "total_duration_minutes",
                     "total_awake_minutes",
                     "main_sleep_minutes",
+                    "main_sleep_mean_minutes",
+                    "main_sleep_total_minutes",
                     "main_sleep_present",
                     "main_sleep_count",
                     "nap_sleep_minutes",

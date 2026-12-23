@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -97,8 +98,11 @@ def smoke_web(home: Path, env: dict[str, str], installed: str, window: dict[str,
             else:
                 raise TimeoutError("Demo dashboard did not start")
             html = client.get("/", headers={"Accept": "text/html"}).raise_for_status()
-            assert html.headers["Content-Type"].startswith("text/html") and "/static/js/app.js" in html.text
+            match = re.search(r"/static/v/([a-f0-9]{12})/js/app\.js", html.text)
+            assert html.headers["Content-Type"].startswith("text/html") and match is not None
             assert html.headers.get("Cache-Control") == "no-store"
+            ver_app = client.get(match.group(0), headers={"Accept-Encoding": "gzip"}).raise_for_status()
+            assert ver_app.headers.get("Cache-Control") == "public, max-age=31536000, immutable"
             assert "script-src 'self'" in html.headers.get("Content-Security-Policy", "")
             for asset in (
                 "/static/logo.svg",

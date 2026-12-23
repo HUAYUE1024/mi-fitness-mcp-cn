@@ -616,6 +616,7 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
             request.method == "GET"
             and (
                 request.url.path in ("/dashboard", "/healthz", "/api/auth/session")
+                or request.url.path.startswith("/static/v/")
                 or (request.url.path == "/" and _wants_html(request))
             )
         )
