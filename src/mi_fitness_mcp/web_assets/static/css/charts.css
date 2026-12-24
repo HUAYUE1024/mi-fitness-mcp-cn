@@ -131,7 +131,7 @@
 .rows > div:last-child { border-bottom: 0; padding-bottom: 0; }
 .rows > div:first-child { padding-top: 0; }
 .rows dt, .rows .k { color: var(--text-2); font-size: 13px; }
-.rows dd, .rows .v { margin: 0; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
+.rows dd, .rows .v { min-width: 0; overflow-wrap: anywhere; margin: 0; font-weight: 600; text-align: right; font-variant-numeric: tabular-nums; }
 
 .compare { display: grid; grid-template-columns: minmax(0, 1.4fr) repeat(3, minmax(0, 1fr)); align-items: center; gap: 12px; padding: 11px 12px; border-bottom: 1px solid var(--line); font-size: 13px; border-radius: 10px; transition: background .16s var(--ease); }
 .compare:has(.h) { background: color-mix(in srgb, var(--surface-2) 78%, transparent); border-bottom-color: transparent; margin-bottom: 4px; padding: 8px 12px; }
@@ -251,7 +251,7 @@
   .report-head, .plot-head, .plot-foot, .report-head > div, .plot-head > div { gap: 8px; }
   .report-head > div { align-items: flex-start; flex-direction: column; gap: 1px; }
   .report-head h2 { font-size: 19px; }
-  .report-head button { padding: 10px; }
+  .report-head button { min-height: 44px; padding: 10px; }
   .report-board, .report-table table { font-size: 12px; }
   .report-key button { min-width: 54px; min-height: 44px; }
   .plot-wrap { padding: 15px 12px 34px 41px; font-size: 10px; }

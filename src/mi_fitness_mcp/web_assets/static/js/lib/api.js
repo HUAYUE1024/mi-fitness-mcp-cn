@@ -24,19 +24,21 @@ export function onAssetVersionMismatch(fn) {
 export function handleAssetVersionMismatch(targetVersion) {
   const target = String(targetVersion || 'stale');
   if (LOADED_ASSET_VERSION && target === LOADED_ASSET_VERSION) return false;
+  // Scope the one-shot reload guard to the loaded version so consecutive upgrades each reload once.
+  const guardKey = `${LOADED_ASSET_VERSION || 'unversioned'}->${target}`;
   clearCache();
   versionMismatchHandlers.forEach((fn) => {
     try { fn(target); } catch { /* ignore listener errors */ }
   });
-  let alreadyTried = lastReloadAttempt === target;
+  let alreadyTried = lastReloadAttempt === guardKey;
   if (!alreadyTried) {
     try {
-      alreadyTried = globalThis.sessionStorage?.getItem(RELOAD_STORAGE_KEY) === target;
+      alreadyTried = globalThis.sessionStorage?.getItem(RELOAD_STORAGE_KEY) === guardKey;
     } catch { /* fallback to memory guard */ }
   }
   if (!alreadyTried) {
-    lastReloadAttempt = target;
-    try { globalThis.sessionStorage?.setItem(RELOAD_STORAGE_KEY, target); } catch { /* memory guard active */ }
+    lastReloadAttempt = guardKey;
+    try { globalThis.sessionStorage?.setItem(RELOAD_STORAGE_KEY, guardKey); } catch { /* memory guard active */ }
     if (typeof location !== 'undefined' && typeof location.reload === 'function') {
       location.reload();
       return true;

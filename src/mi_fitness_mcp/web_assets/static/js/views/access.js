@@ -6,7 +6,7 @@ import { bindRegionPickers, regionBadge, regionCompactPicker, regionMeta, region
 import { state } from '../state.js';
 
 const ENDPOINTS = [
-  ['GET', '/api/overview', '某天的健康快照'], ['GET', '/api/report', '区间报告，对比上一周期'], ['GET', '/api/metric-series', '14 个指标的时间序列'],
+  ['GET', '/api/overview', '某天的健康快照'], ['GET', '/api/report', '区间报告，对比上一周期'], ['GET', '/api/metric-series', '16 个指标的时间序列'],
   ['GET', '/api/sleep-summary', '睡眠规律与分期占比'], ['GET', '/api/heart-rate-summary', '逐日心率与区间分布'], ['GET', '/api/records', '个人纪录与连续达标'],
   ['GET', '/api/gaps', '缺数据的日期'], ['GET', '/api/export', '导出 CSV / JSON'], ['POST', '/api/sync', '同步（可后台运行）'],
   ['POST', '/api/auth/token-login', 'userId + passToken 验证并直接登录'], ['POST', '/api/auth/login', '小米账号密码登录'],
@@ -21,6 +21,7 @@ const MCP_CLIENTS = [
   ['cursor', 'Cursor'],
   ['codex', 'Codex CLI'],
   ['uvx', 'uvx / 通用 MCP'],
+  ['brief', 'CLI 简报'],
 ];
 
 function notifyAuthChanged() {
@@ -55,6 +56,9 @@ function completeDirectLogin(root, { userId, region }, view) {
 }
 
 function buildMcpSnippet() {
+  if (ui.mcpClient === 'brief') {
+    return 'mi-fitness-mcp brief --days 7 --metrics steps sleep' + (ui.mcpDemo ? ' --demo' : '');
+  }
   const args = ['serve'];
   if (ui.mcpAgent) args.push('--agent');
   if (ui.mcpAgent && ui.mcpSync) args.push('--allow-recent-sync');
@@ -70,27 +74,29 @@ function buildMcpSnippet() {
 
 function mcpWorkbenchMarkup() {
   const code = buildMcpSnippet();
+  const brief = ui.mcpClient === 'brief';
   const modeNote = ui.mcpDemo
     ? '演示模式：使用本地合成数据，不读取真实账号或数据库。'
+    : brief ? '本地只读，不联网。请先在本机完成同步。'
     : ui.mcpAgent
       ? (ui.mcpSync ? '只读个人 Agent + 显式授权的近期 1-7 天同步（每小时最多 1 次）。' : '推荐：6 个只读本地工具，不加载云端凭据，直接只读打开本地 SQLite。')
       : '完整 24 工具模式：包含全部查询、分析与云端同步工具。';
   return html`<section class="card" id="mcp-workbench">
     <div class="card-head">
-      <div><h2>一键接入 AI 客户端</h2><p>按客户端生成标准 MCP 配置，不含任何账号密码或密钥</p></div>
+      <div><h2>一键接入 AI 客户端</h2><p>能启动本地进程用 MCP；只能运行命令用 CLI 简报。</p></div>
       <div class="seg" role="group" aria-label="选择 AI 客户端">${MCP_CLIENTS.map(([id, name]) =>
         html`<button type="button" data-mcp-client="${id}" aria-pressed="${String(ui.mcpClient === id)}">${name}</button>`)}</div>
     </div>
     <div class="mcp-controls">
       <div class="mcp-toggles">
-        <button type="button" class="toggle-chip" data-mcp-opt="agent" aria-pressed="${String(ui.mcpAgent)}">只读 Agent 模式</button>
-        ${ui.mcpAgent && !ui.mcpDemo ? html`<button type="button" class="toggle-chip" data-mcp-opt="sync" aria-pressed="${String(ui.mcpSync)}">允许近期同步</button>` : ''}
+        ${brief ? '' : html`<button type="button" class="toggle-chip" data-mcp-opt="agent" aria-pressed="${String(ui.mcpAgent)}">只读 Agent 模式</button>`}
+        ${!brief && ui.mcpAgent && !ui.mcpDemo ? html`<button type="button" class="toggle-chip" data-mcp-opt="sync" aria-pressed="${String(ui.mcpSync)}">允许近期同步</button>` : ''}
         <button type="button" class="toggle-chip" data-mcp-opt="demo" aria-pressed="${String(ui.mcpDemo)}">演示数据</button>
       </div>
-      <button type="button" class="btn btn-primary btn-sm" data-copy-mcp>${raw(icon('copy'))}复制配置</button>
+      <button type="button" class="btn btn-primary btn-sm" data-copy-mcp>${raw(icon('copy'))}${brief ? '复制命令' : '复制配置'}</button>
     </div>
     <pre class="mcp-code" id="mcp-code-preview">${code}</pre>
-    <div class="mcp-foot"><span class="field-hint">${modeNote}</span><span class="field-hint">内置 4 个 Prompt 模板：晨间简报 / 周度复盘 / 睡眠排查 / 训练负荷</span></div>
+    <div class="mcp-foot"><span class="field-hint">${modeNote}</span><span class="field-hint">${brief ? '在本机终端执行，检查 JSON 后按需分享。纯聊天客户端可用「洞察 / 给 Agent」。' : '内置 4 个 Prompt 模板：晨间简报 / 周度复盘 / 睡眠排查 / 训练负荷'}</span></div>
   </section>`;
 }
 const when = (v, fallback = '从未') => (v ? v.slice(0, 16).replace('T', ' ') : fallback);
@@ -179,26 +185,30 @@ export default {
       toast('已锁定当前浏览器的本机仪表盘会话', 'info');
       await this.load(root);
     }));
-    const repaintMcp = () => {
+    const repaintMcp = (button) => {
       const box = root.querySelector?.('#mcp-workbench');
-      if (box) box.outerHTML = String(mcpWorkbenchMarkup());
+      if (!box) return;
+      box.outerHTML = String(mcpWorkbenchMarkup());
+      const { mcpClient, mcpOpt } = button.dataset;
+      root.querySelector(mcpClient ? `[data-mcp-client="${mcpClient}"]` : `[data-mcp-opt="${mcpOpt}"]`)?.focus({ preventScroll: true });
     };
-    on(root, 'click', '[data-mcp-client]', (e, b) => { ui.mcpClient = b.dataset.mcpClient; repaintMcp(); });
+    on(root, 'click', '[data-mcp-client]', (e, b) => { ui.mcpClient = b.dataset.mcpClient; repaintMcp(b); });
     on(root, 'click', '[data-mcp-opt]', (e, b) => {
       const opt = b.dataset.mcpOpt;
       if (opt === 'agent') { ui.mcpAgent = !ui.mcpAgent; if (!ui.mcpAgent) ui.mcpSync = false; }
       else if (opt === 'sync') ui.mcpSync = !ui.mcpSync;
       else if (opt === 'demo') { ui.mcpDemo = !ui.mcpDemo; if (ui.mcpDemo) ui.mcpSync = false; }
-      repaintMcp();
+      repaintMcp(b);
     });
-    on(root, 'click', '[data-copy-mcp]', () => copy(buildMcpSnippet(), 'MCP 配置已复制'));
+    on(root, 'click', '[data-copy-mcp]', () =>
+      copy(buildMcpSnippet(), ui.mcpClient === 'brief' ? '简报命令已复制' : 'MCP 配置已复制'));
     on(root, 'click', '[data-check-connection]', (e, button) => busy(button, async () => {
       const flow = state.firstSync, key = getKey();
       if (flow?.step !== 'check' || !key) return;
-      const res = await get('/api/status', { deep: true });
+      const res = await get('/api/status', { deep: Boolean(flow.canSync) });
       if (!root.isConnected || getKey() !== key || state.firstSync !== flow) return;
       if (res.ok && res.data?.connected && res.data.user_id) {
-        state.firstSync = { step: 'range', userId: res.data.user_id };
+        state.firstSync = { step: 'range', userId: res.data.user_id, canSync: Boolean(flow.canSync) };
       } else {
         flow.error = res.error || res.data?.error || '尚未连通，请核对所选区域后重试。';
       }
@@ -316,7 +326,7 @@ export default {
             setLoginNotice(root, null);
             form.reset?.();
             root.querySelectorAll?.('[data-region-picker][data-sync-group="access"]').forEach((p) => setPickerValue(p, ui.region || 'cn'));
-            this.reveal(root, res.raw.api_key, true);
+            this.reveal(root, res.raw.api_key, true, Array.isArray(res.raw.scopes) && res.raw.scopes.includes('sync'));
             return;
           }
           const verificationUrl = res.raw?.status === 'verification_required' ? safeXiaomiUrl(res.raw.verification_url) : '';
@@ -380,7 +390,7 @@ export default {
     });
   },
 
-  reveal(root, key, fromLogin = false) {
+  reveal(root, key, fromLogin = false, canSync = false) {
     const m = modal(html`<h2 class="card-title" style="margin-bottom:6px">API Key 已生成</h2>
       <p class="muted" style="margin-bottom:16px">完整的 Key 只显示这一次，请现在保存。</p>
       <input class="input mono" readonly value="${key}" aria-label="API Key">
@@ -390,7 +400,7 @@ export default {
     m.el.querySelector('input').addEventListener('focus', (e) => e.target.select());
     m.el.querySelector('[data-copy]').addEventListener('click', () => copy(key, 'Key 已复制'));
     m.el.querySelector('[data-use]').addEventListener('click', () => {
-      state.firstSync = fromLogin ? { step: 'check' } : null;
+      state.firstSync = fromLogin ? { step: canSync ? 'check' : 'readonly', canSync } : null;
       setLoginNotice(root, null);
       setKey(key);
       toast('已保存到此浏览器', 'ok');
@@ -406,8 +416,10 @@ export default {
       const regionSelector = trigger?.dataset?.qrRegion || '#qr-region';
       const region = root.querySelector?.(regionSelector)?.value || root.querySelector?.('#qr-region')?.value || 'cn';
       const compat = root.querySelector?.('#qr-compat');
+      const grantSync = root.querySelector?.('#qr-grant-sync');
       const params = compat?.checked ? { region, allow_unconfirmed_region: true } : { region };
       if (ui.session?.unlocked === true) params.issue_key = false;
+      else if (grantSync?.checked) params.grant_sync = true;
       const res = await post('/api/auth/qr/start', {}, params);
       if (runId !== ui.qrRun || !root.isConnected) return;
       if (res.status === 409) {
@@ -464,7 +476,7 @@ export default {
           if (r.raw.logged_in && !r.raw.api_key) {
             await completeDirectLogin(root, { userId: r.raw.user_id, region: r.raw.region || region }, this);
           } else if (r.raw.api_key) {
-            this.reveal(root, r.raw.api_key, true);
+            this.reveal(root, r.raw.api_key, true, Array.isArray(r.raw.scopes) && r.raw.scopes.includes('sync'));
           } else {
             toast(r.raw.note || '已确认，但没有拿到凭据', 'info', '扫码完成');
             this.load(root);
@@ -513,6 +525,11 @@ export default {
     const session = sessRes.ok && sessRes.raw && typeof sessRes.raw === 'object' ? sessRes.raw : null;
     ui.session = session;
     const demo = state.status?.mode === 'demo' || session?.demo === true;
+    if (ui.mcpHostDemo !== demo) {
+      ui.mcpHostDemo = ui.mcpDemo = demo;
+      ui.mcpAgent = true;
+      ui.mcpSync = false;
+    }
     const canUnlock = Boolean(session?.can_unlock);
     const unlocked = Boolean(session?.unlocked);
     if (!demo && unlocked && session?.stale_api_key && getKey()) {
@@ -562,9 +579,12 @@ export default {
         </form>
       </section>` : ''}
 
-      ${!demo && flow && getKey() && !loggedIn ? html`<section class="card">
-        <div class="card-head"><div><h2>首次同步</h2><p>登录后检查连接，再选择范围并同步，最后查看首张图表。</p></div></div>
-        ${flow.step === 'check' ? html`<button type="button" class="btn btn-primary" data-check-connection>检查连接</button>
+      ${!demo && flow && getKey() && (!loggedIn || ['readonly', 'check', 'range', 'syncing'].includes(flow.step)) ? html`<section class="card">
+        <div class="card-head"><div><h2>${flow.step === 'readonly' ? '只读 Key 已就绪' : '首次同步'}</h2><p>${flow.step === 'readonly'
+          ? '当前 Key 仅含只读权限（read），可查看和导出已有本地数据。如需在此浏览器执行首次同步，请先解锁本机仪表盘直接登录，或勾选「同时授予此登录 Key 同步权限」后重新扫码。'
+          : '登录后检查连接，再选择范围并同步，最后查看首张图表。'}</p></div></div>
+        ${flow.step === 'readonly' ? html`<a class="btn btn-primary" href="#overview">查看已有数据</a>`
+          : flow.step === 'check' ? html`<button type="button" class="btn btn-primary" data-check-connection>检查连接</button>
           ${flow.error ? html`<p class="down" role="status" style="margin-top:10px">${flow.error}</p>` : ''}`
           : html`<a class="btn btn-primary" data-first-sync href="#sync">${flow.step === 'syncing' ? '查看同步进度' : '连接正常，去选同步范围'}</a>`}
       </section>` : ''}
@@ -578,7 +598,7 @@ export default {
             ${demo ? '' : html`<div class="qr-bar">${regionCompactPicker({ id: 'qr-region', value: activeRegion, label: '扫码区域', syncGroup: 'access' })}
               <button class="btn btn-primary btn-sm" data-qr>${raw(icon('qr'))}扫码登录</button></div>`}
           </div>
-          ${demo ? html`<p class="muted">演示模式不联网、不连接真实小米账号。</p>` : html`
+          ${demo ? '' : html`
             ${loggedIn ? html`<div class="account-banner" role="status">
               <div class="account-banner-meta">
                 <span class="chip chip-up">${state.status?.connected ? '已连接小米云' : '已登录'}</span>
@@ -586,11 +606,14 @@ export default {
                 ${regionBadge(state.status.region || activeRegion)}
               </div>
               <div class="btn-row">
-                <a class="btn btn-primary btn-sm" data-first-sync href="#sync">去同步数据</a>
+                ${flow?.step === 'readonly' || flow?.step === 'check' ? '' : html`<a class="btn btn-primary btn-sm" data-first-sync href="#sync">去同步数据</a>`}
                 <a class="btn btn-sm" href="#overview">查看健康总览</a>
               </div>
             </div>` : ''}
-            <div class="qr-compat-row"><label class="check"><input type="checkbox" id="qr-compat"> 代理兼容扫码（仅限票据区域无法确认时）</label></div>
+            <div class="qr-compat-row">
+              <label class="check"><input type="checkbox" id="qr-compat"> 代理兼容扫码（仅限票据区域无法确认时）</label>
+              ${unlocked ? '' : html`<label class="check"><input type="checkbox" id="qr-grant-sync"> 同时授予此登录 Key 同步权限（read + sync，默认仅只读）</label>`}
+            </div>
             <div id="qr-notice-slot">${qrNoticeMarkup(ui.qrNotice)}</div>
 
             <hr class="login-divider">

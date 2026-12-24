@@ -27,8 +27,8 @@ export async function busy(btn, work) {
 }
 
 export async function copy(text, label = '已复制') {
-  try { await navigator.clipboard.writeText(text); toast(label, 'ok'); }
-  catch { toast('浏览器不允许写入剪贴板，请手动复制', 'error'); }
+  try { await navigator.clipboard.writeText(text); toast(label, 'ok'); return true; }
+  catch { toast('浏览器不允许写入剪贴板，请手动复制', 'error'); return false; }
 }
 
 let modalSeq = 0;

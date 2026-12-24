@@ -223,10 +223,27 @@
 .chip-accent { color: var(--accent); background: var(--accent-soft); }
 .chip-get { color: #046c7d; background: color-mix(in srgb, var(--c-oxygen) 14%, transparent); }
 :root[data-theme="dark"] .chip-get { color: var(--c-oxygen); }
+.brief-modal.modal {
+  display: flex; flex-direction: column; gap: 12px; padding: 16px;
+  max-height: calc(100dvh - 32px - env(safe-area-inset-bottom)); overflow: hidden;
+}
+body:has(.brief-modal) { overflow: hidden; }
+.brief-body { overflow: auto; overscroll-behavior: contain; padding: 3px; }
+.brief-head { display: flex; align-items: center; justify-content: space-between; }
+.brief-head .select { width: auto; }
+.brief-body .muted { margin: 6px 0; font-size: 12px; }
 .brief-fieldset {
-  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 11px 14px 13px; margin: 14px 0;
-  display: flex; flex-wrap: wrap; gap: 10px 16px; min-inline-size: 0;
+  border: 1px solid var(--line); border-radius: var(--r-sm); padding: 4px 8px; margin: 8px 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px; min-inline-size: 0;
   background: color-mix(in srgb, var(--surface-2) 65%, transparent);
+}
+.brief-fieldset .check { padding: 0 6px; border-radius: var(--r-sm); }
+.brief-fieldset .check:has(:checked) { background: var(--lens); color: var(--text); }
+.brief-modal :is(.check, .select, .btn) { min-height: 44px; }
+.brief-modal .btn-primary { flex: 1; }
+.brief-body .report-preview {
+  height: clamp(100px, 100dvh - 432px, 280px); margin: 10px 0 0; padding: 10px;
+  font: 14px/1.55 var(--font-sans); resize: none;
 }
 .brief-fieldset legend { padding: 0 6px; font-size: 12px; font-weight: 600; color: var(--text-2); }
 .qr-compat-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; margin-bottom: 14px; }
@@ -238,6 +255,16 @@
   background: color-mix(in srgb, var(--surface-2) 90%, transparent);
   border: 1px solid var(--line-2); font-family: var(--font-mono); font-size: 12.5px; line-height: 1.6;
   color: var(--text); box-shadow: inset 0 1px 2px rgba(15, 23, 42, .06);
+}
+@media (max-width: 640px) {
+  #mcp-workbench .seg {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+    width: 100%; border-radius: var(--r-md); overflow: visible;
+  }
+  #mcp-workbench .seg button { white-space: normal; padding: 0 4px; }
+  #mcp-workbench .seg button:last-child { grid-column: 1 / -1; }
+  #mcp-workbench button { min-height: 44px; }
+  .mcp-code { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 .mcp-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 12px; }
 .unlock-card {

@@ -18,6 +18,7 @@ import hashlib
 import logging
 import mimetypes
 import re
+import stat
 import threading
 import time
 from pathlib import Path
@@ -83,17 +84,19 @@ def _static_version_and_sig() -> str:
         for _attempt in range(3):
             entries = []
             try:
-                for path in sorted(p for p in static_dir.rglob("*") if p.is_file()):
+                for path in sorted(static_dir.rglob("*")):
                     st = path.stat()
+                    if not stat.S_ISREG(st.st_mode):
+                        continue
                     entries.append(
                         (path.relative_to(static_dir).as_posix(), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
                     )
             except OSError:
                 continue
             sig = tuple(entries)
-            # Guard against racy same-tick same-length edits (Git-style 1s window on NTFS/coarse FS).
+            # Guard against racy same-tick same-length edits without rehashing future mtimes forever.
             now_ns = time.time_ns()
-            racy = any(now_ns - max(e[2], e[3]) < 1_000_000_000 for e in sig)
+            racy = any(0 <= now_ns - max(e[2], e[3]) < 1_000_000_000 for e in sig)
             cached = _STATIC_VERSION_CACHE
             if not racy and cached is not None and cached[0] == sig and cached[1] == commit:
                 return cached[2]
@@ -268,7 +271,6 @@ class LocalSecurityMiddleware:
         immutable_vendor = not no_store and not versioned_static and path.startswith("/static/vendor/")
         revalidate_static = not no_store and not versioned_static and not immutable_vendor and path.startswith("/static/")
         include_asset_ver = (path in ("/", "/dashboard") or path.startswith("/api/") or versioned_static)
-        asset_ver_bytes = _static_version_and_sig().encode("ascii") if include_asset_ver else b""
 
         async def send_with_headers(message):
             if message["type"] != "http.response.start":
@@ -282,8 +284,10 @@ class LocalSecurityMiddleware:
                     present.add(name)
             if not is_docs and b"content-security-policy" not in present:
                 headers.append((b"content-security-policy", _DASHBOARD_CSP_BYTES))
-            if asset_ver_bytes and b"x-asset-version" not in present:
-                headers.append((b"x-asset-version", asset_ver_bytes))
+            # HTML, service info and versioned assets already computed the version.
+            if include_asset_ver and b"x-asset-version" not in present:
+                version = await anyio.to_thread.run_sync(_static_version_and_sig)
+                headers.append((b"x-asset-version", version.encode("ascii")))
                 present.add(b"x-asset-version")
             if no_store:
                 if b"cache-control" in present:
@@ -328,12 +332,12 @@ _STATIC_DIR = WEB_ASSETS_DIR / "static"
     methods=["GET", "HEAD"],
     include_in_schema=False,
 )
-async def serve_versioned_static(asset_version: str, asset_path: str, request: Request) -> Response:
+def serve_versioned_static(asset_version: str, asset_path: str, request: Request) -> Response:
     """Serve static assets under a content-hash path; never mix old and new JS/CSS versions."""
     no_store_hdrs = {"Cache-Control": "no-store"}
     if not _ASSET_VERSION_RE.fullmatch(asset_version) or not _STATIC_DIR.is_dir():
         return JSONResponse({"detail": "Not found"}, status_code=404, headers=no_store_hdrs)
-    current_version = await anyio.to_thread.run_sync(_static_version_and_sig)
+    current_version = _static_version_and_sig()
     if asset_version != current_version:
         # Never serve newer bytes under an older version prefix (prevents mixed-version ES modules).
         return JSONResponse(
@@ -349,7 +353,7 @@ async def serve_versioned_static(asset_version: str, asset_path: str, request: R
             status_code=404,
             headers={"Cache-Control": "no-store", "X-Asset-Version": current_version},
         )
-    etag = await anyio.to_thread.run_sync(_weak_etag_for_file, target, current_version)
+    etag = _weak_etag_for_file(target, current_version)
     resp_headers = {
         "Cache-Control": "public, max-age=31536000, immutable",
         "ETag": etag,
@@ -393,12 +397,14 @@ app.include_router(_auth.session_router)
 app.include_router(_auth.router)
 
 
-def _service_info() -> dict[str, Any]:
+def _service_info(response: Response) -> dict[str, Any]:
+    version = _static_version_and_sig()
+    response.headers["X-Asset-Version"] = version
     return {
         "service": "mi-fitness-api",
         "version": __version__,
         "build_commit": build_commit(),
-        "asset_version": _static_version_and_sig(),
+        "asset_version": version,
         "schema_version": getattr(app.state, "schema_version", None),
         "target_schema_version": SCHEMA_VERSION,
         "timezone": timezone_name(),
@@ -410,15 +416,15 @@ def _service_info() -> dict[str, Any]:
 
 
 @app.get("/", response_model=None)
-async def root(request: Request) -> Response | dict[str, Any]:
+def root(request: Request, response: Response) -> Response | dict[str, Any]:
     """浏览器访问返回 Web 仪表盘，API/curl 客户端返回服务元数据 JSON。"""
     if _wants_html(request):
         return _dashboard_html()
-    return _service_info()
+    return _service_info(response)
 
 
 @app.get("/dashboard", include_in_schema=False)
-async def dashboard_page() -> HTMLResponse:
+def dashboard_page() -> HTMLResponse:
     """始终返回 Web 仪表盘页面。"""
     return _dashboard_html()
 
@@ -430,9 +436,9 @@ async def healthz() -> dict[str, str]:
 
 
 @app.get("/api/info")
-async def api_info() -> dict[str, Any]:
+def api_info(response: Response) -> dict[str, Any]:
     """服务元数据（与 JSON 访问 / 一致）。"""
-    return _service_info()
+    return _service_info(response)
 
 
 app.include_router(_sync.router)
