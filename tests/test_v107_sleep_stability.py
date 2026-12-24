@@ -149,9 +149,12 @@ def test_independent_50pct_utc_and_wall_overlap_different_ids_not_merged():
         "ring_2", "2026-12-20T03:00:00", "2026-12-20T09:00:00", 360, device_id="ring"
     )
     ds = _days([aware_utc, naive_shifted])
-    assert all(not d["mixed_timezone_detected"] for d in ds)
+    # Never force-merged into one sleep (720m and 2 main records preserved),
+    # while v1.0.8 flags suspected mixed-tz overlap as uncertain instead of silent.
     assert _total([aware_utc, naive_shifted]) == 720
     assert len(select_main_sleep([aware_utc, naive_shifted])) == 2
+    assert all(d["overlap_uncertain"] and d["mixed_timezone_detected"] for d in ds)
+    assert any(s.get("suspected_mixed_tz_duplicate") for d in ds for s in d["sessions"])
 
 
 def test_adjacent_two_nights_and_cross_midnight_never_merge():
