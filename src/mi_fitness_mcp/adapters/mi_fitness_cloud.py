@@ -568,18 +568,17 @@ class MiFitnessCloudAdapter(
             return self.is_connected()
 
     async def _wait_for_cooldown(self) -> None:
-        remaining = self.cooldown_remaining_seconds()
-        if remaining > MAX_RETRY_AFTER_SECONDS:
-            try:
-                resume = (datetime.now(UTC) + timedelta(seconds=remaining)).isoformat(timespec="seconds")
-            except OverflowError:
-                resume = "beyond representable UTC dates"
-            raise MiFitnessRateLimitError(
-                f"Retry-After exceeds {int(MAX_RETRY_AFTER_SECONDS)}s; retry no earlier than {resume}",
-                retry_after=remaining,
-            )
-        while (delay := self._cooldown_until - time.monotonic()) > 0:
-            await asyncio.sleep(delay)
+        while (remaining := self.cooldown_remaining_seconds()) > 0:
+            if remaining > MAX_RETRY_AFTER_SECONDS:
+                try:
+                    resume = (datetime.now(UTC) + timedelta(seconds=remaining)).isoformat(timespec="seconds")
+                except OverflowError:
+                    resume = "beyond representable UTC dates"
+                raise MiFitnessRateLimitError(
+                    f"Retry-After exceeds {int(MAX_RETRY_AFTER_SECONDS)}s; retry no earlier than {resume}",
+                    retry_after=remaining,
+                )
+            await asyncio.sleep(remaining)
 
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:

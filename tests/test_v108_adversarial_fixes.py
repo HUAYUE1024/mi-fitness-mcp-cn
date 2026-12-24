@@ -253,6 +253,71 @@ def test_upstream_long_retry_after_is_preserved_across_client_instances(monkeypa
     asyncio.run(probe())
 
 
+def test_wait_for_cooldown_final_300s_blocks_until_real_deadline(monkeypatch):
+    """At t=1000 Retry-After=3600 sets deadline=4600; advancing +3400s (t=4400) leaves 200s.
+    Both original and new adapter instances must wait the remaining 200s and never hit upstream before t=4600."""
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=cloud.time.time, monotonic=lambda: clock["now"]))
+    monkeypatch.setattr(cloud, "_LONG_COOLDOWNS", cloud.TTLCache("final300"))
+    sleeps: list[float] = []
+
+    async def fake_sleep(seconds: float) -> None:
+        sleeps.append(seconds)
+        clock["now"] += seconds
+
+    monkeypatch.setattr(cloud.asyncio, "sleep", fake_sleep)
+
+    async def identity(_key, data):
+        return data
+
+    monkeypatch.setattr(cloud, "_rc4_crypt_async", identity)
+
+    async def probe(use_new_instance: bool) -> None:
+        clock["now"] = 1000.0
+        sleeps.clear()
+        cloud._LONG_COOLDOWNS.clear()
+        adapter = cloud.MiFitnessCloudAdapter(user_id=UID, pass_token="fake", region="cn")
+        adapter._connected = True
+        adapter.request_retries = 1
+        call_times: list[float] = []
+
+        async def handler_429(request):
+            return httpx.Response(429, headers={"Retry-After": "3600"})
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_429)) as c1:
+            adapter._client = c1
+            with pytest.raises(cloud.MiFitnessRateLimitError) as exc:
+                await adapter._request("https://hlth.io.mi.com", "/fixture", {})
+            assert exc.value.retry_after == 3600
+
+        target = cloud.MiFitnessCloudAdapter(user_id=UID, pass_token="fake", region="cn") if use_new_instance else adapter
+        target._connected = True
+
+        # Still >300s left -> fails fast with zero sleep and zero upstream request.
+        import base64
+
+        async def handler_ok_b64(request):
+            call_times.append(clock["now"])
+            return httpx.Response(200, content=base64.b64encode(b'{"code":0,"result":{"ok":true}}'))
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler_ok_b64)) as c2:
+            target._client = c2
+            with pytest.raises(cloud.MiFitnessRateLimitError) as exc_fast:
+                await target._request("https://hlth.io.mi.com", "/fixture", {})
+            assert exc_fast.value.retry_after == 3600
+            assert sleeps == [] and call_times == []
+
+            # Advance +3400s -> t=4400 (200s remaining <= 300s): must sleep 200s before hitting upstream at t=4600.
+            clock["now"] = 4400.0
+            res = await target._request("https://hlth.io.mi.com", "/fixture", {})
+            assert res == {"ok": True}
+            assert sleeps == [200.0]
+            assert call_times == [4600.0]
+
+    asyncio.run(probe(use_new_instance=False))
+    asyncio.run(probe(use_new_instance=True))
+
+
 def test_extreme_retry_after_sets_truncated_flag(monkeypatch):
     monkeypatch.setattr(cloud, "time", SimpleNamespace(time=cloud.time.time, monotonic=lambda: 1000.0))
     monkeypatch.setattr(cloud, "_LONG_COOLDOWNS", cloud.TTLCache("review"))
