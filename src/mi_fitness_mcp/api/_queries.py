@@ -354,7 +354,11 @@ async def get_report(
         raise HTTPException(400, "unknown report parameter")
     if sleep_scope not in ("main", "total"):
         raise HTTPException(400, "sleep_scope 必须是 main 或 total")
-    contexts.require_report_scopes(request, [m.strip() for m in metrics.split(",")] if metrics is not None else None)
+    contexts.require_report_scopes(
+        request,
+        [m.strip() for m in metrics.split(",")] if metrics is not None else None,
+        chart_metric=chart_metric,
+    )
     return await _cached_json(
         request,
         "report",

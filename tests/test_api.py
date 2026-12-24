@@ -62,9 +62,10 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(auth, "delete_secrets", delete_default)
     monkeypatch.delenv("MI_FITNESS_API_KEY", raising=False)
     monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
-    monkeypatch.setattr(api_context, "store_api_key_secret", lambda k, t: True)
-    monkeypatch.setattr(api_context, "delete_api_key_secret", lambda k: None)
-    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: None)
+    secret_store: dict[str, str] = {}
+    monkeypatch.setattr(api_context, "store_api_key_secret", lambda k, t: (secret_store.__setitem__(k, t) or True))
+    monkeypatch.setattr(api_context, "delete_api_key_secret", lambda k: secret_store.pop(k, None))
+    monkeypatch.setattr(api_context, "load_api_key_secret", lambda k: secret_store.get(k))
     with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
         c.headers["X-Admin-Key"] = "test-admin"
         yield c

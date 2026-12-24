@@ -510,6 +510,7 @@ def test_api_key_write_helpers_serialize_with_db_write_lock(tmp_path, monkeypatc
     """_create_key_record and _migrate_key_secrets must acquire db._write_lock cleanly."""
     secrets_store: dict[str, str] = {}
     monkeypatch.setattr("mi_fitness_mcp.api._context.store_api_key_secret", lambda k, v: (secrets_store.__setitem__(k, v) or True))
+    monkeypatch.setattr("mi_fitness_mcp.api._context.load_api_key_secret", lambda k: secrets_store.get(k))
     monkeypatch.setattr("mi_fitness_mcp.api._context.delete_api_key_secret", lambda k: secrets_store.pop(k, None))
 
     db = Database(tmp_path / "keys.db")
