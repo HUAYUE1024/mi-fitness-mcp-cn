@@ -39,6 +39,23 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
 )
 
 
+_V9_REQUIRED_TABLES: frozenset[str] = frozenset(
+    {*(t.name for t in TABLES.values()), "sync_cursor", "api_keys", "sync_days"}
+)
+_V10_REQUIRED_TABLES: frozenset[str] = _V9_REQUIRED_TABLES | {"agent_sync_limits"}
+_V11_REQUIRED_TABLES: frozenset[str] = _V10_REQUIRED_TABLES | {"sync_failures"}
+
+
+def _required_tables_for_version(version: int) -> frozenset[str]:
+    if version >= 11:
+        return _V11_REQUIRED_TABLES
+    if version == 10:
+        return _V10_REQUIRED_TABLES
+    if version == 9:
+        return _V9_REQUIRED_TABLES
+    return frozenset()
+
+
 def missing_required_tables(conn: sqlite3.Connection) -> list[str]:
     """Return sorted required table names absent from the opened SQLite database."""
     present = {
@@ -220,6 +237,14 @@ class StorageMigrations:
                     conn.rollback()
                     raise sqlite3.DatabaseError(
                         f"数据库版本标记为 v{current_version}，但未包含任何数据表；已拒绝静默升级以保留原库。"
+                    )
+                expected_tables = _required_tables_for_version(current_version)
+                missing_legacy = sorted(expected_tables - existing_tables)
+                if missing_legacy:
+                    conn.rollback()
+                    raise sqlite3.DatabaseError(
+                        f"数据库版本标记为 v{current_version}，但缺少必需表：{', '.join(missing_legacy)}；"
+                        "已拒绝静默升级以保留原库证据。请使用备份恢复或离线检查。"
                     )
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
