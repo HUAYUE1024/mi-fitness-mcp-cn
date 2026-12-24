@@ -551,6 +551,7 @@ export default {
     ui.region = activeRegion;
 
     const headlessUnconfigured = !demo && session && !canUnlock && !session.env_admin_key && !session.env_api_key && !session.trust_loopback;
+    const adminOnlyHeadless = !demo && session && !canUnlock && session.env_admin_key && !session.env_api_key && !unlocked && !session.trust_loopback;
     const browserStatusChip = unlocked
       ? html`<span class="chip chip-up">本机仪表盘已就绪</span>`
       : demo ? html`<span class="chip chip-up">演示模式免密</span>`
@@ -563,7 +564,9 @@ export default {
         ? '服务重启或锁定后，请使用本次启动的终端口令重新解锁。'
         : headlessUnconfigured
           ? '当前以无头 API 模式启动且未配置环境变量。本地使用请运行 mi-fitness-mcp dashboard；无头部署请设置 MI_FITNESS_API_KEY 与 MI_FITNESS_ADMIN_KEY 后重启。'
-          : '真实模式下默认需填入 X-API-Key；演示模式或开启 MI_FITNESS_TRUST_LOOPBACK=1 时本机直连可免填。';
+          : adminOnlyHeadless
+            ? '仅设置 MI_FITNESS_ADMIN_KEY 不能单独解锁管理或扫码接口；请同时配置 MI_FITNESS_API_KEY（或传入已签发 X-API-Key），或改用 mi-fitness-mcp dashboard 本机解锁会话。'
+            : '真实模式下默认需填入 X-API-Key；演示模式或开启 MI_FITNESS_TRUST_LOOPBACK=1 时本机直连可免填。';
 
     root.innerHTML = String(html`
       ${!demo && canUnlock && !unlocked ? html`<section class="card unlock-card">

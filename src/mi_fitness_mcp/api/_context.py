@@ -26,6 +26,7 @@ from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 from mi_fitness_mcp.reporting import reporting_time
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
+    FileLockBusyError,
     api_key_id,
     delete_api_key_secret,
     file_lock,
@@ -448,7 +449,12 @@ def _make_rotation_handler(
                         state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
 
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
-        with file_lock(db.db_path.with_name(f"{db.db_path.name}.auth.lock")), db._write_lock:
+        def _run_locked() -> bool:
+            with file_lock(db.db_path.with_name(f"{db.db_path.name}.auth.lock")), db._write_lock:
+                return _persist_under_lock()
+
+        def _persist_under_lock() -> bool:
+            nonlocal complete, default_predecessor, has_target
             with state.context_lock:
                 if ctx.retired:
                     return False
@@ -527,6 +533,12 @@ def _make_rotation_handler(
                                 return False
                         contexts_map[new_key] = ctx
             return True
+
+        try:
+            return _run_locked()
+        except FileLockBusyError:
+            logger.warning("轮换凭据时获取跨进程锁超时，已保留待重试状态")
+            return False
 
     return _on_rotated
 

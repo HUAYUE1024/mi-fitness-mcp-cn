@@ -153,7 +153,7 @@ def test_retry_after_smaller_wait_does_not_overwrite_until_expired():
     adapter._record_cooldown(60)
     assert adapter.last_retry_after >= 499
     # Once cooldown expires, a subsequent smaller Retry-After is accepted.
-    adapter._cooldown_until = time.monotonic() - 1
+    adapter._cooldown_until = adapter._retry_after_until = time.monotonic() - 1
     adapter._record_cooldown(45)
     assert adapter.last_retry_after == 45
 

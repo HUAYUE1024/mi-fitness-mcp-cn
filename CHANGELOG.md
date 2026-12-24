@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.0.8（睡眠去重悬崖、分期取整回归、校验与工程加固，2026-12-24）
+
+**从 1.0.7 升级**：仍为 **SQLite v12**，无表结构迁移、无新增依赖，不需要重新同步。由 SQLite v11 或更早版本升级时，仍须按 1.0.5 的说明停服备份并留意既有 Key 默认迁为只读。
+
+### 睡眠统计准确性与去重
+
+- **修复分期取整回归（P1-1）**：`_resolve_overlap` 在最后一段分期结束（`cursor < end`）后显式切换至未知态 `""`，不再将末段 `awake`/`deep` 拉伸到记录结尾；无分钟级分期冲突时仅按 `min(residual_asleep, owned_unknown_min)` 回补净睡，确保 30 段取整缺口近重复记录不再吞掉 29 分钟净睡、不凭空造出分期，也不把真实清醒缺口算作睡眠。
+- **消除混合时区 60m→61m 阈值悬崖（P1）**：新增 `_suspected_mixed_tz_overlap`；未满足安全自动合并条件但重叠 ≥ 50% 的 naive/aware 异 ID 记录不再静默双算，改为保留两者并明确标记 `mixed_timezone_detected=true`、`overlap_uncertain=true` 与 `suspected_mixed_tz_duplicate=true`（附中文说明），不为了消除双算强行合并独立睡眠。
+- **写入/读取校验一致（P2-1）**：`_SLEEP_COLUMNS` 补齐 `time_awake_minutes`，`write_sleep_sessions` 与 `_stored_candidates` 统一复用完整 `_validate_sleep_row`；损坏的新记录不能覆盖健康旧记录，合法重同步可修复旧库清醒字段损坏。
+- **醒来日归属与分段主睡眠评分（P2-2 / P2）**：同 UTC 区间冲突醒来日不再随 `sleep_id` 翻转，并显式标记 `wake_date_conflict=true`、`overlap_uncertain=true`；`aggregate_sleep_days` 按确定性顺序排列分段主睡眠，主睡眠评分不再随输入排列 `99↔30` 翻转；主睡眠与小睡分类冲突时显式输出 `main_sleep_conflict=true`。
+- **统一三态 `is_nap`（P2-3）**：新增 `normalize_is_nap`，在聚合分类、时间线与 `get_sleep_sessions` 中统一处理布尔/整数/旧文本（`"false"`/`"0"`/`"no"` 等），移除仅匹配整数 `0` 的 SQL 过滤。
+
+### 诊断、迁移、运动证据与限流冷却
+
+- **`doctor` 非法日期与去重（P2）**：移除依赖 SQLite `julianday()` 的筛选（避免 `2026-02-30` 被静默归一化为 3 月 2 日）；改为用真实 `sleep_sessions.id` 去重并在 Python 中严格 `datetime.fromisoformat` 校验，正确捕获非法日历日期、非法时间、整数与 BLOB（不漏计、不重复计数），同时过滤非字符串 `last_observed_date` 确保严格可 JSON 序列化。
+- **旧库缺失必需表拒升（P2）**：`StorageMigrations` 按 `v9` / `v10` / `v11` 历史必需表校验；缺失必需表时回滚并抛 `sqlite3.DatabaseError`，拒绝静默升至 `v12` 以保留原库证据；合法 `v9/v10/v11` 迁移与 0 字节新库初始化不受影响。
+- **运动上传宽限期与未来查询语义一致（P2）**：`workout_evidence` 在 `upload_grace` 窗口统一输出 `quality="in_progress"`、`completeness="in_progress"`、`freshness="unknown"`、`stale=True`（不再报为确认为空且新鲜）；`_workout_series` 同步传入 `grace_synced`，使 dashboard、report 与 MCP `query_metric_series` 语义完全一致。
+- **`Retry-After` 保留、快速失败与截断声明（P2-4 / P2）**：拆分单次阻塞上限（300 秒）与真实冷却截止（上限 30 天 / 2,592,000 秒）；超长冷却立即抛 `MiFitnessRateLimitError`（不阻塞、不请求上游），`finish_recent_sync` 以 `MAX(retry_until, excluded.retry_until)` 避免短失败缩短长冷却；超过 30 天上限时在 `MiFitnessCloudAdapter.retry_after_truncated` 与 MCP `sync_recent`（含输出 schema）明确返回 `retry_after_truncated=true` 并提示封顶秒数，避免 `OverflowError`。
+
+### 静态资源、双 Key 引导、锁边界与文档
+
+- **悬空软链不再冻结资源哈希（P3）**：`_static_version_and_sig` 改为逐项捕获 `OSError`，跳过无效软链并继续扫描有效资源，避免内容更新后版本号冻结、旧 URL 持续返回 `200`。
+- **双 Key 模型与有界锁竞争（P3）**：保持 `MI_FITNESS_API_KEY` + `MI_FITNESS_ADMIN_KEY` 双 Key 模型不变；补齐「仅设置 `MI_FITNESS_ADMIN_KEY`」时的接入页说明；`store_api_key_secret` 实际落盘却返回 `False` 时尽力清理并告警（不输出凭据）；`file_lock` 在 Windows 与 POSIX 上统一支持有界 `timeout`（默认 5s），超时抛 `FileLockBusyError`，`revoke_key` 返回 `503`、轮换回调保留待重试状态。
+- **双语文档对齐（P3）**：清晰区分当前 `1.0.8` 行为与历史版本记录，准确说明扫码默认只读与 `grant_sync=true`、睡眠不确定性、`Retry-After` 30 天上限及截断声明、双 Key 模型与 SQLite `v12` 兼容性。
+- **回归测试与未验证范围**：新增 [test_v108_adversarial_fixes.py](tests/test_v108_adversarial_fixes.py)（13 项，覆盖全部 11 项对抗断言）与 [test_v108_remaining_stability.py](tests/test_v108_remaining_stability.py)（17 项）。测试均基于隔离临时库、合成数据、`MockTransport` 与模拟凭据完成；**未**在自动化测试中连接真实账号或用户数据库，真实小米长期 `passToken` 轮换、真机扫码及生产 OS keyring 跨进程行为仍未做实机验证。
+
 ## 1.0.7（稳定性修复与验收加固，2026-12-24）
 
 **从 1.0.6 升级**：仍为 **SQLite v12**，无表结构迁移、无新增依赖，不需要重新同步。由 SQLite v11 或更早版本升级时，仍须按 1.0.5 的说明停服备份并留意既有 Key 默认迁为只读。

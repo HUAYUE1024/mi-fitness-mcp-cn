@@ -26,9 +26,11 @@
 
 ---
 
-**[v1.0.7](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.7) · SQLite v12** — Tighter cross-timezone sleep deduplication, cross-process rotation lock, read-only-first QR onboarding, and diagnostic guards.
+**[v1.0.8](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.8) · SQLite v12** — Rounding-gap dedup regression fix, mixed-tz uncertainty guards, strict legacy schema checks, 30-day `Retry-After` tracking with truncation disclosure, and bounded locks.
 
-No migration or re-sync is needed from 1.0.6 (still SQLite v12, no new dependencies). Different-ID sleep dedup no longer collapses arbitrary 50% overlaps; unparseable `end_at` rows are counted globally in summaries and `doctor --diagnose sleep` without inventing fake date buckets. Credential rotation and revocation share a cross-process `file_lock`; un-unlocked QR logins stay strictly read-only (`["read"]`) unless `grant_sync=true` is explicitly checked. Library objects retain `region="ru"` for backward compatibility while interactive CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term rotation and live QR scans remain unverified.
+No migration or re-sync is needed from 1.0.7 (still SQLite v12, no new dependencies). Key fixes: preserves net sleep across per-segment rounding gaps without stretching the final stage or fabricating awake/deep minutes; flags suspected mixed-timezone duplicates (≥50% overlap not meeting safe merge rules) with `overlap_uncertain` / `suspected_mixed_tz_duplicate` instead of silent double-counting; enforces `v9/v10/v11` historical required tables before upgrading; validates calendar dates (`2026-02-30`) and non-string values in `doctor` without double-counting; aligns workout upload-grace `quality`/`completeness`/`freshness` across dashboard, report, and MCP; preserves real `Retry-After` deadlines (300s single-call blocking cap, 30-day persistence cap with `retry_after_truncated=true`); skips dangling symlinks when hashing static assets; and enforces bounded POSIX/Windows `file_lock` waits.
+
+**Current auth & policy (1.0.8):** Un-unlocked QR/password logins mint strictly `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
 
 > **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -44,7 +46,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.7)
+## 30-second demo (v1.0.8)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -108,7 +110,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.7"
+uv tool install --force "mi-fitness-mcp[all]==1.0.8"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -239,7 +241,7 @@ Weekly and monthly views can show totals or observed-day averages for steps, dis
 
 - Recorded 0 and 6,000 steps in a seven-day window average 3,000 (two observed, five missing); calories alone do not count. Ongoing days do not block comparison; `includes_in_progress_day` flags inclusion in the value. Steps/activity require nonempty complete closed days in each period. Sleep, HR, SpO₂ and stress require seven observed closed days per period, or at least half rounded up and at least three for windows under 14 days. A completed night counts on the wake date. Weight compares last observations. Because extrema depend on exposure, minimum SpO₂ changes are also suppressed when one period has fewer than 75% as many observed days as the other (`unequal_observation_days`); the mean is unaffected. Future windows, missing coverage or zero prior values suppress change and highlights; see `change_pct_suppressed`.
 - Workouts: today and the previous two closed days do not prove zeros or count against coverage. A 30-day report through today compares 27 matched days per period. Recent recorded sessions remain visible. A verified zero applies only to the mature subtotal; if only provisional dates were requested and no sessions exist, expect `null` and `upload_grace`, not zero.
-- Empty successful chunks advance the cursor. Incremental sync rechecks three days before its boundary to allow two full local days for late uploads. Day D must be successfully fetched on D+3 or later to prove zero workouts. Recent proof is reopened on upgrade; time alone does not close a day. Re-sync older late arrivals manually. A Retry-After longer than 300 seconds fails promptly with a retry time and sets a 300-second cooldown, also inherited by new adapters for that account in the same process (v1.0.3 requires caching; unreleased main keeps cooldowns even if query caching is disabled). This does not survive a restart. Honor the later upstream retry time.
+- Empty successful chunks advance the cursor. Incremental sync rechecks three days before its boundary to allow two full local days for late uploads. Day D must be successfully fetched on D+3 or later to prove zero workouts. Recent proof is reopened on upgrade; time alone does not close a day. Re-sync older late arrivals manually. Since 1.0.8, a `Retry-After` longer than 300 seconds fails promptly without blocking and keeps the real remaining cooldown across new adapters in the same process (300-second single-call blocking cap; 30-day persistence cap with `retry_after_truncated=true`), and `sync_recent` persists cooldown deadlines in SQLite across restarts without allowing shorter failures to overwrite longer waits. (Historical `v1.0.3` required caching and kept only a 300-second in-memory cooldown.)
 - Schema v7 adds nullable step provenance without rewriting historical rows or requiring a network connection. Legacy positive counts remain valid; a legacy zero is unknown until a sync provides explicit step evidence. Unknown steps are `null` in JSON and blank in CSV; real zeros are still `0`.
 - Missing/repeated cursors or malformed successful responses mark the affected chunk `incomplete` (`incomplete_page`), with no row or cursor writes for it. Earlier successful chunks remain committed. The sync page shows any unattempted range and can continue from the failed chunk through the original end date. Retrying is idempotent. Explicitly empty results still succeed. Live Xiaomi responses across regions are not verified.
 - `get_health_overview`, `get_period_report`, and `query_metric_series` expose structured output alongside the original JSON text. Evidence for step averages/totals and the selected series includes units, range, and coverage. `data_through` is the last observed local date within the range, not a sync checkpoint; valid empty output is not an error.

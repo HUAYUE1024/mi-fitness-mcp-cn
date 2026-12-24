@@ -30,6 +30,7 @@ from mi_fitness_mcp.auth.password_login import (
 )
 from mi_fitness_mcp.cache import TTLCache
 from mi_fitness_mcp.security import (
+    FileLockBusyError,
     ProxyConfigurationError,
     api_key_id,
     build_async_http_client,
@@ -226,6 +227,14 @@ def _create_key_record(
     key = "mif_sk_" + secrets.token_hex(20)
     identifier = api_key_id(key)
     if not contexts.store_api_key_secret(identifier, pass_token):
+        try:
+            contexts.delete_api_key_secret(identifier)
+        except Exception:
+            logger.warning("凭据写入失败后清理未发放密钥失败（未写入数据库）")
+        else:
+            with suppress(Exception):
+                if contexts.load_api_key_secret(identifier) is not None:
+                    logger.warning("凭据写入失败后读回仍存在残留（未发放 API Key，请检查系统凭据库）")
         raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
     if contexts.load_api_key_secret(identifier) != pass_token:
         contexts.delete_api_key_secret(identifier)
@@ -851,7 +860,10 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
                                 evicted.append(legacy_ctx)
             return target_key, evicted
 
-    revoked_key, evicted_contexts = await anyio.to_thread.run_sync(_revoke_sync)
+    try:
+        revoked_key, evicted_contexts = await anyio.to_thread.run_sync(_revoke_sync)
+    except FileLockBusyError:
+        raise HTTPException(status_code=503, detail="凭据锁忙，请稍后重试") from None
     await contexts._close_contexts(state, evicted_contexts)
     await contexts._drain_retired_contexts(state)
     return {"status": "ok", "revoked": [_mask(revoked_key)]}

@@ -510,7 +510,8 @@ class Database(StorageMigrations, StorageQueries):
 
     def finish_recent_sync(self, user_id: str, success: bool, *, retry_after_seconds: int = 60) -> None:
         now = int(time.time())
-        wait_seconds = max(60, min(int(retry_after_seconds), 86400))
+        max_wait_seconds = 30 * 86400
+        wait_seconds = max(60, min(int(retry_after_seconds), max_wait_seconds))
         with self._write_connection() as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS agent_sync_failures "
@@ -526,7 +527,11 @@ class Database(StorageMigrations, StorageQueries):
                 conn.execute("DELETE FROM agent_sync_cooldowns WHERE user_id=?", (user_id,))
             else:
                 conn.execute("INSERT OR REPLACE INTO agent_sync_failures VALUES (?, ?)", (user_id, now))
-                conn.execute("INSERT OR REPLACE INTO agent_sync_cooldowns VALUES (?, ?)", (user_id, now + wait_seconds))
+                conn.execute(
+                    "INSERT INTO agent_sync_cooldowns VALUES (?, ?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET retry_until = MAX(retry_until, excluded.retry_until)",
+                    (user_id, now + wait_seconds),
+                )
 
     def update_sync_state(
         self, user_id: str, data_type: str, last_record_ts: datetime | str | None = None

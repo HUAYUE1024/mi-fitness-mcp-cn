@@ -78,6 +78,7 @@ DEFAULT_MAX_CONCURRENCY = 3
 MAX_RETRY_BACKOFF_SECONDS = 30.0
 MAX_RETRY_AFTER_SECONDS = 300.0
 # sync_recent discards the credential-bearing adapter after every attempt.
+_MAX_PERSISTED_RETRY_AFTER_SECONDS = 30 * 86400.0
 _LONG_COOLDOWNS = TTLCache("long_cooldown", max_entries=128, ignore_env_disable=True)
 RC4_OFFLOAD_THRESHOLD = 32 * 1024
 _RC4_DROP = bytes(1024)
@@ -287,8 +288,12 @@ class MiFitnessCloudAdapter(
         self._connect_lock = asyncio.Lock()
         self._reauth_lock = asyncio.Lock()
         self._auth_epoch = 0
-        self._cooldown_until = _LONG_COOLDOWNS.get(user_id or "")[1] or 0.0
+        now_mono = time.monotonic()
+        raw_until = _LONG_COOLDOWNS.get(user_id or "")[1] or 0.0
+        self._retry_after_until = raw_until
+        self._cooldown_until = min(raw_until, now_mono + MAX_RETRY_AFTER_SECONDS) if raw_until > now_mono else 0.0
         self.last_retry_after: float | None = None
+        self.retry_after_truncated: bool = False
         self._max_concurrency = max_concurrency or _env_concurrency()
         self._request_sem: tuple[int, asyncio.Semaphore] | None = None
         self._cloud_cache = TTLCache("cloud", budget=(_RAW_PAGE_CACHE_BYTES, _raw_page_weight))
@@ -495,7 +500,8 @@ class MiFitnessCloudAdapter(
                     if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
                         self._record_cooldown(retry_after)
                         if retry_after > MAX_RETRY_AFTER_SECONDS and self.user_id:
-                            _LONG_COOLDOWNS.set(self.user_id, self._cooldown_until, MAX_RETRY_AFTER_SECONDS)
+                            ttl = min(retry_after, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
+                            _LONG_COOLDOWNS.set(self.user_id, self._retry_after_until, ttl)
                 response.raise_for_status()
                 payload = _read_login_payload(response.text)
                 uid = payload.get("userId")
@@ -562,20 +568,33 @@ class MiFitnessCloudAdapter(
             return self.is_connected()
 
     async def _wait_for_cooldown(self) -> None:
-        while (delay := self._cooldown_until - time.monotonic()) > 0:
-            await asyncio.sleep(delay)
+        while (remaining := self.cooldown_remaining_seconds()) > 0:
+            if remaining > MAX_RETRY_AFTER_SECONDS:
+                try:
+                    resume = (datetime.now(UTC) + timedelta(seconds=remaining)).isoformat(timespec="seconds")
+                except OverflowError:
+                    resume = "beyond representable UTC dates"
+                raise MiFitnessRateLimitError(
+                    f"Retry-After exceeds {int(MAX_RETRY_AFTER_SECONDS)}s; retry no earlier than {resume}",
+                    retry_after=remaining,
+                )
+            await asyncio.sleep(remaining)
 
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             return
         now = time.monotonic()
-        if now >= self._cooldown_until or self.last_retry_after is None or seconds >= self.last_retry_after:
+        if now >= self._retry_after_until or self.last_retry_after is None or seconds >= self.last_retry_after:
             self.last_retry_after = seconds
+        persisted = min(seconds, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
+        if seconds > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
+            self.retry_after_truncated = True
+        self._retry_after_until = max(self._retry_after_until, now + persisted)
         self._cooldown_until = max(self._cooldown_until, now + min(seconds, MAX_RETRY_AFTER_SECONDS))
 
     def cooldown_remaining_seconds(self) -> float:
         long_until = _LONG_COOLDOWNS.get(self.user_id or "")[1] or 0.0
-        until = max(self._cooldown_until, long_until)
+        until = max(self._cooldown_until, self._retry_after_until, long_until)
         return max(0.0, until - time.monotonic())
 
     async def _wait_for_request_session(self, epoch: int) -> bool:
@@ -677,7 +696,8 @@ class MiFitnessCloudAdapter(
                     if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
                         self._record_cooldown(retry_after)
                         if self.user_id:
-                            _LONG_COOLDOWNS.set(self.user_id, self._cooldown_until, MAX_RETRY_AFTER_SECONDS)
+                            ttl = min(retry_after, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
+                            _LONG_COOLDOWNS.set(self.user_id, self._retry_after_until, ttl)
                         try:
                             resume = (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
                         except OverflowError:

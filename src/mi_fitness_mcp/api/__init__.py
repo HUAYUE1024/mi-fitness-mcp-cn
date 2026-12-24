@@ -84,15 +84,20 @@ def _static_version_and_sig() -> str:
         for _attempt in range(3):
             entries = []
             try:
-                for path in sorted(static_dir.rglob("*")):
-                    st = path.stat()
-                    if not stat.S_ISREG(st.st_mode):
-                        continue
-                    entries.append(
-                        (path.relative_to(static_dir).as_posix(), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
-                    )
+                paths = sorted(static_dir.rglob("*"))
             except OSError:
                 continue
+            for path in paths:
+                try:
+                    st = path.stat()
+                except OSError:
+                    # Ignore dangling symlinks or transient vanished files instead of freezing the cache hash.
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                entries.append(
+                    (path.relative_to(static_dir).as_posix(), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
+                )
             sig = tuple(entries)
             # Guard against racy same-tick same-length edits without rehashing future mtimes forever.
             now_ns = time.time_ns()

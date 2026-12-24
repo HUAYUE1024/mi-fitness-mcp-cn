@@ -123,7 +123,8 @@ def _inspect_local_sqlite(
 
     local["readable"] = True
     local["total_records_in_range"] = total_in_range
-    local["last_observed_date"] = cov_entry["last_date"] if cov_entry else None
+    raw_last_date = cov_entry["last_date"] if cov_entry else None
+    local["last_observed_date"] = raw_last_date if isinstance(raw_last_date, str) else None
     local["synced_days_in_range"] = len(synced_days)
     local["failed_sync_days_in_range"] = len(failed_days)
     if cursor_state:
@@ -155,25 +156,31 @@ def _inspect_local_sqlite(
         today = local_today_str()
         through = min(end_date, today)
         scanned_ids: set[Any] = set()
-        if start_date <= through:
-            pad_start, pad_end = svc._sleep_padded_bounds(start_date, through)
-            scanned_ids = {
-                s.get("id")
-                for s in svc.get_sleep_sessions(pad_start, pad_end, include_naps=True, compact_stages=False)
-            }
         invalid_session_count = int(summary.get("invalid_session_count", 0))
         invalid_reason_counts = dict(summary.get("invalid_reason_counts") or {})
         unparseable_end_count = 0
         with db._get_connection() as conn:
-            bad_rows = conn.execute(
-                "SELECT id, end_at FROM sleep_sessions "
-                "WHERE user_id = ? AND (end_at IS NULL OR typeof(end_at) != 'text' OR julianday(end_at) IS NULL)",
+            if start_date <= through:
+                pad_start, pad_end = svc._sleep_padded_bounds(start_date, through)
+                pad_end_dt = date.fromisoformat(pad_end)
+                end_exclusive = (
+                    (pad_end_dt + timedelta(days=1)).isoformat() if pad_end_dt < date.max else "9999-12-31"
+                )
+                scanned_ids = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT id FROM sleep_sessions WHERE user_id = ? AND end_at >= ? AND end_at < ?",
+                        (user_id, pad_start, end_exclusive),
+                    ).fetchall()
+                }
+            all_end_rows = conn.execute(
+                "SELECT id, end_at FROM sleep_sessions WHERE user_id = ?",
                 (user_id,),
             ).fetchall()
-        for row_id, raw_end in bad_rows:
+        for row_id, raw_end in all_end_rows:
             if row_id in scanned_ids:
                 continue
-            if not isinstance(raw_end, str) or not raw_end.strip():
+            if not isinstance(raw_end, str) or len(raw_end.strip()) < 10:
                 unparseable_end_count += 1
                 continue
             try:

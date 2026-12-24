@@ -16,6 +16,7 @@ from mi_fitness_mcp.storage.sleep import (
     _align_mixed_group,
     _safe_nonneg_int,
     _select_overlap_components,
+    _suspected_mixed_tz_overlap,
     _validate_sleep_row,
     select_main_sleep,
 )
@@ -33,19 +34,42 @@ _MINUTE = timedelta(minutes=1)
 _ZERO = timedelta(0)
 
 
+def normalize_is_nap(value: Any) -> bool | None:
+    """Normalize stored tri-state is_nap (bool/int/legacy text) to True, False, or None."""
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        return False if value == 0 else True if value == 1 else None
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("false", "0", "no"):
+            return False
+        if norm in ("true", "1", "yes"):
+            return True
+        return None
+    return None
+
+
 def classify_sleep_session(session: dict[str, Any]) -> SleepType:
     """Derive explicit classification from stored tri-state is_nap (True/False/None)."""
-    raw = session.get("is_nap")
-    if raw is None:
+    normalized = normalize_is_nap(session.get("is_nap"))
+    if normalized is None:
         return "unknown"
-    if isinstance(raw, str):
-        norm = raw.strip().lower()
-        if norm in ("false", "0", "no"):
-            return "main"
-        if norm in ("true", "1", "yes"):
-            return "nap"
-        return "unknown"
-    return "nap" if bool(raw) else "main"
+    return "nap" if normalized else "main"
+
+
+def _extract_wake_date(row: dict[str, Any]) -> str:
+    end_at = str(row.get("end_at") or "")
+    if len(end_at) >= 10:
+        candidate_day = end_at[:10]
+        try:
+            from datetime import date as _date
+
+            _date.fromisoformat(candidate_day)
+            return candidate_day
+        except ValueError:
+            return ""
+    return ""
 
 
 _UNCERTAIN_NOTE = (
@@ -60,6 +84,12 @@ _MIXED_TZ_NOTE = (
 )
 _CONSERVATION_NOTE = (
     "总时长、实际跨度或净睡加清醒不一致，已按三者最小值封顶并优先保留清醒时长，结果不确定。"
+)
+_CONFLICT_WAKE_DATE_NOTE = (
+    "重叠记录的设备本地醒来日不一致，已保守去重并标记不确定，不依赖记录 ID 判断归属。"
+)
+_SUSPECTED_MIXED_TZ_NOTE = (
+    "发现跨时区疑似重复记录但证据不足以安全合并，已保留两者并标记不确定，建议按需核对或补同步。"
 )
 
 
@@ -88,6 +118,7 @@ def _resolve_overlap(
         item["stage_totals_td"] = defaultdict(timedelta)
         item["contributed_duration_td"] = _ZERO
         item["contributed_asleep_td"] = _ZERO
+        item["owned_unknown_td"] = _ZERO
         item["stage_conflict_td"] = _ZERO
         item["covered_asleep_td"] = _ZERO
         item["covered_duration_td"] = _ZERO
@@ -99,8 +130,14 @@ def _resolve_overlap(
         if item["has_stages"]:
             cursor = start
             for name, minutes in item["raw_stages"]:
+                if cursor >= end:
+                    break
                 events[cursor][rank] = name
                 cursor += minutes * _MINUTE
+            # Switch explicitly to unknown after the final stage so per-segment rounding
+            # gaps never stretch the last stage (e.g. awake/deep) to record end.
+            if cursor < end:
+                events[cursor][rank] = ""
         else:
             events[start][rank] = ""  # Unstaged, not a sleep or awake vote.
         events[end][rank] = None
@@ -122,6 +159,8 @@ def _resolve_overlap(
             owner["contributed_duration_td"] += dt
             if asleep:
                 owner["contributed_asleep_td"] += dt
+            elif not known and owner["has_stages"]:
+                owner["owned_unknown_td"] += dt
             if len(set(known.values())) > 1:
                 owner["stage_conflict_td"] += dt
                 owner["overlap_uncertain"] = True
@@ -132,6 +171,8 @@ def _resolve_overlap(
                 active_ranks = tuple(active)
                 has_known_here = bool(known)
                 has_asleep_here = bool(asleep)
+                active_wake_dates = {ordered[r]["wake_date"] for r in active_ranks if ordered[r]["wake_date"]}
+                wake_conflict_here = len(active_wake_dates) > 1
                 for r in active_ranks:
                     ri = ordered[r]
                     ri["covered_duration_td"] += dt
@@ -139,6 +180,9 @@ def _resolve_overlap(
                         ri["covered_asleep_td"] += dt
                     if has_known_here and not ri["has_stages"]:
                         ri["overlapped_staged"] = True
+                    if wake_conflict_here:
+                        ri["wake_date_conflict"] = True
+                        ri["overlap_uncertain"] = True
                     ri["overlapped_ranks"].update(other for other in active_ranks if other != r)
         for rank, name in events[instant].items():
             if name is None:
@@ -195,7 +239,11 @@ def _resolve_overlap(
         if not item["has_stages"]:
             item["contributed_asleep_minutes"] = min(item["asleep"], duration)
         else:
-            item["contributed_asleep_minutes"] = min(asleep_exact, duration)
+            owned_unknown_min = int(item["owned_unknown_td"] // _MINUTE)
+            staged_asleep_orig = sum(m for name, m in item["raw_stages"] if name != "awake")
+            residual_asleep = max(0, item["asleep"] - staged_asleep_orig)
+            residual_credit = 0 if conflict_min else min(residual_asleep, owned_unknown_min)
+            item["contributed_asleep_minutes"] = min(asleep_exact + residual_credit, duration)
         item["contributed_awake_minutes"] = max(0, duration - item["contributed_asleep_minutes"])
         if mixed_tz and duration:
             item["overlap_adjusted"] = True
@@ -281,6 +329,8 @@ def _resolve_all_sessions(
             "sleep_score": valid_score,
             "has_score": valid_score is not None,
             "sleep_id": str(row.get("sleep_id") or ""),
+            "wake_date": _extract_wake_date(row),
+            "wake_date_conflict": False,
             "stage_totals": totals,
             "stage_conflict_minutes": 0,
             "excluded_as_duplicate": False,
@@ -289,6 +339,7 @@ def _resolve_all_sessions(
             "invalid_reason": check["invalid_reason"],
             "conservation_mismatch": check["conservation_mismatch"],
             "mixed_timezone_detected": False,
+            "suspected_mixed_tz_duplicate": False,
             "unstaged_conflict": False,
             "overlap_adjusted": False,
             "contributed_asleep_minutes": 0 if is_invalid else check["asleep"],
@@ -311,6 +362,7 @@ def _resolve_all_sessions(
             _CLASS_RANK[e["sleep_type"]],
             e["has_score"],
             e["sleep_score"] if e["sleep_score"] is not None else -1,
+            e["wake_date"],
             e["sleep_id"],
             e["bed"],
             e["wake"],
@@ -325,20 +377,34 @@ def _resolve_all_sessions(
             aligned_ordered = {rank: aligned_raw[orig_i] for rank, orig_i in enumerate(order_indices)}
             _resolve_overlap(ordered, aligned_ordered, mixed_tz=mixed_tz)
 
+    # Flag naive/aware pairs that overlap >= 50% yet did not meet safe merge rules
+    # (eliminates the silent 60m -> 61m threshold cliff without blindly deleting independent sleeps).
+    naive_entries = sorted(
+        (e for e in parsed if not e["bed"][0]),
+        key=lambda e: (e["wall_start"], e["wall_end"], e["sleep_id"]),
+    )
+    aware_entries = [e for e in parsed if e["bed"][0]]
+    if naive_entries and aware_entries:
+        from bisect import bisect_left, bisect_right
+
+        starts = [e["wall_start"] for e in naive_entries]
+        longest = max(e["wall_end"] - e["wall_start"] for e in naive_entries)
+        for aw in aware_entries:
+            lo = bisect_left(starts, min(aw["bed"][1], aw["wall_start"]) - longest)
+            hi = bisect_right(starts, max(aw["wake"][1], aw["wall_end"]))
+            for nv in naive_entries[lo:hi]:
+                if nv["mixed_timezone_detected"] and aw["mixed_timezone_detected"]:
+                    # Already merged in the same mixed-tz group.
+                    continue
+                if _suspected_mixed_tz_overlap(nv, aw):
+                    nv["mixed_timezone_detected"] = aw["mixed_timezone_detected"] = True
+                    nv["overlap_uncertain"] = aw["overlap_uncertain"] = True
+                    nv["suspected_mixed_tz_duplicate"] = aw["suspected_mixed_tz_duplicate"] = True
+
     resolved: list[dict[str, Any]] = []
     for item in (*parsed, *invalid_entries):
         row = item["row"]
-        end_at = str(row.get("end_at") or "")
-        wake_date = ""
-        if len(end_at) >= 10:
-            candidate_day = end_at[:10]
-            try:
-                from datetime import date as _date
-
-                _date.fromisoformat(candidate_day)
-                wake_date = candidate_day
-            except ValueError:
-                wake_date = ""
+        wake_date = item["wake_date"]
         timeline_item: dict[str, Any] = {
             "sleep_id": row.get("sleep_id"),
             "start_at": row.get("start_at"),
@@ -348,7 +414,7 @@ def _resolve_all_sessions(
             "time_asleep_minutes": item["asleep"],
             "time_awake_minutes": item["awake"],
             "sleep_score": item["sleep_score"],
-            "is_nap": None if row.get("is_nap") is None else bool(row.get("is_nap")),
+            "is_nap": normalize_is_nap(row.get("is_nap")),
             "sleep_type": item["sleep_type"],
             "has_stages": item["has_stages"],
             "contributed_asleep_minutes": item["contributed_asleep_minutes"],
@@ -362,6 +428,8 @@ def _resolve_all_sessions(
             "conservation_mismatch": item["conservation_mismatch"],
             "stage_mismatch": item["stage_mismatch"],
             "mixed_timezone_detected": item["mixed_timezone_detected"],
+            "suspected_mixed_tz_duplicate": item["suspected_mixed_tz_duplicate"],
+            "wake_date_conflict": item["wake_date_conflict"],
             "unstaged_conflict": item["unstaged_conflict"],
             "overlap_adjusted": item["overlap_adjusted"],
             "dedup_method": item["dedup_method"],
@@ -415,7 +483,34 @@ def aggregate_sleep_days(
         invalid_items = [it for it in items if it["excluded_as_invalid"]]
         invalid_reason_counts = dict(Counter(it["invalid_reason"] for it in invalid_items if it["invalid_reason"]))
         main_kept = [it for it in kept if it["sleep_type"] == "main"]
-        selected_mains = selected_main_by_day.get(day, [])
+        selected_mains = sorted(
+            selected_main_by_day.get(day, []),
+            key=lambda s: (
+                str(s.get("end_at") or ""),
+                str(s.get("start_at") or ""),
+                _safe_nonneg_int(s.get("time_asleep_minutes")) or 0,
+                _safe_nonneg_int(s.get("sleep_score")) or -1,
+                str(s.get("sleep_id") or ""),
+            ),
+        )
+        scored_mains = [
+            (s, sc)
+            for s in selected_mains
+            if (sc := _safe_nonneg_int(s.get("sleep_score"))) is not None and sc <= 100
+        ]
+        primary_score = (
+            max(
+                scored_mains,
+                key=lambda pair: (
+                    _safe_nonneg_int(pair[0].get("time_asleep_minutes")) or 0,
+                    str(pair[0].get("end_at") or ""),
+                    pair[1],
+                    str(pair[0].get("sleep_id") or ""),
+                ),
+            )[1]
+            if scored_mains
+            else None
+        )
         main_overlap_excluded = sum(
             it["sleep_type"] == "main" and not it["excluded_as_invalid"] for it in items
         ) - len(selected_mains)
@@ -464,10 +559,6 @@ def aggregate_sleep_days(
         else:
             cls_status = "explicit_or_verified"
 
-        main_scores = [
-            sc for s in selected_mains
-            if (sc := _safe_nonneg_int(s.get("sleep_score"))) is not None and sc <= 100
-        ]
         main_asleep_vals = [
             v for s in selected_mains
             if (v := _safe_nonneg_int(s.get("time_asleep_minutes"))) is not None
@@ -486,6 +577,10 @@ def aggregate_sleep_days(
                 overlap_note = _append_note(overlap_note, _CONFLICT_UNSTAGED_NOTE)
             if mixed_tz:
                 overlap_note = _append_note(overlap_note, _MIXED_TZ_NOTE)
+            if any(it.get("suspected_mixed_tz_duplicate") for it in items):
+                overlap_note = _append_note(overlap_note, _SUSPECTED_MIXED_TZ_NOTE)
+            if any(it.get("wake_date_conflict") for it in items):
+                overlap_note = _append_note(overlap_note, _CONFLICT_WAKE_DATE_NOTE)
             if any(it["stage_mismatch"] for it in items):
                 overlap_note = _append_note(overlap_note, "分期与净睡、清醒或实际跨度不符，已排除该记录的分期。")
             if main_nap_conflict:
@@ -520,8 +615,9 @@ def aggregate_sleep_days(
                 "main_sleep_mean_minutes": main_minutes,
                 "main_sleep_total_minutes": main_total_minutes,
                 "main_sleep_present": bool(selected_mains),
+                "main_sleep_conflict": main_nap_conflict,
                 "main_sleep_count": len(selected_mains),
-                "main_sleep_score": main_scores[-1] if main_scores else None,
+                "main_sleep_score": primary_score,
                 "main_overlap_excluded": main_overlap_excluded,
                 "nap_sleep_minutes": nap_minutes,
                 "nap_count": len(nap_kept),

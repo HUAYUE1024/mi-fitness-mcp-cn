@@ -806,6 +806,7 @@ class ToolSpec:
             output = {"type": "object", "required": ["status"], "properties": {
                 "status": {"enum": ["ok", "error"]},
                 "retry_after_seconds": {"type": "integer", "minimum": 1},
+                "retry_after_truncated": {"type": "boolean"},
                 "data": {"type": "object", "required": ["added_days", "data_through"],
                          "properties": {"added_days": {"type": "integer", "minimum": 0},
                                         "data_through": {"type": ["string", "null"]}},
@@ -1411,13 +1412,16 @@ async def _handle_get_profile(_: dict | None = None) -> dict:
 
 
 _last_recent_retry_after: int = 60
+_last_recent_retry_after_truncated: bool = False
+_MAX_PERSISTED_RETRY_AFTER_SECONDS = 30 * 86400
 
 
 async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: str, end: str) -> bool:
-    global _lazy_credentials, adapter, sync_service, _last_recent_retry_after
+    global _lazy_credentials, adapter, sync_service, _last_recent_retry_after, _last_recent_retry_after_truncated
     from mi_fitness_mcp.auth import load_default_account
 
     _last_recent_retry_after = 60
+    _last_recent_retry_after_truncated = False
     current, uid, token = await asyncio.to_thread(load_default_account)
     if not token or uid != query.user_id or current.database_path != config.database_path or current.region != config.region:
         return False
@@ -1429,12 +1433,20 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
             raw_wait = getattr(adapter, "last_retry_after", None)
             rem_fn = getattr(adapter, "cooldown_remaining_seconds", None)
             rem = rem_fn() if callable(rem_fn) else 0.0
+            truncated = bool(getattr(adapter, "retry_after_truncated", False))
             candidates = [60.0]
-            if isinstance(raw_wait, (int, float)) and raw_wait > 0:
-                candidates.append(float(raw_wait))
-            if isinstance(rem, (int, float)) and rem > 0:
-                candidates.append(float(rem))
-            _last_recent_retry_after = int(max(candidates) + 0.999)
+            for val in (raw_wait, rem):
+                if isinstance(val, (int, float)) and val > 0:
+                    if val > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
+                        truncated = True
+                        candidates.append(float(_MAX_PERSISTED_RETRY_AFTER_SECONDS))
+                    else:
+                        candidates.append(float(val))
+            _last_recent_retry_after = min(
+                _MAX_PERSISTED_RETRY_AFTER_SECONDS,
+                int(max(candidates) + 0.999),
+            )
+            _last_recent_retry_after_truncated = truncated
         return ok
     finally:
         client = adapter
@@ -1492,10 +1504,12 @@ async def _handle_sync_recent(arguments: dict) -> dict:
             before = await asyncio.to_thread(recorded)
             success = False
             retry_after_seconds = 60
+            retry_after_truncated = False
             try:
                 success = bool(await _recent_cloud_sync(query, types, start, end))
                 if not success:
                     retry_after_seconds = max(60, _last_recent_retry_after)
+                    retry_after_truncated = bool(_last_recent_retry_after_truncated)
             finally:
                 with suppress(Exception):
                     def _finish() -> None:
@@ -1506,6 +1520,16 @@ async def _handle_sync_recent(arguments: dict) -> dict:
 
                     await asyncio.shield(asyncio.to_thread(_finish))
             if not success:
+                if retry_after_truncated:
+                    return {
+                        **_error(
+                            f"同步失败或冷却中（上游等待时间超出 30 天上限，已按 {retry_after_seconds} 秒封顶）",
+                            code="rate_limited",
+                            retryable=True,
+                        ),
+                        "retry_after_seconds": retry_after_seconds,
+                        "retry_after_truncated": True,
+                    }
                 return {**failure, "retry_after_seconds": retry_after_seconds}
             after = await asyncio.to_thread(recorded)
     except FileLockBusyError:

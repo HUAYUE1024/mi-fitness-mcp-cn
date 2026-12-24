@@ -20,7 +20,10 @@ if TYPE_CHECKING:
 
     from mi_fitness_mcp.models import SleepSession
 
-_SLEEP_COLUMNS = "id, start_at, end_at, duration_minutes, time_asleep_minutes, sleep_score, collected_at, stages"
+_SLEEP_COLUMNS = (
+    "id, start_at, end_at, duration_minutes, time_asleep_minutes, "
+    "time_awake_minutes, sleep_score, collected_at, stages"
+)
 _MINUTE = timedelta(minutes=1)
 _MAX_MIXED_SHIFT = timedelta(hours=14)
 _EPOCH = timedelta(days=date(1970, 1, 1).toordinal())
@@ -285,6 +288,20 @@ def _intervals_match_mixed(
     return False, False
 
 
+def _suspected_mixed_tz_overlap(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Detect naive/aware pairs with substantial (>=50%) overlap that lack enough evidence
+    for safe automatic merging, so callers can flag uncertainty instead of failing silently."""
+    if a["bed"][0] == b["bed"][0]:
+        return False
+    utc_ov = min(a["wake"][1], b["wake"][1]) - max(a["bed"][1], b["bed"][1])
+    max_utc = max(a["wake"][1] - a["bed"][1], b["wake"][1] - b["bed"][1])
+    if utc_ov > timedelta(0) and max_utc > timedelta(0) and 2 * utc_ov >= max_utc:
+        return True
+    wall_ov = min(a["wall_end"], b["wall_end"]) - max(a["wall_start"], b["wall_start"])
+    max_wall = max(a["wall_end"] - a["wall_start"], b["wall_end"] - b["wall_start"])
+    return bool(wall_ov > timedelta(0) and max_wall > timedelta(0) and 2 * wall_ov >= max_wall)
+
+
 def _same_overlap_pair(a: dict[str, Any], b: dict[str, Any]) -> tuple[bool, bool]:
     """Check whether two parsed entries overlap (returns (overlaps, mixed_tz))."""
     if a["bed"][0] == b["bed"][0]:
@@ -470,6 +487,7 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
             c["bed"][0],  # Prefer timezone-aware records over legacy naive duplicates on ties.
             c["has_score"],
             c["score_val"],
+            str(c["row"].get("end_at") or "")[:10],
             c["sleep_id"],
             c["bed"],
             c["wake"],
@@ -586,12 +604,24 @@ def write_sleep_sessions(
         incoming = []
         for record in batch:
             bed, span = _bedtime_and_span(record.start_at, record.end_at, record.duration_minutes)
+            stage_dicts = [{"stage": stage.stage, "minutes": stage.minutes} for stage in record.stages if stage.minutes > 0]
+            check = _validate_sleep_row({
+                "start_at": record.start_at,
+                "end_at": record.end_at,
+                "duration_minutes": record.duration_minutes,
+                "time_asleep_minutes": record.time_asleep_minutes,
+                "time_awake_minutes": record.time_awake_minutes,
+                "stages": stage_dicts,
+            })
+            is_valid = check["invalid_reason"] is None
             incoming.append(_Candidate(
                 record.id, bed,
-                _stage_detail([(stage.stage, stage.minutes) for stage in record.stages if stage.minutes > 0], span),
-                min(span, record.time_asleep_minutes), _time_key(record.collected_at),
+                _stage_detail([(s["stage"], s["minutes"]) for s in stage_dicts], span)
+                if (is_valid and not check["stage_mismatch"]) else (-2 if not is_valid else 0),
+                min(span, record.time_asleep_minutes) if is_valid else 0,
+                _time_key(record.collected_at),
                 record.sleep_score is not None and 0 <= record.sleep_score <= 100, record,
-                valid=span > 0 and record.time_asleep_minutes <= span + 1,
+                valid=is_valid,
             ))
         stored = _stored_candidates(conn, user_id, batch, incoming)
         # Prefer the last incoming revision on an exact tie, as with an ordinary UPSERT.

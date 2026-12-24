@@ -235,9 +235,10 @@ class FileLockBusyError(OSError):
 
 
 @contextlib.contextmanager
-def file_lock(lock_path: Path, *, wait: bool = True) -> Iterator[None]:
-    """Cross-process exclusive lock on a private, persistent lock file."""
+def file_lock(lock_path: Path, *, wait: bool = True, timeout: float = 5.0) -> Iterator[None]:
+    """Cross-process exclusive lock on a private, persistent lock file with bounded wait."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + max(0.0, timeout)
     with open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags, 0o600)) as lock_file:
         with contextlib.suppress(OSError):
             os.chmod(lock_path, 0o600)
@@ -245,7 +246,6 @@ def file_lock(lock_path: Path, *, wait: bool = True) -> Iterator[None]:
         if os.name == "nt":
             import msvcrt
 
-            deadline = time.monotonic() + 5.0
             while True:
                 try:
                     lock_file.seek(0)
@@ -257,7 +257,7 @@ def file_lock(lock_path: Path, *, wait: bool = True) -> Iterator[None]:
                             raise FileLockBusyError("File lock is held") from exc
                         raise
                     if time.monotonic() >= deadline:
-                        raise
+                        raise FileLockBusyError("File lock is held") from exc
                     time.sleep(0.05)
             try:
                 yield
@@ -268,12 +268,16 @@ def file_lock(lock_path: Path, *, wait: bool = True) -> Iterator[None]:
         else:
             import fcntl
 
-            try:
-                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except OSError as exc:
-                if not wait and exc.errno in (errno.EACCES, errno.EAGAIN):
-                    raise FileLockBusyError("File lock is held") from exc
-                raise
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                        raise
+                    if not wait or time.monotonic() >= deadline:
+                        raise FileLockBusyError("File lock is held") from exc
+                    time.sleep(0.05)
             try:
                 yield
             finally:

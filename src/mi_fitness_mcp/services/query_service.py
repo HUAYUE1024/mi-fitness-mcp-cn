@@ -31,6 +31,7 @@ from mi_fitness_mcp.services.sleep_metrics import (
     SLEEP_WAKE_DATE_BASIS,
     aggregate_sleep_days,
     classify_sleep_session,
+    normalize_is_nap,
 )
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
@@ -236,6 +237,7 @@ def workout_evidence(
         elif grace_synced and not eligible and not cov.get("future_days"):
             ev["source"] = "upload_grace"
             ev["quality"] = "in_progress"
+            ev["completeness"] = "in_progress"
             ev["freshness"] = "unknown"
         else:
             ev["source"] = "no_sync_evidence"
@@ -509,13 +511,11 @@ class QueryService:
 
         def _compute() -> list[dict[str, Any]]:
             cols = (*_SLEEP_BASE_COLS, "stages") if include_stages else _SLEEP_BASE_COLS
-            where = {"is_nap": 0} if not include_naps else None
             sessions = []
             for record in self.db.query(
-                "sleep", self.user_id, start_date, end_date, where=where, columns=cols
+                "sleep", self.user_id, start_date, end_date, columns=cols
             ):
-                raw_nap = record.get("is_nap")
-                is_nap = None if raw_nap is None else bool(raw_nap)
+                is_nap = normalize_is_nap(record.get("is_nap"))
                 if not include_naps and is_nap is not False:
                     continue
                 session: dict[str, Any] = {
@@ -1089,8 +1089,18 @@ class QueryService:
             values = dict(self._daily_values("workouts", column, how, start, through, force_refresh=force_refresh)) if rows else {}
         total = sum(r["sessions"] for r in rows.values())
         measured = sum(r["kcal_count"] for r in rows.values()) if column == "calories_kcal" else total
+        grace_synced = False
+        if start <= through and not synced and not rows:
+            with self.db._get_connection() as conn:
+                grace_synced = (
+                    conn.execute(
+                        "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
+                        (self.user_id, start, through),
+                    ).fetchone()
+                    is not None
+                )
         ev = workout_evidence(start, end, unit, synced, set(rows), values.keys() & rows.keys(),
-                              total=total, measured=measured, additive=how == "sum")
+                              total=total, measured=measured, additive=how == "sum", grace_synced=grace_synced)
         fields = {}
         if measured < total:
             # Include same-day omissions even when the subtotal and day coverage are both positive.
