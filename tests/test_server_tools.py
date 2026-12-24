@@ -717,6 +717,33 @@ async def test_report_chart_schema_limit_and_recovery(demo_server, monkeypatch):
     assert "366" in await description()
 
 
+async def test_agent_text_has_comparison_dates_values_and_insufficient_evidence(fixed_agent_day, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    for name in ("get_health_context", "get_period_report"):
+        params = SimpleNamespace(name=name, arguments={
+            "start_date": "2025-12-08", "end_date": "2025-12-14", "metrics": ["steps"], "detail": "summary",
+        })
+        response = await server._on_call_tool(None, params)
+        data = response.structured_content["data"]
+        text = response.content[0].text
+        previous = data["previous_period"]
+        assert previous["start_date"] in text and previous["end_date"] in text
+        assert response.structured_content["timezone"] in text
+        if name == "get_health_context":
+            assert data["baseline_period"]["start_date"] in text
+            value = data["metrics"]["steps"]["previous_value"]
+        else:
+            value = data["previous_metrics"]["avg_daily_steps"]
+        assert value is not None and f"上期={value}" in text
+
+    params = SimpleNamespace(name="get_anomalies", arguments={"days": 7, "end_date": "2001-01-08", "metrics": ["steps"]})
+    response = await server._on_call_tool(None, params)
+    assert not response.is_error and "证据不足" in response.content[0].text
+
+
 async def test_agent_compact_coverage_anomaly_text_and_default_yesterday(fixed_agent_day, monkeypatch):
     from types import SimpleNamespace
 
@@ -868,7 +895,7 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
     from datetime import datetime
     from types import SimpleNamespace
 
-    from mi_fitness_mcp.models import DailyActivity, SleepSession
+    from mi_fitness_mcp.models import DailyActivity, SleepSession, SleepStage
 
     # Sat/Sun + Mon: the last partial week must not weigh as much as the other two days.
     common = {"user_id": DEMO_USER_ID, "provider": "mi_fitness", "source_type": "cloud_session"}
@@ -911,3 +938,17 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
     assert "分期 0/3" in text and "未知" in text
     _, text = await ask("get_personal_insights", end_date=dates[-1], metrics=["steps"])
     assert "2000-05-08" in text and "200" in text and "2000-05-07" in text
+
+    # A staged nap counts towards all-day evidence, not main-night coverage.
+    day = "2000-05-09"
+    demo_server.upsert("sleep", [SleepSession(
+        **common, id=day, sleep_id=day, start_at=f"{day}T13:00:00+08:00", end_at=f"{day}T13:30:00+08:00",
+        duration_minutes=30, time_asleep_minutes=30, time_awake_minutes=0, is_nap=True,
+        stages=[SleepStage(stage="light", minutes=30)],
+    )])
+    data, text = await ask("get_health_context", start_date=day, end_date=day, metrics=["sleep"],
+                           sleep_scope="total", compare="none")
+    assert data["metrics"]["sleep"]["value"] == 30
+    assert data["evidence"]["sleep"]["stage_nights"] == 0
+    assert data["evidence"]["sleep"]["total_stage_days"] == 1
+    assert "分期 1/1 天" in text and "分期 0/1 晚" not in text

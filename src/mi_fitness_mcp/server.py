@@ -286,17 +286,21 @@ def _agent_text(name: str, payload: dict) -> str:
         rows = {r["data_type"]: r for r in data["coverage"]}
         runtime = data["runtime"]
         span = f'{runtime["version"]}@{runtime["build_commit"]}'
+    if baseline := data.get("baseline_period"):
+        parts.append(f'基线 {baseline["start_date"]}–{baseline["end_date"]}')
     if comparison:
         windows = [comparison[k] for k in ("period", "previous_period") if k in comparison]
         dates = " vs ".join(f'{w["start_date"]}–{w["end_date"]}' for w in windows)
-        parts.append(f"已结束日对比（已醒主睡眠、称重按实测）{dates}")
+        parts.append(f"已结束日对比 {dates}")
         for group, pair in comparison.get("metric_periods", {}).items():
             spans = (f'{w["start_date"]}–{w["end_date"]}' for w in pair.values())
             parts.append(f"{group} 单独比较 " + " vs ".join(spans))
+    elif previous := data.get("previous_period"):
+        parts.append(f'上期 {previous["start_date"]}–{previous["end_date"]}')
     for key, ev in evidence.items():
         cov = ev["coverage"]
         item = data.get("metrics", {}).get(key)
-        label = "静息心率（按有效日等权）" if key == "heart_rate" and name == "get_health_context" else key
+        label = "静息心率（按有效日等权）" if key == "heart_rate" and ev.get("source") == "resting" else key
         value = item.get("value") if isinstance(item, dict) else item
         if name == "query_metric_series":
             value = data.get("summary", {}).get("avg")
@@ -324,18 +328,28 @@ def _agent_text(name: str, payload: dict) -> str:
             desc += " 今日进行中" + ("（已有记录）" if ev.get("includes_in_progress_day") else "")
         if cov.get("future_days"):
             desc += f' 未来 {cov["future_days"]} 天不计'
-        if "stage_nights" in ev and cov["observed_days"]:
-            desc += f' 分期 {ev["stage_nights"]}/{cov["observed_days"]} 晚'
-            if not ev["stage_nights"]:
+        all_sleep = ev.get("sleep_scope") == "total"
+        staged = ev.get("total_stage_days" if all_sleep else "stage_nights")
+        if staged is not None and cov["observed_days"]:
+            desc += f' 分期 {staged}/{cov["observed_days"]} {"天" if all_sleep else "晚"}'
+            if not staged:
                 desc += "，深睡时长未知"
-        if ev.get("sleep_scope") == "total":
+        if all_sleep:
             desc += " 口径=全天总睡眠（含主睡眠、小睡及未知）"
-        elif ev.get("avg_total_sleep_minutes") is not None and key in ("sleep", "avg_sleep_minutes"):
-            desc += f' 全天总睡眠均值={ev["avg_total_sleep_minutes"]} min/day'
+        elif ev.get("sleep_scope") == "main":
+            desc += " 口径=主睡眠（醒来日）"
+            if ev.get("avg_total_sleep_minutes") is not None and ev["avg_total_sleep_minutes"] != value:
+                desc += f' 全天总睡眠均值={ev["avg_total_sleep_minutes"]} min/day'
+        if ev.get("overlap_uncertain_days"):
+            desc += f' 重叠或分期不确定 {ev["overlap_uncertain_days"]} 天'
         if name == "get_health_context" and key == "heart_rate" and item.get("avg_heart_rate") is not None:
             desc += f' 全部心率（按样本平均）={item["avg_heart_rate"]} bpm'
         if comparison and name == "get_period_report" and key in comparison["metrics"]:
-            desc += f' 对比值={comparison["metrics"][key]} vs {comparison["previous_metrics"][key]}'
+            pair = (comparison["metrics"][key], comparison["previous_metrics"][key])
+            desc += " 对比值=" + " vs ".join("未知" if v is None else str(v) for v in pair)
+        if not comparison and "previous_period" in data:
+            prior = item.get("previous_value") if isinstance(item, dict) else data.get("previous_metrics", {}).get(key)
+            desc += f' 上期={prior if prior is not None else "未知"}'
         if ev["stale"] and ev["quality"] != "future" and not ("sync" in ev and not cov["observed_days"]):
             desc += " 数据非最新"
         if cov.get("grace_days"):
@@ -390,7 +404,15 @@ def _agent_text(name: str, payload: dict) -> str:
             pct = anomaly["deviation_pct"]
             delta = f'{pct:+g}%' if pct is not None else f'{anomaly["baseline_delta"]:+g} {anomaly["unit"]}'
             changes.append(f'{anomaly["metric"]} {delta}（观测 {anomaly["observed_days"]} 天）')
-        parts.append("偏离个人基线：" + ("、".join(changes) or "无符合条件的记录"))
+        unassessed = any(item.get("reason") in {
+            "day_not_closed", "insufficient_observations", "insufficient_baseline", "zero_baseline",
+        } for item in data.get("metrics", {}).values())
+        if changes or not unassessed:
+            parts.append("偏离个人基线：" + ("、".join(changes) or "未检出符合条件的偏离"))
+        if unassessed:
+            parts.append("有指标证据不足，不能判断是否偏离")
+    if zone := payload.get("timezone"):
+        span += f" ({zone})"
     return f'{payload["data_mode"]} {span} · {"；".join(parts) or "暂无记录"}。'
 
 
@@ -443,10 +465,10 @@ def _compact_context(data: dict) -> dict:
                 }
         if name == "sleep":
             # Keep compact Agent payloads well within the 6 KB token budget while preserving non-zero/non-default sleep evidence.
-            for k in ("wake_date_basis", "total_stage_days", "stage_coverage_ratio"):
+            for k in ("wake_date_basis", "stage_coverage_ratio"):
                 ev.pop(k, None)
             if ev.get("sleep_scope") == "main":
-                ev.pop("sleep_scope", None)
+                ev.pop("total_stage_days", None)
                 ev.pop("avg_main_sleep_minutes", None)
             if ev.get("total_overlap_excluded") == ev.get("overlap_excluded"):
                 ev.pop("total_overlap_excluded", None)
@@ -1412,7 +1434,7 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
                 candidates.append(float(raw_wait))
             if isinstance(rem, (int, float)) and rem > 0:
                 candidates.append(float(rem))
-            _last_recent_retry_after = min(86400, int(max(candidates) + 0.999))
+            _last_recent_retry_after = int(max(candidates) + 0.999)
         return ok
     finally:
         client = adapter

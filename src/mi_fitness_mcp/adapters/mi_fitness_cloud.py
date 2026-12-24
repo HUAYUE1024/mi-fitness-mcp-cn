@@ -568,8 +568,10 @@ class MiFitnessCloudAdapter(
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             return
-        self.last_retry_after = seconds
-        self._cooldown_until = max(self._cooldown_until, time.monotonic() + min(seconds, MAX_RETRY_AFTER_SECONDS))
+        now = time.monotonic()
+        if now >= self._cooldown_until or self.last_retry_after is None or seconds >= self.last_retry_after:
+            self.last_retry_after = seconds
+        self._cooldown_until = max(self._cooldown_until, now + min(seconds, MAX_RETRY_AFTER_SECONDS))
 
     def cooldown_remaining_seconds(self) -> float:
         long_until = _LONG_COOLDOWNS.get(self.user_id or "")[1] or 0.0

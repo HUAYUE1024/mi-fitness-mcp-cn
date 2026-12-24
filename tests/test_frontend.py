@@ -569,9 +569,14 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         const { state } = await import('./js/state.js');
         const { get, blob, getKey, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
         const handlers = {};
-        const root = { isConnected: true, addEventListener: (kind, fn) => { handlers[kind] = fn; } };
+        const clicks = [];
+        const root = { isConnected: true, contains: () => true, addEventListener: (kind, fn) => {
+          if (kind === 'click') clicks.push(fn);
+          else handlers[kind] = fn;
+        } };
         access.init(root);
         await access.load(root);
+        assert.doesNotMatch(root.innerHTML, /&quot;--demo&quot;/);
         assert.match(root.innerHTML, /X-API-Key<\/label><input[^>]+type="password" autocomplete="off"/);
         assert.match(root.innerHTML, /X-Admin-Key.*<\/label><input[^>]+type="password" autocomplete="off"/);
         handlers.submit({ target: { id: 'browser-api-key', value: ' api-fixture ' }, preventDefault() {} });
@@ -596,6 +601,18 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         await access.load(root);
         assert.doesNotMatch(root.innerHTML, /data-qr|id="key-form"/);
         assert.match(root.innerHTML, /演示模式不联网/);
+        assert.match(root.innerHTML, /&quot;--agent&quot;[\s\S]*&quot;--demo&quot;/);
+        assert.doesNotMatch(root.innerHTML, /data-mcp-opt="sync"/);
+        let copied;
+        Object.defineProperty(globalThis, 'navigator', { value: {
+          clipboard: { writeText: async value => { copied = value; } },
+        }});
+        const click = selector => clicks.forEach(fn => fn({ target: {
+          closest: sel => sel === selector ? { dataset: { mcpClient: 'brief' } } : null,
+        }}));
+        click('[data-mcp-client]');
+        click('[data-copy-mcp]');
+        assert.equal(copied, 'mi-fitness-mcp brief --days 7 --metrics steps sleep --demo');
     """)
 
 
@@ -1640,20 +1657,21 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
     _run_module_test(tmp_path, r"""
         import assert from 'node:assert/strict';
         globalThis.localStorage = { getItem: () => '' };
-        const { agentBrief } = await import('./js/views/report.js');
+        const { agentBrief, briefText } = await import('./js/views/report.js');
         const { setReportingZone, todayStr } = await import('./js/lib/format.js');
         const instant = new Date('2025-06-30T00:30:00Z');
         setReportingZone('America/Los_Angeles');
         assert.equal(todayStr(instant), '2025-06-29');
         setReportingZone('UTC');
         assert.equal(todayStr(instant), '2025-06-30');
-        const ev = { coverage: { observed_days: 1 }, stale: true, data_through: '2024-03-01' };
+        const ev = { coverage: { days_in_range: 7, observed_days: 1, missing_days: 6 }, stale: true, data_through: '2024-03-01' };
         const evidence = { avg_sleep_minutes: ev, avg_daily_steps: ev, weight_kg_end: ev };
         const report = {
           metrics: { avg_sleep_minutes: null, avg_daily_steps: 0, weight_kg_end: 51 },
           previous_metrics: { avg_sleep_minutes: 420, avg_daily_steps: 2000, weight_kg_end: 52 },
           evidence, previous_evidence: evidence, change_pct: { avg_daily_steps: -100 },
-          previous_period: { days: 7 }, period: { days: 7 },
+          previous_period: { start_date: '2024-02-23', end_date: '2024-02-29', days: 7 },
+          period: { start_date: '2024-03-01', end_date: '2024-03-07', days: 7 },
         };
         const keys = ['avg_sleep_minutes', 'avg_daily_steps'];
         const brief = agentBrief(report, keys, true);
@@ -1667,7 +1685,9 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         assert.equal(brief.previous_metrics.avg_sleep_minutes.value, 420);
         assert.ok(!('previous_metrics' in agentBrief(report, keys, false)));
         report.comparison = {
-          basis: 'closed_days', period: { days: 6 }, previous_period: { days: 6 },
+          basis: 'closed_days',
+          period: { ...report.period, end_date: '2024-03-06', days: 6 },
+          previous_period: { ...report.previous_period, end_date: '2024-02-28', days: 6 },
           metrics: { avg_daily_steps: 100, weight_kg_end: 51 },
           previous_metrics: { avg_daily_steps: 100, weight_kg_end: 52 },
         };
@@ -1679,6 +1699,16 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         assert.equal(closed.metrics.avg_daily_steps.change_pct, 0);
         assert.ok(!JSON.stringify(closed).includes('weight_kg_end'));
         assert.ok(!('comparison' in agentBrief(report, keys, false)));
+        const message = briefText(closed);
+        assert.match(message, /主睡眠（醒来日）：未知/);
+        assert.match(message, /日均步数：0 步，覆盖 1\/7 天，缺 6 天/);
+        assert.match(message, /03-06 = 100 vs .*02-28 = 100，变化 0/);
+        assert.doesNotMatch(message, /51|52|null|undefined/);
+        const onlySteps = briefText(agentBrief(report, ['avg_daily_steps'], false));
+        assert.doesNotMatch(onlySteps, /睡眠|上期|变化|心率/);
+        report.change_pct = {};
+        report.change_pct_suppressed = { avg_daily_steps: 'insufficient_coverage' };
+        assert.match(briefText(agentBrief(report, ['avg_daily_steps'], true)), /覆盖不足/);
     """)
 
 

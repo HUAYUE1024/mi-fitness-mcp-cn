@@ -63,7 +63,7 @@ Full mode exposes **24 tools** (and `serve --agent --allow-recent-sync` adds `sy
 | | `cancel_sync` | Request cancellation of an active background sync job |
 | | `get_profile` | Account ID and configured timezone (local-readable without live cloud session) |
 | Raw Data | `get_daily_summary` | Daily steps, distance, active calories (supports `detail` / `fields`) |
-| | `query_metric_series` | Time series across 14 metrics (`day`/`week`/`month`, `detail`=`summary`/`compact`/`full`) |
+| | `query_metric_series` | Time series across 16 metrics (`day`/`week`/`month`, `detail`=`summary`/`compact`/`full`) |
 | | `query_heart_rate` | Keyset cursor-paginated raw heart rate samples (`cursor`, `truncated`/`has_more`/`total_available`) |
 | | `query_body_measurements` | Weight & body composition records (`latest_only` & `fields` supported) |
 | | `query_sleep` | Sleep sessions with compact or raw stages (`detail` / `fields`) |

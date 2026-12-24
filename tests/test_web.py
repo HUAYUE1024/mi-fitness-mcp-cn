@@ -27,6 +27,29 @@ def client(tmp_path, monkeypatch):
         yield c
 
 
+def test_single_asset_scan_per_response(client, monkeypatch):
+    import asyncio
+
+    scans = 0
+    original = api_module._static_version_and_sig
+
+    def count():
+        nonlocal scans
+        with pytest.raises(RuntimeError):
+            asyncio.get_running_loop()  # Filesystem scans must run off the event loop.
+        scans += 1
+        return original()
+
+    monkeypatch.setattr(api_module, "_static_version_and_sig", count)
+    version = original()
+    for path in ("/dashboard", "/api/info", f"/static/v/{version}/js/app.js", "/api/status"):
+        scans = 0
+        response = client.get(path)
+        assert response.status_code == 200
+        assert response.headers["x-asset-version"] == version
+        assert scans == 1, path
+
+
 def test_root_serves_dashboard_html_to_browsers(client):
     response = client.get("/", headers={"Accept": "text/html,application/xhtml+xml"})
     assert response.status_code == 200

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import sqlite3
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -18,7 +18,7 @@ from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.sleep_metrics import classify_sleep_session
 from mi_fitness_mcp.services.sync_service import ADAPTER_ITERATORS
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database, DatabaseNotReadyError, validate_date
-from mi_fitness_mcp.storage.migrations import missing_required_tables
+from mi_fitness_mcp.storage.migrations import missing_api_key_columns, missing_required_tables
 from mi_fitness_mcp.storage.schema import TABLES
 
 _VALID_REGIONS = frozenset(KNOWN_REGIONS)
@@ -127,11 +127,23 @@ def _inspect_local_sqlite(
     local["synced_days_in_range"] = len(synced_days)
     local["failed_sync_days_in_range"] = len(failed_days)
     if cursor_state:
+        raw_sync_at = cursor_state.get("last_sync_at")
+        raw_rec_ts = cursor_state.get("last_record_timestamp")
+        raw_comp = cursor_state.get("completed_through")
+        sync_at_str = raw_sync_at if isinstance(raw_sync_at, str) else None
+        rec_date = raw_rec_ts[:10] if isinstance(raw_rec_ts, str) and len(raw_rec_ts) >= 10 else None
+        comp_str = raw_comp if isinstance(raw_comp, str) else None
         local["sync_cursor"] = {
-            "last_sync_at": cursor_state.get("last_sync_at"),
-            "last_record_date": (cursor_state.get("last_record_timestamp") or "")[:10] or None,
-            "completed_through": cursor_state.get("completed_through"),
+            "last_sync_at": sync_at_str,
+            "last_record_date": rec_date,
+            "completed_through": comp_str,
         }
+        if (
+            (raw_sync_at is not None and not isinstance(raw_sync_at, str))
+            or (raw_rec_ts is not None and not isinstance(raw_rec_ts, str))
+            or (raw_comp is not None and not isinstance(raw_comp, str))
+        ):
+            local["cursor_corrupt"] = True
 
     if data_type == "sleep":
         svc = AnalyticsService(db, user_id)
@@ -140,6 +152,39 @@ def _inspect_local_sqlite(
         nap_sessions = [s for s in all_sessions if classify_sleep_session(s) == "nap"]
         unknown_sessions = [s for s in all_sessions if classify_sleep_session(s) == "unknown"]
         summary = svc.get_sleep_summary(start_date, end_date)
+        today = local_today_str()
+        through = min(end_date, today)
+        scanned_ids: set[Any] = set()
+        if start_date <= through:
+            pad_start, pad_end = svc._sleep_padded_bounds(start_date, through)
+            scanned_ids = {
+                s.get("id")
+                for s in svc.get_sleep_sessions(pad_start, pad_end, include_naps=True, compact_stages=False)
+            }
+        invalid_session_count = int(summary.get("invalid_session_count", 0))
+        invalid_reason_counts = dict(summary.get("invalid_reason_counts") or {})
+        unparseable_end_count = 0
+        with db._get_connection() as conn:
+            bad_rows = conn.execute(
+                "SELECT id, end_at FROM sleep_sessions "
+                "WHERE user_id = ? AND (end_at IS NULL OR typeof(end_at) != 'text' OR julianday(end_at) IS NULL)",
+                (user_id,),
+            ).fetchall()
+        for row_id, raw_end in bad_rows:
+            if row_id in scanned_ids:
+                continue
+            if not isinstance(raw_end, str) or not raw_end.strip():
+                unparseable_end_count += 1
+                continue
+            try:
+                datetime.fromisoformat(raw_end.strip())
+            except ValueError:
+                unparseable_end_count += 1
+        if unparseable_end_count:
+            invalid_session_count += unparseable_end_count
+            invalid_reason_counts["invalid_datetime"] = (
+                int(invalid_reason_counts.get("invalid_datetime", 0)) + unparseable_end_count
+            )
         overview = svc.get_overview(end_date)
         overview_present = overview.get("sleep_last_night") is not None
         overview_sleep_day = overview.get("sleep_summary") or {}
@@ -151,7 +196,6 @@ def _inspect_local_sqlite(
         shifted_next = db.count("sleep", user_id, next_day, next_day) if next_day else 0
 
         reasons: list[str] = []
-        today = local_today_str()
         if end_date > today:
             reasons.append("end_date_after_reporting_today")
         if total_in_range > 0 and not main_sessions and nap_sessions and not unknown_sessions:
@@ -165,7 +209,7 @@ def _inspect_local_sqlite(
         elif total_in_range > 0 and not overview_present and not reasons:
             reasons.append("no_main_sleep_on_end_date")
 
-        if summary.get("invalid_session_count", 0):
+        if invalid_session_count:
             sleep_stat_status = "invalid_records"
             reasons.clear()
         elif failed_days:
@@ -192,8 +236,8 @@ def _inspect_local_sqlite(
                 "overlap_excluded_records": summary.get("total_overlap_excluded", 0),
                 "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
                 "mixed_timezone_days": summary.get("mixed_timezone_days", 0),
-                "invalid_session_count": summary.get("invalid_session_count", 0),
-                "invalid_reason_counts": summary.get("invalid_reason_counts", {}),
+                "invalid_session_count": invalid_session_count,
+                "invalid_reason_counts": invalid_reason_counts,
                 "conservation_warning_count": summary.get("conservation_warning_count", 0),
                 "stage_coverage_ratio": summary.get("stage_coverage_ratio"),
                 "shifted_next_day_records": shifted_next,
@@ -414,6 +458,9 @@ async def diagnose_data_type(
                     actual_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                     if actual_version == SCHEMA_VERSION:
                         missing_tables = missing_required_tables(conn)
+                        missing_cols = missing_api_key_columns(conn) if not missing_tables else []
+                    else:
+                        missing_cols = []
             except sqlite3.Error:
                 local_error_code = "database_corrupted"
             else:
@@ -421,6 +468,8 @@ async def diagnose_data_type(
                     local_error_code = "schema_incompatible"
                 elif missing_tables:
                     local_error_code = "missing_tables"
+                elif missing_cols:
+                    local_error_code = "missing_columns"
                 else:
                     try:
                         db = Database(resolved_path, read_only=True)

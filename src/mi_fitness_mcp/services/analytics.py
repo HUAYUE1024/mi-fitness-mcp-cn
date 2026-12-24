@@ -197,6 +197,7 @@ class AnalyticsService(QueryService):
             if isinstance(s.get("sleep_score"), (int, float))
             and not isinstance(s.get("sleep_score"), bool)
             and math.isfinite(s["sleep_score"])
+            and 0 <= s["sleep_score"] <= 100
         ]
         nightly = main_sleep_by_day(sessions)
         return {
@@ -306,6 +307,15 @@ class AnalyticsService(QueryService):
             cov = {"current": current["coverage"]}
             result = {**current, "coverage": cov, "change_pct": {},
                       "period": {"start_date": start_date, "end_date": end_date, "days": length}}
+            if "steps" in wanted and end_date == today and start_date < today and "avg_daily_steps" in result["evidence"]:
+                closed_end = (end - timedelta(days=1)).isoformat()
+                closed_part = self._period_metrics(
+                    start_date, closed_end, wanted=("steps",), activity=all_activity,
+                    force_refresh=force_refresh, summary=False, sleep_scope=sleep_scope,
+                )
+                closed_mean = closed_part["metrics"].get("avg_daily_steps")
+                if closed_mean is not None:
+                    result["evidence"]["avg_daily_steps"]["closed_day_mean"] = closed_mean
             if prior:
                 previous = self._period_metrics(**prior, **options, summary=False)
                 cov["previous"] = previous["coverage"]

@@ -49,7 +49,7 @@ def _fail(message: str, hint: str | None = None) -> None:
 # ------------------------------------------------------------------ context
 
 
-def _open_service(args):
+def _open_service(args, *, read_only=False):
     """返回分析服务与数据来源说明。--demo 用合成数据，否则读本机库中当前账号的数据。"""
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
@@ -64,7 +64,7 @@ def _open_service(args):
     if not user_id:
         _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 看看演示数据")
     bind_reporting_time(config.timezone)
-    return AnalyticsService(Database(config.database_path), user_id), f"账号 {user_id}"
+    return AnalyticsService(Database(config.database_path, read_only=read_only), user_id), f"账号 {user_id}"
 
 
 # ------------------------------------------------------------------ setup / doctor / sync
@@ -553,7 +553,17 @@ def _arrow(change):
 
 def cmd_brief(args):
     """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
-    service, _ = _open_service(args)
+    from mi_fitness_mcp.storage import DatabaseNotReadyError
+
+    try:
+        service, _ = _open_service(args, read_only=True)
+        with contextlib.closing(service.db):
+            _print_brief(args, service)
+    except DatabaseNotReadyError as exc:
+        _fail(str(exc))
+
+
+def _print_brief(args, service):
     header = {"schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
               "generated_at": local_now().isoformat(timespec="seconds"), "timezone": timezone_name()}
     if args.morning:
@@ -810,6 +820,7 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
 
 def cmd_api(args):
     try:
+        import fastapi  # noqa: F401
         import uvicorn
     except ModuleNotFoundError:
         _fail(
@@ -821,7 +832,15 @@ def cmd_api(args):
         os.environ["MI_FITNESS_DEMO"] = "1"
     _ensure_allowed_hosts_for_bind(args.host)
     # 关闭访问日志：查询串中的日期等参数不再落入终端/日志
-    uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False, proxy_headers=False)
+    try:
+        uvicorn.run("mi_fitness_mcp.api:app", host=args.host, port=args.port, access_log=False, proxy_headers=False)
+    except ModuleNotFoundError as exc:
+        if exc.name in ("fastapi", "uvicorn"):
+            _fail(
+                "缺少 REST API 服务依赖（fastapi / uvicorn）",
+                '请安装扩展：pip install "mi-fitness-mcp[web]" 或 "mi-fitness-mcp[all]"',
+            )
+        raise
 
 
 def cmd_web(args):

@@ -57,6 +57,30 @@ def brief_demo(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_module, "_today", end.isoformat)
 
 
+@pytest.mark.parametrize("old_version", [None, 10])
+def test_local_brief_never_creates_or_upgrades_database(tmp_path, monkeypatch, capsys, old_version):
+    import sqlite3
+
+    path = tmp_path / "private.db"
+    if old_version:
+        with sqlite3.connect(path) as conn:
+            conn.execute(f"PRAGMA user_version={old_version}")
+        conn.close()
+    before = path.read_bytes() if path.exists() else None
+
+    def account(*, local_only):
+        assert local_only
+        return SimpleNamespace(timezone="UTC", database_path=path), "private-account", None
+
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_default_account", account)
+    with pytest.raises(SystemExit) as exc:
+        main(["brief", "--days", "7"])
+    out = capsys.readouterr().out
+    assert exc.value.code == 1 and "doctor --offline" in out
+    assert "private" not in out
+    assert (path.read_bytes() if path.exists() else None) == before
+
+
 def test_agent_brief_limits_fields_and_has_no_identifiers(capsys, brief_demo):
     brief = json.loads(run(capsys, "brief", "--demo", "--days", "14", "--metrics", "steps"))
     assert set(brief) == {"schema", "source", "period", "metrics", "generated_at", "timezone"}

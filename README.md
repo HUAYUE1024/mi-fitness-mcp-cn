@@ -26,13 +26,13 @@
 
 ---
 
-**[v1.0.6](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.6) · SQLite v12** — 睡眠时长守恒、分期校验、混合时区加速与逐 Key 续期 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.7](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.7) · SQLite v12** — 跨时区睡眠去重加固、多进程轮换锁、扫码首配权限闭环与诊断保护 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.6
+### 升级到 1.0.7
 
-从 1.0.5 升级不改库、不必重同步。统计会排除与净睡、清醒或跨度冲突的分期；主睡眠合计按去重贡献计算，原始记录保留。睡眠异常请先看 `doctor` 的 `invalid_records`。外部 Key 续期未全部保存时，`last_token_persist_error` 会保留到后续登录或刷新确认成功。`GET /api/status` 默认只读本地状态；签发的 Key 深查需 `sync` 权限。
+从 1.0.6 升级不改库（仍为 SQLite v12）、无新增依赖、不必重同步。收紧异 ID 睡眠去重条件并补齐全局不可解析 `end_at` 诊断；凭据轮换与吊销统一使用跨进程 `file_lock`；未解锁浏览器扫码默认严格签发只读 Key（`["read"]`），如需扫码后直接同步须显式勾选授权（`grant_sync=true`）。库对象默认 `region="ru"` 兼容策略不变，CLI/Web 扫码默认 `"cn"`。真实小米云端长期 `passToken` 轮换与真机扫码仍未做实机验证。
 
 ### 从 1.0.4.5 及更早版本升级（SQLite v12，含 1.0.5 的 API Key 权限变更）
 
@@ -73,7 +73,7 @@ docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=
 - **「我今天状态怎么样？昨晚睡得好吗？」** → 汇总当日步数、昨晚睡眠时长与深/浅/REM 占比、静息心率、血氧、压力和近 7 天均值
 - **「帮我写这周的健康周报，和上周对比有哪些变化？」** → 自动按等长周期对比步数、睡眠、静息心率、运动量与体重变化
 - **「我最近一个月入睡规律吗？哪几天睡得不到 6 小时？」** → 统计平均入睡/起床时间、作息波动（分钟）与短睡眠夜数
-- **「这半年的静息心率和睡眠时长趋势怎么走？」** → 按日 / 周 / 月输出 14 项健康指标的时间序列
+- **「这半年的静息心率和睡眠时长趋势怎么走？」** → 按日 / 周 / 月输出 16 项健康指标的时间序列
 - **「这个月哪几天没数据？」** → 找出缺失日期，区分真实 0 和未记录，不凭缺口猜原因
 - **「我历史步数最高是哪天？连续达标 8000 步最长几天？」** → 汇总个人纪录与连续达标天数
 
@@ -167,7 +167,7 @@ mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 
 有明确日期时可用 `mi-fitness-mcp sync --start-date 2026-11-01 --end-date 2026-11-30`。如果 App 有记录而本地没有，先确认手环已同步至 App、账号与区域一致、查询日期落在本地覆盖区间，再检查该类型是否提示 `incomplete`。缺测本身无法区分未佩戴、未开启监测和未同步。
 
-**后续源码功能（不含在 v1.0.3）**：按范围排查空记录，例如 `get_data_coverage({"data_types":["heart_rate","spo2"],"start_date":"2026-04-01","end_date":"2026-04-07"})`。日期必须成对传入；省略两者保持原有全库查询，仅列有记录的类型。REST 对应 `GET /api/coverage?data_types=heart_rate&start_date=2026-04-01&end_date=2026-04-07`。
+**检查覆盖**：按范围排查空记录，例如 `get_data_coverage({"data_types":["heart_rate","spo2"],"start_date":"2026-04-01","end_date":"2026-04-07"})`。日期必须成对传入；省略两者保持原有全库查询，仅列有记录的类型。REST 对应 `GET /api/coverage?data_types=heart_rate&start_date=2026-04-01&end_date=2026-04-07`。
 
 - 区间内没有记录的类型也会出现。查看 MCP 的 `data.evidence.<类型>.sync` 或 REST 每行的 `sync`：`complete` / `partial` 代表逐日同步凭据齐全 / 部分存在，`unknown` 代表没有凭据，`future` 代表全在未来。同步覆盖包括今天、不包括未来；`closed_days` 是经过补传期后又同步确认的天数。`last_synced_date` 是凭据覆盖的最晚日期，不是任务执行时间，也不保证前面无缺口。
 - 记录覆盖和同步覆盖是两回事。记录按本地表行统计（如睡眠含小睡、活动可能只有热量）；同步后无可用记录不证明没运动、没佩戴或设备不支持。需要字段计数时加 `include_fields=true`。
@@ -194,9 +194,11 @@ mi-fitness-mcp status        # 查看本地覆盖范围，不触发同步
 
 以上是按能力选择的工作流，不代表已经上架相应平台、实测所有客户端或提供托管连接器。
 
-**本机 Codex（1.0.3）**：同一系统用户下，用独立安装环境的绝对路径注册一次：`codex mcp add mi-fitness -- <Python绝对路径> -I -m mi_fitness_mcp serve --agent`。重启客户端，核对六个工具。撤销用 `codex mcp remove mi-fitness`，不删除数据或退出小米账号。全局注册意味着此用户的其他项目也可能调用这些查询，请只在可信环境中启用。不要把凭据写入 MCP 配置。
+**先用合成数据验收**：打开演示仪表盘，在「接入」复制演示配置（本源码的演示页默认带 `--demo`），确认宿主发现 6 个只读工具。先调用 `get_health_context(days=7, metrics=["sleep"], compare="none")`，再在**同一会话**追问 `compare="previous_period"`。第一份不应附带上期；第二份先看比较日期、覆盖和分母，再解释变化。正式接入前在本机完成登录与同步，然后移除 `--demo` 并重启宿主。
 
-只读模式使用本机默认账号；凭据可复用到小米要求重新授权为止。工具发现不打开数据库，首次查询以 SQLite `mode=ro` 打开已准备好的 v10。库缺失或不匹配时返回 `not_configured`，请先运行 `doctor --offline`，按升级说明处理后手动同步。更换默认账号后须重启 MCP。仅当明确授权写入时才添加 `--allow-recent-sync`。
+**本机 Codex**：同一系统用户下，用独立安装环境的绝对路径注册一次：`codex mcp add mi-fitness -- <Python绝对路径> -I -m mi_fitness_mcp serve --agent`。重启客户端，核对六个工具。撤销用 `codex mcp remove mi-fitness`，不删除数据或退出小米账号。全局注册意味着此用户的其他项目也可能调用这些查询，请只在可信环境中启用。不要把凭据写入 MCP 配置。
+
+只读模式使用本机默认账号。工具发现不打开数据库，首次查询以 SQLite `mode=ro` 打开已准备好的 v12。库缺失或不匹配时 MCP 返回 `not_configured`，本源码中的本地 `brief` 退出码为 1，两者都不会建库或升级。请先运行 `doctor --offline`，按升级说明处理后手动同步。更换默认账号后须重启 MCP。仅当明确授权写入时才添加 `--allow-recent-sync`。
 
 ### 让 Agent 查得准：两个可以直接照用的例子
 
@@ -217,8 +219,8 @@ mi-fitness-mcp brief --demo --start-date 2026-04-01 --end-date 2026-04-02 --metr
 
 ### 路径 A：只分享你选中的摘要
 
-- **网页**：「洞察」→ 选择不超过 366 天的区间 →「给 Agent」→ 勾选一项或多项 → 仅本期、等长上期或截至所选末日的近 7 天 vs 前 7 天 → 预览后复制。只复制选中指标及证据，不含逐日明细或账号。
-- **命令行**：`brief` 输出 `mi-fitness.brief.v1` JSON 到标准输出，不自动创建文件或发送给第三方。默认 7 天、步数和睡眠，可用 `--metrics` 只选需要的指标。
+- **网页**：「洞察」→ 选择不超过 366 天的区间 →「给 Agent」→ 勾选一项或多项 → 仅本期、等长上期或截至所选末日的近 7 天 vs 前 7 天 → 预览后复制。本源码默认给出适合粘贴的「对话摘要」，需要机器读取时切换到 JSON。两种格式都只复制选中指标及证据，不含逐日明细或账号。浏览器拒绝剪贴板权限时可手动复制预览。
+- **命令行**：本源码可在「接入 / CLI 简报」复制命令，在本机终端运行。`brief` 输出 `mi-fitness.brief.v1` JSON 到标准输出，不自动创建文件或发送给第三方。默认 7 天、步数和睡眠，可用 `--metrics` 只选需要的指标。
 
 ```bash
 mi-fitness-mcp brief --demo --days 7 --metrics steps
@@ -233,7 +235,7 @@ mi-fitness-mcp brief --demo --morning
 
 > 只用下面的 mi-fitness.brief.v1 生成三句晨报。先写生成时间、各指标统计日期和观测天数，再说昨晚主睡眠、昨日步数与实测静息心率。只转述提供的基线偏离；stale 为真须说明数据截至哪天，空值说未知，不要推断病因，不索要登录信息。
 
-`--morning` 以今天（或 `--end-date`）为醒来日，步数与静息心率取前一天，各自对照此前 30 天；不和 `--days` 或 `--start-date` 混用。CLI 和网页都带有时区的 `generated_at`。晨报每个指标期望一条日读数，若醒来日还没有主睡眠则 `quality=empty, missing_days=1`，不代表睡眠为零。
+`--morning` 以今天（或 `--end-date`）为醒来日，步数与静息心率取前一天，各自对照此前 30 天；不和 `--days` 或 `--start-date` 混用。CLI 和网页的 JSON 都带有时区的 `generated_at`。晨报每个指标期望一条日读数，若醒来日还没有主睡眠则 `quality=empty, missing_days=1`，不代表睡眠为零。
 
 `staleness_days` 衡量最后一条区间内观测距参考日的日历天数，不是距同步的时间。结束日在昨天之前时，以区间结束日为参考，`stale=false` 仍须检查覆盖和空值。否则以今天为参考，超过一天、未知或未来记录标为过期；运动以可确认日为准，不因补传宽限而报警。
 
@@ -281,7 +283,7 @@ mi-fitness-mcp brief --demo --morning
 
 看 `metrics.*.threshold`、`level`、`supporting_days` 和 `reason`；旧 `threshold_pct=20` 仅保留睡眠相对门槛。空列表可能是信息不足。不会主动推送，也不作诊断。
 
-`--agent` 的 `get_health_context` 在 `compact/summary` 中只保留一份单位、口径及覆盖天数，见 `evidence.<指标>`。`period` 汇总进行中、未来和通用分母天数，单项 `coverage.denominator_days` 优先。子字段与父项相同的证据可继承，运动热量保留独立字段覆盖。`stale` 和 `staleness_days` 看 `metrics`。`comparison.full_period_metrics` 中的指标直接用 `value` / `previous_value` 和两期原日期比较，其他裁剪项仍用 `comparison_value` / `comparison_previous_value`。睡眠分期详情只在 `full` 返回。基线证据仅含质量、截至日、观测和缺失天数；暂停比较的原因见 `change_pct_suppressed`。需要原始层次及全部明细字段时选 `detail=full`。旧宿主可用 `MI_FITNESS_MCP_TEXT=json` 读取相同内容。
+`--agent` 的 `get_health_context` 在 `compact/summary` 中只保留一份单位、口径及覆盖天数，见 `evidence.<指标>`。`period` 汇总进行中、未来和通用分母天数，单项 `coverage.denominator_days` 优先。子字段与父项相同的证据可继承，运动热量保留独立字段覆盖。`stale` 和 `staleness_days` 看 `metrics`。`comparison.full_period_metrics` 中的指标直接用 `value` / `previous_value` 和两期原日期比较，其他裁剪项仍用 `comparison_value` / `comparison_previous_value`。睡眠分期详情只在 `full` 返回。看主睡眠分期用 `stage_nights`，看 `sleep_scope=total` 时用 `total_stage_days`，不要混用晚数与全天日期数。基线证据仅含质量、截至日、观测和缺失天数；暂停比较的原因见 `change_pct_suppressed`。需要原始层次及全部明细字段时选 `detail=full`。旧宿主可用 `MI_FITNESS_MCP_TEXT=json` 读取相同内容。
 
 **可选第 7 个工具**：仅在信任本地宿主、本人同意其访问小米云并写入本地库后，将参数改为 `["serve","--agent","--allow-recent-sync"]`。过期时可先调 `sync_recent({"days":3,"data_types":["sleep"]})` 再重查。含今天 1–7 天，默认 3 天、日活动/睡眠/心率；每库每账号成功后冷却 1 小时；失败仅冷却 60 秒，防止连续重试又能在修复登录后尽快恢复，跨进程生效。遵守错误中的 `retry_after_seconds`。升级前已存在的小时限额可能继续到期。成功的 `data` 只含新增有记录日期数 `added_days` 与本次范围内最后记录日 `data_through`；超频 `rate_limited`，失败请本人检查登录或手动同步。不会修改账户配置，demo 不会同步。
 
@@ -330,7 +332,7 @@ mi-fitness-mcp database backup --source health.db --output backup.db
 mi-fitness-mcp database restore --source backup.db --output restored.db
 ```
 
-可读取 schema v7–v11，新建副本为当前目标版本（`main` 为 v11，含 `sync_failures`；已发布 `v1.0.3` 为 v10）。检查 SQLite 完整性、记录数及同账号同起止时间的疑似重复睡眠/运动组，不自动删除。备份和恢复均只新建经过校验的库，复制**所有账号**的健康表、来源标记和同步游标，不包含 API 密钥或账号凭据，不自动切换数据库。文件未加密，请保存在受保护的目录。恢复后先检查新库，停服再修改数据库路径；如需撤回，切回原路径。非 Windows 目标目录需支持硬链接。**注意**：若需从 v11 降级回 `v1.0.3`（v10），必须恢复升级前保存的完整原库快照（含 WAL、配置与凭据），旧版程序会拒绝直接打开 v11。
+可读取 schema v7–v12，新建副本为当前目标版本 v12。检查 SQLite 完整性、记录数及同账号同起止时间的疑似重复睡眠/运动组，不自动删除。备份和恢复均只新建经过校验的库，复制**所有账号**的健康表、来源标记和同步游标，不包含 API 密钥或账号凭据，不自动切换数据库。文件未加密，请保存在受保护的目录。恢复后先检查新库，停服再修改数据库路径；如需撤回，切回原路径。非 Windows 目标目录需支持硬链接。**注意**：若需从 v12 降级到只支持旧版 schema 的程序，必须恢复升级前保存的完整原库快照（含 WAL、配置与凭据），旧版程序会拒绝直接打开 v12。
 
 ### 区间报告与 Personal Agent
 
@@ -370,11 +372,11 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 - **日期与比较。** 覆盖率只以已结束日为分母。今天进行中，实际参与均值时 `includes_in_progress_day=true`；未来不算有效或缺测。步数与活动要求两期已结束日均完整且各有至少一天；睡眠、心率、血氧、压力各期需 ≥7 天，短于 14 天至少一半（向上取整）且 ≥3 天；今晨已完成的主睡眠算一晚；体重比较两期末次观测。最低血氧易随观测增加而降低，两期观测天数较少方不足较多方的 75% 时另抑制最低值变化（`unequal_observation_days`），不影响均值。未达标、包含未来或上期为零时，查看 `change_pct_suppressed`（`no_closed_days` / `future_days` / `insufficient_coverage` / `zero_baseline`）。只有可比变化才进入亮点。按本地日历分日，不重新归一化跨时区旅行。
 - **运动零值。** 增量从游标日往前回看 3 天，给设备至少两个完整本地日补传。日期 D 要在 D+3 或之后成功重查，才将 `synced` 视为 `closed`。不靠时间流逝自动转为零。只有每一天都已确认且无记录，区间合计才为 0；未证实返回 `null`。更晚补传需手动重同步相应范围。零只代表没有返回运动记录。
 - **运动宽限。** 今天及之前两个完整日不参与零证明和比较。30 天截至今天、每天均已同步时，按两期对应的 27 天比较；`grace_days` 指两个已结束的待补传日，不计有效或缺失。期间已有运动可展示；仅成熟日确认无运动，0 仅代表已确认部分。全在宽限内、没有记录则为 `null`，比较原因 `upload_grace`。再次成功同步后才有零证明。
-- **1.0.3 诊断。** 拒绝写入高于 v10 的数据库。若 `doctor --offline` 显示待迁移凭据，先修复系统密钥环或加密库，重启 Web 后复查。迁移失败的有效凭据仍可能在旧库中，保护好数据库和备份。待清理的 WAL 不是健康记录丢失。
-- **离线迁移。** schema v10 保留旧记录、游标和已签发 Key，重开近期同步日，新增受限同步限频表，不强制联网。空分段推进 `completed_through`；补缺模式不推进游标。旧 Key 转前缀加摘要，旧 passToken 仅在成功写入凭据库后清空。清理旧 Key 和旧 passToken 时启用 `secure_delete`，提交后截断 WAL；若被占用请关闭其他连接并重启，v10 也会继续清理。旧备份可能含明文。降级须恢复匹配的升级前备份。
+- **数据库诊断。** 拒绝写入高于 v12 的数据库。若 `doctor --offline` 显示待迁移凭据，先修复系统密钥环或加密库，重启 Web 后复查。迁移失败的有效凭据仍可能在旧库中，保护好数据库和备份。待清理的 WAL 不是健康记录丢失。
+- **离线迁移。** 从旧库升级时注意 v12 的 Key 权限变化（见文首）。此前的 v10 迁移保留旧记录、游标和已签发 Key，重开近期同步日，新增受限同步限频表，不强制联网。空分段推进 `completed_through`；补缺模式不推进游标。旧 Key 转前缀加摘要，旧 passToken 仅在成功写入凭据库后清空。清理旧 Key 和旧 passToken 时启用 `secure_delete`，提交后截断 WAL；若被占用请关闭其他连接并重启，v10 也会继续清理。旧备份可能含明文。降级须恢复匹配的升级前备份。
 - **旧库离线升级。** SQLite schema v7 只新增可空的来源标记；不覆盖历史步数、记录或时间戳，也不联网回填。旧正步数仍有效，无法确定来源的旧 0 按未知处理，直到重新同步得到明确的步数。日汇总、活动导出的 JSON `steps` 对未知返回 `null`，CSV 保留原列、未知为空；真实的 0 仍输出为 `0`。
 - **云端限流。** 429 或带 `Retry-After` 的 503：合法等待时间不超过 300 秒时遵守；超出则本次立即失败并提示恢复时间，适配器冷却 300 秒；同一进程内新建的同账号适配器也继承冷却（v1.0.3 需启用缓存；main 源码即使关闭查询缓存也保留限流状态）。跨进程或重启不共享，请仍按上游给出的更晚时间重试。负数、非有限及非法值回退到常规重试。
-- **不完整不是成功。** 缺少下一页游标、游标不前进、成功响应缺少必要结构或非空记录解析跳过时，受影响数据块为 `incomplete`（`error_code: incomplete_page` / `skipped_invalid_records`）；若已有其他块成功，汇总可能为 `partial`。未解析成功的分片不推进连续同步游标，并在同一事务内将同分片有效记录与失败日期写入 `sync_failures`（`main` 源码升级至 SQLite v11），避免崩溃窗口与后续跳过缺口。同步页显示未处理范围，并可从失败块继续到原定结束日期；重试是幂等的。明确的空结果仍算成功。不同账号、设备型号与区域的真实云端载荷仍需结合只读诊断 `mi-fitness-mcp doctor --diagnose sleep` 按需核实。
+- **不完整不是成功。** 缺少下一页游标、游标不前进、成功响应缺少必要结构或非空记录解析跳过时，受影响数据块为 `incomplete`（`error_code: incomplete_page` / `skipped_invalid_records`）；若已有其他块成功，汇总可能为 `partial`。未解析成功的分片不推进连续同步游标，并在同一事务内将同分片有效记录与失败日期写入 `sync_failures`（自 SQLite v11 起），避免崩溃窗口与后续跳过缺口。同步页显示未处理范围，并可从失败块继续到原定结束日期；重试是幂等的。明确的空结果仍算成功。不同账号、设备型号与区域的真实云端载荷仍需结合只读诊断 `mi-fitness-mcp doctor --diagnose sleep` 按需核实。
 - **给 MCP 的统计证据。** `get_health_overview`、`get_period_report` 和 `query_metric_series` 新增 `structuredContent`，普通模式和启用兼容开关的旧客户端仍可读取 JSON 文本。步数均值/总量及所请求的时间序列有 `evidence`：包含首尾日期、单位、有效/缺失天数和覆盖率。`data_through` 是区间内最后一个**有该指标**的本地日期（没有则为 `null`），不是云端同步游标。合法空结果不标记为错误。
 - **跨午夜睡眠去重。** 同一账号同一睡眠的早期和完整版本可能出现在不同日期；重同步时按记录 ID 或有效入睡时刻合并，保留质量更高的版本。睡眠去重本身无需额外迁移；已有重复记录可重同步受影响的范围，不会在启动时批量改写。
 

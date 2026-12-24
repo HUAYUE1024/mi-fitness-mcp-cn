@@ -14,7 +14,7 @@ const CHARTS = {
   spo2: ['spo2'], stress: ['stress'],
 };
 const JOB_KEY = 'mi_fitness_sync_job';
-const ui = { picked: new Set(TYPES.map((t) => t[0])), full: false, start: '', end: '', job: null, timer: null, key: null, seq: 0 };
+const ui = { picked: new Set(TYPES.map((t) => t[0])), avail: TYPES.map((t) => t[0]), full: false, start: '', end: '', job: null, timer: null, key: null, seq: 0 };
 const running = (job) => ['queued', 'running'].includes(job?.status);
 const readJobId = () => {
   try { return sessionStorage.getItem(JOB_KEY) || ''; } catch { return ''; }
@@ -53,9 +53,12 @@ export default {
       b.setAttribute('aria-pressed', String(ui.picked.has(k)));
     });
     on(root, 'click', '[data-all]', () => {
-      const all = ui.picked.size < TYPES.length;
-      ui.picked = new Set(all ? TYPES.map((t) => t[0]) : []);
-      root.querySelectorAll('[data-pick]').forEach((b) => b.setAttribute('aria-pressed', String(all)));
+      const selectable = ui.avail.length ? ui.avail : TYPES.map((t) => t[0]);
+      const all = ui.picked.size < selectable.length;
+      ui.picked = new Set(all ? selectable : []);
+      root.querySelectorAll('[data-pick]').forEach((b) => {
+        if (!b.disabled) b.setAttribute('aria-pressed', String(all));
+      });
     });
     root.addEventListener('input', (e) => {
       if (e.target.id === 'sync-start') ui.start = e.target.value;
@@ -206,7 +209,15 @@ export default {
     const cmap = Object.fromEntries(c.map((x) => [x.data_type, x]));
     const flow = state.firstSync;
     if (flow?.userId && st.ok && flow.userId !== s.user_id) state.firstSync = null;
+    const availList = Array.isArray(s.available_data_types) && s.available_data_types.length
+      ? TYPES.map((t) => t[0]).filter((k) => s.available_data_types.includes(k))
+      : TYPES.map((t) => t[0]);
+    const availSet = new Set(availList);
+    ui.avail = availList;
+    const pruned = [...ui.picked].filter((k) => availSet.has(k));
+    ui.picked = new Set(pruned.length ? pruned : availList);
     const first = !demo && ['range', 'syncing'].includes(state.firstSync?.step);
+    const isReadonlyKey = !demo && state.firstSync?.step === 'readonly';
     const needsCheck = state.firstSync?.step === 'check';
     if (first && !flow.prefilled) {
       ui.end = todayStr();
@@ -220,9 +231,10 @@ export default {
           <div class="card-head"><div><h2>${first ? '首次同步：选择日期范围' : '开始同步'}</h2><p>${first ? '已完成连接检查。确认日期后手动开始；同步成功且有可绘制的数据时，会打开首张图表。' : '不填日期时，会从上次同步的位置继续；第一次同步默认拉取最近 30 天。'}</p></div></div>
           ${demo ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('sync'))}<b>演示模式不连接小米云</b><p>当前看到的是合成数据，所以无需同步。用自己的账号启动后，这里就可以拉取真实数据。</p></div>`
           : needsSetup ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('key'))}<b>${st.status === 401 || st.status === 403 ? '请先在「接入」页配置访问密钥' : '请先登录小米账号'}</b><p>${st.error || '完成账号登录或填入 X-API-Key 后即可从小米云拉取健康数据。'}</p><a class="btn btn-primary btn-sm" href="#access">前往接入页</a></div>`
+          : isReadonlyKey ? html`<div class="empty" style="padding:20px 0 8px">${raw(icon('key'))}<b>当前 Key 仅含只读权限（read）</b><p>如需在此浏览器执行同步，请返回「接入」解锁本机仪表盘直接登录，或勾选「同时授予此登录 Key 同步权限」后重新扫码。</p><div class="btn-row"><a class="btn btn-primary btn-sm" href="#overview">查看已有数据</a><a class="btn btn-sm" href="#access">前往接入页</a></div></div>`
           : needsCheck ? html`<a class="btn btn-primary" href="#access">先检查账号连接</a>` : html`
             <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px"><span class="label muted" style="font-size:12px;font-weight:550">数据类型</span><button class="btn btn-ghost btn-sm" data-all>全选 / 清空</button></div>
-            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${TYPES.map(([k, n]) => html`<button type="button" class="toggle-chip" data-pick="${k}" aria-pressed="${String(ui.picked.has(k))}">${n}</button>`)}</div>
+            <div style="display:flex;flex-wrap:wrap;gap:8px;margin-bottom:22px">${TYPES.map(([k, n]) => html`<button type="button" class="toggle-chip" data-pick="${k}" aria-pressed="${String(ui.picked.has(k))}" ${availSet.has(k) ? '' : raw('disabled title="当前数据源不支持此类型"')}>${n}</button>`)}</div>
             <div class="form-row" style="margin-bottom:18px">
               <div class="field"><label for="sync-start">开始日期${first ? '' : '（可选）'}</label><input id="sync-start" class="input" type="date" value="${ui.start}" ${first ? raw('required') : ''}></div>
               <div class="field"><label for="sync-end">结束日期${first ? '' : '（可选）'}</label><input id="sync-end" class="input" type="date" value="${ui.end}" ${first ? raw('required') : ''}></div>

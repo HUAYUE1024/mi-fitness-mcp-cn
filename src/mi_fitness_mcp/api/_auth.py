@@ -227,6 +227,9 @@ def _create_key_record(
     identifier = api_key_id(key)
     if not contexts.store_api_key_secret(identifier, pass_token):
         raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
+    if contexts.load_api_key_secret(identifier) != pass_token:
+        contexts.delete_api_key_secret(identifier)
+        raise HTTPException(status_code=503, detail="系统凭据库读回校验失败，未发放 API Key")
     try:
         with db._write_connection() as conn:
             conn.execute(
@@ -574,6 +577,13 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
     if not body.issue_key:
         _require_default_access(request)
     region = _normalize_region(body.region)
+    # Validate local API key policy before consuming login budget/verification sessions or calling upstream.
+    if body.issue_key:
+        scopes = contexts.normalize_requested_scopes(body.scopes)
+        expires_at = contexts.parse_key_expiry(body.expires_at, body.expires_in_days)
+        rate_limit_rpm = contexts.normalize_rate_limit(body.rate_limit_rpm)
+    else:
+        scopes = expires_at = rate_limit_rpm = None
     # Reserve before awaiting so concurrent failures cannot bypass the budget.
     now = time.monotonic()
     attempts = state.login_attempts
@@ -668,9 +678,6 @@ async def password_login(body: PasswordLoginRequest, request: Request) -> dict:
             "message": "已登录小米账号。已运行的 MCP 客户端需重启才能切换账号。",
         }
     label = (body.label or "").strip() or "password-login"
-    scopes = contexts.normalize_requested_scopes(body.scopes)
-    expires_at = contexts.parse_key_expiry(body.expires_at, body.expires_in_days)
-    rate_limit_rpm = contexts.normalize_rate_limit(body.rate_limit_rpm)
     key, canonical_uid, canonical_token = await _issue_verified_key(
         state,
         result.user_id,
@@ -738,9 +745,8 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
     db = state.db
 
     def _revoke_sync() -> tuple[str, list[contexts.UserContext]]:
-        # Hold db._write_lock across DB revocation, secret deletion, and context eviction
-        # (matching _make_rotation_handler's db._write_lock -> state.context_lock ordering).
-        with db._write_lock:
+        # Serialize revocation with cross-process rotation (auth.lock -> db._write_lock -> context_lock).
+        with contexts.file_lock(db.db_path.with_name(f"{db.db_path.name}.auth.lock")), db._write_lock:
             with db._get_connection() as conn:
                 begin_write(conn)
                 try:
@@ -929,6 +935,7 @@ async def qr_start(
     region: str = "cn",
     allow_unconfirmed_region: bool = False,
     issue_key: bool = True,
+    grant_sync: bool = False,
 ) -> dict:
     """生成小米扫码登录二维码（sid=xiaomiio，与米家/小米账号 App 扫码兼容）。"""
     state = request.app.state
@@ -976,6 +983,7 @@ async def qr_start(
             region=region,
             region_verified=region_verified,
             issue_key=issue_key,
+            grant_sync=bool(grant_sync) if issue_key else False,
             created_at=time.time(),
             expires_at_mono=time.monotonic() + expires_in + 10,
             expires_in=expires_in,
@@ -1100,14 +1108,29 @@ async def qr_poll(token: str, request: Request) -> dict:
                     "user_id": user_id,
                     "region": active_region,
                 }
+            issued_scopes = ["read", "sync"] if sess.get("grant_sync") else ["read"]
             if verify_session:
-                key, user_id, pass_token = await _issue_verified_key(
-                    state, user_id, pass_token, sess["region"], "qr-login", bind_user=True
-                )
+                if sess.get("grant_sync"):
+                    key, user_id, pass_token = await _issue_verified_key(
+                        state, user_id, pass_token, sess["region"], "qr-login",
+                        bind_user=True, scopes=issued_scopes,
+                    )
+                else:
+                    key, user_id, pass_token = await _issue_verified_key(
+                        state, user_id, pass_token, sess["region"], "qr-login", bind_user=True
+                    )
             else:
-                key = await anyio.to_thread.run_sync(
-                    _create_key_record, state.db, user_id, pass_token, sess["region"], "qr-login"
-                )
+                if sess.get("grant_sync"):
+                    key = await anyio.to_thread.run_sync(
+                        lambda: _create_key_record(
+                            state.db, user_id, pass_token, sess["region"], "qr-login",
+                            scopes=issued_scopes,
+                        )
+                    )
+                else:
+                    key = await anyio.to_thread.run_sync(
+                        lambda: _create_key_record(state.db, user_id, pass_token, sess["region"], "qr-login")
+                    )
             sess.update(status="confirmed", user_id=user_id)
             await _close_qr(sess)
             await _maybe_save_first_default_account(state, user_id, pass_token, sess["region"], source="扫码")
@@ -1116,4 +1139,4 @@ async def qr_poll(token: str, request: Request) -> dict:
         with anyio.CancelScope(shield=True):
             await _close_qr(sess)
         raise
-    return {"status": "confirmed", "api_key": key, "user_id": user_id}
+    return {"status": "confirmed", "api_key": key, "user_id": user_id, "scopes": issued_scopes, "region": sess["region"]}

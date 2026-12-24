@@ -166,12 +166,15 @@ export function reportBoard(r) {
   </article>`;
 }
 
+const briefGroup = key => key.startsWith('workout_') ? 'workouts'
+  : key.includes('heart_rate') ? 'heart_rate' : key === 'avg_daily_steps' ? 'steps' : 'sleep';
+
 export function agentBrief(r, keys, compare) {
   const extract = (values, evidence) => Object.fromEntries(keys.map(key => {
     const { coverage, data_through, unit, source, quality, aggregation, weighting, stale,
-      staleness_days, includes_in_progress_day, field_coverage, note } = evidence[key];
+      staleness_days, includes_in_progress_day, field_coverage, note, overlap_uncertain_days } = evidence[key];
     return [key, { value: metricValue(values, key), unit, quality, source, aggregation, weighting,
-      data_through, stale, staleness_days, includes_in_progress_day, field_coverage, note, ...coverage }];
+      data_through, stale, staleness_days, includes_in_progress_day, field_coverage, note, overlap_uncertain_days, ...coverage }];
   }));
   const brief = {
     schema: 'mi-fitness.brief.v1', generated_at: new Date().toISOString(),
@@ -185,7 +188,7 @@ export function agentBrief(r, keys, compare) {
       const { basis, period, previous_period } = r.comparison;
       brief.comparison = { basis, period, previous_period };
       const windows = Object.entries(r.comparison.metric_periods || {}).filter(([name]) =>
-        keys.some(k => name === 'workouts' ? k.startsWith('workout_') : name === 'sleep' && k === 'avg_sleep_minutes'));
+        keys.some(k => name === briefGroup(k)));
       if (windows.length) brief.comparison.metric_periods = Object.fromEntries(windows);
     }
     for (const key of keys) {
@@ -200,24 +203,82 @@ export function agentBrief(r, keys, compare) {
   return brief;
 }
 
+function briefReading(m, unit) {
+  const fields = [m.value == null ? '未知' : `${m.value} ${unit}`];
+  const days = m.denominator_days ?? m.days_in_range;
+  if (days > 0) fields.push(`覆盖 ${m.complete_days ?? days - m.missing_days}/${days} 天`);
+  if (m.missing_days) fields.push(`缺 ${m.missing_days} 天`);
+  if (m.in_progress_days) fields.push(m.includes_in_progress_day ? '含今日，进行中' : '今日未结束');
+  if (m.future_days) fields.push(`未来 ${m.future_days} 天不计`);
+  if (m.grace_days) fields.push(`补传期 ${m.grace_days} 天`);
+  if (m.data_through) fields.push(`截至 ${m.data_through}`);
+  if (m.stale) fields.push('数据非最新');
+  if (m.overlap_uncertain_days) fields.push(`重叠或分期不确定 ${m.overlap_uncertain_days} 天`);
+  if (m.field_coverage?.missing_records) {
+    fields.push(`有值 ${m.field_coverage.observed_records}/${m.field_coverage.total_records} 次`);
+  }
+  if (m.note) fields.push(m.note);
+  return fields.join('，');
+}
+
+export function briefText(brief) {
+  const { period, previous_period, comparison } = brief;
+  const source = brief.source === 'demo' ? '演示数据 · ' : '';
+  const lines = [`${source}${span(period)}${brief.timezone ? ' · ' + brief.timezone : ''}`];
+  if (previous_period) lines.push('上期 ' + span(previous_period));
+  for (const [key, m] of Object.entries(brief.metrics)) {
+    const [, title, unit] = ROWS.find(([name]) => name === key);
+    const label = key === 'avg_sleep_minutes' ? '平均主睡眠（醒来日）' : title;
+    lines.push(`${label}：${briefReading(m, unit)}`);
+    if (!previous_period) continue;
+    lines.push('上期：' + briefReading(brief.previous_metrics[key], unit));
+    if (m.change_pct == null) {
+      lines.push(suppressionHint(m.change_pct_suppressed) || '暂无可比变化率');
+    } else if (comparison) {
+      const dates = comparison.metric_periods?.[briefGroup(key)] || comparison;
+      lines.push(`可比区间：${span(dates.period)} = ${m.comparison_value} vs ${span(dates.previous_period)} = ${m.comparison_previous_value}，变化 ${percent(m.change_pct)}`);
+    } else {
+      lines.push('变化 ' + percent(m.change_pct));
+    }
+  }
+  return lines.join('\n');
+}
+
 function previewBrief(r, metric) {
   const choices = [...Object.values(CHARTS), ['avg_resting_heart_rate', '静息心率'], ['workout_kcal', '运动消耗']];
-  const { el } = modal(html`<h2 class="card-title">给 Agent</h2>
-    <p class="muted">只复制勾选的汇总与覆盖信息，不含账号或明细。请先预览。</p>
-    <fieldset class="brief-fieldset"><legend>分享指标</legend>${choices.map(([key, title]) => html`
-      <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
-    </fieldset>
-    <label class="field">比较范围<select class="select" data-compare>
-      <option value="current">仅本期</option><option value="prior">本期 vs 等长上期</option>
-      <option value="week">本周 vs 上周（截至所选末日，近 7 天 vs 前 7 天）</option>
-    </select></label>
-    <textarea class="report-preview" readonly aria-label="摘要预览"></textarea>
+  const { el } = modal(html`
+    <div class="brief-body">
+      <div class="brief-head"><h2 class="card-title">给 Agent</h2>
+        <select class="select" data-format aria-label="摘要格式">
+          <option value="text">对话摘要</option><option value="json">JSON</option>
+        </select>
+      </div>
+      <p class="muted">只复制所选汇总，不含账号或明细。</p>
+      <fieldset class="brief-fieldset"><legend>分享指标</legend>${choices.map(([key, title]) => html`
+        <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
+      </fieldset>
+      <select class="select" aria-label="比较范围" data-compare>
+        <option value="current">仅本期</option><option value="prior">本期 vs 等长上期</option>
+        <option value="week">近 7 天 vs 前 7 天</option>
+      </select>
+      <textarea class="report-preview" readonly aria-label="摘要预览"></textarea>
+    </div>
     <div class="actions"><button class="btn" data-close>关闭</button>
       <button class="btn btn-primary" data-copy-brief>复制摘要</button></div>`);
+  el.classList.add('brief-modal');
   const preview = el.querySelector('textarea'), button = el.querySelector('[data-copy-brief]');
-  let seq = 0;
-  async function refresh() {
+  const format = el.querySelector('[data-format]');
+  let seq = 0, brief;
+  function render() {
+    if (!brief) return;
+    preview.value = format.value === 'json' ? JSON.stringify(brief, null, 2) : briefText(brief);
+    preview.scrollTop = 0;
+    button.disabled = false;
+  }
+  async function refresh(event) {
+    if (event?.target === format) return render();
     const request = ++seq;
+    brief = null;
     const keys = Array.from(el.querySelectorAll('[data-brief]:checked'), box => box.value);
     const compare = el.querySelector('[data-compare]').value;
     button.disabled = true;
@@ -226,19 +287,23 @@ function previewBrief(r, metric) {
     let report = r;
     if (compare === 'week' && r.period.days !== 7) {
       const end = r.period.end_date;
-      const groups = [...new Set(keys.map(k => k.startsWith('workout') ? 'workouts' :
-        k.includes('heart_rate') ? 'heart_rate' : k === 'avg_daily_steps' ? 'steps' : 'sleep'))];
+      const groups = [...new Set(keys.map(briefGroup))];
       const res = await get('/api/report', { start_date: addDays(end, -6), end_date: end,
         chart_metric: 'all', metrics: groups.join(',') });
       if (request !== seq || !el.isConnected) return;
       if (!res.ok) { preview.value = '读取失败，请重新选择日期。'; return; }
       report = res.data;
     }
-    preview.value = JSON.stringify(agentBrief(report, keys, compare !== 'current'), null, 2);
-    button.disabled = false;
+    brief = agentBrief(report, keys, compare !== 'current');
+    render();
   }
   el.addEventListener('change', refresh);
-  button.addEventListener('click', () => copy(preview.value, '已复制所选摘要'));
+  button.addEventListener('click', async () => {
+    if (!await copy(preview.value, '已复制所选摘要')) {
+      preview.focus();
+      preview.select();
+    }
+  });
   refresh();
 }
 

@@ -28,6 +28,7 @@ from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
     api_key_id,
     delete_api_key_secret,
+    file_lock,
     host_allowed,
     load_api_key_secret,
     store_api_key_secret,
@@ -245,9 +246,11 @@ def _is_key_expired(row: dict[str, Any]) -> bool:
         return True  # Only SQL NULL means no expiration.
 
 
-def _check_key_rate_limit(state: Any, identifier: str, rpm: int | None) -> None:
-    if rpm is None or rpm <= 0:
+def _check_key_rate_limit(state: Any, identifier: str, rpm: Any) -> None:
+    if rpm is None:
         return
+    if type(rpm) is not int or rpm <= 0:
+        raise HTTPException(status_code=403, detail="API Key 限流配置异常，已拒绝访问")
     now = time.monotonic()
     with state.context_lock:
         buckets = getattr(state, "key_rate_buckets", None)
@@ -293,14 +296,22 @@ def require_key_scopes(
         )
 
 
-def require_report_scopes(request: Request, metrics: list[str] | None) -> None:
+def require_report_scopes(
+    request: Request, metrics: list[str] | None, *, chart_metric: str | None = None
+) -> None:
     row = getattr(request.state, "_api_key_row", None)
     if row is None:
         return
     scopes = parse_key_scopes(row.get("scopes"))
     if "read" in scopes:
         return
-    wanted = list(HEALTH_CONTEXT_METRICS) if metrics is None else [m for m in metrics if m in HEALTH_CONTEXT_METRICS]
+    if metrics is None and chart_metric and chart_metric != "all":
+        from mi_fitness_mcp.services.analytics import _CHART_GROUP
+
+        group = _CHART_GROUP.get(chart_metric)
+        wanted = [group] if group else []
+    else:
+        wanted = list(HEALTH_CONTEXT_METRICS) if metrics is None else [m for m in metrics if m in HEALTH_CONTEXT_METRICS]
     needed = [f"read:{HEALTH_CONTEXT_METRICS[m][2]}" for m in wanted]
     if not needed or not all(s in scopes for s in needed):
         raise HTTPException(status_code=403, detail="API Key 权限不足，缺少请求指标对应的只读权限")
@@ -437,42 +448,56 @@ def _make_rotation_handler(
                         state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
 
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
-        with db._write_lock:
+        with file_lock(db.db_path.with_name(f"{db.db_path.name}.auth.lock")), db._write_lock:
             with state.context_lock:
                 if ctx.retired:
                     return False
-                key_ids = list(ctx.bound_key_ids)
-            if key_ids:
-                with db._get_connection() as conn:
-                    for kid in key_ids:
-                        row = conn.execute(
-                            "SELECT revoked, user_id, expires_at FROM api_keys WHERE key = ?", (kid,)
-                        ).fetchone()
-                        if row is None or row["revoked"] or row["user_id"] != new_uid or _is_key_expired(dict(row)):
+                bound_ids = set(ctx.bound_key_ids)
+                key_ids = list(bound_ids)
+            with db._get_connection() as conn:
+                if expected_old_token is not None:
+                    sibling_rows = conn.execute(
+                        "SELECT key, revoked, user_id, expires_at FROM api_keys "
+                        "WHERE revoked = 0 AND user_id = ? AND region = ?",
+                        (new_uid, ctx.region),
+                    ).fetchall()
+                    for srow in sibling_rows:
+                        if srow["key"] not in bound_ids:
+                            key_ids.append(srow["key"])
+                for kid in key_ids:
+                    is_bound = kid in bound_ids
+                    row = conn.execute(
+                        "SELECT revoked, user_id, expires_at FROM api_keys WHERE key = ?", (kid,)
+                    ).fetchone()
+                    if row is None or row["revoked"] or row["user_id"] != new_uid or _is_key_expired(dict(row)):
+                        continue
+                    try:
+                        # Never use a cached secret to authorize overwriting a newer vault value.
+                        current = load_api_key_secret(kid)
+                        if not is_bound and current != expected_old_token and current != new_token:
+                            # Rotate cold siblings only when they share the exact old token;
+                            # never disturb independent login sessions or newer tokens.
                             continue
                         has_target = True
-                        try:
-                            # Never use a cached secret to authorize overwriting a newer vault value.
-                            current = load_api_key_secret(kid)
-                            if current != new_token:
-                                allowed = predecessors.get(kid, (expected_old_token,))
-                                if not current or (expected_old_token is not None and current not in allowed):
-                                    if secret_cache is not None:
-                                        secret_cache.delete(kid)
-                                    complete = False
-                                    continue
-                                # A failed acknowledgement can leave either value on disk.
-                                # Re-read on retry; never accept an unrelated third value.
-                                predecessors[kid] = (current, new_token)
-                                if not store_api_key_secret(kid, new_token) or load_api_key_secret(kid) != new_token:
-                                    complete = False
-                                    continue
-                            predecessors[kid] = (new_token,)
-                            if secret_cache is not None:
-                                secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
-                        except Exception as exc:
-                            logger.warning("API key credential persistence failed (%s)", type(exc).__name__)
-                            complete = False
+                        if current != new_token:
+                            allowed = predecessors.get(kid, (expected_old_token,))
+                            if not current or (expected_old_token is not None and current not in allowed):
+                                if secret_cache is not None:
+                                    secret_cache.delete(kid)
+                                complete = False
+                                continue
+                            # A failed acknowledgement can leave either value on disk.
+                            # Re-read on retry; never accept an unrelated third value.
+                            predecessors[kid] = (current, new_token)
+                            if not store_api_key_secret(kid, new_token) or load_api_key_secret(kid) != new_token:
+                                complete = False
+                                continue
+                        predecessors[kid] = (new_token,)
+                        if secret_cache is not None:
+                            secret_cache.set(kid, new_token, API_KEY_SECRET_TTL_SECONDS)
+                    except Exception as exc:
+                        logger.warning("API key credential persistence failed (%s)", type(exc).__name__)
+                        complete = False
             if not complete or not has_target:
                 return False
             default_predecessor = None
