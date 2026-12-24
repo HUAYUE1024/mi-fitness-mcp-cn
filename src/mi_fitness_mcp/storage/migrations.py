@@ -79,6 +79,10 @@ def _verify_current_schema_integrity(conn: sqlite3.Connection) -> None:
 
 def _checked_version(conn: sqlite3.Connection) -> int:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < 0:
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记异常（v{version}），已拒绝打开或升级以保留原库。"
+        )
     if version > SCHEMA_VERSION:
         raise ValueError(
             f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝写入。"
@@ -208,6 +212,15 @@ class StorageMigrations:
                 self._finish_cleanup_if_allowed(conn)
                 self._harden_db_permissions()
                 return
+            if 0 < current_version < SCHEMA_VERSION:
+                existing_tables = {
+                    row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                }
+                if not existing_tables:
+                    conn.rollback()
+                    raise sqlite3.DatabaseError(
+                        f"数据库版本标记为 v{current_version}，但未包含任何数据表；已拒绝静默升级以保留原库。"
+                    )
             for table in TABLES.values():
                 self._migrate_legacy_table(conn, table)
                 for index_name, ddl in table.index_specs():
