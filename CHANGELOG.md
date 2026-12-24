@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.0.7（稳定性修复与验收加固，2026-12-24）
+
+**从 1.0.6 升级**：仍为 **SQLite v12**，无表结构迁移、无新增依赖，不需要重新同步。由 SQLite v11 或更早版本升级时，仍须按 1.0.5 的说明停服备份并留意既有 Key 默认迁为只读。
+
+### 睡眠数据与统计口径
+
+- **收紧跨时区与异 ID 去重规则**：`_intervals_match_mixed` 仅在端点对齐（`<= 2` 分钟）且重叠 `>= 50%`，或重叠 `>= 85%` 且两端均在 `60` 分钟内时匹配异 ID 记录，避免任意 `50%` 重叠被误合并为同一记录；移除同 ID 的 14 小时墙钟回退，防止同 ID 远距离小睡误并。
+- **校验、重同步修复与排序不变性**：`valid` 候选优先参与去重（保留 `excessive_duration` 重放去重的同时允许合法重同步修复真正损坏的历史记录）；支持秒余数 `< 1` 分钟与分段取整容差，仍排除实质性时长矛盾；夏令时回拨不再凭被拉伸的 naive 节点虚增清醒分钟；主睡眠与小睡冲突时标记 `overlap_uncertain`；主睡眠评分选优与输入排列无关，字符串 `"false"`/`"0"`/`"no"` 正确识别为 `"main"`，越界评分不计入均值。
+- **全局脏记录与 MCP 口径统一**：无法解析 `end_at` 的记录不再构造伪日期桶，而在 `summarize_sleep_days` 与 `doctor --diagnose sleep` 中全局计入 `invalid_session_count` 与 `invalid_reason_counts`（含 `invalid_datetime`，诊断结果不重复计数并标记 `invalid_records`）；`query_sleep(detail="summary")` 同步应用 `include_naps`/`include_unknown` 过滤；原始 `stages` 在不一致时保留原样并附加 `stage_mismatch=true`。
+- **闭合日与指标证据**：`get_period_report` 在包含进行中今日时额外提供 `evidence.avg_daily_steps.closed_day_mean`；纯未来区间标记 `freshness="future"`，运动上传宽限期标记 `quality="in_progress"`、`freshness="unknown"`；运动趋势非累加统计仅扣除一次已确认无运动日。
+
+### 鉴权、多进程轮换与首次接入
+
+- **跨进程锁与 CAS 轮换**：`_make_rotation_handler` 与 `revoke_key` 统一使用跨进程 `file_lock(<db>.auth.lock)` + `db._write_lock` 锁序；同账号同区域的冷 Key 仅在匹配 `expected_old_token` 时协同更新，隔离独立会话、其他账号与其他区域；部分写入失败返回未全部确认状态并支持重试恢复。
+- **凭据发放与参数前置校验**：`_create_key_record` 写入凭据后强制读回校验，失败返回 `503`、清理 secret 且不留孤立数据库行；密码登录在消耗预算、创建验证会话或请求上游前校验 `scopes`、`expires_*` 与 `rate_limit_rpm`；非法 `rate_limit_rpm` 失败关闭（`403`）；`/api/report` 按 `chart_metric` 校验窄指标权限。
+- **扫码首次接入完整闭环**：未解锁模式下扫码与密码登录默认严格签发只读 Key（`["read"]`），接入页清晰展示「只读 Key 已就绪」与查看数据入口，不再误导进入 `403` 同步流程；仅当用户显式勾选未默认选中的 `#qr-grant-sync`（`grant_sync=true`）时签发 `["read", "sync"]` 并走通深查连接、选择范围、首次同步与查看总览；本机已解锁会话继续使用 `issue_key=false` 直接登录默认账号。兼容策略：库对象 `Config` 与 `MiFitnessCloudAdapter` 默认 `region="ru"` 保持不变，交互式 CLI/Web 扫码默认 `"cn"`，存量账号显式区域不受影响。
+
+### 诊断、前端、文档与回归测试
+
+- **诊断与启动保护**：`doctor` 安全处理非字符串 `sync_cursor`（标记 `cursor_corrupt=true`）并在 v12 下检查 `api_keys` 缺失策略列（`missing_columns`）；拒绝负 `user_version` 与非空无表旧库，保留 0 字节文件初始化为 v12；裸安装运行 `api`/`dashboard` 均提示安装 `[web]` 或 `[all]`。
+- **限流、资源缓存与体验**：Active 冷却期不被较小的 `Retry-After` 覆盖，MCP `_last_recent_retry_after` 不再截断上游等待秒数；静态资源 `racy` 窗口排除未来 `mtime`；前端资源版本失配守卫按 `loaded->target` 区分，支持连续两次升级各重载一次；复用同一响应已有的资源版本；「接入」演示命令、移动端「给 Agent」切换及文档说明（16 项指标、SQLite v12）同步更新。
+- **沉淀回归测试**：将外部稳定审查包全部 58 个用例按契约纳入 `tests/test_v107_sleep_stability.py`、`tests/test_v107_auth_and_onboarding.py` 与 `tests/test_v107_diagnostics_and_engineering.py`（无 `xfail` 或放宽断言），并补充真实双子进程 `file_lock` CAS、50% 重叠反例、六排列不变性、扫码三路径 ASGI 闭环与 `v9/v10/v11→v12` WAL 回滚保护。
+- **未验证范围**：测试均基于隔离临时库、合成数据与模拟上游完成；**未**验证真实小米云端长期 `passToken` 轮换/过期周期、真实手机扫码登录、生产环境系统 keyring 跨进程行为与真实多进程部署。
+
+### 简报、Agent 文本与资源复用
+
+- 本地 `brief` / `brief --morning` 只读打开已准备好的数据库；库缺失或版本不符时退出 1 并提示离线诊断，不再创建空库或触发迁移（演示库仍可按需生成）。
+- 个人 Agent 短文本补齐时区、已请求的上期与基线区间、比较依据和证据不足提示；无裁剪的 MCP 区间摘要保留上期数值；全天睡眠按有分期日期报告覆盖，不再误用主睡眠晚数；工具数量、结构化响应与 JSON 文本兼容模式保留。
+- 运动趋势取最新值等非累加统计时，已确认无运动的日期仅扣除一次，避免完整与缺测状态颠倒。
+- 「接入」在演示环境默认生成演示命令并新增 CLI 简报选项；移动端「给 Agent」支持对话摘要或原有 JSON、等长比较及滚动七天比较，格式切换无需再次请求并放大触控区域。
+- Web 复用同一响应已有的资源版本，避免重复遍历静态文件和在事件循环中计算版本；保留过期资源 410、ETag 与缓存策略；修正中英文文档的安装及数据库版本说明。
+
 ## 1.0.6（睡眠统计、凭据续期与只读查询，2026-12-23）
 
 **从 1.0.5 升级**：仍为 SQLite v12，不迁移或重写原始记录，不需要重新同步。旧记录的统计结果可能改变。轮询 `GET /api/status` 的客户端请留意下面的行为变更。由 SQLite v11 或更早版本升级时，仍须按 1.0.5 的说明备份并检查 Key 权限。
