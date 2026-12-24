@@ -26,13 +26,15 @@
 
 ---
 
-**[v1.0.7](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.7) · SQLite v12** — 跨时区睡眠去重加固、多进程轮换锁、扫码首配权限闭环与诊断保护 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.8](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.8) · SQLite v12** — 分期取整回归与混合时区去重悬崖修复、严格历史库校验、冷却截断声明与有界锁 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.7
+### 升级到 1.0.8
 
-从 1.0.6 升级不改库（仍为 SQLite v12）、无新增依赖、不必重同步。收紧异 ID 睡眠去重条件并补齐全局不可解析 `end_at` 诊断；凭据轮换与吊销统一使用跨进程 `file_lock`；未解锁浏览器扫码默认严格签发只读 Key（`["read"]`），如需扫码后直接同步须显式勾选授权（`grant_sync=true`）。库对象默认 `region="ru"` 兼容策略不变，CLI/Web 扫码默认 `"cn"`。真实小米云端长期 `passToken` 轮换与真机扫码仍未做实机验证。
+从 1.0.7 升级不改库（仍为 SQLite v12）、无新增依赖、不必重同步。修复分期取整缺口导致重复记录吞掉净睡的回归；对无法安全合并但重叠 ≥50% 的跨时区异 ID 睡眠保留两者并标记 `overlap_uncertain` / `suspected_mixed_tz_duplicate`；严格按 `v9/v10/v11` 历史必需表校验并拒绝升级损坏旧库；`doctor` 严格校验 `2026-02-30` 等非法日历日期及 BLOB；统一运动宽限期 `quality`/`completeness`/`freshness`；`Retry-After` 保留真实期限（单次阻塞上限 300s，持久化上限 30 天，超限返回 `retry_after_truncated=true`）。
+
+**当前接入与权限策略（1.0.8）**：未解锁浏览器扫码/密码登录默认严格签发只读 Key（`["read"]`），勾选 `#qr-grant-sync`（`grant_sync=true`）才签发 `["read", "sync"]`；本机已解锁会话继续 `issue_key=false`。无头模式须同时配置访问密钥（`MI_FITNESS_API_KEY` 或已签发 `X-API-Key`）与 `MI_FITNESS_ADMIN_KEY`（仅设后者不能访问管理/扫码接口）。库对象默认 `region="ru"` 兼容策略不变，CLI/Web 扫码默认 `"cn"`。真实小米云端长期 `passToken` 轮换、真机扫码及生产 OS keyring 仍未做实机验证。
 
 ### 从 1.0.4.5 及更早版本升级（SQLite v12，含 1.0.5 的 API Key 权限变更）
 
@@ -375,7 +377,7 @@ mi-fitness-mcp database restore --source backup.db --output restored.db
 - **数据库诊断。** 拒绝写入高于 v12 的数据库。若 `doctor --offline` 显示待迁移凭据，先修复系统密钥环或加密库，重启 Web 后复查。迁移失败的有效凭据仍可能在旧库中，保护好数据库和备份。待清理的 WAL 不是健康记录丢失。
 - **离线迁移。** 从旧库升级时注意 v12 的 Key 权限变化（见文首）。此前的 v10 迁移保留旧记录、游标和已签发 Key，重开近期同步日，新增受限同步限频表，不强制联网。空分段推进 `completed_through`；补缺模式不推进游标。旧 Key 转前缀加摘要，旧 passToken 仅在成功写入凭据库后清空。清理旧 Key 和旧 passToken 时启用 `secure_delete`，提交后截断 WAL；若被占用请关闭其他连接并重启，v10 也会继续清理。旧备份可能含明文。降级须恢复匹配的升级前备份。
 - **旧库离线升级。** SQLite schema v7 只新增可空的来源标记；不覆盖历史步数、记录或时间戳，也不联网回填。旧正步数仍有效，无法确定来源的旧 0 按未知处理，直到重新同步得到明确的步数。日汇总、活动导出的 JSON `steps` 对未知返回 `null`，CSV 保留原列、未知为空；真实的 0 仍输出为 `0`。
-- **云端限流。** 429 或带 `Retry-After` 的 503：合法等待时间不超过 300 秒时遵守；超出则本次立即失败并提示恢复时间，适配器冷却 300 秒；同一进程内新建的同账号适配器也继承冷却（v1.0.3 需启用缓存；main 源码即使关闭查询缓存也保留限流状态）。跨进程或重启不共享，请仍按上游给出的更晚时间重试。负数、非有限及非法值回退到常规重试。
+- **云端限流。** 429 或带 `Retry-After` 的 503：合法等待时间不超过 300 秒时遵守；超出则本次立即失败并提示恢复时间，单次阻塞等待上限为 300 秒，同时保留真实冷却期限（持久化上限 30 天 / 2,592,000 秒；超出时标记 `retry_after_truncated=true`）。同一进程内新建的同账号适配器会继承真实剩余冷却并快速失败，后续更短的失败不会缩短已记录的长冷却；`sync_recent` 冷却同时持久化到 SQLite 以跨重启生效。历史 `v1.0.3` 需启用查询缓存且仅保留 300 秒内存冷却。负数、非有限及非法值回退到常规重试。
 - **不完整不是成功。** 缺少下一页游标、游标不前进、成功响应缺少必要结构或非空记录解析跳过时，受影响数据块为 `incomplete`（`error_code: incomplete_page` / `skipped_invalid_records`）；若已有其他块成功，汇总可能为 `partial`。未解析成功的分片不推进连续同步游标，并在同一事务内将同分片有效记录与失败日期写入 `sync_failures`（自 SQLite v11 起），避免崩溃窗口与后续跳过缺口。同步页显示未处理范围，并可从失败块继续到原定结束日期；重试是幂等的。明确的空结果仍算成功。不同账号、设备型号与区域的真实云端载荷仍需结合只读诊断 `mi-fitness-mcp doctor --diagnose sleep` 按需核实。
 - **给 MCP 的统计证据。** `get_health_overview`、`get_period_report` 和 `query_metric_series` 新增 `structuredContent`，普通模式和启用兼容开关的旧客户端仍可读取 JSON 文本。步数均值/总量及所请求的时间序列有 `evidence`：包含首尾日期、单位、有效/缺失天数和覆盖率。`data_through` 是区间内最后一个**有该指标**的本地日期（没有则为 `null`），不是云端同步游标。合法空结果不标记为错误。
 - **跨午夜睡眠去重。** 同一账号同一睡眠的早期和完整版本可能出现在不同日期；重同步时按记录 ID 或有效入睡时刻合并，保留质量更高的版本。睡眠去重本身无需额外迁移；已有重复记录可重同步受影响的范围，不会在启动时批量改写。
