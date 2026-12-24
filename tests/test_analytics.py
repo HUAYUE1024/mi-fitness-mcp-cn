@@ -605,6 +605,28 @@ def test_latest_workout_does_not_require_a_session_on_a_synced_rest_day(tmp_path
         db.close()
 
 
+@pytest.mark.parametrize(("end", "quality"), [("2025-06-02", "complete"), ("2025-06-03", "partial")])
+def test_latest_workout_excludes_rest_day_exactly_once(tmp_path, end, quality):
+    from mi_fitness_mcp.models import Workout
+
+    db = Database(tmp_path / "workouts.db")
+    try:
+        start, active = "2025-06-01", "2025-06-02"
+        db.upsert_with_cursor("workouts", [
+            Workout(id="w", workout_id="w", user_id="u", provider="mi_fitness", source_type="cloud_session",
+                    activity_type="run", duration_minutes=60, start_at=active+"T09:00:00", end_at=active+"T10:00:00")
+        ], "u", completed=(start, active))
+        points, ev = AnalyticsService(db, "u").get_metric_series_with_evidence(
+            "workout_minutes", start, end, aggregation="latest",
+        )
+        assert points == [{"date": active, "value": 60}]
+        assert ev["coverage"]["not_applicable_days"] == 1
+        assert ev["coverage"]["denominator_days"] == (1 if end == active else 2)
+        assert ev["completeness"] == ev["quality"] == quality
+    finally:
+        db.close()
+
+
 def test_resting_average_identifies_sample_and_day_weights(tmp_path):
     from mi_fitness_mcp.models import HeartRateSample
 

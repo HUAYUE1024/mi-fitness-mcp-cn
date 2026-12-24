@@ -169,6 +169,27 @@ def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
 
     # Keep only minutes supported by both the clock and the reported totals.
     # Reserve reported awake time first; do not assign unexplained gaps to either state.
+    stages = _stored_stages(row.get("stages")) if invalid_reason is None else []
+    staged_sleep = sum(m for name, m in stages if name != "awake")
+    staged_awake = sum(m for name, m in stages if name == "awake")
+    staged_total = staged_sleep + staged_awake
+    max_gap = max(0, len(stages) - 1) if stages else 0
+
+    # When upstream omits time_awake_minutes (None) but stages corroborate duration and asleep,
+    # treat the reported awake stage minutes as consistent for stage validation without mutating raw rows.
+    awake_from_stages = (
+        invalid_reason is None
+        and raw_awake is None
+        and dur_coerced is not None
+        and stages
+        and 0 <= asleep - staged_sleep <= max_gap
+        and 0 <= (dur_coerced - asleep) - staged_awake <= max_gap
+        and 0 <= dur_coerced - staged_total <= max_gap
+        and abs(dur_coerced - span) <= 1
+    )
+    if awake_from_stages:
+        awake = dur_coerced - asleep
+
     mismatch = False
     if invalid_reason is None:
         accounted = min(duration, span, asleep + awake)
@@ -181,15 +202,17 @@ def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
             awake = min(awake, duration)
             asleep = duration - awake
 
-    stages = _stored_stages(row.get("stages")) if invalid_reason is None else []
-    staged_sleep = sum(m for name, m in stages if name != "awake")
-    staged_awake = sum(m for name, m in stages if name == "awake")
+    # Accept sub-minute seconds remainders and per-segment floor rounding (< len(stages)),
+    # while still rejecting any excess or real contradiction (e.g. staged_sleep > asleep).
+    span_exact = (wake[1] - bed[1]) if (bed is not None and wake is not None) else timedelta(0)
+    span_ok = abs(duration * _MINUTE - span_exact) < _MINUTE
     stage_mismatch = bool(stages) and (
-        staged_sleep != asleep or staged_awake != awake or duration * _MINUTE != wake[1] - bed[1]
+        not (0 <= asleep - staged_sleep <= max_gap)
+        or not (0 <= awake - staged_awake <= max_gap)
+        or not (0 <= duration - staged_total <= max_gap)
+        or not span_ok
     )
-    # Segment rounding can leave small gaps: detail still ranks sources but
-    # only exact, consistent timelines can contribute to a stage distribution.
-    detail = _stage_detail(stages, span) if staged_sleep <= asleep and staged_awake <= awake else 0
+    detail = _stage_detail(stages, span) if not stage_mismatch else 0
     return {
         "bed": bed_span if invalid_reason is None else None,
         "wake": wake if invalid_reason is None else None,
@@ -221,21 +244,44 @@ def _intervals_match_mixed(
     # Exact UTC match catches legacy naive UTC exports regardless of |offset| < duration.
     if a_start == b_start and a_end == b_end:
         return True, False
+    utc_ov = min(a_end, b_end) - max(a_start, b_start)
+    max_utc_dur = max(a_end - a_start, b_end - b_start)
+    if utc_ov > timedelta(0) and max_utc_dur > timedelta(0):
+        # Never collapse unrelated sleeps solely on 50% UTC overlap:
+        # - identical sleep_id may match at >= 50% UTC overlap (same upstream identity),
+        # - different IDs require either an aligned bedtime/wake endpoint (<= 2 min) with
+        #   >= 50% overlap (rounding or truncated export), or >= 85% overlap with both
+        #   endpoints within 60 min (near-identical window).
+        if a_id and a_id == b_id and 2 * utc_ov >= max_utc_dur:
+            return True, False
+        u_start_diff = abs(a_start - b_start)
+        u_end_diff = abs(a_end - b_end)
+        u_endpoint_aligned = u_start_diff <= timedelta(minutes=2) or u_end_diff <= timedelta(minutes=2)
+        u_near_identical = (
+            20 * utc_ov >= 17 * max_utc_dur
+            and u_start_diff <= timedelta(hours=1)
+            and u_end_diff <= timedelta(hours=1)
+        )
+        if (u_endpoint_aligned and 2 * utc_ov >= max_utc_dur) or u_near_identical:
+            return True, False
     wall_ov = min(a_wall_end, b_wall_end) - max(a_wall_start, b_wall_start)
     if a_id and a_id == b_id:
         if wall_ov > timedelta(0):
             return True, True
-        # Bound same-ID reconciliation to plausible TZ offset span (<=14h) so recycled IDs
-        # like "0" on consecutive nights never collapse unrelated records across dates.
-        a_dur = a_wall_end - a_wall_start
-        b_dur = b_wall_end - b_wall_start
-        if abs(a_wall_start - b_wall_start) <= _MAX_MIXED_SHIFT and abs(a_dur - b_dur) <= timedelta(hours=2):
-            return True, False
         return False, False
     if wall_ov > timedelta(0):
         max_dur = max(a_wall_end - a_wall_start, b_wall_end - b_wall_start)
-        if max_dur > timedelta(0) and 2 * wall_ov >= max_dur:
-            return True, True
+        if max_dur > timedelta(0):
+            w_start_diff = abs(a_wall_start - b_wall_start)
+            w_end_diff = abs(a_wall_end - b_wall_end)
+            w_endpoint_aligned = w_start_diff <= timedelta(minutes=2) or w_end_diff <= timedelta(minutes=2)
+            w_near_identical = (
+                20 * wall_ov >= 17 * max_dur
+                and w_start_diff <= timedelta(hours=1)
+                and w_end_diff <= timedelta(hours=1)
+            )
+            if (w_endpoint_aligned and 2 * wall_ov >= max_dur) or w_near_identical:
+                return True, True
     return False, False
 
 
@@ -300,8 +346,9 @@ def _select_overlap_components(items: list[dict[str, Any]]) -> list[list[dict[st
             aware = items[j]
             wall = aware["wall_start"]
             utc = aware["bed"][1]
-            lo = bisect_left(starts, min(utc, wall - lookback))
-            hi = bisect_right(starts, max(utc, wall + _MAX_MIXED_SHIFT, aware["wall_end"]))
+            aware_dur = aware["wake"][1] - utc
+            lo = bisect_left(starts, min(utc - lookback, wall - lookback))
+            hi = bisect_right(starts, max(utc + aware_dur, wall + _MAX_MIXED_SHIFT, aware["wall_end"]))
             for i in naive_idxs[lo:hi]:
                 if find(i) != find(j) and _same_overlap_pair(items[i], aware)[0]:
                     union(i, j)
@@ -404,7 +451,13 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
         if item["stage_mismatch"]:
             row = {**row, "stages": []}
         score = _safe_nonneg_int(row.get("sleep_score"))
-        item.update(row=row, sleep_id=str(row.get("sleep_id") or ""), has_score=score is not None and score <= 100)
+        valid_score = score if score is not None and score <= 100 else None
+        item.update(
+            row=row,
+            sleep_id=str(row.get("sleep_id") or ""),
+            has_score=valid_score is not None,
+            score_val=valid_score if valid_score is not None else -1,
+        )
         candidates.append(item)
 
     if len(candidates) < 2:
@@ -416,6 +469,7 @@ def select_main_sleep(sessions: list[dict]) -> list[dict]:
             c["asleep"],
             c["bed"][0],  # Prefer timezone-aware records over legacy naive duplicates on ties.
             c["has_score"],
+            c["score_val"],
             c["sleep_id"],
             c["bed"],
             c["wake"],
@@ -449,11 +503,12 @@ class _Candidate:
     collected: _TimeKey | None
     has_score: bool
     incoming: SleepSession | None = None
+    valid: bool = True
 
     @property
-    def priority(self) -> tuple[bool, int, int, timedelta, bool, str]:
+    def priority(self) -> tuple[bool, bool, int, int, timedelta, bool, str]:
         return (
-            self.bed is not None, self.detail, self.asleep, self.collected[1] if self.collected else _EPOCH,
+            self.valid, self.bed is not None, self.detail, self.asleep, self.collected[1] if self.collected else _EPOCH,
             self.has_score, self.id,
         )
 
@@ -494,10 +549,14 @@ def _stored_candidates(
         bed, span = _bedtime_and_span(row["start_at"], row["end_at"], row["duration_minutes"])
         if record_id not in ids and bed not in beds:
             continue
+        check = _validate_sleep_row(dict(row))
+        # Preserve long-span bedtime replay dedup (excessive_duration), while letting valid
+        # resyncs repair genuinely corrupt rows (e.g. asleep_exceeds_span / bad timestamps).
+        is_valid = check["invalid_reason"] in (None, "excessive_duration")
         asleep = row["time_asleep_minutes"]
-        detail = _stage_detail(_stored_stages(row["stages"]), span)
+        detail = _stage_detail(_stored_stages(row["stages"]), span) if is_valid else -2
         revision = revisions.get((record_id, bed, _time_key(row["end_at"])))
-        if revision and (
+        if revision and is_valid and (
             row["duration_minutes"] != span
             or (revision.unclassified_stages and detail <= 1)
         ):
@@ -508,6 +567,7 @@ def _stored_candidates(
             record_id, bed, detail,
             min(span, max(0, asleep)) if type(asleep) is int else 0,
             _time_key(row["collected_at"]), row["sleep_score"] is not None,
+            valid=is_valid,
         )
     return matched
 
@@ -530,7 +590,8 @@ def write_sleep_sessions(
                 record.id, bed,
                 _stage_detail([(stage.stage, stage.minutes) for stage in record.stages if stage.minutes > 0], span),
                 min(span, record.time_asleep_minutes), _time_key(record.collected_at),
-                record.sleep_score is not None, record,
+                record.sleep_score is not None and 0 <= record.sleep_score <= 100, record,
+                valid=span > 0 and record.time_asleep_minutes <= span + 1,
             ))
         stored = _stored_candidates(conn, user_id, batch, incoming)
         # Prefer the last incoming revision on an exact tie, as with an ordinary UPSERT.

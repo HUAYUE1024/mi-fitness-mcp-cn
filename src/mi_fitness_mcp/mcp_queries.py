@@ -495,9 +495,22 @@ def register_query_tools(
         if not include_unknown:
             sessions = [s for s in sessions if s.get("is_nap") is not None]
         if detail == "summary":
+            from mi_fitness_mcp.services.sleep_metrics import summarize_sleep_days
+
             today = local_today_str()
             start, end = arguments["start_date"], min(arguments["end_date"], today)
-            summary = qs.get_sleep_summary(start, end, force_refresh=force) if start <= end else qs.get_sleep_summary(arguments["start_date"], arguments["end_date"], force_refresh=force)
+            if not include_naps or not include_unknown:
+                filtered = [s for s in sessions if s["end_at"][:10] <= today] if start <= end else []
+                summary = summarize_sleep_days(
+                    filtered,
+                    start_date=start if start <= end else arguments["start_date"],
+                    end_date=end if start <= end else arguments["end_date"],
+                    main_summary_builder=qs._summarize_sleep_sessions,
+                )
+            elif start <= end:
+                summary = qs.get_sleep_summary(start, end, force_refresh=force)
+            else:
+                summary = qs.get_sleep_summary(arguments["start_date"], arguments["end_date"], force_refresh=force)
             return _ok({
                 "summary": summary,
                 "total_sleep_days": summary.get("total_sleep_days", 0),
@@ -888,11 +901,9 @@ def register_query_tools(
             sleep_scope=sleep_scope,
         )
         if detail != "full":
-            keys = ["period", "metrics", "change_pct", "change_pct_suppressed", "evidence"]
-            if "comparison" in report:
-                keys.append("comparison")
-            if detail == "compact" or chart:
-                keys.append("previous_period")
+            keys = ["period", "previous_period", "metrics", "change_pct", "change_pct_suppressed", "evidence"]
+            # Include the actual operands, not a second pair of untrimmed values.
+            keys.append("comparison" if "comparison" in report else "previous_metrics")
             if detail == "compact" and "sleep" in report:
                 keys.append("sleep")
             if chart:

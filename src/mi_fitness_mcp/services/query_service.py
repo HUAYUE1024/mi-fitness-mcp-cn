@@ -135,11 +135,17 @@ def metric_evidence(
         completeness = "future"
     elif not coverage["observed_days"]:
         completeness = "empty"
+    elif coverage.get("complete_days") is not None and coverage.get("denominator_days", 0) > 0:
+        completeness = "complete" if coverage["missing_days"] == 0 else "partial"
     else:
         eligible = coverage["days_in_range"] - coverage.get("not_applicable_days", 0)
         completeness = "complete" if coverage["observed_days"] == eligible else "partial"
     is_stale = first <= today and not historical and (age is None or age > 1 or age < 0)
-    freshness = "historical" if historical else ("stale" if is_stale else "fresh")
+    freshness = (
+        "future"
+        if coverage.get("future_days") == coverage["days_in_range"]
+        else ("historical" if historical else ("stale" if is_stale else "fresh"))
+    )
     ev = {"start_date": start, "end_date": end, "data_through": data_through, "unit": unit,
           "staleness_days": age, "stale": is_stale, "freshness": freshness,
           "completeness": completeness,
@@ -215,7 +221,8 @@ def workout_evidence(
     elif not cov["observed_days"]:
         ev["completeness"] = "empty"
     else:
-        denom = cov.get("denominator_days", cov["days_in_range"]) - cov.get("not_applicable_days", 0)
+        # denominator_days already excludes confirmed rest days for non-additive readings.
+        denom = cov.get("denominator_days", cov["days_in_range"])
         ev["completeness"] = "complete" if denom > 0 and cov["observed_days"] >= denom else "partial"
     ev["field_coverage"] = field_coverage(total, measured)
     if not total and synced is None:
@@ -228,6 +235,8 @@ def workout_evidence(
             ev["source"] = "partial_sync"
         elif grace_synced and not eligible and not cov.get("future_days"):
             ev["source"] = "upload_grace"
+            ev["quality"] = "in_progress"
+            ev["freshness"] = "unknown"
         else:
             ev["source"] = "no_sync_evidence"
         if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
@@ -521,9 +530,14 @@ class QueryService:
                     "sleep_type": classify_sleep_session({"is_nap": is_nap}),
                 }
                 if include_stages and record.get("stages"):
+                    from mi_fitness_mcp.storage.sleep import _validate_sleep_row
+
                     stages = usable_sleep_stages(record["stages"], record["duration_minutes"])
                     if stages is not None:
+                        check = _validate_sleep_row({**session, "stages": stages})
                         session["stages"] = aggregate_sleep_stages(stages) if compact_stages else stages
+                        if check["stage_mismatch"]:
+                            session["stage_mismatch"] = True
                 sessions.append(session)
             return sessions
 
