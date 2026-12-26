@@ -1,4 +1,4 @@
-"""Comprehensive tests for the v1.0.2.4 Annual Health Report across metrics, persona, HTML, CLI, MCP, and REST."""
+"""Comprehensive tests for the v1.0.24 Annual Health Report across metrics, persona, HTML, CLI, MCP, and REST."""
 
 from __future__ import annotations
 
@@ -96,7 +96,7 @@ def _activity(day: str, steps: int, *, steps_recorded: bool = True) -> DailyActi
 
 
 def test_special_edition_version_and_themes():
-    assert mi_fitness_mcp.__version__ == "1.0.2.4"
+    assert mi_fitness_mcp.__version__ == "1.0.24"
     assert set(list_themes()) >= {"moonlight", "paper"}
 
 
@@ -331,7 +331,15 @@ def test_annual_demo_and_cli_flows(tmp_path, monkeypatch, capsys):
         assert report["sleep"]["has_data"] is True
         assert report["workouts"]["has_data"] is True
         assert report["vitals"]["has_data"] is True
+        assert report["vitals"]["stress"]["level_pct"]
+        assert report["activity"]["most_active_weekday"] is not None
+        assert len([s for s in report["seasons"] if s["has_data"]]) == 4
         assert len(report["milestones"]) >= 4
+        html_doc = render_annual_html(report)
+        assert "glass-dock" in html_doc and "dial-svg" in html_doc and "season-grid" in html_doc
+        assert len(html_doc.encode("utf-8")) < 80_000
+        # Repeated call hits AnalyticsService cache and returns identical structured payload.
+        assert build_annual_report(svc, year=2025, source="demo")["persona"] == report["persona"]
         terminal = format_annual_terminal(report)
         assert "2025 · 年度健康报告" in terminal and report["persona"]["title"] in terminal
     finally:

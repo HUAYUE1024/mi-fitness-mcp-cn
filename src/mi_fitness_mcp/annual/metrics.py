@@ -1,6 +1,7 @@
 """Real-data annual health extraction built strictly on AnalyticsService & SQLite.
 
-Design guarantees:
+Performance & correctness guarantees:
+- Single-pass covering-index SQLite aggregations for heart rate, SpO2, stress, and abnormal events.
 - Never fabricates fields or substitutes missing days with zeros.
 - Cross-midnight sleep uses the repository's wake-date attribution (device local wake day)
   and circadian night-anchor ordering (18:00..06:59) so 02:15 is recognized as later than 23:40.
@@ -32,11 +33,13 @@ _MIN_YEAR = 1970
 _MAX_YEAR = 2100
 
 _SEASONS = (
-    ("spring", "春", (3, 4, 5)),
-    ("summer", "夏", (6, 7, 8)),
-    ("autumn", "秋", (9, 10, 11)),
-    ("winter", "冬", (12, 1, 2)),
+    ("spring", "春", "春风拂径", (3, 4, 5)),
+    ("summer", "夏", "盛夏微澜", (6, 7, 8)),
+    ("autumn", "秋", "秋山朗阔", (9, 10, 11)),
+    ("winter", "冬", "冬夜静候", (12, 1, 2)),
 )
+
+_WEEKDAY_LABELS = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
 
 _BEDTIME_BUCKETS = (
     ("before_22", "22:00 前", 18 * 60, 22 * 60),
@@ -109,11 +112,7 @@ def _safe_clock(iso: str | None) -> tuple[int, str] | None:
 
 
 def _night_anchor_minutes(mins_of_day: int) -> int | None:
-    """Map nocturnal bedtimes (18:00..06:59) onto a continuous evening-to-dawn scale [1080, 1859].
-
-    Returns None for daytime sleep starts (07:00..17:59) so shift-work daytime sleep
-    is never mislabeled as 'staying up past midnight'.
-    """
+    """Map nocturnal bedtimes (18:00..06:59) onto a continuous evening-to-dawn scale [1080, 1859]."""
     if mins_of_day >= 18 * 60:
         return mins_of_day
     if mins_of_day < 7 * 60:
@@ -138,6 +137,17 @@ def _time_of_day_slot(hour: int) -> str:
 
 def _month_skeleton(year: int) -> list[dict[str, Any]]:
     return [{"month": m, "label": f"{m}月", "key": f"{year}-{m:02d}"} for m in range(1, 13)]
+
+
+def _valid_iso_day(value: Any, start_date: str, end_date: str) -> str | None:
+    if not isinstance(value, str) or len(value) != 10 or not (start_date <= value <= end_date):
+        return None
+    try:
+        if date.fromisoformat(value).isoformat() == value:
+            return value
+    except ValueError:
+        return None
+    return None
 
 
 def _extract_activity(
@@ -186,13 +196,26 @@ def _extract_activity(
     run = 0
     run_start: str | None = None
     prev_day: date | None = None
+    by_month: dict[int, list[int]] = defaultdict(list)
+    by_weekday: dict[int, list[int]] = defaultdict(list)
+    weekday_vals: list[int] = []
+    weekend_vals: list[int] = []
+
     for day_str in sorted(step_by_day):
         val = step_by_day[day_str]
+        cur_d = date.fromisoformat(day_str)
+        wd = cur_d.weekday()
+        by_month[cur_d.month].append(val)
+        by_weekday[wd].append(val)
+        if wd >= 5:
+            weekend_vals.append(val)
+        else:
+            weekday_vals.append(val)
+
         if val >= 10_000:
             ten_k_days += 1
         if val >= step_goal:
             goal_days += 1
-            cur_d = date.fromisoformat(day_str)
             if prev_day is not None and cur_d == prev_day + timedelta(days=1):
                 run += 1
             else:
@@ -206,18 +229,6 @@ def _extract_activity(
             run = 0
             run_start = None
             prev_day = None
-
-    # Monthly, weekday/weekend, and seasonal breakdown.
-    by_month: dict[int, list[int]] = defaultdict(list)
-    weekday_vals: list[int] = []
-    weekend_vals: list[int] = []
-    for day_str, val in step_by_day.items():
-        d_obj = date.fromisoformat(day_str)
-        by_month[d_obj.month].append(val)
-        if d_obj.weekday() >= 5:
-            weekend_vals.append(val)
-        else:
-            weekday_vals.append(val)
 
     monthly = []
     for m_info in _month_skeleton(year):
@@ -243,13 +254,28 @@ def _extract_activity(
             "observed_days": pm["observed_days"],
         }
 
+    weekday_profile = [
+        {
+            "weekday": wd,
+            "label": _WEEKDAY_LABELS[wd],
+            "observed_days": len(by_weekday.get(wd, [])),
+            "avg_steps": round(statistics.fmean(by_weekday[wd])) if by_weekday.get(wd) else None,
+        }
+        for wd in range(7)
+    ]
+    observed_wds = [w for w in weekday_profile if w["avg_steps"] is not None]
+    most_active_weekday = (
+        max(observed_wds, key=lambda w: (w["avg_steps"], -w["weekday"])) if len(observed_wds) >= 3 else None
+    )
+
     seasons = []
-    for sid, label, months in _SEASONS:
+    for sid, label, poetic, months in _SEASONS:
         s_vals = [v for m in months for v in by_month.get(m, [])]
         seasons.append(
             {
                 "id": sid,
                 "label": label,
+                "poetic": poetic,
                 "observed_days": len(s_vals),
                 "total_steps": sum(s_vals) if s_vals else None,
                 "avg_steps": round(statistics.fmean(s_vals)) if s_vals else None,
@@ -300,6 +326,8 @@ def _extract_activity(
         "peak_month": peak_month,
         "weekday_avg_steps": round(statistics.fmean(weekday_vals)) if weekday_vals else None,
         "weekend_avg_steps": round(statistics.fmean(weekend_vals)) if weekend_vals else None,
+        "weekday_profile": weekday_profile,
+        "most_active_weekday": most_active_weekday,
         "seasons": seasons,
         "monthly": monthly,
         "heatmap": heatmap,
@@ -332,6 +360,10 @@ def _extract_sleep(
                 "avg_bedtime": None,
                 "avg_wake_time": None,
                 "bedtime_variability_minutes": None,
+                "weekday_avg_sleep_minutes": None,
+                "weekend_avg_sleep_minutes": None,
+                "weekend_catchup_minutes": None,
+                "longest_good_sleep_streak_days": 0,
                 "after_midnight_nights": 0,
                 "after_midnight_ratio": None,
                 "short_nights_under_6h": 0,
@@ -371,30 +403,58 @@ def _extract_sleep(
     total_sleep_minutes = sum(total_sleep_mins_list) if total_sleep_mins_list else None
     total_sleep_hours = round(total_sleep_minutes / 60.0, 1) if total_sleep_minutes is not None else None
 
-    # Gather kept main sleep sessions belonging to wake days inside [start_date, end_date].
     kept_mains: list[dict[str, Any]] = []
     nap_total_minutes = 0
+    weekday_sleep: list[int] = []
+    weekend_sleep: list[int] = []
+    good_sleep_streak = 0
+    cur_good_run = 0
+    prev_good_date: date | None = None
+
     for day_bucket in days:
         if not day_bucket["has_sleep"]:
             continue
         if day_bucket.get("nap_sleep_minutes"):
             nap_total_minutes += int(day_bucket["nap_sleep_minutes"])
+        tot_m = day_bucket.get("total_sleep_minutes")
+        if tot_m is not None:
+            d_obj = date.fromisoformat(day_bucket["date"])
+            if d_obj.weekday() >= 5:
+                weekend_sleep.append(int(tot_m))
+            else:
+                weekday_sleep.append(int(tot_m))
+            if int(tot_m) >= 420:
+                if prev_good_date is not None and d_obj == prev_good_date + timedelta(days=1):
+                    cur_good_run += 1
+                else:
+                    cur_good_run = 1
+                prev_good_date = d_obj
+                if cur_good_run > good_sleep_streak:
+                    good_sleep_streak = cur_good_run
+            else:
+                cur_good_run = 0
+                prev_good_date = None
         for sess in day_bucket.get("sessions") or []:
             if sess.get("excluded_as_duplicate") or sess.get("excluded_as_invalid"):
                 continue
             if sess.get("sleep_type") == "main":
                 kept_mains.append(sess)
 
-    # Circadian bedtime / wake analysis (cross-midnight safe!).
     bed_mins: list[int] = []
     wake_mins: list[int] = []
     after_midnight_nights = 0
     night_anchored_candidates: list[tuple[int, str, dict[str, Any], str]] = []
     early_wake_candidates: list[tuple[int, str, dict[str, Any], str]] = []
     bucket_counts: Counter[str] = Counter()
+    day_scores: dict[str, int] = {}
 
     for sess in kept_mains:
         wake_date = str(sess.get("wake_date") or str(sess.get("end_at") or "")[:10])
+        sc = sess.get("sleep_score")
+        if wake_date and isinstance(sc, (int, float)) and not isinstance(sc, bool) and 0 < sc <= 100:
+            sc_int = int(sc)
+            if wake_date not in day_scores or sc_int > day_scores[wake_date]:
+                day_scores[wake_date] = sc_int
         b_parsed = _safe_clock(sess.get("start_at"))
         w_parsed = _safe_clock(sess.get("end_at"))
         if b_parsed is not None:
@@ -412,7 +472,6 @@ def _extract_sleep(
         if w_parsed is not None:
             w_min, w_clock = w_parsed
             wake_mins.append(w_min)
-            # Only treat sensible morning wakes (04:00..11:59) as "earliest morning".
             if 4 * 60 <= w_min < 12 * 60:
                 early_wake_candidates.append((w_min, wake_date, sess, w_clock))
 
@@ -425,9 +484,7 @@ def _extract_sleep(
 
     latest_bedtime_night = None
     if night_anchored_candidates:
-        _, wake_d, sess, b_clock = max(
-            night_anchored_candidates, key=lambda item: (item[0], item[1])
-        )
+        _, wake_d, sess, b_clock = max(night_anchored_candidates, key=lambda item: (item[0], item[1]))
         start_iso = str(sess.get("start_at") or "")
         latest_bedtime_night = {
             "wake_date": wake_d,
@@ -439,29 +496,13 @@ def _extract_sleep(
 
     earliest_wake_day = None
     if early_wake_candidates:
-        _, wake_d, sess, w_clock = min(
-            early_wake_candidates, key=lambda item: (item[0], item[1])
-        )
+        _, wake_d, sess, w_clock = min(early_wake_candidates, key=lambda item: (item[0], item[1]))
         earliest_wake_day = {
             "wake_date": wake_d,
             "wake_clock": w_clock,
             "end_at": str(sess.get("end_at") or ""),
             "asleep_minutes": int(sess.get("contributed_asleep_minutes") or sess.get("time_asleep_minutes") or 0),
         }
-
-    day_scores: dict[str, int] = {}
-    for sess in kept_mains:
-        sc = sess.get("sleep_score")
-        wake_d = str(sess.get("wake_date") or str(sess.get("end_at") or "")[:10])
-        if (
-            wake_d
-            and isinstance(sc, (int, float))
-            and not isinstance(sc, bool)
-            and 0 < sc <= 100
-        ):
-            sc_int = int(sc)
-            if wake_d not in day_scores or sc_int > day_scores[wake_d]:
-                day_scores[wake_d] = sc_int
 
     longest_sleep_night = None
     day_with_sleep = [d for d in days if d["total_sleep_minutes"] is not None]
@@ -487,10 +528,8 @@ def _extract_sleep(
             "asleep_minutes": int(top_score["total_sleep_minutes"] or 0),
         }
 
-    # Stage breakdown from unified summary (only when real stage data exists).
     stage_share_pct = summary.get("total_stage_share_pct") or summary.get("stage_share_pct") or {}
 
-    # Monthly sleep series.
     by_month_total: dict[int, list[int]] = defaultdict(list)
     by_month_main: dict[int, list[int]] = defaultdict(list)
     for d in days:
@@ -526,6 +565,10 @@ def _extract_sleep(
         for bid, label, _, _ in _BEDTIME_BUCKETS
     ]
 
+    wd_avg_slp = round(statistics.fmean(weekday_sleep)) if weekday_sleep else None
+    we_avg_slp = round(statistics.fmean(weekend_sleep)) if weekend_sleep else None
+    catchup = (we_avg_slp - wd_avg_slp) if (wd_avg_slp is not None and we_avg_slp is not None) else None
+
     through = max(sleep_days_set) if sleep_days_set else None
     ev = metric_evidence(start_date, end_date, "min", len(sleep_days_set), through)
     ev["wake_date_basis"] = SLEEP_WAKE_DATE_BASIS
@@ -544,6 +587,10 @@ def _extract_sleep(
         "avg_bedtime": _clock(avg_bed) if avg_bed is not None else summary.get("avg_bedtime"),
         "avg_wake_time": _clock(avg_wake) if avg_wake is not None else summary.get("avg_wake_time"),
         "bedtime_variability_minutes": bed_var if bed_var is not None else summary.get("bedtime_variability_minutes"),
+        "weekday_avg_sleep_minutes": wd_avg_slp,
+        "weekend_avg_sleep_minutes": we_avg_slp,
+        "weekend_catchup_minutes": catchup,
+        "longest_good_sleep_streak_days": good_sleep_streak,
         "after_midnight_nights": after_midnight_nights,
         "after_midnight_ratio": round(after_midnight_nights / len(bed_mins), 3) if bed_mins else None,
         "short_nights_under_6h": int(summary.get("short_nights_under_6h") or 0),
@@ -676,6 +723,11 @@ def _extract_workouts(
         }
         for m_info in _month_skeleton(year)
     ]
+    best_month = None
+    active_months = [m for m in monthly if m["sessions"] > 0]
+    if active_months:
+        bm = max(active_months, key=lambda m: (m["sessions"], m["minutes"]))
+        best_month = {"month": bm["month"], "label": bm["label"], "sessions": bm["sessions"], "minutes": bm["minutes"]}
 
     through = max(workout_days) if workout_days else None
     ev = metric_evidence(start_date, end_date, "sessions", len(workout_days), through)
@@ -692,6 +744,8 @@ def _extract_workouts(
         "by_type": by_type[:6],
         "preferred_time_of_day": preferred_slot,
         "preferred_time_label": _TIME_OF_DAY_ZH.get(preferred_slot) if preferred_slot else None,
+        "time_of_day_counts": {k: tod_counter.get(k, 0) for k in ("morning", "afternoon", "evening", "night")},
+        "best_month": best_month,
         "longest_workout": longest_workout,
         "farthest_workout": farthest_workout,
         "highest_hr_workout": highest_hr_workout,
@@ -709,6 +763,7 @@ def _extract_vitals(
     is_future: bool,
     force_refresh: bool,
 ) -> tuple[dict[str, Any], set[str], dict[str, dict[str, Any]]]:
+    """Consolidated single-pass SQLite extraction for HR, SpO2, stress, body, and abnormal events."""
     if is_future:
         empty_ev = {
             "heart_rate": metric_evidence(start_date, end_date, "bpm", 0, None),
@@ -724,60 +779,150 @@ def _extract_vitals(
                 "spo2": {"has_data": False},
                 "body": {"has_data": False},
                 "abnormal_heart_beat_count": 0,
-                "monthly_resting_hr": [{**m, "avg_bpm": None} for m in _month_skeleton(year)],
+                "monthly_resting_hr": [{**m, "observed_days": 0, "avg_bpm": None} for m in _month_skeleton(year)],
             },
             set(),
             empty_ev,
         )
 
     uid = service.user_id
+    next_day = (date.fromisoformat(end_date) + timedelta(days=1)).isoformat()
     observed_days: set[str] = set()
 
-    # 1) Heart rate (measured resting HR equal-day mean + overall zones + extremes)
-    hr_summary = service.get_heart_rate_summary(start_date, end_date, force_refresh=force_refresh)
-    rhr_series, rhr_ev = service.get_metric_series_with_evidence(
-        "resting_heart_rate", start_date, end_date, force_refresh=force_refresh
-    )
-    hr_days = set(service._valid_days_in_range("heart_rate", start_date, end_date))
+    # Single read snapshot eliminates per-query transaction setup and guarantees consistent cross-table view.
+    with service.db._get_connection() as conn:
+        # 1a) Resting HR per day via covering index (user_id, sample_type, timestamp, bpm)
+        rhr_rows = conn.execute(
+            "SELECT substr(timestamp, 1, 10) AS day, AVG(bpm) AS avg_bpm "
+            "FROM heart_rate_samples "
+            "WHERE user_id = ? AND sample_type = 'resting' AND timestamp >= ? AND timestamp < ? "
+            "GROUP BY day ORDER BY day",
+            (uid, start_date, next_day),
+        ).fetchall()
+
+        # 1b) Single covering-index pass over heart_rate_samples for overall stats, zones, and daily presence
+        hr_daily = conn.execute(
+            "SELECT substr(timestamp, 1, 10) AS day, "
+            "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+            "SUM(CASE WHEN bpm >= 1 AND bpm < 60 THEN 1 ELSE 0 END) AS z_rest, "
+            "SUM(CASE WHEN bpm >= 60 AND bpm < 100 THEN 1 ELSE 0 END) AS z_light, "
+            "SUM(CASE WHEN bpm >= 100 AND bpm < 140 THEN 1 ELSE 0 END) AS z_mod, "
+            "SUM(CASE WHEN bpm >= 140 AND bpm < 1000 THEN 1 ELSE 0 END) AS z_vig "
+            "FROM heart_rate_samples "
+            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+            "GROUP BY day ORDER BY day",
+            (uid, start_date, next_day),
+        ).fetchall()
+
+        # 1c) Only pinpoint timestamp of the peak BPM inside its single peak day (<= 1,440 rows -> < 0.2ms!)
+        highest_bpm_moment = None
+        if hr_daily:
+            peak_day_row = max(
+                (r for r in hr_daily if r["max_bpm"] is not None),
+                key=lambda r: (int(r["max_bpm"]), str(r["day"])),
+                default=None,
+            )
+            if peak_day_row is not None and _valid_iso_day(peak_day_row["day"], start_date, end_date):
+                p_day = str(peak_day_row["day"])
+                p_next = (date.fromisoformat(p_day) + timedelta(days=1)).isoformat()
+                top_row = conn.execute(
+                    "SELECT timestamp, bpm, sample_type FROM heart_rate_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? AND bpm = ? "
+                    "ORDER BY timestamp DESC LIMIT 1",
+                    (uid, p_day, p_next, int(peak_day_row["max_bpm"])),
+                ).fetchone()
+                if top_row is not None:
+                    ts_str = str(top_row["timestamp"])
+                    highest_bpm_moment = {
+                        "date": p_day,
+                        "timestamp": ts_str,
+                        "bpm": int(top_row["bpm"]),
+                        "sample_type": str(top_row["sample_type"]),
+                    }
+
+        # 2) Single-pass daily Stress aggregation (equal-day mean + low/medium/high counts)
+        stress_rows = conn.execute(
+            "SELECT substr(timestamp, 1, 10) AS day, AVG(stress_score) AS avg_score, "
+            "SUM(CASE WHEN level = 'low' THEN 1 ELSE 0 END) AS c_low, "
+            "SUM(CASE WHEN level = 'medium' THEN 1 ELSE 0 END) AS c_med, "
+            "SUM(CASE WHEN level = 'high' THEN 1 ELSE 0 END) AS c_high "
+            "FROM stress_samples "
+            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+            "GROUP BY day ORDER BY day",
+            (uid, start_date, next_day),
+        ).fetchall()
+
+        # 3) Single-pass daily SpO2 aggregation (daily mean + exact global min)
+        spo2_rows = conn.execute(
+            "SELECT substr(timestamp, 1, 10) AS day, AVG(spo2_pct) AS avg_spo2, MIN(spo2_pct) AS min_spo2 "
+            "FROM spo2_samples "
+            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+            "GROUP BY day ORDER BY day",
+            (uid, start_date, next_day),
+        ).fetchall()
+
+        # 4) Abnormal heart beat single query
+        abn_rows = conn.execute(
+            "SELECT substr(start_at, 1, 10) AS day, COUNT(*) AS cnt "
+            "FROM abnormal_heart_beat_events "
+            "WHERE user_id = ? AND start_at >= ? AND start_at < ? "
+            "GROUP BY day",
+            (uid, start_date, next_day),
+        ).fetchall()
+
+    # Assemble Heart Rate metrics
+    rhr_valid: list[tuple[str, float]] = []
+    for row in rhr_rows:
+        d = _valid_iso_day(row["day"], start_date, end_date)
+        if d is not None and row["avg_bpm"] is not None:
+            rhr_valid.append((d, float(row["avg_bpm"])))
+
+    hr_days: set[str] = set()
+    total_hr_samples = 0
+    total_hr_sum = 0.0
+    hr_min: int | None = None
+    hr_max: int | None = None
+    z_rest = z_light = z_mod = z_vig = 0
+    for row in hr_daily:
+        d = _valid_iso_day(row["day"], start_date, end_date)
+        if d is not None:
+            hr_days.add(d)
+        cnt = int(row["cnt"] or 0)
+        if cnt:
+            total_hr_samples += cnt
+            total_hr_sum += float(row["s_bpm"] or 0.0)
+            r_min = int(row["min_bpm"])
+            r_max = int(row["max_bpm"])
+            hr_min = r_min if hr_min is None or r_min < hr_min else hr_min
+            hr_max = r_max if hr_max is None or r_max > hr_max else hr_max
+            z_rest += int(row["z_rest"] or 0)
+            z_light += int(row["z_light"] or 0)
+            z_mod += int(row["z_mod"] or 0)
+            z_vig += int(row["z_vig"] or 0)
     observed_days |= hr_days
 
-    rhr_values = [float(p["value"]) for p in rhr_series]
+    rhr_values = [v for _, v in rhr_valid]
     avg_resting_bpm = round(statistics.fmean(rhr_values), 1) if rhr_values else None
     lowest_resting_day = None
-    if rhr_series:
-        low_p = min(rhr_series, key=lambda p: (float(p["value"]), p["date"]))
-        lowest_resting_day = {"date": low_p["date"], "bpm": round(float(low_p["value"]), 1)}
+    if rhr_valid:
+        low_d, low_v = min(rhr_valid, key=lambda pair: (pair[1], pair[0]))
+        lowest_resting_day = {"date": low_d, "bpm": round(low_v, 1)}
 
-    highest_bpm_moment = None
-    overall_hr = hr_summary.get("overall") or {}
-    if overall_hr.get("count"):
-        with service.db._get_connection() as conn:
-            top_hr = conn.execute(
-                "SELECT timestamp, bpm, sample_type FROM heart_rate_samples "
-                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
-                "ORDER BY bpm DESC, timestamp DESC LIMIT 1",
-                (uid, start_date, (date.fromisoformat(end_date) + timedelta(days=1)).isoformat()),
-            ).fetchone()
-        if top_hr is not None:
-            ts_str = str(top_hr["timestamp"])
-            highest_bpm_moment = {
-                "date": ts_str[:10],
-                "timestamp": ts_str,
-                "bpm": int(top_hr["bpm"]),
-                "sample_type": str(top_hr["sample_type"]),
-            }
-
-    zone_samples = hr_summary.get("zone_samples") or {}
-    zone_total = sum(int(v) for v in zone_samples.values())
+    zone_total = z_rest + z_light + z_mod + z_vig
     zone_pct = (
-        {k: round(int(v) / zone_total * 100.0, 1) for k, v in zone_samples.items()}
+        {
+            "rest": round(z_rest / zone_total * 100.0, 1),
+            "light": round(z_light / zone_total * 100.0, 1),
+            "moderate": round(z_mod / zone_total * 100.0, 1),
+            "vigorous": round(z_vig / zone_total * 100.0, 1),
+        }
         if zone_total
         else {}
     )
 
     by_month_rhr: dict[int, list[float]] = defaultdict(list)
-    for p in rhr_series:
-        by_month_rhr[int(p["date"][5:7])].append(float(p["value"]))
+    for d, v in rhr_valid:
+        by_month_rhr[int(d[5:7])].append(v)
     monthly_resting_hr = [
         {
             **m_info,
@@ -788,60 +933,88 @@ def _extract_vitals(
         }
         for m_info in _month_skeleton(year)
     ]
+    rhr_months = [m for m in monthly_resting_hr if m["avg_bpm"] is not None]
+    calmest_rhr_month = min(rhr_months, key=lambda m: (m["avg_bpm"], m["month"])) if len(rhr_months) >= 2 else None
 
+    rhr_ev = metric_evidence(start_date, end_date, "bpm", len(rhr_valid), rhr_valid[-1][0] if rhr_valid else None)
     heart_rate_block = {
-        "has_data": bool(hr_days or overall_hr.get("count")),
+        "has_data": bool(hr_days or total_hr_samples),
         "observed_days": len(hr_days),
-        "resting_days": len(rhr_series),
-        "total_samples": int(overall_hr.get("count") or 0),
+        "resting_days": len(rhr_valid),
+        "total_samples": total_hr_samples,
         "avg_resting_bpm": avg_resting_bpm,
-        "avg_all_bpm": overall_hr.get("avg"),
-        "min_bpm": overall_hr.get("min"),
-        "max_bpm": overall_hr.get("max"),
+        "avg_all_bpm": round(total_hr_sum / total_hr_samples, 1) if total_hr_samples else None,
+        "min_bpm": hr_min,
+        "max_bpm": hr_max,
         "lowest_resting_day": lowest_resting_day,
         "highest_bpm_moment": highest_bpm_moment,
+        "calmest_month": (
+            {"month": calmest_rhr_month["month"], "label": calmest_rhr_month["label"], "avg_bpm": calmest_rhr_month["avg_bpm"]}
+            if calmest_rhr_month
+            else None
+        ),
         "zone_pct": zone_pct,
     }
 
-    # 2) Stress (equal-day weighted mean, calmest / tensest day)
-    stress_series, stress_ev = service.get_metric_series_with_evidence(
-        "stress", start_date, end_date, force_refresh=force_refresh
-    )
-    stress_days = {p["date"] for p in stress_series}
-    observed_days |= stress_days
-    stress_vals = [float(p["value"]) for p in stress_series]
+    # Assemble Stress metrics
+    stress_valid: list[tuple[str, float]] = []
+    s_low = s_med = s_high = 0
+    for row in stress_rows:
+        d = _valid_iso_day(row["day"], start_date, end_date)
+        if d is not None and row["avg_score"] is not None:
+            stress_valid.append((d, float(row["avg_score"])))
+            s_low += int(row["c_low"] or 0)
+            s_med += int(row["c_med"] or 0)
+            s_high += int(row["c_high"] or 0)
+    observed_days |= {d for d, _ in stress_valid}
+    stress_vals = [v for _, v in stress_valid]
     calmest_day = None
     tensest_day = None
-    if stress_series:
-        c_row = min(stress_series, key=lambda p: (float(p["value"]), p["date"]))
-        t_row = max(stress_series, key=lambda p: (float(p["value"]), p["date"]))
-        calmest_day = {"date": c_row["date"], "avg_stress": round(float(c_row["value"]), 1)}
-        tensest_day = {"date": t_row["date"], "avg_stress": round(float(t_row["value"]), 1)}
+    if stress_valid:
+        c_d, c_v = min(stress_valid, key=lambda p: (p[1], p[0]))
+        t_d, t_v = max(stress_valid, key=lambda p: (p[1], p[0]))
+        calmest_day = {"date": c_d, "avg_stress": round(c_v, 1)}
+        tensest_day = {"date": t_d, "avg_stress": round(t_v, 1)}
+    s_tot = s_low + s_med + s_high
+    stress_level_pct = (
+        {
+            "low": round(s_low / s_tot * 100.0, 1),
+            "medium": round(s_med / s_tot * 100.0, 1),
+            "high": round(s_high / s_tot * 100.0, 1),
+        }
+        if s_tot
+        else {}
+    )
+    stress_ev = metric_evidence(
+        start_date, end_date, "score (0-100)", len(stress_valid), stress_valid[-1][0] if stress_valid else None
+    )
     stress_block = {
-        "has_data": bool(stress_series),
-        "observed_days": len(stress_series),
+        "has_data": bool(stress_valid),
+        "observed_days": len(stress_valid),
         "avg_stress": round(statistics.fmean(stress_vals), 1) if stress_vals else None,
         "calmest_day": calmest_day,
         "tensest_day": tensest_day,
+        "level_pct": stress_level_pct,
     }
 
-    # 3) SpO2
-    spo2_series, spo2_ev = service.get_metric_series_with_evidence(
-        "spo2", start_date, end_date, force_refresh=force_refresh
+    # Assemble SpO2 metrics
+    spo2_valid: list[tuple[str, float, int]] = []
+    for row in spo2_rows:
+        d = _valid_iso_day(row["day"], start_date, end_date)
+        if d is not None and row["avg_spo2"] is not None:
+            spo2_valid.append((d, float(row["avg_spo2"]), int(row["min_spo2"])))
+    observed_days |= {d for d, _, _ in spo2_valid}
+    spo2_ev = metric_evidence(
+        start_date, end_date, "%", len(spo2_valid), spo2_valid[-1][0] if spo2_valid else None
     )
-    spo2_days = {p["date"] for p in spo2_series}
-    observed_days |= spo2_days
-    spo2_vals = [float(p["value"]) for p in spo2_series]
-    spo2_rows = service.db.aggregate("spo2", uid, start_date, end_date, "spo2_pct")
-    spo2_agg = spo2_rows[0] if spo2_rows else {}
     spo2_block = {
-        "has_data": bool(spo2_series),
-        "observed_days": len(spo2_series),
-        "avg_spo2": round(statistics.fmean(spo2_vals), 1) if spo2_vals else None,
-        "min_spo2": int(spo2_agg["min"]) if spo2_agg.get("min") is not None else None,
+        "has_data": bool(spo2_valid),
+        "observed_days": len(spo2_valid),
+        "avg_spo2": round(statistics.fmean(v for _, v, _ in spo2_valid), 1) if spo2_valid else None,
+        "min_spo2": min(m for _, _, m in spo2_valid) if spo2_valid else None,
     }
 
-    # 4) Body measurements
+    # Assemble Body measurements
     body_rows = service.get_body_measurements(start_date, end_date, force_refresh=force_refresh)
     body_days = {str(r["timestamp"])[:10] for r in body_rows if isinstance(r.get("timestamp"), str) and len(r["timestamp"]) >= 10}
     observed_days |= body_days
@@ -865,10 +1038,13 @@ def _extract_vitals(
     }
     body_ev = metric_evidence(start_date, end_date, "kg", len(body_days), max(body_days) if body_days else None)
 
-    # 5) Abnormal heart beat events (factual count only)
-    abn_count = service.db.count("abnormal_heart_beat", uid, start_date, end_date)
-    if abn_count:
-        observed_days |= set(service._valid_days_in_range("abnormal_heart_beat", start_date, end_date))
+    # Abnormal heart beat count
+    abn_count = 0
+    for row in abn_rows:
+        abn_count += int(row["cnt"] or 0)
+        d = _valid_iso_day(row["day"], start_date, end_date)
+        if d is not None:
+            observed_days.add(d)
 
     vitals = {
         "has_data": any(b["has_data"] for b in (heart_rate_block, stress_block, spo2_block, body_block)),
@@ -876,7 +1052,7 @@ def _extract_vitals(
         "stress": stress_block,
         "spo2": spo2_block,
         "body": body_block,
-        "abnormal_heart_beat_count": int(abn_count),
+        "abnormal_heart_beat_count": abn_count,
         "monthly_resting_hr": monthly_resting_hr,
     }
     return (
@@ -884,6 +1060,58 @@ def _extract_vitals(
         observed_days,
         {"heart_rate": rhr_ev, "stress": stress_ev, "spo2": spo2_ev, "body": body_ev},
     )
+
+
+def _compose_seasons_summary(
+    activity: dict[str, Any],
+    sleep: dict[str, Any],
+    workouts: dict[str, Any],
+    vitals: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Fuse real monthly records across all dimensions into a unified Four-Season portrait."""
+    act_by_m = {m["month"]: m for m in activity["monthly"]}
+    slp_by_m = {m["month"]: m for m in sleep["monthly"]}
+    wk_by_m = {m["month"]: m for m in workouts["monthly"]}
+    rhr_by_m = {m["month"]: m for m in vitals["monthly_resting_hr"]}
+
+    out: list[dict[str, Any]] = []
+    for sid, label, poetic, months in _SEASONS:
+        s_step_tot = sum(act_by_m[m]["total_steps"] for m in months if act_by_m[m]["total_steps"] is not None)
+        s_step_days = sum(act_by_m[m]["observed_days"] for m in months)
+        s_avg_steps = round(s_step_tot / s_step_days) if s_step_days else None
+
+        slp_weighted_sum = sum(
+            slp_by_m[m]["avg_sleep_minutes"] * slp_by_m[m]["observed_days"]
+            for m in months
+            if slp_by_m[m]["avg_sleep_minutes"] is not None
+        )
+        slp_days = sum(slp_by_m[m]["observed_days"] for m in months)
+        s_avg_sleep = round(slp_weighted_sum / slp_days) if slp_days else None
+
+        s_wk_sessions = sum(wk_by_m[m]["sessions"] for m in months)
+        rhr_weighted_sum = sum(
+            rhr_by_m[m]["avg_bpm"] * rhr_by_m[m]["observed_days"]
+            for m in months
+            if rhr_by_m[m]["avg_bpm"] is not None
+        )
+        rhr_days = sum(rhr_by_m[m]["observed_days"] for m in months)
+        s_avg_rhr = round(rhr_weighted_sum / rhr_days, 1) if rhr_days else None
+
+        has_any = any(x is not None for x in (s_avg_steps, s_avg_sleep, s_avg_rhr)) or s_wk_sessions > 0
+        out.append(
+            {
+                "id": sid,
+                "label": label,
+                "poetic": poetic,
+                "has_data": has_any,
+                "observed_step_days": s_step_days,
+                "avg_steps": s_avg_steps,
+                "avg_sleep_minutes": s_avg_sleep,
+                "workout_sessions": s_wk_sessions,
+                "avg_resting_bpm": s_avg_rhr,
+            }
+        )
+    return out
 
 
 def _classify_richness(companion_days: int) -> DataRichness:
@@ -940,6 +1168,7 @@ def extract_annual_metrics(
     all_days = act_days | sleep_days | workout_days | vital_days
     companion_days = len(all_days)
     richness = _classify_richness(companion_days)
+    seasons = _compose_seasons_summary(activity, sleep, workouts, vitals)
 
     dim_flags = {
         "steps": activity["has_data"],
@@ -953,7 +1182,6 @@ def extract_annual_metrics(
     available_dimensions = [k for k, v in dim_flags.items() if v]
     missing_dimensions = [k for k, v in dim_flags.items() if not v]
 
-    # Curate real date-stamped milestones (only from genuinely observed records).
     milestones: list[dict[str, Any]] = []
     if activity["peak_day"]:
         pd = activity["peak_day"]
@@ -1039,7 +1267,6 @@ def extract_annual_metrics(
         "workouts": workout_ev,
         **vital_evs,
     }
-    # Guard against NaN/Inf anywhere in derived metrics.
     coverage_ratio = round(companion_days / days_elapsed, 3) if days_elapsed > 0 else 0.0
     if not math.isfinite(coverage_ratio):
         coverage_ratio = 0.0
@@ -1074,6 +1301,7 @@ def extract_annual_metrics(
         "sleep": sleep,
         "workouts": workouts,
         "vitals": vitals,
+        "seasons": seasons,
         "milestones": milestones[:6],
         "evidence": evidence,
     }

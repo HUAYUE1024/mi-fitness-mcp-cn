@@ -153,7 +153,7 @@ export default {
           </div>
           <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end">
             <div class="field" style="width:96px"><label for="annual-year">年份</label><input id="annual-year" class="input" type="number" min="1970" max="2100" value="${annualYear}"></div>
-            <div class="field" style="width:124px"><label for="annual-theme">主题</label><select id="annual-theme" class="select"><option value="moonlight" ${ui.annualTheme === 'moonlight' ? raw('selected') : ''}>月色暮蓝</option><option value="paper" ${ui.annualTheme === 'paper' ? raw('selected') : ''}>素笺晨雾</option></select></div>
+            <div class="field" style="width:136px"><label for="annual-theme">主题</label><select id="annual-theme" class="select"><option value="moonlight" ${ui.annualTheme === 'moonlight' ? raw('selected') : ''}>月色液态玻璃</option><option value="paper" ${ui.annualTheme === 'paper' ? raw('selected') : ''}>晨雾素笺玻璃</option></select></div>
             <button type="button" class="btn btn-primary" data-annual-open>沉浸预览</button>
             <button type="button" class="btn" data-annual-save>保存离线版</button>
           </div>

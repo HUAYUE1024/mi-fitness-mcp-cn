@@ -131,6 +131,11 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
 
         wk_avg = activity.get("weekday_avg_steps")
         we_avg = activity.get("weekend_avg_steps")
+        if activity.get("most_active_weekday"):
+            mw = activity["most_active_weekday"]
+            prose.append(
+                f"一周七日里，你在{mw['label']}走得最轻快，平均留下 {mw['avg_steps']:,} 步的足迹。"
+            )
         footnote_parts = []
         if wk_avg is not None and we_avg is not None:
             footnote_parts.append(f"工作日均 {wk_avg:,} 步 · 周末均 {we_avg:,} 步")
@@ -194,7 +199,16 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
                 f"{_fmt_cn_date(ls['wake_date'])} 那一夜睡得最沉也最久，整整 {_fmt_hm(ls['asleep_minutes'])}，把所有风尘都洗得柔软。"
             )
 
+        if sleep.get("weekend_catchup_minutes") is not None and abs(sleep["weekend_catchup_minutes"]) >= 15:
+            diff = sleep["weekend_catchup_minutes"]
+            if diff > 0:
+                prose.append(f"周末的清晨总更慷慨些——你平均比工作日多睡了 {diff} 分钟，替奔波的五日慢慢补回气力。")
+            else:
+                prose.append(f"即便到了周末，你也比工作日早醒约 {abs(diff)} 分钟，把晨光留给了自己的热爱。")
+
         foot_parts = [f"全天日均 {_fmt_hm(avg_total)}" if avg_total else ""]
+        if sleep.get("longest_good_sleep_streak_days", 0) >= 3:
+            foot_parts.append(f"最长连续 {sleep['longest_good_sleep_streak_days']} 晚净睡 ≥7 小时")
         if avg_main is not None and avg_main != avg_total:
             foot_parts.append(f"主睡眠均值 {_fmt_hm(avg_main)}")
         if sleep.get("bedtime_variability_minutes") is not None:
@@ -328,20 +342,26 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             }
         )
 
-    # --- 5. Milestones Chapter (only if >= 2 real date memories exist) ---
-    if len(metrics["milestones"]) >= 2:
+    # --- 5. Seasons & Milestones Chapter (when >= 2 seasons or >= 2 real date memories exist) ---
+    active_seasons = [s for s in metrics.get("seasons") or [] if s.get("has_data")]
+    if len(metrics["milestones"]) >= 2 or len(active_seasons) >= 2:
+        season_lead = (
+            f"走过 {len(active_seasons)} 季流转 · 拾起 {len(metrics['milestones'])} 枚真实时间书签"
+            if active_seasons and metrics["milestones"]
+            else f"从 {companion} 个日夜里拾起的 {len(metrics['milestones'])} 枚时间书签"
+        )
         chapters.append(
             {
                 "id": "milestones",
-                "kicker": "第五章 · 岁末拾遗",
+                "kicker": "第五章 · 四季与拾遗",
                 "title": "被时光悄悄画下着重号的日子",
-                "lead": f"从 {companion} 个日夜里拾起的 {len(metrics['milestones'])} 枚时间书签",
-                "hero_value": f"{len(metrics['milestones'])}",
-                "hero_unit": "个难忘时刻",
+                "lead": season_lead,
+                "hero_value": f"{len(active_seasons) if active_seasons else len(metrics['milestones'])}",
+                "hero_unit": "季流年" if active_seasons else "个难忘时刻",
                 "prose": [
-                    "许多日子在记忆里渐渐淡去，唯有这些真实落笔的瞬间，替你记得当时的风声、灯火与心境。"
+                    "春夏秋冬各有脾性，步履与梦境也跟着风物轻轻起伏。许多日常在记忆里渐渐淡去，唯有这些真实落笔的瞬间，替你记得当时的风声、灯火与心境。"
                 ],
-                "footnote": "每一张日期签均对应本地数据库中真实存在的观测记录。",
+                "footnote": "四季汇总与日期签均严格对应本地数据库中真实存在的观测记录。",
             }
         )
 
