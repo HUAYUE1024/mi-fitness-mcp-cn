@@ -580,7 +580,8 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         access.init(root);
         await access.load(root);
         assert.doesNotMatch(root.innerHTML, /无头 API 模式启动且未配置/);
-        assert.match(root.innerHTML, /HTTPS/);
+        assert.match(root.innerHTML, /HTTPS 反代配置向导/);
+        assert.match(root.innerHTML, /MI_FITNESS_PUBLIC_ORIGIN=/);
         assert.equal(requests.some(([url]) => url === '/api/auth/keys'), false);
         assert.doesNotMatch(root.innerHTML, /&quot;--demo&quot;/);
         assert.match(root.innerHTML, /X-API-Key<\/label><input[^>]+type="password" autocomplete="off"/);
@@ -950,7 +951,10 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
 
         let inFlight = 0, maxInFlight = 0, pollCount = 0;
         let releaseFirstPoll;
+        const check = '/api/auth/qr/preflight';
+        const pass = () => Response.json({ready:true, transport:'trusted_proxy'});
         globalThis.fetch = async (url) => {
+          if (url === check) return pass();
           if (url.startsWith('/api/auth/qr/start')) {
             assert.equal(url, '/api/auth/qr/start?region=sg');
             return { status: 200, text: async () => JSON.stringify({ qr_token: 'tok1', expires_in: 120, login_url: 'https://account.xiaomi.com/qr' }) };
@@ -996,10 +1000,16 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
 
         const notice = {innerHTML: ''};
         const qrRoot = {isConnected: true, querySelector: s => s === '#qr-notice-slot' ? notice : null};
-        globalThis.fetch = async () => new Response(JSON.stringify({
-          detail: 'Origin not allowed', hint: '保留 Host，覆盖 X-Forwarded-Proto: https',
-        }), {status: 403});
+        await access.startQr(qrRoot, null, true);
+        assert.match(notice.innerHTML, /已识别可信 HTTPS 反代/);
+        assert.equal(scheduled.length, 0);
+        const attempts = [];
+        globalThis.fetch = async url => {
+          attempts.push(url);
+          return Response.json({detail: 'Origin not allowed', hint: '保留 Host，覆盖 X-Forwarded-Proto: https'}, {status: 403});
+        };
         await access.startQr(qrRoot);
+        assert.deepEqual(attempts, [check]);
         assert.match(notice.innerHTML, /403.*Origin not allowed.*X-Forwarded-Proto/);
         assert.doesNotMatch(notice.innerHTML, /data-qr-compat-retry|data-focus-pw/);
         globalThis.fetch = async () => new Response('proxy HTML', {status: 403});
@@ -1016,7 +1026,7 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
             '#password-login-notice-slot': notice,
           })[s],
         };
-        globalThis.fetch = async () => new Response(JSON.stringify({detail:'检查代理 / VPN 出口'}), {status:409});
+        globalThis.fetch = async url => url === check ? pass() : Response.json({detail:'检查代理 / VPN 出口'}, {status:409});
         await access.startQr(regionRoot);
         assert.match(notice.innerHTML, /VPN/);
         assert.equal(focused, true);
@@ -1027,6 +1037,7 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         regionRoot.querySelector = (s) => s === '#qr-compat' ? compat : original(s);
         let requested = '';
         globalThis.fetch = async (url) => {
+          if (url === check) return pass();
           if (url.startsWith('/api/auth/qr/start')) {
             requested = url;
             return new Response(JSON.stringify({qr_token:'test', region_verified:false, expires_in:120}));
@@ -1041,6 +1052,7 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         modalEl._img.decode = async () => { throw new Error('invalid image'); };
         await access.startQr(qrRoot);
         assert.match(notice.innerHTML, /图片加载失败/);
+        assert.match(notice.innerHTML, /重新生成/);
         assert.equal(scheduled.length, 0);
         assert.equal(revoked.length, 3);
     """
