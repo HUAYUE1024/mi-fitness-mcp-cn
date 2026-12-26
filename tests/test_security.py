@@ -14,9 +14,25 @@ from mi_fitness_mcp.security import (
     delete_api_key_secret,
     host_allowed,
     load_api_key_secret,
+    public_origin_from_env,
     store_api_key_secret,
 )
 from mi_fitness_mcp.services.export import _to_csv
+
+
+def test_public_origin_is_one_canonical_https_origin(monkeypatch):
+    for raw, expected in [
+        ("", ""), ("https://Example.org:443/", "https://example.org"),
+        ("https://[::1]:8443", "https://[::1]:8443"),
+    ]:
+        monkeypatch.setenv("MI_FITNESS_PUBLIC_ORIGIN", raw)
+        assert public_origin_from_env() == expected
+    for bad in ("http://a", "https://*", "https://x/abc", "https://a?key=x", "https://x:65536",
+                "https://a,b", "https://x#frag", "https://user:secret@x", "https://[bad]", "https://a\\b"):
+        monkeypatch.setenv("MI_FITNESS_PUBLIC_ORIGIN", bad)
+        with pytest.raises(ValueError, match="MI_FITNESS_PUBLIC_ORIGIN") as exc:
+            public_origin_from_env()
+        assert bad not in str(exc.value)
 
 
 def test_host_allowed_strips_ports():

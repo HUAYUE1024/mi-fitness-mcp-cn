@@ -941,6 +941,14 @@ def _check_ticket_region(
     raise HTTPException(409, f"{reason}。请核对账号区域，并检查服务端的代理 / VPN 出口，或改用密码登录。")
 
 
+@router.post("/api/auth/qr/preflight")
+async def qr_preflight(request: Request) -> dict:
+    """Exercise the same Origin, key and admin checks as start without requesting a ticket."""
+    _require_real_login(request.app.state)
+    transport = "trusted_proxy" if contexts._trusted_tls_proxy(request) else request.url.scheme
+    return {"ready": True, "transport": transport}
+
+
 @router.post("/api/auth/qr/start")
 async def qr_start(
     request: Request,
@@ -985,10 +993,15 @@ async def qr_start(
         region_verified = _check_ticket_region(
             data, (login_url, poll_url, qr_url), region, allow_unconfirmed_region=allow_unconfirmed_region
         )
-        qr_resp = await client.get(qr_url)
-        qr_resp.raise_for_status()
-        if not 0 < expires_in <= 3600 or not qr_resp.content or len(qr_resp.content) > 2 * 1024 * 1024:
+        if not 0 < expires_in <= 3600:
             raise ValueError("invalid expiry")
+        try:
+            qr_resp = await client.get(qr_url)
+            qr_resp.raise_for_status()
+        except httpx.HTTPError:
+            raise HTTPException(502, "已取票，但从小米下载二维码图片失败，请检查网络后重新生成") from None
+        if not qr_resp.content or len(qr_resp.content) > 2 * 1024 * 1024:
+            raise HTTPException(502, "已取票，但二维码图片为空或过大，请重新生成")
         await _prune_qr_sessions(state.qr_sessions)
         session.update(
             lp=poll_url,

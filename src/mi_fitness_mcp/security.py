@@ -124,6 +124,30 @@ def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
     return h in allowed_hosts
 
 
+def public_origin_from_env() -> str:
+    """One deployment-controlled HTTPS origin. Never derive this from a request header."""
+    from ipaddress import IPv6Address
+
+    raw = os.getenv("MI_FITNESS_PUBLIC_ORIGIN", "").strip()
+    if not raw:
+        return ""
+    error = "MI_FITNESS_PUBLIC_ORIGIN 必须是单个 HTTPS 来源，例如 https://fitness.example.org:8443"
+    match = re.fullmatch(r"https://([a-z0-9.-]+|\[[a-f0-9:]+\])(?::([0-9]+))?/?", raw.lower())
+    if not raw.isascii() or not match:
+        raise ValueError(error)
+    host, port = match.groups()
+    if host.startswith("["):
+        try:
+            host = f"[{IPv6Address(host[1:-1])}]"
+        except ValueError:
+            raise ValueError(error) from None
+    elif not _is_valid_hostname(host):
+        raise ValueError(error)
+    if port and not _valid_port(port):
+        raise ValueError(error)
+    return f"https://{host}" + (f":{int(port)}" if port and int(port) != 443 else "")
+
+
 def cors_origins_from_env() -> list[str]:
     """Only explicit origins, never a wildcard or an opaque origin."""
     origins = os.environ.get("MI_FITNESS_CORS_ORIGINS", "").split(",")

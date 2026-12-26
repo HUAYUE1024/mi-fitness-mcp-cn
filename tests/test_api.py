@@ -939,6 +939,25 @@ def test_qr_start_rejects_invalid_provider_responses(client, monkeypatch, respon
     assert not client.app.state.qr_sessions
 
 
+def test_qr_image_failure_is_distinct_from_ticket_failure(client, monkeypatch):
+    monkeypatch.setattr(client.app.state, "demo", False)
+
+    def provider(req):
+        if req.url.path == "/image":
+            return httpx.Response(503, text="not-for-client")
+        return httpx.Response(200, json={
+            "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll", "dc": "cn",
+        })
+
+    monkeypatch.setattr(
+        auth_routes, "build_async_http_client",
+        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kw),
+    )
+    result = client.post("/api/auth/qr/start")
+    assert result.status_code == 502 and "图片" in result.json()["detail"]
+    assert "not-for-client" not in result.text and not client.app.state.qr_sessions
+
+
 def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch):
     monkeypatch.setattr(client.app.state, "demo", False)
     seed_qr_session(client.app.state)
@@ -1450,7 +1469,9 @@ def test_qr_https_proxy_keeps_origin_and_admin_checks_before_ticket(client, monk
     ):
         denied = client.post(path, headers=headers | change)
         assert denied.status_code == 403 and denied.json()["detail"] == "Origin not allowed"
-        assert "X-Forwarded-Proto" in denied.json()["hint"] and "fitness.example.org" not in denied.text
+        hint = ("同一来源" if "Sec-Fetch-Site" in change else
+                "X-Forwarded-Proto" if "X-Forwarded-Proto" in change else "MI_FITNESS_PUBLIC_ORIGIN")
+        assert hint in denied.json()["hint"] and "fitness.example.org" not in denied.text
     bad_host = client.post(path, headers=headers | {"Host": "unknown.example.org"})
     assert bad_host.status_code == 403 and "MI_FITNESS_ALLOWED_HOSTS" in bad_host.json()["hint"]
     assert client.post(path, headers=headers | {"X-Admin-Key": "wrong"}).status_code == 403
@@ -1461,6 +1482,70 @@ def test_qr_https_proxy_keeps_origin_and_admin_checks_before_ticket(client, monk
     image = client.get(result.json()["qr_image"], headers=headers)
     assert image.status_code == 200 and image.content == b"fixture"
     assert len(calls) == 2
+
+
+def test_public_origin_qr_login_with_rewritten_host(client, monkeypatch):
+    domain = "https://fitness.example.org:8443"
+    monkeypatch.setenv("MI_FITNESS_PUBLIC_ORIGIN", domain)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_VIA_PROXY", "1")
+    monkeypatch.setenv("MI_FITNESS_ADMIN_PROXY_IPS", "127.0.0.1")
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
+    monkeypatch.setattr(client.app, "middleware_stack", None)
+    monkeypatch.setattr(client.app.state, "demo", False)
+    calls = []
+
+    def provider(req):
+        calls.append(req.url.path)
+        if req.url.path == "/image":
+            return httpx.Response(200, content=b"fixture")
+        if req.url.path == "/poll":
+            if calls.count("/poll") == 1:
+                return httpx.Response(204)
+            return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "fixture-token"})
+        return httpx.Response(200, json={
+            "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll", "dc": "cn",
+        })
+
+    monkeypatch.setattr(
+        auth_routes, "build_async_http_client",
+        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kw),
+    )
+    check = "/api/auth/qr/preflight"
+    start = "/api/auth/qr/start"
+    headers = {
+        "Host": "127.0.0.1:8321", "Origin": domain, "X-Forwarded-Proto": "https",
+        "Sec-Fetch-Site": "same-origin", "X-API-Key": "test-api",
+    }
+    for change in (
+        {"Origin": "https://127.0.0.1:8321"}, {"Origin": "https://fitness.example.org"},
+        {"Origin": "https://other.example.org", "X-Forwarded-Host": "other.example.org"},
+        {"Sec-Fetch-Site": "cross-site"}, {"Host": "unlisted.example.org"},
+        {"X-Forwarded-Proto": "https,http"}, {"X-Admin-Key": "wrong"}, {"X-API-Key": "wrong"},
+    ):
+        for endpoint in (check, start):
+            assert client.post(endpoint, headers=headers | change).status_code in (401, 403)
+    with monkeypatch.context() as m:
+        m.setenv("MI_FITNESS_ADMIN_PROXY_IPS", "192.0.2.1")
+        assert client.post(start, headers=headers).status_code == 403
+    assert client.post(check, headers=headers).json() == {"ready": True, "transport": "trusted_proxy"}
+    assert not calls and not client.app.state.qr_sessions
+
+    result = client.post(start, headers=headers)
+    assert result.status_code == 200
+    ticket = result.json()
+    headers.pop("Origin")  # same-origin browser GET
+    assert client.get(ticket["qr_image"], headers=headers).content == b"fixture"
+    params = {"token": ticket["qr_token"]}
+    poll = "/api/auth/qr/poll"
+    assert client.get(poll, params=params, headers=headers).json()["status"] == "waiting"
+    confirmed = client.get(poll, params=params, headers=headers).json()
+    assert confirmed["status"] == "confirmed" and confirmed["scopes"] == ["read"]
+    assert client.get(poll, params=params, headers=headers).json()["api_key"] is None
+    assert client.get(ticket["qr_image"], headers=headers).status_code == 404
+    key = {"X-API-Key": confirmed["api_key"], "X-Forwarded-Proto": "https"}
+    assert client.get("/api/status", headers=key).json()["user_id"] == "fixture-user"
+    assert client.get("/api/status?deep=true", headers=key).status_code == 403
+    assert len(calls) == 4
 
 
 def test_qr_ticket_region_and_session_cookies(client, monkeypatch):

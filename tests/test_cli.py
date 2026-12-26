@@ -411,6 +411,13 @@ def test_proxy_admin_bind_warns_about_private_upstream(monkeypatch, capsys, host
     assert "TLS" in warning and "禁止公网" in warning and "test-only" not in warning
 
 
+def test_public_origin_requires_explicit_proxy_opt_in(monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_PUBLIC_ORIGIN", "https://fitness.example.org")
+    monkeypatch.delenv("MI_FITNESS_ADMIN_VIA_PROXY", raising=False)
+    with pytest.raises(ValueError, match="MI_FITNESS_ADMIN_VIA_PROXY"):
+        cli_module._ensure_allowed_hosts_for_bind("127.0.0.1")
+
+
 def test_offline_doctor_reports_pending_secrets_without_reading_credentials(tmp_path, monkeypatch, capsys, caplog):
     from mi_fitness_mcp import config
     from mi_fitness_mcp.api import _context

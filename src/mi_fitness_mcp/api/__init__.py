@@ -41,6 +41,7 @@ from mi_fitness_mcp.security import (
     cors_origins_from_env,
     default_allowed_hosts,
     host_allowed,
+    public_origin_from_env,
 )
 from mi_fitness_mcp.services.query_service import SERIES_METRICS
 from mi_fitness_mcp.storage import SCHEMA_VERSION
@@ -207,17 +208,22 @@ app.add_middleware(
 )
 
 
-def _allowed_origin(scope, host: str) -> bool:
+def _allowed_origin(scope, host: str, public_origin: str = "") -> bool:
     headers = Headers(scope=scope)
     origins = headers.getlist("origin")
     if not origins:
         return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
     if len(origins) != 1:
         return False
-    scheme = "https" if _trusted_tls_proxy(Request(scope)) else scope["scheme"]
+    trusted = _trusted_tls_proxy(Request(scope))
+    scheme = "https" if trusted else scope["scheme"]
     authority = host.strip().lower().removesuffix(":443" if scheme == "https" else ":80")
-    if origins[0] == f"{scheme}://{authority}":
+    # A trusted terminator may rewrite Host. Pin *instead of* also accepting its internal address.
+    expected = public_origin if trusted and public_origin else f"{scheme}://{authority}"
+    if origins[0] == expected:
         return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
+    if trusted and public_origin and scope["path"].startswith("/api/auth/"):
+        return False
     return origins[0] in _CORS_ORIGINS and (
         scope["method"] == "OPTIONS" or bool(headers.get("x-api-key"))
     )
@@ -229,6 +235,7 @@ class LocalSecurityMiddleware:
     def __init__(self, app, allowed_hosts: set[str] | None = None):
         self.app = app
         self.allowed_hosts = allowed_hosts if allowed_hosts is not None else default_allowed_hosts()
+        self.public_origin = public_origin_from_env()
 
     async def __call__(self, scope, receive, send):
         if scope["type"] != "http":
@@ -252,12 +259,18 @@ class LocalSecurityMiddleware:
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
-        if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host):
-            await JSONResponse({
-                "detail": "Origin not allowed",
-                "hint": "请从仪表盘同源页面操作，核对协议、域名和端口。HTTPS 反代须保留外部 Host（含端口），"
-                        "覆盖 X-Forwarded-Proto: https，并核对 MI_FITNESS_ADMIN_VIA_PROXY 和 MI_FITNESS_ADMIN_PROXY_IPS。",
-            }, status_code=403)(scope, receive, send)
+        if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host, self.public_origin):
+            request = Request(scope)
+            if request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+                hint = "请直接打开仪表盘，从同一来源操作，不要在其他站点内嵌或跨站调用。"
+            elif _trusted_tls_proxy(request):
+                hint = ("请核对 MI_FITNESS_PUBLIC_ORIGIN 与浏览器地址的协议、域名和端口。"
+                        if self.public_origin else
+                        "代理已识别。请保留外部 Host（含端口），或设置 MI_FITNESS_PUBLIC_ORIGIN。")
+            else:
+                hint = ("请从同源页面操作。HTTPS 反代需覆盖 X-Forwarded-Proto: https，"
+                        "核对 MI_FITNESS_ADMIN_VIA_PROXY 和 MI_FITNESS_ADMIN_PROXY_IPS。")
+            await JSONResponse({"detail": "Origin not allowed", "hint": hint}, status_code=403)(scope, receive, send)
             return
 
         # FastAPI's built-in schema and documentation routes skip global dependencies.

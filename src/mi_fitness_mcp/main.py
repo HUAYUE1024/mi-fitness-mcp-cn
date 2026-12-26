@@ -802,8 +802,14 @@ def cmd_serve(args):
 
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
     """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
+    from mi_fitness_mcp.security import public_origin_from_env
+
+    public_origin = public_origin_from_env()
+    if public_origin and os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") != "1":
+        raise ValueError("MI_FITNESS_PUBLIC_ORIGIN 仅用于已隔离的可信反代，需 MI_FITNESS_ADMIN_VIA_PROXY=1")
     if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") == "1":
-        print("警告：已启用反代管理。可信代理须终止 TLS、保留外部 Host（含端口）、覆盖 X-Forwarded-Proto: https，"
+        print("警告：已启用反代管理。可信代理须终止 TLS、保留外部 Host 或配置 MI_FITNESS_PUBLIC_ORIGIN，"
+              "覆盖 X-Forwarded-Proto: https，"
               "限制 MI_FITNESS_ADMIN_PROXY_IPS 并禁止公网访问 HTTP 回源端口。", file=sys.stderr)
     if host in LOOPBACK:
         from mi_fitness_mcp.api._context import local_dashboard_token
