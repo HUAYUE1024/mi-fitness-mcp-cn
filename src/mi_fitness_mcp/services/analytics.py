@@ -835,8 +835,10 @@ class AnalyticsService(QueryService):
                     evidence[metric] = hist_meta
                 else:
                     evidence[metric] = metric_evidence(first, last, meta["unit"], len(values), max(values, default=None))
-                if metric == "sleep_minutes":
-                    evidence[metric]["aggregation"] = REPORT_CHARTS[metric]
+                if metric in ("sleep_minutes", "total_sleep_minutes"):
+                    for key in ("aggregation", "sleep_scope", "wake_date_basis"):
+                        if key in meta:
+                            evidence[metric][key] = meta[key]
                 mean = statistics.fmean(values.values()) if len(values) >= minimum else None
                 std = statistics.stdev(values.values()) if len(values) >= max(2, minimum) else None
                 baseline[metric] = {
@@ -849,10 +851,11 @@ class AnalyticsService(QueryService):
             if steps_only:
                 return {"baseline": baseline, "evidence": evidence}
             associations = []
+            sleep_metric = "total_sleep_minutes" if "total_sleep_minutes" in history else "sleep_minutes"
             for left, right, lag in (
-                ("sleep_minutes", "stress", 0),
+                (sleep_metric, "stress", 0),
                 ("steps", "stress", 0),
-                ("workout_minutes", "sleep_minutes", 1),
+                ("workout_minutes", sleep_metric, 1),
             ):
                 if left not in history or right not in history:
                     continue
@@ -1123,9 +1126,13 @@ class AnalyticsService(QueryService):
             rep_prev = compared.get("previous_metrics", {})
             day_not_closed = not comparison and anchor >= local_today_str()
             insights = None
-            selected = tuple(BASELINE_SERIES[name] for name in wanted if name in BASELINE_SERIES)
-            if include_baseline and selected and date.fromisoformat(start).toordinal() > baseline_window:
-                insights = self.get_personal_insights(start, baseline_window, force_refresh=force_refresh, selected=selected)
+            series = {name: BASELINE_SERIES[name] for name in wanted if name in BASELINE_SERIES}
+            if sleep_scope == "total" and "sleep" in series:
+                series["sleep"] = "total_sleep_minutes"
+            if include_baseline and series and date.fromisoformat(start).toordinal() > baseline_window:
+                insights = self.get_personal_insights(
+                    start, baseline_window, force_refresh=force_refresh, selected=tuple(series.values()),
+                )
             baseline = insights["baseline"] if insights else {}
 
             selected_metrics: dict[str, Any] = {}
@@ -1174,8 +1181,8 @@ class AnalyticsService(QueryService):
                                 "current": comparison_value,
                                 "previous": rep_prev.get(rep_key),
                             })
-                if base_key and base_key in baseline:
-                    b_mean = baseline[base_key].get("mean")
+                if base_key and series[name] in baseline:
+                    b_mean = baseline[series[name]].get("mean")
                     if b_mean is not None:
                         entry["baseline_mean"] = b_mean
                         if comparison_value is not None:

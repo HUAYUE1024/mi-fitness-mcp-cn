@@ -332,6 +332,9 @@ def register_query_tools(
             force_refresh=force,
             include_day_mean=detail == "summary",
         )
+        result = {"metric": metric, "granularity": granularity, "count": len(series), "evidence": {metric: evidence}}
+        if granularity != "day":
+            result["bucket_aggregation"] = aggregation or SERIES_METRICS[metric][2]
         if detail == "summary":
             vals = [p["value"] for p in series if p.get("value") is not None]
             if evidence.get("source") in ("field_missing", "partial_sync"):
@@ -346,7 +349,7 @@ def register_query_tools(
                 "first": series[0] if series else None,
                 "last": series[-1] if series else None,
             }
-            return _ok({"metric": metric, "summary": summary, "count": len(series), "evidence": {metric: evidence}})
+            return _ok({**result, "summary": summary})
         if detail == "compact":
             columns = ["date", "value"]
             if granularity != "day":
@@ -354,14 +357,8 @@ def register_query_tools(
             if series and "field_coverage" in series[0]:
                 columns.append("field_coverage")
             compact_rows = [[p[c] for c in columns] for p in series]
-            return _ok({
-                "metric": metric,
-                "columns": columns,
-                "series": compact_rows,
-                "count": len(series),
-                "evidence": {metric: evidence},
-            })
-        return _ok({"metric": metric, "series": series, "count": len(series), "evidence": {metric: evidence}})
+            return _ok({**result, "columns": columns, "series": compact_rows})
+        return _ok({**result, "series": series})
 
     @tool(
         "query_heart_rate",

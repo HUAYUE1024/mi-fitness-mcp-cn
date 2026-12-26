@@ -62,6 +62,12 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 AGENT_DAY_LIMIT = 31
+AGENT_WEEK_LIMIT = 104
+AGENT_MONTH_LIMIT = 60
+_AGENT_SERIES_LIMITS = (
+    f"{AGENT_DAY_LIMIT} days, {AGENT_WEEK_LIMIT} calendar weeks, {AGENT_MONTH_LIMIT} calendar months "
+    "or detail='summary' for longer ranges"
+)
 _AGENT_TOOLS = frozenset({
     "get_health_context", "get_period_report", "get_data_coverage", "query_metric_series", "get_personal_insights",
     "get_anomalies", "sync_recent",
@@ -252,7 +258,10 @@ async def _on_list_tools(_ctx: Any, _params: Any) -> ListToolsResult:
 
 def _series_endpoints(data: dict, unit: str) -> str:
     """Give text-only hosts actual observations, without repeating the whole series."""
-    rows = data["series"]
+    if summary := data.get("summary"):
+        rows = [summary["first"], summary["last"]][:summary["points"]]
+    else:
+        rows = data["series"]
     parts = []
     for row in (rows[:1] + rows[-1:] if len(rows) > 1 else rows):
         point = dict(zip(data["columns"], row, strict=True)) if "columns" in data else row
@@ -304,7 +313,9 @@ def _agent_text(name: str, payload: dict) -> str:
         value = item.get("value") if isinstance(item, dict) else item
         if name == "query_metric_series":
             value = data.get("summary", {}).get("avg")
-            label += f' {data["count"]} 个点' + (" 均值" if "summary" in data else "")
+            bucket = {"day": "日", "week": "周", "month": "月"}[data["granularity"]]
+            method = {"sum": "合计", "avg": "均值", "min": "最小值", "max": "最大值", "latest": "最新值"}
+            label += f' {bucket}{method.get(data.get("bucket_aggregation"), "粒度")} {data["count"]} 个点' + (" 均值" if "summary" in data else "")
         if name == "get_personal_insights":
             item = data["baseline"][key]
             label += " 基线"
@@ -358,6 +369,8 @@ def _agent_text(name: str, payload: dict) -> str:
             desc += f' {cov["not_applicable_days"]} 天已同步无运动'
         if name == "query_metric_series" and "summary" in data:
             desc += " 按有效日等权" if data["summary"]["avg_weighting"] == "day" else " 按周期等权"
+            if data["granularity"] != "day" and value is not None:
+                desc += " 实际区间：" + _series_endpoints(data, ev["unit"])
         elif ev.get("weighting") and (label == key or name == "query_metric_series"):
             desc += " 按有效日等权" if ev["weighting"] == "day" else " 按样本平均"
         if name == "get_personal_insights":
@@ -388,6 +401,22 @@ def _agent_text(name: str, payload: dict) -> str:
         if ev.get("note"):
             desc += " " + ev["note"]
         parts.append(desc)
+    if name == "get_health_context" and data.get("detail") == "full" and "sleep" in evidence:
+        sleep = data.get("sleep") or {}
+        if evidence["sleep"].get("sleep_scope") == "main" and sleep.get("nights"):
+            if sleep.get("avg_bedtime") and sleep.get("avg_wake_time"):
+                parts.append(f'主睡眠平均入睡 {sleep["avg_bedtime"]}、醒来 {sleep["avg_wake_time"]}（设备当地时间）')
+            if sleep.get("bedtime_variability_minutes") is not None:
+                parts.append(f'入睡时间标准差 {sleep["bedtime_variability_minutes"]} 分钟')
+            parts.append(f'不足 6 小时 {sleep["short_nights_under_6h"]}/{sleep["nights"]} 晚')
+    if name == "get_personal_insights" and data.get("associations"):
+        for pair in data["associations"]:
+            lag = "次日" if pair["lag_days"] else "同日"
+            result = "数值恒定" if pair["reason"] == "constant" else "配对不足"
+            if pair["pearson_r"] is not None:
+                result = f'r={pair["pearson_r"]}'
+            parts.append(f'{pair["left"]} 与{lag} {pair["right"]}：{pair["pairs"]} 对，{result}')
+        parts.append(data["note"].rstrip("。"))
     if name == "get_health_context" and "workouts" in evidence:
         workout = data["metrics"]["workouts"]
         if workout["workout_minutes"] is not None:
@@ -590,7 +619,7 @@ app = Server(
         "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
         "set compare='none' and include_baseline=false. Use structuredContent. Changes use matched closed days, "
         "not in-progress display values. Agent: get_period_report charts ≤31 days; omit chart_metric or use "
-        "query_metric_series (31 days, 104 weeks, 60 months or detail=summary). "
+        f"query_metric_series ({_AGENT_SERIES_LIMITS}). "
         "Compact context: check metrics for stale, period for common day counts, evidence for units and coverage. "
         "comparison.full_period_metrics use value vs previous_value on the original dates. "
         "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
@@ -772,17 +801,15 @@ class ToolSpec:
 
     def tool(self, name: str) -> Tool:
         properties = {}
-        for k, value in self.properties.items():
+        for k, prop in self.properties.items():
+            value = prop
+            if agent_mode and name == "query_metric_series" and k == "granularity":
+                value = {**prop, "description": f"Bucket size. Agent limits: {_AGENT_SERIES_LIMITS}."}
             if agent_mode and name == "get_period_report" and k == "chart_metric":
-                description = (
+                value = {**prop, "description": (
                     f"Optional daily comparison (1–{AGENT_DAY_LIMIT} days). For longer ranges omit chart_metric "
                     "or use query_metric_series with granularity 'week' or 'month'. Null points are missing, not zero."
-                )
-                # Some hosts only show the property description, not the anyOf branches.
-                properties[k] = {"description": description, "anyOf": [
-                    {**value, "description": description}, {"type": "null"},
-                ]}
-                continue
+                )}
             if k in self.required:
                 properties[k] = value
             else:
@@ -925,10 +952,10 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                         "或改用 query_metric_series，指定 granularity='week' 或 'month' 获取趋势。"
                     )
                 raise ValueError(f"agent daily series limit: {AGENT_DAY_LIMIT} days; use week, month or detail=summary")
-            if granularity == "week" and (last - first).days + first.weekday() >= 104 * 7:
-                raise ValueError("agent weekly series limit: 104 weeks; use month or summary")
-            if granularity == "month" and (last.year - first.year) * 12 + last.month - first.month >= 60:
-                raise ValueError("agent monthly series limit: 60 months; use detail=summary")
+            if granularity == "week" and (last - first).days + first.weekday() >= AGENT_WEEK_LIMIT * 7:
+                raise ValueError(f"agent weekly series limit: {AGENT_WEEK_LIMIT} weeks; use month or summary")
+            if granularity == "month" and (last.year - first.year) * 12 + last.month - first.month >= AGENT_MONTH_LIMIT:
+                raise ValueError(f"agent monthly series limit: {AGENT_MONTH_LIMIT} months; use detail=summary")
         force_refresh = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
         timeout = _query_timeout_seconds()
         if name in _CACHEABLE_TOOLS and query_service is not None:

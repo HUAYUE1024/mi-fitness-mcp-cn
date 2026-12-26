@@ -707,6 +707,10 @@ async def test_report_chart_schema_limit_and_recovery(demo_server, monkeypatch):
     monkeypatch.setattr(server, "agent_mode", True)
     message = await description()
     assert "31" in message and "366" not in message and "query_metric_series" in message
+    series = next(t for t in await server.list_tools() if t.name == "query_metric_series")
+    field = series.input_schema["properties"]["granularity"]
+    assert field["description"] == field["anyOf"][0]["description"]
+    assert all(x in field["description"] for x in ("31", "104", "60", "summary"))
     for detail in ("summary", "compact", "full"):
         error = await call("get_period_report", {**args, "detail": detail})
         assert error["error_code"] == "invalid_argument" and "query_metric_series" in error["error"]
@@ -931,11 +935,15 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
         assert "按有效日等权" in text
     data, text = await ask(**window, metric="steps", detail="summary", granularity="week")
     assert data["summary"]["avg"] == 150 and data["summary"]["avg_weighting"] == "bucket"
-    assert "按周期等权" in text
+    assert "按周期等权" in text and "周合计" in text and "2000-05-01" not in text
+    assert "2000-05-06–2000-05-07（2 天）" in text and "2000-05-08–2000-05-08（1 天）" in text
+    assert data["granularity"] == "week" and data["bucket_aggregation"] == "sum"
     data, _ = await ask(**window, metric="steps", detail="summary", granularity="week", aggregation="avg")
     assert data["summary"]["avg"] == 100 and data["summary"]["avg_weighting"] == "day"
     _, text = await ask("get_health_context", **window, metrics=["sleep"], compare="none")
     assert "分期 0/3" in text and "未知" in text
+    _, text = await ask("get_personal_insights", end_date=dates[-1], metrics=["sleep", "stress"])
+    assert "0 对，配对不足" in text and "r=" not in text
     _, text = await ask("get_personal_insights", end_date=dates[-1], metrics=["steps"])
     assert "2000-05-08" in text and "200" in text and "2000-05-07" in text
 
@@ -952,3 +960,60 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
     assert data["evidence"]["sleep"]["stage_nights"] == 0
     assert data["evidence"]["sleep"]["total_stage_days"] == 1
     assert "分期 1/1 天" in text and "分期 0/1 晚" not in text
+
+
+async def test_agent_sleep_audit_text_matches_filtered_data(fixed_agent_day, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    args = {"days": 30, "metrics": ["sleep"], "detail": "full", "include_baseline": False}
+    params = SimpleNamespace(name="get_health_context", arguments=args)
+    reply = await server._on_call_tool(None, params)
+    sleep = reply.structured_content["data"]["sleep"]
+    text = reply.content[0].text
+    assert sleep["avg_bedtime"] in text and sleep["avg_wake_time"] in text
+    assert f'不足 6 小时 {sleep["short_nights_under_6h"]}/{sleep["nights"]} 晚' in text
+    assert "stress" not in text
+    for override in ({"sleep_scope": "total"}, {"detail": "compact"}, {"end_date": "2000-01-01"}):
+        params.arguments = args | override
+        reply = await server._on_call_tool(None, params)
+        assert not reply.is_error and "不足 6 小时" not in reply.content[0].text
+
+    params = SimpleNamespace(name="get_personal_insights", arguments={"metrics": ["sleep", "stress", "workouts"]})
+    reply = await server._on_call_tool(None, params)
+    text = reply.content[0].text
+    pairs = reply.structured_content["data"]["associations"]
+    assert len(pairs) == 2 and "次日" in text and "不代表因果" in text and "steps" not in text
+    for pair in pairs:
+        assert pair["pearson_r"] is not None and f'{pair["pairs"]} 对，r={pair["pearson_r"]}' in text
+
+
+async def test_agent_total_sleep_baseline_includes_naps_and_keeps_main_separate(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    from mi_fitness_mcp.models import SleepSession
+
+    records = []
+    for i in range(1, 32):
+        day = f"2000-05-{i:02}"
+        for nap, start, end, minutes in [(False, "01:00", "08:00", 420), (True, "13:00", "13:30", 30)]:
+            sid = f"{day}-{start}"
+            records.append(SleepSession(
+                user_id=DEMO_USER_ID, provider="mi_fitness", source_type="cloud_session",
+                id=sid, sleep_id=sid, start_at=f"{day}T{start}:00+08:00", end_at=f"{day}T{end}:00+08:00",
+                duration_minutes=minutes, time_asleep_minutes=minutes, time_awake_minutes=0, is_nap=nap,
+            ))
+    demo_server.upsert("sleep", records)
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    args = {"days": 1, "end_date": "2000-05-31", "metrics": ["sleep", "stress"], "detail": "full"}
+    for scope, minutes, series in (("main", 420, "sleep_minutes"), ("total", 450, "total_sleep_minutes")):
+        params = SimpleNamespace(name="get_health_context", arguments=args | {"sleep_scope": scope})
+        reply = await server._on_call_tool(None, params)
+        data = reply.structured_content["data"]
+        metric = data["metrics"]["sleep"]
+        assert metric["value"] == metric["baseline_mean"] == minutes
+        assert metric["baseline_delta"] == 0 and "baseline_delta=0" in reply.content[0].text
+        assert set(data["baseline_evidence"]) == {series, "stress"}
+        assert data["associations"][0]["left"] == series
