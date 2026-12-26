@@ -174,6 +174,285 @@ def generate_demo_data(
     return stats
 
 
+def generate_annual_demo_data(
+    db: Database, year: int | None = None, seed: int = 1024
+) -> dict[str, dict[str, int]]:
+    """写入一整年（年初至今日或年末）的合成演示数据，用于预览年度健康报告。"""
+    import calendar
+    import math
+
+    from mi_fitness_mcp.models import (
+        AbnormalHeartBeatEvent,
+        BodyMeasurement,
+        DailyActivity,
+        HeartRateSample,
+        SleepSession,
+        SleepStage,
+        SpO2Sample,
+        StressSample,
+        Workout,
+    )
+
+    now_local = local_now()
+    zone = str(now_local.tzinfo)
+    target_year = year if year is not None else now_local.year
+    start_day = date(target_year, 1, 1)
+    end_day = min(date(target_year, 12, 31), now_local.date())
+    if start_day > end_day:
+        end_day = date(target_year, 12, 31)
+    total_days = (end_day - start_day).days + 1
+    rng = random.Random(seed + target_year)
+
+    batches: dict[str, list] = {
+        t: []
+        for t in (
+            "daily_activity",
+            "heart_rate",
+            "body_measurements",
+            "sleep",
+            "workouts",
+            "spo2",
+            "stress",
+            "abnormal_heart_beat",
+        )
+    }
+    weight = 71.8 + rng.uniform(-1.5, 1.5)
+    annual_sports = (
+        ("running", 40, 7200, 9.2, 5.5),
+        ("walking", 48, 3900, 3.4, 8.2),
+        ("cycling", 62, 17500, 9.5, 3.3),
+        ("hiking", 95, 9200, 6.2, 10.2),
+        ("strength_training", 45, None, 5.2, None),
+    )
+
+    for idx in range(total_days):
+        day = start_day + timedelta(days=idx)
+        key = day.isoformat()
+        weekend = day.weekday() >= 5
+        midnight = datetime(day.year, day.month, day.day, tzinfo=now_local.tzinfo)
+        # 四季步履起伏：春秋轻快，盛夏略缓，偶尔 5% 留白体现真实未佩戴日
+        season_wave = math.sin((day.month - 2) * math.pi / 6.0)
+        worn = rng.random() > 0.05
+
+        if worn:
+            base_steps = (7200 if weekend else 8800) + int(season_wave * 1100)
+            # 安排若干难忘远行日
+            if day.month in (4, 10) and day.day == 18:
+                steps = rng.randint(18500, 22400)
+            else:
+                steps = max(900, int(rng.gauss(base_steps, 2200)))
+            batches["daily_activity"].append(
+                DailyActivity(
+                    id=f"demo_ann_act_{key}",
+                    timezone=zone,
+                    collected_at=midnight + timedelta(hours=23),
+                    date=key,
+                    steps=steps,
+                    distance_m=round(steps * 0.71, 1),
+                    active_kcal=max(0.0, round(steps * 0.043 + rng.uniform(-18, 18), 1)),
+                    **_COMMON,
+                )
+            )
+
+        # 睡眠：前夜入睡 -> 次日（day）醒来，确保跨零点与醒来日归属自然真实
+        if worn:
+            prev_mid = midnight - timedelta(days=1)
+            late_night = rng.random() < (0.34 if weekend else 0.24)
+            if day.month == 8 and day.day == 19:
+                bed = midnight + timedelta(hours=2, minutes=47)
+            elif late_night:
+                bed = midnight + timedelta(minutes=rng.randint(5, 115))
+            else:
+                bed = prev_mid + timedelta(hours=23, minutes=rng.randint(-35, 55))
+            asleep = max(210, int(rng.gauss(455 if weekend else 418, 42)))
+            awake = rng.randint(10, 34)
+            wake = bed + timedelta(minutes=asleep + awake)
+            if wake.date() == day and (year is not None or wake <= now_local):
+                deep = int(asleep * rng.uniform(0.16, 0.23))
+                rem = int(asleep * rng.uniform(0.18, 0.25))
+                batches["sleep"].append(
+                    SleepSession(
+                        id=f"demo_ann_slp_{key}",
+                        timezone=zone,
+                        collected_at=wake,
+                        sleep_id=f"demo_ann_{key}",
+                        start_at=bed,
+                        end_at=wake,
+                        duration_minutes=asleep + awake,
+                        time_asleep_minutes=asleep,
+                        time_awake_minutes=awake,
+                        sleep_score=max(52, min(98, int(62 + asleep / 12 + rng.gauss(0, 4.5)))),
+                        stages=[
+                            SleepStage(stage="deep", minutes=deep),
+                            SleepStage(stage="rem", minutes=rem),
+                            SleepStage(stage="light", minutes=asleep - deep - rem),
+                            SleepStage(stage="awake", minutes=awake),
+                        ],
+                        **_COMMON,
+                    )
+                )
+            if rng.random() < 0.09:
+                nap_start = midnight + timedelta(hours=13, minutes=rng.randint(0, 45))
+                nap_len = rng.randint(20, 45)
+                batches["sleep"].append(
+                    SleepSession(
+                        id=f"demo_ann_nap_{key}",
+                        timezone=zone,
+                        collected_at=nap_start + timedelta(minutes=nap_len),
+                        sleep_id=f"demo_ann_nap_{key}",
+                        start_at=nap_start,
+                        end_at=nap_start + timedelta(minutes=nap_len),
+                        duration_minutes=nap_len,
+                        time_asleep_minutes=nap_len,
+                        time_awake_minutes=0,
+                        is_nap=True,
+                        **_COMMON,
+                    )
+                )
+
+        if worn:
+            rhr_bpm = max(44, int(rng.gauss(58 - season_wave * 1.2, 2.2)))
+            batches["heart_rate"].append(
+                HeartRateSample(
+                    id=f"demo_ann_rhr_{key}",
+                    timezone=zone,
+                    collected_at=midnight,
+                    timestamp=midnight + timedelta(hours=6, minutes=15),
+                    bpm=rhr_bpm,
+                    sample_type="resting",
+                    **_COMMON,
+                )
+            )
+            for hour in range(0, 24, 1):
+                base = 55 if hour < 6 else 72 + (8 if 9 <= hour <= 20 else 0)
+                batches["heart_rate"].append(
+                    HeartRateSample(
+                        id=f"demo_ann_hr_{key}_{hour}",
+                        timezone=zone,
+                        collected_at=midnight,
+                        timestamp=midnight + timedelta(hours=hour, minutes=10),
+                        bpm=max(46, int(rng.gauss(base, 7))),
+                        sample_type="passive",
+                        **_COMMON,
+                    )
+                )
+            for hour in range(2, 24, 4):
+                ts = midnight + timedelta(hours=hour, minutes=rng.randint(0, 40))
+                batches["spo2"].append(
+                    SpO2Sample(
+                        id=f"demo_ann_spo2_{key}_{hour}",
+                        timezone=zone,
+                        collected_at=ts,
+                        timestamp=ts,
+                        spo2_pct=min(100, max(92, int(rng.gauss(97.3, 1.1)))),
+                        **_COMMON,
+                    )
+                )
+            for hour in range(9, 22, 4):
+                ts = midnight + timedelta(hours=hour, minutes=rng.randint(0, 40))
+                score = max(8, min(92, int(rng.gauss(34 if weekend else 49, 13))))
+                batches["stress"].append(
+                    StressSample(
+                        id=f"demo_ann_str_{key}_{hour}",
+                        timezone=zone,
+                        collected_at=ts,
+                        timestamp=ts,
+                        stress_score=score,
+                        level=_stress_level(score),
+                        **_COMMON,
+                    )
+                )
+
+        if worn and rng.random() < (0.34 if weekend else 0.24):
+            sport, minutes, dist, kcal_rate, pace = rng.choice(annual_sports)
+            hour_choice = rng.choice((7, 18, 19, 20))
+            start_ts = midnight + timedelta(hours=hour_choice, minutes=rng.randint(0, 35))
+            duration = max(18, int(minutes * rng.uniform(0.72, 1.38)))
+            distance = round(dist * duration / minutes, 1) if dist else None
+            avg_hr = max(92, int(rng.gauss(142, 9)))
+            max_hr = max(avg_hr + 12, int(rng.gauss(172, 7)))
+            batches["workouts"].append(
+                Workout(
+                    id=f"demo_ann_wk_{key}",
+                    timezone=zone,
+                    collected_at=start_ts,
+                    workout_id=f"demo_ann_w_{key}",
+                    activity_type=sport,
+                    start_at=start_ts,
+                    end_at=start_ts + timedelta(minutes=duration),
+                    duration_minutes=duration,
+                    distance_m=distance,
+                    calories_kcal=round(duration * kcal_rate * rng.uniform(0.9, 1.12), 1),
+                    avg_heart_rate_bpm=avg_hr,
+                    max_heart_rate_bpm=max_hr,
+                    avg_pace_sec_per_km=round(pace * 60 * rng.uniform(0.94, 1.06), 1) if pace else None,
+                    total_steps=int(distance / 0.76) if distance and sport != "cycling" else None,
+                    **_COMMON,
+                )
+            )
+
+        if day.day in (3, 12, 22):
+            weight = max(48.0, min(98.0, weight + rng.uniform(-0.28, 0.16)))
+            ts = midnight + timedelta(hours=7, minutes=rng.randint(0, 30))
+            body_fat = max(8.0, min(42.0, round(20.8 + (weight - 71.8) * 0.55 + rng.uniform(-0.25, 0.25), 1)))
+            batches["body_measurements"].append(
+                BodyMeasurement(
+                    id=f"demo_ann_wt_{key}",
+                    timezone=zone,
+                    collected_at=ts,
+                    timestamp=ts,
+                    weight_kg=round(weight, 2),
+                    bmi=round(weight / 1.75**2, 1),
+                    body_fat_pct=body_fat,
+                    muscle_mass_kg=round(54.8 + rng.uniform(-0.3, 0.3), 1),
+                    water_pct=round(56.5 + rng.uniform(-0.4, 0.4), 1),
+                    **_COMMON,
+                )
+            )
+
+        if worn and rng.random() < 0.008:
+            ts = midnight + timedelta(hours=rng.randint(10, 21), minutes=rng.randint(0, 50))
+            batches["abnormal_heart_beat"].append(
+                AbnormalHeartBeatEvent(
+                    id=f"demo_ann_abn_{key}",
+                    timezone=zone,
+                    collected_at=ts,
+                    event_id=f"demo_ann_a_{key}",
+                    start_at=ts,
+                    end_at=ts + timedelta(seconds=38),
+                    duration_seconds=38,
+                    **_COMMON,
+                )
+            )
+
+    _ = calendar.isleap(target_year)
+    window_start = start_day.isoformat()
+    window_end = end_day.isoformat()
+    stats = {}
+    for data_type, rows in batches.items():
+        attr = TABLES[data_type].cursor_attr
+        latest = max(getattr(r, attr) for r in rows) if rows else None
+        stats[data_type] = db.upsert_with_cursor(
+            data_type, rows, DEMO_USER_ID, latest, completed=(window_start, window_end)
+        )
+    return stats
+
+
+def annual_demo_database(year: int | None = None, path: Path | str | None = None) -> Database:
+    """打开（并按需生成）整年度演示数据库，专供年度报告离线预览。"""
+    target_year = year if year is not None else local_now().year
+    db_path = Path(path) if path is not None else Path(user_data_dir("mi-fitness-mcp")) / f"demo_annual_{target_year}.db"
+    db = Database(db_path)
+    start_str = f"{target_year}-01-01"
+    end_str = min(date(target_year, 12, 31), local_now().date()).isoformat()
+    if start_str <= end_str:
+        expected_days = (date.fromisoformat(end_str) - date(target_year, 1, 1)).days + 1
+        if db.count("daily_activity", DEMO_USER_ID, start_str, end_str) >= max(1, int(expected_days * 0.7)):
+            return db
+    generate_annual_demo_data(db, year=target_year)
+    return db
+
+
 def demo_database(path: Path | str | None = None, days: int = 90) -> Database:
     """打开（并按需刷新到今天）演示数据库；当日已就绪时直接复用，跳过全量重建。"""
     db = Database(path or Path(user_data_dir("mi-fitness-mcp")) / "demo.db")
