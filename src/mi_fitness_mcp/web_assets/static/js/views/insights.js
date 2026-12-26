@@ -1,15 +1,15 @@
 import { html, raw } from '../lib/dom.js';
 import { icon } from '../lib/icons.js';
-import { get, getKey } from '../lib/api.js';
+import { blob, downloadFile, get, getKey } from '../lib/api.js';
 import { num, sportName, daysBetween, shortDate, suppressionHint } from '../lib/format.js';
-import { busy, confirmDialog, empty, on, seg } from '../lib/ui.js';
+import { busy, confirmDialog, empty, on, seg, toast } from '../lib/ui.js';
 import { state } from '../state.js';
 import { startSync } from './sync.js';
 import { mountReport, reportBoard } from './report.js';
 
 const ZONES = [['rest', '静息', '低于 60', 'var(--c-oxygen)'], ['light', '轻度', '60 至 99', 'var(--c-body)'], ['moderate', '中等', '100 至 139', 'var(--c-stress)'], ['vigorous', '高强度', '140 以上', 'var(--c-heart)']];
 const GAP_NAMES = { daily_activity: '每日活动', heart_rate: '心率', sleep: '睡眠', spo2: '血氧', stress: '压力' };
-const ui = { goal: 8000, seq: 0, window: 30 };
+const ui = { goal: 8000, seq: 0, window: 30, annualTheme: 'moonlight' };
 const MEASURES = { steps: ['步数', '步'], sleep_minutes: ['睡眠', '分钟'], stress: ['压力', '分'], workout_minutes: ['运动', '分钟'] };
 
 function comparisons(res) {
@@ -78,6 +78,37 @@ export default {
       root.querySelector('#personal').innerHTML = String(comparisons(res));
       root.querySelector(`[data-window="${window}"]`)?.focus({ preventScroll: true });
     });
+    on(root, 'click', '[data-annual-open]', (e, b) => busy(b, async () => {
+      const year = Math.min(2100, Math.max(1970, Math.round(Number(root.querySelector?.('#annual-year')?.value)) || new Date().getFullYear()));
+      const theme = root.querySelector?.('#annual-theme')?.value || ui.annualTheme;
+      ui.annualTheme = theme;
+      try {
+        const fileBlob = await blob('/api/annual-report/html', { year, theme, step_goal: ui.goal });
+        const url = URL.createObjectURL(fileBlob);
+        const win = window.open(url, '_blank', 'noopener,noreferrer');
+        if (!win) {
+          toast('浏览器拦截了新标签页，请点击「保存离线版」本地打开。', 'warn', '无法自动打开');
+        }
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } catch (err) {
+        toast(err?.message || '生成年度报告失败', 'err', '年度报告');
+      }
+    }));
+    on(root, 'click', '[data-annual-save]', (e, b) => busy(b, async () => {
+      const year = Math.min(2100, Math.max(1970, Math.round(Number(root.querySelector?.('#annual-year')?.value)) || new Date().getFullYear()));
+      const theme = root.querySelector?.('#annual-theme')?.value || ui.annualTheme;
+      ui.annualTheme = theme;
+      try {
+        const saved = await downloadFile(
+          '/api/annual-report/html',
+          { year, theme, step_goal: ui.goal, download: 'true' },
+          `mi-fitness-annual-${year}.html`,
+        );
+        if (saved) toast(`已导出 ${year} 年度健康报告离线版`, 'ok', '年度报告');
+      } catch (err) {
+        toast(err?.message || '导出年度报告失败', 'err', '年度报告');
+      }
+    }));
     on(root, 'click', '[data-fill-gap]', (e, b) => busy(b, async () => {
       const { fillGap, start, end } = b.dataset;
       const key = getKey();
@@ -112,7 +143,22 @@ export default {
     );
     const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
+    const annualYear = Number(String(end || '').slice(0, 4)) || new Date().getFullYear();
     root.innerHTML = String(html`
+      <section class="card" aria-label="年度健康报告">
+        <div class="card-head">
+          <div>
+            <h2>年度健康报告</h2>
+            <p>基于本机真实记录生成的岁末长信与年度专属人格，支持离线沉浸浏览与纪念海报保存。</p>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:10px;align-items:flex-end">
+            <div class="field" style="width:96px"><label for="annual-year">年份</label><input id="annual-year" class="input" type="number" min="1970" max="2100" value="${annualYear}"></div>
+            <div class="field" style="width:124px"><label for="annual-theme">主题</label><select id="annual-theme" class="select"><option value="moonlight" ${ui.annualTheme === 'moonlight' ? raw('selected') : ''}>月色暮蓝</option><option value="paper" ${ui.annualTheme === 'paper' ? raw('selected') : ''}>素笺晨雾</option></select></div>
+            <button type="button" class="btn btn-primary" data-annual-open>沉浸预览</button>
+            <button type="button" class="btn" data-annual-save>保存离线版</button>
+          </div>
+        </div>
+      </section>
       ${r ? reportBoard(r) : empty('无法生成报告', rep.error, 'alert')}
       <section class="card" id="personal">${comparisons(personal)}</section>
 

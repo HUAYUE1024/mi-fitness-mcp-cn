@@ -14,7 +14,7 @@ EXPECTED_TOOLS = {
     "query_metric_series", "query_heart_rate", "query_body_measurements", "query_sleep",
     "query_workouts", "query_spo2", "query_stress", "query_abnormal_heart_beat", "get_data_coverage",
     "get_health_overview", "get_health_context", "get_period_report", "get_sleep_summary", "get_heart_rate_summary",
-    "get_personal_records", "find_data_gaps", "get_personal_insights", "get_anomalies",
+    "get_personal_records", "find_data_gaps", "get_personal_insights", "get_anomalies", "get_annual_report",
 }
 
 

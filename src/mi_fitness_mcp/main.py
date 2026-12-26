@@ -813,6 +813,72 @@ def cmd_report(args):
         print(f"\n😴 全天睡眠均值 {_fmt(sleep.get('avg_total_sleep_minutes'), ' 分钟')}（无主睡眠；小睡 {sleep.get('nap_count', 0)} 段，未知 {sleep.get('unknown_count', 0)} 段）")
 
 
+def cmd_annual(args):
+    import webbrowser
+
+    from mi_fitness_mcp.annual import (
+        build_annual_report,
+        compact_report_for_mcp,
+        export_annual_html,
+        format_annual_terminal,
+        validate_year,
+    )
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+    from mi_fitness_mcp.storage import Database, DatabaseNotReadyError
+
+    target_year = validate_year(args.year)
+    if args.step_goal < 1:
+        raise ValueError("step_goal 必须为正整数")
+    db = None
+    try:
+        if args.demo:
+            from mi_fitness_mcp.demo import DEMO_USER_ID, annual_demo_database
+
+            db = annual_demo_database(year=target_year)
+            service = AnalyticsService(db, DEMO_USER_ID)
+            source = "demo"
+        else:
+            from mi_fitness_mcp.auth import load_default_account
+
+            config, user_id, _ = load_default_account(local_only=True)
+            if not user_id:
+                _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 预览演示年度报告")
+            bind_reporting_time(config.timezone)
+            try:
+                db = Database(config.database_path, read_only=True)
+            except DatabaseNotReadyError as exc:
+                _fail(str(exc), f"请先运行 `{PROGRAM_NAME} doctor --offline` 检查本地数据库")
+            service = AnalyticsService(db, user_id)
+            source = "local"
+
+        report = build_annual_report(
+            service,
+            year=target_year,
+            step_goal=args.step_goal,
+            theme=args.theme,
+            source=source,
+        )
+    finally:
+        if db is not None:
+            db.close()
+
+    written = None
+    if args.output or args.open:
+        written = export_annual_html(report, args.output, theme=args.theme)
+        if args.open:
+            webbrowser.open_new_tab(written.as_uri())
+
+    if args.json:
+        out = compact_report_for_mcp(report, detail="full")
+        if written is not None:
+            out["html_export"] = {"path": str(written), "uri": written.as_uri(), "theme": args.theme}
+        return _print_json(out)
+
+    print(format_annual_terminal(report))
+    if written is not None:
+        print(f"\n✨ 离线单文件年度报告已保存 → {written}")
+
+
 def cmd_records(args):
     service, source = _open_service(args)
     data = service.get_personal_records(args.step_goal)
@@ -1143,6 +1209,15 @@ def build_parser() -> argparse.ArgumentParser:
     _common(report)
     report.set_defaults(func=cmd_report)
 
+    annual = sub.add_parser("annual", help="生成年度健康报告与专属人格（支持终端摘要与单文件离线 HTML）")
+    annual.add_argument("--year", type=int, default=None, help="目标年份 YYYY（默认当年或最近有数据的年份）")
+    annual.add_argument("--step-goal", type=int, default=8000, help="每日步数目标（默认 8000）")
+    annual.add_argument("--theme", choices=["moonlight", "paper"], default="moonlight", help="网页版主题：moonlight（月色暮蓝）或 paper（素笺晨雾）")
+    annual.add_argument("-o", "--output", help="导出单文件离线 HTML 路径（必须以 .html 结尾）")
+    annual.add_argument("--open", action="store_true", help="生成单文件 HTML 并在默认浏览器中打开")
+    _common(annual, dates=False)
+    annual.set_defaults(func=cmd_annual)
+
     records = sub.add_parser("records", help="历史个人纪录与步数目标连续天数")
     records.add_argument("--step-goal", type=int, default=8000, help="每日步数目标（默认 8000）")
     _common(records, dates=False)
@@ -1203,7 +1278,7 @@ def main(argv: list[str] | None = None) -> None:
         with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(encoding="utf-8")
     try:
-        if args.func in (cmd_status, cmd_overview, cmd_brief, cmd_report, cmd_records, cmd_gaps, cmd_export):
+        if args.func in (cmd_status, cmd_overview, cmd_brief, cmd_report, cmd_annual, cmd_records, cmd_gaps, cmd_export):
             with reporting_time():
                 args.func(args)
         else:

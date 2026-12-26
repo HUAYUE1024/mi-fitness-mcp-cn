@@ -85,6 +85,7 @@ _STRUCTURED_TOOLS = frozenset({
     "get_heart_rate_summary",
     "get_personal_records",
     "find_data_gaps",
+    "get_annual_report",
 })
 _METRIC_EVIDENCE_SCHEMA = {
     "type": "object",
@@ -552,6 +553,7 @@ _PROMPTS = {
     "weekly_review": ("周报：对比前一周和个人基线。", "end_date", "结束日期 YYYY-MM-DD，默认昨天"),
     "sleep_audit": ("睡眠时长、规律、分期覆盖和历史关联。", "days", "天数 1–365，默认 30"),
     "training_load_check": ("训练量、步数与恢复趋势。", "days", "天数 1–365，默认 14"),
+    "annual_review": ("年度健康报告：回顾全年真实数据与专属健康人格。", "year", "年份 YYYY，默认当年或最近有数据的年份"),
 }
 
 
@@ -573,6 +575,23 @@ async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
     with reporting_time(getattr(config, "timezone", "UTC")):
         today = date.fromisoformat(local_today_str())
     yesterday = today - timedelta(days=1)
+    if arg == "year":
+        raw = args.get(arg, str(today.year))
+        if (
+            not isinstance(raw, str)
+            or len(raw) != 4
+            or not raw.isascii()
+            or not raw.isdecimal()
+            or not 1970 <= int(raw) <= 2100
+        ):
+            raise ValueError("year must be a 4-digit year between 1970 and 2100")
+        target_year = int(raw)
+        text = (
+            f"get_annual_report(year={target_year}, detail=\"summary\") 获取 {target_year} 年的年度健康回顾、"
+            "真实里程碑与专属健康人格。请以克制细腻的中文呈现年度故事，标明覆盖天数、时区与缺测边界，"
+            "不编造未记录指标，不作医学诊断；若用户需要离线浏览器版本，可再调用 save_html=true 导出单文件页面。"
+        )
+        return GetPromptResult(description=desc, messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))])
     if arg == "days":
         raw = args.get(arg, "30" if name == "sleep_audit" else "14")
         if (not isinstance(raw, str) or not 1 <= len(raw) <= 3 or not raw.isascii()
@@ -687,6 +706,7 @@ _CACHEABLE_TOOLS = frozenset(
         "get_personal_insights",
         "get_personal_records",
         "find_data_gaps",
+        "get_annual_report",
     }
 )
 
@@ -919,6 +939,9 @@ def _serialize(payload: dict[str, Any]) -> str:
 def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
     if name == "get_personal_records":
         return None
+    if name == "get_annual_report":
+        yr = arguments.get("year")
+        return f"{yr}-12-31" if isinstance(yr, int) else local_today_str()
     if name == "get_health_overview":
         return arguments.get("date") or local_today_str()
     if name == "get_health_context":
@@ -990,12 +1013,18 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 raise ValueError(f"agent monthly series limit: {AGENT_MONTH_LIMIT} months; use detail=summary")
         force_refresh = _strict_bool(args.get("force_refresh"), "force_refresh", default=False)
         timeout = _query_timeout_seconds()
-        if name in _CACHEABLE_TOOLS and query_service is not None:
+        use_cache = (
+            name in _CACHEABLE_TOOLS
+            and query_service is not None
+            and not (name == "get_annual_report" and args.get("save_html"))
+        )
+        if use_cache:
             qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
             clear_epoch = getattr(query_service, "_clear_epoch", 0)
             cache_params = {k: v for k, v in args.items() if k != "force_refresh"}
             if (
                 name == "get_personal_records"
+                or (name == "get_annual_report" and not cache_params.get("year"))
                 or (name == "get_health_overview" and not cache_params.get("date"))
                 or (name in {"get_health_context", "get_personal_insights", "get_anomalies"} and not cache_params.get("end_date"))
             ):
@@ -1623,6 +1652,70 @@ async def _handle_sync_recent(arguments: dict) -> dict:
         ),
         "source": "cloud_sync",
     }
+
+
+@tool(
+    "get_annual_report",
+    "Generate a year-end health review with real activity, cross-midnight sleep, workout, vitals, milestones, "
+    "and a data-derived annual persona. Returns compact structured JSON; set save_html=true to export a standalone "
+    "offline HTML report locally and return its file path without embedding raw HTML in tool output.",
+    {
+        "year": {"type": "integer", "minimum": 1970, "maximum": 2100, "description": "Calendar year YYYY; defaults to current year or latest year with records"},
+        "step_goal": {"type": "integer", "minimum": 1, "default": 8000, "description": "Daily step goal for streak statistics"},
+        "theme": {"type": "string", "enum": ["moonlight", "paper"], "default": "moonlight", "description": "Visual theme for optional HTML export"},
+        "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary omits monthly arrays for lower token cost; full includes monthly breakdowns"},
+        "save_html": {"type": "boolean", "default": False, "description": "Write a standalone offline HTML report to disk and return its path"},
+        "output_path": {"type": "string", "description": "Optional .html output path when save_html is true"},
+        **FORCE_REFRESH,
+    },
+)
+def _handle_get_annual_report(arguments: dict) -> dict:
+    from mi_fitness_mcp.annual import (
+        build_annual_report,
+        compact_report_for_mcp,
+        export_annual_html,
+        list_themes,
+        validate_year,
+    )
+
+    qs = _need_query()
+    raw_year = arguments.get("year")
+    year = validate_year(_strict_int(raw_year, "year", minimum=1970, maximum=2100)) if raw_year is not None else None
+    step_goal = _strict_int(arguments.get("step_goal"), "step_goal", default=8000, minimum=1)
+    raw_theme = arguments.get("theme")
+    theme = "moonlight" if raw_theme is None else _strict_str(raw_theme, "theme")
+    if theme not in list_themes():
+        raise ValueError(f"theme must be one of {list(list_themes())}")
+    raw_detail = arguments.get("detail")
+    detail = "summary" if raw_detail is None else _strict_str(raw_detail, "detail")
+    if detail not in ("summary", "full"):
+        raise ValueError("detail must be 'summary' or 'full'")
+    save_html = _strict_bool(arguments.get("save_html"), "save_html", default=False)
+    output_path = arguments.get("output_path")
+    if output_path is not None:
+        output_path = _strict_str(output_path, "output_path")
+        if not save_html:
+            raise ValueError("output_path requires save_html=true")
+    force_refresh = _strict_bool(arguments.get("force_refresh"), "force_refresh", default=False)
+
+    full_report = build_annual_report(
+        qs,
+        year=year,
+        step_goal=step_goal,
+        theme=theme,
+        source="demo" if demo_mode else "local",
+        force_refresh=force_refresh,
+    )
+    payload = compact_report_for_mcp(full_report, detail=detail)
+    if save_html:
+        written = export_annual_html(full_report, output_path, theme=theme)
+        payload["html_export"] = {
+            "path": str(written),
+            "uri": written.as_uri(),
+            "theme": theme,
+            "bytes": written.stat().st_size,
+        }
+    return _ok(payload)
 
 
 register_query_tools(tool, _need_query, _ok, _default_sample_limit)

@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import secrets
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import suppress
 from operator import itemgetter
@@ -397,6 +398,91 @@ async def get_heart_rate_summary(request: Request, start_date: Date, end_date: D
         end_date,
         lambda qs: {"status": "ok", "data": qs.get_heart_rate_summary(start_date, end_date)},
     )
+
+
+@router.get("/api/annual-report")
+async def get_annual_report_api(
+    request: Request,
+    year: int | None = Query(None, ge=1970, le=2100),
+    step_goal: int = Query(8000, ge=1),
+    theme: str = "moonlight",
+    detail: str = "full",
+) -> Response:
+    """年度健康报告 JSON（基于真实本地记录，数据缺失自然降级）。"""
+    from mi_fitness_mcp.annual import build_annual_report, compact_report_for_mcp, list_themes
+
+    if theme not in list_themes():
+        raise HTTPException(status_code=400, detail=f"theme 必须是 {list(list_themes())} 之一")
+    if detail not in ("summary", "full"):
+        raise HTTPException(status_code=400, detail="detail 必须是 summary 或 full")
+    contexts.require_key_scopes(request, "read")
+    is_demo = bool(getattr(request.app.state, "demo", False))
+    end_date = f"{year}-12-31" if year is not None else local_today_str()
+    cache_params = {
+        "year": year,
+        "step_goal": step_goal,
+        "theme": theme,
+        "detail": detail,
+        "demo": is_demo,
+        **({"_today": local_today_str()} if year is None else {}),
+    }
+
+    def compute(qs: AnalyticsService) -> dict:
+        report = build_annual_report(
+            qs,
+            year=year,
+            step_goal=step_goal,
+            theme=theme,
+            source="demo" if is_demo else "local",
+        )
+        return {"status": "ok", "data": compact_report_for_mcp(report, detail=detail)}
+
+    return await _cached_json(request, "annual_report", cache_params, end_date, compute)
+
+
+@router.get("/api/annual-report/html", response_model=None)
+async def get_annual_report_html(
+    request: Request,
+    year: int | None = Query(None, ge=1970, le=2100),
+    step_goal: int = Query(8000, ge=1),
+    theme: str = "moonlight",
+    download: bool = False,
+) -> Response:
+    """单文件沉浸式年度健康报告 HTML（零外链、离线可用、内置海报导出）。"""
+    from mi_fitness_mcp.annual import build_annual_report, list_themes, render_annual_html
+
+    if theme not in list_themes():
+        raise HTTPException(status_code=400, detail=f"theme 必须是 {list(list_themes())} 之一")
+    contexts.require_key_scopes(request, "read")
+    ctx = await contexts._resolve_context_async(request)
+    qs = ctx.query_service
+    if qs is None:
+        raise HTTPException(status_code=503, detail="Server not configured")
+    is_demo = bool(getattr(request.app.state, "demo", False))
+    nonce = secrets.token_urlsafe(16)
+
+    def _build() -> tuple[int, str]:
+        report = build_annual_report(
+            qs,
+            year=year,
+            step_goal=step_goal,
+            theme=theme,
+            source="demo" if is_demo else "local",
+        )
+        return int(report["year"]), render_annual_html(report, theme=theme, csp_nonce=nonce)
+
+    resolved_year, document = await anyio.to_thread.run_sync(_build)
+    headers = {
+        "Content-Security-Policy": (
+            f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+            "img-src data: blob:; font-src 'none'; connect-src 'none'; object-src 'none'; "
+            "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+        ),
+        "Cache-Control": "no-store",
+    }
+    if download:
+        headers["Content-Disposition"] = f'attachment; filename="mi-fitness-annual-{resolved_year}.html"'
+    return Response(content=document.encode("utf-8"), media_type="text/html; charset=utf-8", headers=headers)
 
 
 @router.get("/api/records")
