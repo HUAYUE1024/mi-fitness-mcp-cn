@@ -563,11 +563,14 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         const requests = [];
         globalThis.fetch = async (url, opts) => {
           requests.push([url, opts.headers]);
+          if (url === '/api/auth/session') return Response.json({
+            unlocked: false, can_unlock: false, direct_local: false, auth_required: true,
+          });
           return new Response(url.endsWith('.png') ? 'png' : JSON.stringify({ data: [] }));
         };
         const { default: access } = await import('./js/views/access.js');
         const { state } = await import('./js/state.js');
-        const { get, blob, getKey, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
+        const { blob, getKey, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
         const handlers = {};
         const clicks = [];
         const root = { isConnected: true, contains: () => true, addEventListener: (kind, fn) => {
@@ -576,6 +579,9 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         } };
         access.init(root);
         await access.load(root);
+        assert.doesNotMatch(root.innerHTML, /无头 API 模式启动且未配置/);
+        assert.match(root.innerHTML, /HTTPS/);
+        assert.equal(requests.some(([url]) => url === '/api/auth/keys'), false);
         assert.doesNotMatch(root.innerHTML, /&quot;--demo&quot;/);
         assert.match(root.innerHTML, /X-API-Key<\/label><input[^>]+type="password" autocomplete="off"/);
         assert.match(root.innerHTML, /X-Admin-Key.*<\/label><input[^>]+type="password" autocomplete="off"/);
@@ -586,7 +592,8 @@ def test_access_forms_and_scoped_key_headers(tmp_path):
         assert.equal(localStorage.getItem('mi_fitness_admin_key'), undefined);
         assert.deepEqual(events, ['auth-changed', 'auth-changed']);
         assert.equal(sessionStorage.getItem('mi_fitness_admin_key'), 'admin-fixture');
-        await get('/api/auth/keys');
+        await access.load(root);
+        assert.equal(requests.at(-1)[0], '/api/auth/keys');
         assert.deepEqual(requests.at(-1)[1], { 'X-API-Key': 'api-fixture', 'X-Admin-Key': 'admin-fixture' });
         await blob('/api/auth/qr/fixture.png');
         assert.equal(requests.at(-1)[1]['X-Admin-Key'], 'admin-fixture');
@@ -988,6 +995,19 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.ok(clearedTimeouts >= 1);
 
         const notice = {innerHTML: ''};
+        const qrRoot = {isConnected: true, querySelector: s => s === '#qr-notice-slot' ? notice : null};
+        globalThis.fetch = async () => new Response(JSON.stringify({
+          detail: 'Origin not allowed', hint: '保留 Host，覆盖 X-Forwarded-Proto: https',
+        }), {status: 403});
+        await access.startQr(qrRoot);
+        assert.match(notice.innerHTML, /403.*Origin not allowed.*X-Forwarded-Proto/);
+        assert.doesNotMatch(notice.innerHTML, /data-qr-compat-retry|data-focus-pw/);
+        globalThis.fetch = async () => new Response('proxy HTML', {status: 403});
+        await access.startQr(qrRoot);
+        assert.match(notice.innerHTML, /403.*代理访问规则/);
+        assert.doesNotMatch(notice.innerHTML, /proxy HTML|Origin not allowed/);
+        assert.equal(scheduled.length, 0);
+
         let focused = false;
         const regionRoot = {
           isConnected: true,
@@ -1017,6 +1037,12 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.equal(requested, '/api/auth/qr/start?allow_unconfirmed_region=true&region=cn');
         assert.match(modalEl.innerHTML, /票据区域未确认/);
         access.stopQr();
+        scheduled.length = 0;
+        modalEl._img.decode = async () => { throw new Error('invalid image'); };
+        await access.startQr(qrRoot);
+        assert.match(notice.innerHTML, /图片加载失败/);
+        assert.equal(scheduled.length, 0);
+        assert.equal(revoked.length, 3);
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,

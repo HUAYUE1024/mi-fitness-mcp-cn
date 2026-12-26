@@ -155,6 +155,33 @@ mi-fitness-mcp dashboard
 - **v1.0.3 及签发 Key 模式：** Web 登录成功后签发当前账号的 Key。首次交互登录会尝试配置尚未设置的本机默认账号，已有默认账号不会被替换。CLI 和 stdio 读默认账号；要切换它，用 `login` 重新登录，确认账号后重启 MCP 进程。浏览器换 Key 不会切换正在运行的 MCP。
 - 演示模式不登录、不拉取真实数据。未使用本机解锁会话时，Web 登录需先在接入页填写管理密钥。不要将密码提交到不可信的远端仪表盘。
 
+#### 域名访问，扫码报 403 怎么办？
+
+若 `POST /api/auth/qr/start` 返回 **`403 Origin not allowed`**（[议题 #15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)），仪表盘在向小米取票前就拒绝了请求。先核对浏览器地址的协议、主机名和端口。切换小米区域、勾选「代理兼容扫码」或改用密码都不会解决这个错误。仅本机使用时，直接打开启动终端给出的回环地址。
+
+通过 HTTPS 域名访问时，以下示例假设 Nginx 与应用在同一主机，且只有可信代理能连接 HTTP 回源端口。将域名换成自己的，预先通过服务环境注入**不同**的强随机 `MI_FITNESS_API_KEY` 和 `MI_FITNESS_ADMIN_KEY`：
+
+```bash
+export MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,fitness.example.org
+export MI_FITNESS_ADMIN_VIA_PROXY=1
+export MI_FITNESS_ADMIN_PROXY_IPS=127.0.0.1
+uv run mi-fitness-mcp dashboard --no-browser
+```
+
+在该域名的 **HTTPS** 虚拟主机内设置（不要用于明文入口）：
+
+```nginx
+location / {
+    proxy_pass http://127.0.0.1:8321;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+}
+```
+
+- `Host not allowed`：允许列表只填主机名。反代传递的 `Host` 则必须保留外部端口（例如 `:8443`），仅传 `X-Forwarded-Host` 不够。不要删除或改写 `Origin`。同源访问不需要设置 `MI_FITNESS_CORS_ORIGINS`。
+- `Origin not allowed`：除 Host 外，确认代理**覆盖**而非追加一个 `X-Forwarded-Proto: https`，且代理 IP 是应用实际看到的连接对端，不是浏览器 IP。Docker 见下文。
+- 重启应用、重载代理后，在「接入 → 此浏览器」分别填写 `X-API-Key` 与 `X-Admin-Key` 再扫码。缺少密钥或管理权限仍会被拒绝。终端解锁口令只用于本机直连，请勿开启反代回环免密。
+
 ### 第三步：同步并确认有数据
 
 **Web**：选择「在此浏览器中使用」→「检查连接」→「去选同步范围」。首次预填最近 7 天，点击「开始同步」才会拉取数据。同步成功且有数据时跳到首张趋势图。要做完整的 7 天环比，先同步至少 14 天。
@@ -411,7 +438,6 @@ MI_FITNESS_ADMIN_KEY=请替换为独立强随机密钥
 MI_FITNESS_ADMIN_VIA_PROXY=1
 MI_FITNESS_ADMIN_PROXY_IPS=172.20.0.5
 MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,fitness.example.org
-MI_FITNESS_CORS_ORIGINS=https://fitness.example.org
 ```
 
 在浏览器填好两个 Key。详见 [docker-compose.yml](docker-compose.yml) 与 [.env.example](.env.example)。

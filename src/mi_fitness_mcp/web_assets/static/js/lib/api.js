@@ -141,6 +141,7 @@ function describe(json, status) {
   const d = json && (json.detail ?? json.error);
   if (Array.isArray(d)) return d.map((x) => x.msg || JSON.stringify(x)).join('；');
   if (d && typeof d === 'object') return JSON.stringify(d);
+  if (status === 403 && d && typeof json.hint === 'string') return `${d}：${json.hint}`;
   return d || `HTTP ${status}`;
 }
 

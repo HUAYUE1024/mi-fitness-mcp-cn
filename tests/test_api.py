@@ -1416,6 +1416,53 @@ def test_docs_respect_key_gate(client, monkeypatch, url):
 
 
 
+def test_qr_https_proxy_keeps_origin_and_admin_checks_before_ticket(client, monkeypatch):
+    monkeypatch.setenv("MI_FITNESS_ALLOWED_HOSTS", "fitness.example.org,127.0.0.1")
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "test-api")
+    monkeypatch.setenv("MI_FITNESS_ADMIN_PROXY_IPS", "127.0.0.1")
+    monkeypatch.delenv("MI_FITNESS_ADMIN_VIA_PROXY", raising=False)
+    monkeypatch.setattr(client.app, "middleware_stack", None)  # reload Host allowlist
+    monkeypatch.setattr(client.app.state, "demo", False)
+    calls = []
+
+    def provider(req):
+        calls.append(req.url.path)
+        if req.url.path == "/image":
+            return httpx.Response(200, content=b"fixture")
+        return httpx.Response(200, json={
+            "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll", "dc": "cn",
+        })
+
+    monkeypatch.setattr(
+        auth_routes, "build_async_http_client",
+        lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(provider), **kw),
+    )
+    path = "/api/auth/qr/start?region=cn"
+    headers = {
+        "Host": "fitness.example.org:8443", "Origin": "https://fitness.example.org:8443",
+        "X-Forwarded-Proto": "https", "Sec-Fetch-Site": "same-origin", "X-API-Key": "test-api",
+    }
+    assert client.post(path, headers=headers).status_code == 403  # no proxy opt-in
+    monkeypatch.setenv("MI_FITNESS_ADMIN_VIA_PROXY", "1")
+    for change in (
+        {"Host": "127.0.0.1:8321", "X-Forwarded-Host": headers["Host"]},
+        {"Host": "fitness.example.org"}, {"X-Forwarded-Proto": "http"}, {"Sec-Fetch-Site": "cross-site"},
+    ):
+        denied = client.post(path, headers=headers | change)
+        assert denied.status_code == 403 and denied.json()["detail"] == "Origin not allowed"
+        assert "X-Forwarded-Proto" in denied.json()["hint"] and "fitness.example.org" not in denied.text
+    bad_host = client.post(path, headers=headers | {"Host": "unknown.example.org"})
+    assert bad_host.status_code == 403 and "MI_FITNESS_ALLOWED_HOSTS" in bad_host.json()["hint"]
+    assert client.post(path, headers=headers | {"X-Admin-Key": "wrong"}).status_code == 403
+    assert not calls and not client.app.state.qr_sessions
+
+    result = client.post(path, headers=headers)
+    assert result.status_code == 200
+    image = client.get(result.json()["qr_image"], headers=headers)
+    assert image.status_code == 200 and image.content == b"fixture"
+    assert len(calls) == 2
+
+
 def test_qr_ticket_region_and_session_cookies(client, monkeypatch):
     state = client.app.state
     monkeypatch.setattr(state, "demo", False)

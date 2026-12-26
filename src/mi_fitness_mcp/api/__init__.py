@@ -245,14 +245,19 @@ class LocalSecurityMiddleware:
             method == "GET" and path == "/healthz" and host_allowed(host, LOOPBACK_HOSTS)
         )
         if not is_loopback_healthz and not host_allowed(host, self.allowed_hosts):
-            await JSONResponse({"detail": "Host not allowed"}, status_code=403)(
-                scope, receive, send
-            )
+            await JSONResponse({
+                "detail": "Host not allowed",
+                "hint": "请核对访问域名与 MI_FITNESS_ALLOWED_HOSTS（只填主机名，不带协议或端口）。",
+            }, status_code=403)(scope, receive, send)
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
         if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host):
-            await JSONResponse({"detail": "Origin not allowed"}, status_code=403)(scope, receive, send)
+            await JSONResponse({
+                "detail": "Origin not allowed",
+                "hint": "请从仪表盘同源页面操作，核对协议、域名和端口。HTTPS 反代须保留外部 Host（含端口），"
+                        "覆盖 X-Forwarded-Proto: https，并核对 MI_FITNESS_ADMIN_VIA_PROXY 和 MI_FITNESS_ADMIN_PROXY_IPS。",
+            }, status_code=403)(scope, receive, send)
             return
 
         # FastAPI's built-in schema and documentation routes skip global dependencies.

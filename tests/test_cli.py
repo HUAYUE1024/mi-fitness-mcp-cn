@@ -401,11 +401,13 @@ def test_brief_calendar_and_invalid_zone(capsys, monkeypatch):
     assert exc.value.code == 1 and "IANA" in capsys.readouterr().out
 
 
-def test_proxy_admin_bind_warns_about_private_upstream(monkeypatch, capsys):
+@pytest.mark.parametrize("host", ["0.0.0.0", "127.0.0.1"])
+def test_proxy_admin_bind_warns_about_private_upstream(monkeypatch, capsys, host):
     monkeypatch.setenv("MI_FITNESS_ADMIN_VIA_PROXY", "1")
     monkeypatch.setenv("MI_FITNESS_API_KEY", "test-only")
-    cli_module._ensure_allowed_hosts_for_bind("0.0.0.0")
+    cli_module._ensure_allowed_hosts_for_bind(host)
     warning = capsys.readouterr().err
+    assert "Host" in warning and "X-Forwarded-Proto" in warning
     assert "TLS" in warning and "禁止公网" in warning and "test-only" not in warning
 
 

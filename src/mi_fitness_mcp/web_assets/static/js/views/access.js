@@ -116,6 +116,7 @@ function safeXiaomiUrl(rawUrl) {
 
 function qrNoticeMarkup(notice) {
   if (!notice) return '';
+  if (notice.blocked) return html`<div class="notice-box" role="alert"><p>${notice.message}</p></div>`;
   return html`<div id="qr-region-notice" class="notice-box" role="alert">
     <p>${notice.message}</p>
     <div class="btn-row">
@@ -255,6 +256,7 @@ export default {
         e.preventDefault();
         const value = String(new FormData(e.target).get('key') ?? '').trim();
         setLoginNotice(root, null);
+        setQrNotice(root, null);
         if (e.target.id === 'browser-api-key') {
           if (value !== getKey()) state.firstSync = null;
           setKey(value);
@@ -422,14 +424,19 @@ export default {
       else if (grantSync?.checked) params.grant_sync = true;
       const res = await post('/api/auth/qr/start', {}, params);
       if (runId !== ui.qrRun || !root.isConnected) return;
+      if (res.status === 401 || res.status === 403) {
+        const reason = res.raw?.detail ? res.error : '请检查代理访问规则和「此浏览器」中的访问及管理密钥。';
+        setQrNotice(root, { blocked: true, message: `扫码请求被拒绝（${res.status}）：${reason}` });
+        return;
+      }
       if (res.status === 409) {
         setQrNotice(root, { message: res.error, canCompat: Boolean(compat && !compat.checked) });
         if (compat && !compat.checked) compat.focus?.();
         else root.querySelector?.('#pw-user')?.focus?.();
         return;
       }
-      if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
       setQrNotice(root, null);
+      if (!res.ok) return toast(res.error, 'error', '无法生成二维码');
       setLoginNotice(root, null);
       const { qr_token: token, expires_in: ttl, login_url: url } = res.raw;
       let left = ttl;
@@ -448,9 +455,14 @@ export default {
           return;
         }
         ui.qrUrl = objUrl;
-        m.el.querySelector('#qr-img').src = objUrl;
+        const img = m.el.querySelector('#qr-img');
+        img.src = objUrl;
+        await img.decode?.();
       } catch {
-        if (runId === ui.qrRun && m.el.isConnected) toast('二维码图片加载失败', 'error');
+        if (runId !== ui.qrRun || !m.el.isConnected) return;
+        m.close();
+        setQrNotice(root, { blocked: true, message: '已获取扫码票据，但二维码图片加载失败。请检查图片请求的权限和响应后重试。' });
+        return;
       }
       if (runId !== ui.qrRun || !m.el.isConnected) return;
       if (url) m.el.querySelector('[data-copy-url]')?.addEventListener('click', () => copy(url, '登录链接已复制'));
@@ -537,8 +549,11 @@ export default {
       return this.load(root);
     }
     const hasSessionMeta = session && typeof session.unlocked === 'boolean';
+    // Remote session metadata deliberately omits the server's key configuration.
+    const remote = session?.direct_local === false;
     const skipKeys = !demo && hasSessionMeta && (
-      session.env_admin_key ? !getAdminKey() : !unlocked
+      remote ? !getKey() || !getAdminKey()
+        : session.env_admin_key ? !getAdminKey() : !unlocked
     );
     const res = skipKeys
       ? { ok: false, status: canUnlock ? 401 : 403, data: [], error: '' }
@@ -560,6 +575,7 @@ export default {
       : html`<span class="chip">未设置</span>`;
     const browserStatusNote = unlocked
       ? '本机仪表盘已解锁。可使用扫码、账号密码或 passToken 登录。'
+      : remote ? '远程扫码需使用 HTTPS，分别填入 X-API-Key 和 X-Admin-Key。本机解锁口令仅限本机直连。'
       : canUnlock
         ? '服务重启或锁定后，请使用本次启动的终端口令重新解锁。'
         : headlessUnconfigured

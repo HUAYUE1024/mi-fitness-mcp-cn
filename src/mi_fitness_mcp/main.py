@@ -802,6 +802,9 @@ def cmd_serve(args):
 
 def _ensure_allowed_hosts_for_bind(host: str) -> None:
     """For non-loopback binds, preserve loopback hosts alongside any specific LAN host."""
+    if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") == "1":
+        print("警告：已启用反代管理。可信代理须终止 TLS、保留外部 Host（含端口）、覆盖 X-Forwarded-Proto: https，"
+              "限制 MI_FITNESS_ADMIN_PROXY_IPS 并禁止公网访问 HTTP 回源端口。", file=sys.stderr)
     if host in LOOPBACK:
         from mi_fitness_mcp.api._context import local_dashboard_token
 
@@ -809,9 +812,6 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
         if not local_dashboard_token() and not os.environ.get("MI_FITNESS_API_KEY", "").strip() and trust != "1":
             print("本机 API 默认也要密钥：配置 MI_FITNESS_API_KEY 或使用已签发的 Key。", file=sys.stderr)
         return
-    if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") == "1":
-        print("警告：已启用反代管理。必须用可信代理终止 TLS、覆盖 X-Forwarded-Proto，"
-              "限制 MI_FITNESS_ADMIN_PROXY_IPS 并禁止公网访问 HTTP 回源端口。", file=sys.stderr)
     if not os.environ.get("MI_FITNESS_API_KEY", "").strip():
         raise ValueError("非本机监听必须先配置 MI_FITNESS_API_KEY")
     if host not in ("0.0.0.0", "::"):
