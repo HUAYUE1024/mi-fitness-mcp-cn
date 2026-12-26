@@ -104,7 +104,12 @@ export default {
     if (!root.isConnected || seq !== ui.seq) return;
     const r = rep.data, k = rec.data, g = Array.isArray(gaps.data) ? gaps.data : [], h = hr.data;
     const missing = g.filter((item) => item.missing_days);
-    const canSync = Boolean(state.status?.mode && state.status.mode !== 'demo' && state.status.mode !== 'not_configured');
+    const canSync = Boolean(
+      state.status?.mode
+      && state.status.mode !== 'demo'
+      && state.status.mode !== 'not_configured'
+      && state.firstSync?.step !== 'readonly'
+    );
     const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
     root.innerHTML = String(html`

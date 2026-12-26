@@ -15,8 +15,17 @@ export function toast(message, kind = 'info', title = '') {
     el.setAttribute?.('aria-live', 'assertive');
   }
   mount(el, html`${title ? html`<b>${title}</b>` : ''}${message}`);
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    el.style.opacity = '0';
+    el.style.transition = 'opacity .25s';
+    setTimeout(() => el.remove(), 260);
+  };
+  el.addEventListener?.('click', dismiss);
   box.append(el);
-  setTimeout(() => { el.style.opacity = '0'; el.style.transition = 'opacity .3s'; setTimeout(() => el.remove(), 300); }, kind === 'error' ? 6000 : 3200);
+  setTimeout(dismiss, kind === 'error' ? 6000 : 3200);
 }
 
 export async function busy(btn, work) {
@@ -27,13 +36,40 @@ export async function busy(btn, work) {
 }
 
 export async function copy(text, label = '已复制') {
-  try { await navigator.clipboard.writeText(text); toast(label, 'ok'); return true; }
-  catch { toast('浏览器不允许写入剪贴板，请手动复制', 'error'); return false; }
+  try {
+    if (globalThis.navigator?.clipboard?.writeText) {
+      await globalThis.navigator.clipboard.writeText(text);
+      toast(label, 'ok');
+      return true;
+    }
+  } catch { /* fallback to execCommand copy below */ }
+  try {
+    if (typeof document !== 'undefined' && document.body && document.createElement && typeof document.execCommand === 'function') {
+      const area = document.createElement('textarea');
+      area.value = String(text ?? '');
+      area.setAttribute('readonly', '');
+      area.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0';
+      document.body.appendChild(area);
+      const prev = document.activeElement;
+      area.focus({ preventScroll: true });
+      area.select();
+      area.setSelectionRange?.(0, area.value.length);
+      const ok = document.execCommand('copy');
+      area.remove();
+      prev?.focus?.({ preventScroll: true });
+      if (ok) {
+        toast(label, 'ok');
+        return true;
+      }
+    }
+  } catch { /* fall through to error toast */ }
+  toast('浏览器不允许写入剪贴板，请手动复制', 'error');
+  return false;
 }
 
 let modalSeq = 0;
 
-export function modal(content, { onClose } = {}) {
+export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   const scrim = document.createElement('div');
   scrim.className = 'scrim';
   scrim.innerHTML = '<div class="modal" role="dialog" aria-modal="true"></div>';
@@ -79,7 +115,9 @@ export function modal(content, { onClose } = {}) {
       }
     }
   };
-  scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
+  if (dismissOnBackdrop) {
+    scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
+  }
   dlg.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) close(); });
   document.addEventListener('keydown', onKey);
   globalThis.addEventListener?.('hashchange', close);

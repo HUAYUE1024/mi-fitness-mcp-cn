@@ -98,8 +98,8 @@ function renderShell() {
     <dialog class="dates glass" id="dates" aria-labelledby="dates-title">
       <form method="dialog">
         <h2 id="dates-title">自定义日期范围</h2>
-        <label class="field">开始日期<input class="input" type="date" id="r-start" required max="9999-12-31"></label>
-        <label class="field">结束日期<input class="input" type="date" id="r-end" required max="9999-12-31"></label>
+        <div class="field"><label for="r-start">开始日期</label><input class="input" type="date" id="r-start" required max="9999-12-31"></div>
+        <div class="field"><label for="r-end">结束日期</label><input class="input" type="date" id="r-end" required max="9999-12-31"></div>
         <div class="actions"><button type="button" class="btn" id="cancel-dates">取消</button><button class="btn btn-primary" value="apply">应用范围</button></div>
       </form>
     </dialog>`);
@@ -132,6 +132,8 @@ function refreshCalendar() {
   }
 }
 
+let booted = false;
+
 async function paintStatus() {
   const seq = ++statusSeq;
   const res = await get('/api/status', { deep: false }).catch(() => ({
@@ -157,7 +159,11 @@ async function paintStatus() {
       return;
     }
     if (sess?.can_unlock && !sess?.unlocked && routeId() !== 'access') {
-      location.hash = '#access';
+      if (booted) {
+        location.hash = '#access';
+      } else {
+        history.replaceState?.(null, '', '#access');
+      }
     }
   }
   const demo = res.ok && s.mode === 'demo';
@@ -238,7 +244,11 @@ async function show(id) {
 const route = () => show(routeId());
 
 function bind() {
-  window.addEventListener('hashchange', route);
+  window.addEventListener('hashchange', () => (
+    location.hash.startsWith('#unlock=')
+      ? unlockFromFragment().then(paintStatus).then(route)
+      : route()
+  ));
   window.addEventListener('pageshow', refreshCalendar);
   document.addEventListener('visibilitychange', refreshCalendar);
   window.setInterval(refreshCalendar, 60000);
@@ -253,7 +263,10 @@ function bind() {
   const start = $('#r-start'), end = $('#r-end');
   on($('#tools'), 'click', '[data-preset]', (e, b) => {
     const preset = b.dataset.preset;
-    if (preset !== 'custom') return setRange({ preset });
+    if (preset !== 'custom') {
+      if (preset === state.range.preset) return;
+      return setRange({ preset });
+    }
     start.value = state.range.start;
     end.value = state.range.end;
     end.min = start.value;
@@ -261,7 +274,11 @@ function bind() {
     start.focus();
   });
   $('#cancel-dates').addEventListener('click', () => dates.close());
-  dates.addEventListener('click', (e) => { if (e.target === dates) dates.close(); });
+  dates.addEventListener('click', (e) => {
+    if (e.target !== dates) return;
+    const r = dates.getBoundingClientRect?.();
+    if (!r || e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom) dates.close();
+  });
   start.addEventListener('input', () => { end.min = start.value; });
   dates.addEventListener('close', () => {
     if (dates.returnValue === 'apply') setRange({ start: start.value, end: end.value, preset: 'custom' });
@@ -286,4 +303,4 @@ function bind() {
 renderShell();
 bind();
 // Resolve the server calendar before issuing the first relative-range request.
-void unlockFromFragment().then(paintStatus).then(route);
+void unlockFromFragment().then(paintStatus).then(() => { booted = true; return route(); });

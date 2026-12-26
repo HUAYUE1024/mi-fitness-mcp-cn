@@ -114,7 +114,7 @@
   .metric-number { font-size: 12px; margin: 12px 0 5px; }
   .metric-number b, #c-summary b, .base-delta strong { font-size: 26px; }
   .metric-number svg { width: 38%; }
-  .daily .seg button { padding: 0 11px; min-height: 32px; }
+  .daily .seg button { padding: 0 11px; min-height: 38px; }
   .daily .card-head h2 { font-size: 16px; }
   #c-summary small, .metric small { font-size: 11.5px; }
   .metric small { display: block; }
@@ -264,7 +264,7 @@
 @media screen and (max-width: 560px) {
   .plot-head { display: block; }
   .plot-head > div { justify-content: flex-start; }
-  .plot-date:not(:last-child):nth-of-type(even), .plot-date:nth-last-of-type(2) { display: none; }
+  .plot-date:not(:first-child):not(:last-child):nth-of-type(even), .plot-date:not(:first-child):nth-last-of-type(2) { display: none; }
   .plot-foot { align-items: flex-start; flex-direction: column; }
   .report-table small { display: block; }
 }

@@ -91,8 +91,9 @@ const referenceLinePlugin = {
       ctx.fillStyle = pluginOptions.color || 'rgba(150, 155, 165, 0.85)';
       ctx.font = `500 11px ${pluginOptions.font || 'sans-serif'}`;
       ctx.textAlign = 'right';
-      ctx.textBaseline = 'bottom';
-      ctx.fillText(pluginOptions.label, chartArea.right, y - 4);
+      const nearTop = y < chartArea.top + 14;
+      ctx.textBaseline = nearTop ? 'top' : 'bottom';
+      ctx.fillText(pluginOptions.label, chartArea.right, nearTop ? y + 4 : y - 4);
     }
     ctx.restore();
   },

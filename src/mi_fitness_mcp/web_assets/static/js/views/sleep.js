@@ -7,7 +7,8 @@ import { COLORS, NAMES } from '../lib/sleep-meta.js';
 import { state } from '../state.js';
 
 export { COLORS, NAMES };
-const ui = { selected: null, seq: 0, nights: [] };
+const PAGE_SIZE = 60;
+const ui = { selected: null, seq: 0, nights: [], visibleCount: PAGE_SIZE };
 
 const nightDate = (s) => s.end_at.slice(0, 10);
 const sleepTypeOf = (s) => (s.sleep_type ? s.sleep_type : (s.is_nap === true ? 'nap' : s.is_nap === null ? 'unknown' : 'main'));
@@ -54,6 +55,10 @@ export default {
       if (tr.dataset.night === sel.sleep_id) tr.setAttribute('aria-selected', 'true');
       else tr.removeAttribute('aria-selected');
     });
+    const rect = panel.getBoundingClientRect?.();
+    if (rect && typeof window !== 'undefined' && (rect.top < 12 || rect.bottom > (window.innerHeight || 800) - 90)) {
+      panel.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    }
   },
 
   init(root) {
@@ -64,6 +69,30 @@ export default {
         this.selectNight(root, row.dataset.night);
       }
     });
+    on(root, 'click', '[data-sleep-more]', () => {
+      ui.visibleCount += PAGE_SIZE;
+      this.paintTimeline(root);
+    });
+  },
+
+  paintTimeline(root) {
+    const tbody = root.querySelector?.('#sleep-timeline-body');
+    const foot = root.querySelector?.('#sleep-timeline-foot');
+    if (!tbody) return;
+    const ordered = [...ui.nights].reverse();
+    const shown = ordered.slice(0, ui.visibleCount);
+    tbody.innerHTML = String(html`${shown.map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === ui.selected ? raw('aria-selected="true"') : ''}>
+      <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td>
+      <td><span class="chip">${typeLabel(n)}</span></td>
+      <td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
+      <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
+      <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : html`<span class="sleep-unclassified">仅时长 · 无分期</span>`}</td></tr>`)}`);
+    if (foot) {
+      const remaining = ordered.length - shown.length;
+      foot.innerHTML = remaining > 0
+        ? String(html`<button type="button" class="btn btn-sm" data-sleep-more>显示更多（剩余 ${remaining} 条）</button>`)
+        : '';
+    }
   },
 
   async load(root) {
@@ -79,6 +108,7 @@ export default {
     const naps = allRows.filter((n) => sleepTypeOf(n) === 'nap');
     const unknowns = allRows.filter((n) => sleepTypeOf(n) === 'unknown');
     ui.nights = allRows;
+    ui.visibleCount = PAGE_SIZE;
     if (!allRows.length) {
       destroyChartsIn(root);
       const emptyMsg = !list.ok
@@ -135,16 +165,13 @@ export default {
       </div>
 
       <section class="card">
-        <div class="card-head"><div><h2>完整睡眠时间线</h2><p>包含主睡眠、小睡及分类未知记录，点击或按回车查看分期</p></div></div>
+        <div class="card-head"><div><h2>完整睡眠时间线</h2><p>包含主睡眠、小睡及分类未知记录（共 ${allRows.length} 条），点击或按回车查看分期</p></div></div>
         <div class="table-wrap"><table class="table"><thead><tr><th>醒来日期</th><th>类型</th><th>入睡</th><th>起床</th><th class="r">睡着时长</th><th class="r">评分</th><th style="width:26%">分期</th></tr></thead>
-          <tbody>${[...allRows].reverse().map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === sel.sleep_id ? raw('aria-selected="true"') : ''}>
-            <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td>
-            <td><span class="chip">${typeLabel(n)}</span></td>
-            <td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
-            <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
-            <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : html`<span class="sleep-unclassified">仅时长 · 无分期</span>`}</td></tr>`)}</tbody></table></div>
+          <tbody id="sleep-timeline-body"></tbody></table></div>
+        <div id="sleep-timeline-foot" style="display:flex;justify-content:center;margin-top:14px"></div>
       </section>
     `);
+    this.paintTimeline(root);
 
     const durPoints = hasTotalDaily ? s.daily_total : hasMainDaily ? s.daily : allRows.map((n) => ({ date: nightDate(n), value: n.time_asleep_minutes }));
     chart(root.querySelector('#c-dur'), durPoints, {

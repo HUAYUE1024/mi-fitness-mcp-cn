@@ -230,7 +230,8 @@ export async function request(method, path, { body, params, signal, cache } = {}
     } : out;
     if (method !== 'GET' || startEpoch === cacheEpoch) log.last = event;
     listeners.forEach((fn) => fn(event));
-    if (status === 401 || (status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');
+    const onAccessStatus = path === '/api/status' && typeof location !== 'undefined' && location.hash === '#access';
+    if (!onAccessStatus && (status === 401 || (status === 403 && !path.startsWith('/api/auth/')))) emitAuth('auth-required');
     return out;
   };
 
@@ -256,8 +257,10 @@ export async function unlockFromFragment() {
   if (!res.ok) location.hash = '#access';
 }
 
-async function fetchFile(path, params) {
-  const res = await fetch(path + qs(params), { headers: keyHeaders(path) });
+async function fetchFile(path, params, { signal } = {}) {
+  const init = { headers: keyHeaders(path) };
+  if (signal) init.signal = signal;
+  const res = await fetch(path + qs(params), init);
   if (res.status === 401 || (res.status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');
   if (!res.ok) {
     let detail = '';
@@ -270,8 +273,8 @@ async function fetchFile(path, params) {
   return res;
 }
 
-export async function blob(path, params) {
-  return (await fetchFile(path, params)).blob();
+export async function blob(path, params, opts) {
+  return (await fetchFile(path, params, opts)).blob();
 }
 
 export async function downloadFile(path, params, filename) {

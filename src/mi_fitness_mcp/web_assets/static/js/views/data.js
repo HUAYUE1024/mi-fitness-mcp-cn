@@ -13,14 +13,14 @@ const fmtUnit = (v, unit, digits = 0) => (v == null ? '—' : `${num(v, digits)}
 const SETS = {
   daily_activity: { label: '每日活动', path: '/api/summary', cols: [['date', '日期'], ['steps', '步数', (v) => num(v), 'r'], ['distance_m', '距离', (v) => (v == null ? '—' : `${num(v / 1000, 2)} 公里`), 'r'], ['active_kcal', '活动消耗', (v) => fmtUnit(v, ' kcal'), 'r']] },
   heart_rate: { label: '心率', path: '/api/heart-rate', limit: 400, cols: [['timestamp', '时间', T], ['bpm', '心率', (v) => fmtUnit(v, ' bpm'), 'r'], ['sample_type', '类型', (v) => ({ resting: '静息', passive: '被动', active: '主动', workout: '运动' }[v] || v || '—')]] },
-  sleep: { label: '睡眠', path: '/api/sleep', cols: [['start_at', '入睡', T], ['end_at', '起床', (v) => hm(v)], ['is_nap', '类型', (v) => (v === true ? html`<span class="chip">小睡</span>` : v === null ? html`<span class="chip">分类未知</span>` : '主睡眠')], ['time_asleep_minutes', '睡着时长', duration, 'r'], ['time_awake_minutes', '清醒', (v) => fmtUnit(v, ' 分'), 'r'], ['sleep_score', '评分', (v) => num(v), 'r']] },
+  sleep: { label: '睡眠', path: '/api/sleep', params: { include_naps: true }, cols: [['start_at', '入睡', T], ['end_at', '起床', (v) => hm(v)], ['is_nap', '类型', (v) => (v === true ? html`<span class="chip">小睡</span>` : v === null ? html`<span class="chip">分类未知</span>` : '主睡眠')], ['time_asleep_minutes', '睡着时长', duration, 'r'], ['time_awake_minutes', '清醒', (v) => fmtUnit(v, ' 分'), 'r'], ['sleep_score', '评分', (v) => num(v), 'r']] },
   workouts: { label: '运动', path: '/api/workouts', cols: [['start_at', '开始', T], ['activity_type', '类型', sportName], ['duration_minutes', '时长', (v) => fmtUnit(v, ' 分'), 'r'], ['distance_m', '距离', (v) => (v != null ? `${num(v / 1000, 2)} 公里` : '—'), 'r'], ['calories_kcal', '消耗', (v) => (v != null ? `${num(v, 2)} kcal` : '—'), 'r'], ['avg_heart_rate_bpm', '平均心率', (v) => num(v), 'r'], ['avg_pace_sec_per_km', '配速', pace, 'r']] },
   body_measurements: { label: '体成分', path: '/api/body-measurements', cols: [['timestamp', '时间', T], ['weight_kg', '体重', (v) => fmtUnit(v, ' kg', 1), 'r'], ['bmi', 'BMI', (v) => num(v, 1), 'r'], ['body_fat_pct', '体脂率', (v) => fmtUnit(v, '%', 1), 'r'], ['muscle_mass_kg', '肌肉量', (v) => fmtUnit(v, ' kg', 1), 'r'], ['water_pct', '水分', (v) => fmtUnit(v, '%', 1), 'r']] },
   spo2: { label: '血氧', path: '/api/spo2', limit: 400, cols: [['timestamp', '时间', T], ['spo2_pct', '血氧', (v) => fmtUnit(v, '%'), 'r']] },
   stress: { label: '压力', path: '/api/stress', limit: 400, cols: [['timestamp', '时间', T], ['stress_score', '压力分', (v) => num(v), 'r'], ['level', '等级', (v) => lvl[v] || v || '—']] },
-  abnormal_heart_beat: { label: '异常心跳', path: '/api/abnormal-heart-beat', cols: [['start_at', '开始', T], ['end_at', '结束', (v) => hm(v)], ['duration_seconds', '持续', (v) => fmtUnit(v, ' 秒'), 'r']] },
+  abnormal_heart_beat: { label: '异常心跳', path: '/api/abnormal-heart-beat', limit: 500, cols: [['start_at', '开始', T], ['end_at', '结束', (v) => hm(v)], ['duration_seconds', '持续', (v) => fmtUnit(v, ' 秒'), 'r']] },
 };
-const ui = { type: 'daily_activity', seq: 0 };
+const ui = { type: 'daily_activity', seq: 0, scrollLeft: 0 };
 
 export default {
   id: 'data',
@@ -29,7 +29,14 @@ export default {
   range: true,
 
   init(root) {
-    on(root, 'click', '[data-seg]', (e, b) => { ui.type = b.dataset.seg; this.load(root); });
+    on(root, 'click', '[data-seg]', (e, b) => {
+      const next = b.dataset.seg;
+      if (!next || next === ui.type) return;
+      const scroller = root.querySelector?.('.seg-scroll');
+      if (scroller) ui.scrollLeft = scroller.scrollLeft || 0;
+      ui.type = next;
+      this.load(root, { restoreFocus: true });
+    });
     on(root, 'click', '[data-export]', (e, b) => busy(b, async () => {
       const { start, end } = state.range, fmt = b.dataset.export;
       try {
@@ -39,12 +46,12 @@ export default {
     }));
   },
 
-  async load(root) {
+  async load(root, { restoreFocus = false } = {}) {
     const seq = ++ui.seq;
     const type = ui.type;
     const set = SETS[type];
     const { start, end } = state.range;
-    const res = await get(set.path, { start_date: start, end_date: end, limit: set.limit });
+    const res = await get(set.path, { start_date: start, end_date: end, limit: set.limit, ...(set.params || {}) });
     if (!root.isConnected || seq !== ui.seq) return;
     const rows = res.ok && Array.isArray(res.data) ? res.data : [];
     const shown = rows.slice(type === 'heart_rate' || type === 'spo2' || type === 'stress' ? -set.limit : 0);
@@ -74,5 +81,12 @@ mi-fitness-mcp database backup --source "health.db" --output "backup.db"
 mi-fitness-mcp database restore --source "backup.db" --output "restored.db"</pre>
         <p class="muted">包含所有账号的健康表及同步游标，不含 API 密钥。文件未加密，请妥善保管。恢复只创建新库，不覆盖或自动切换。</p>
       </details>`);
+    const scroller = root.querySelector?.('.seg-scroll');
+    if (scroller && ui.scrollLeft) scroller.scrollLeft = ui.scrollLeft;
+    const activeBtn = root.querySelector?.(`[data-seg="${type}"]`);
+    if (activeBtn) {
+      activeBtn.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+      if (restoreFocus) activeBtn.focus?.({ preventScroll: true });
+    }
   },
 };

@@ -71,11 +71,11 @@
 .topbar-tools .seg button:focus-visible, .seg button:focus-visible { outline-offset: -3px; }
 .dates {
   width: min(380px, 92vw); border-radius: var(--r-lg); background: var(--surface); color: var(--text);
-  padding: var(--pad); border: 1px solid var(--edge); box-shadow: var(--bevel), 0 32px 84px -20px rgba(0, 0, 0, .55);
+  padding: 0; border: 1px solid var(--edge); box-shadow: var(--bevel), 0 32px 84px -20px rgba(0, 0, 0, .55);
 }
 .dates[open] { animation: rise .24s var(--ease); }
 .dates::backdrop { background: rgba(9, 11, 28, .48); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); }
-.dates form { display: grid; gap: 18px; }
+.dates form { display: grid; gap: 18px; padding: var(--pad); }
 .dates h2 { font-size: 19px; }
 .actions { justify-content: flex-end; gap: 10px; }
 .view { display: flex; flex-direction: column; gap: var(--gap); }

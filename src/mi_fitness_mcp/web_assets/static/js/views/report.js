@@ -1,6 +1,6 @@
 import { html, raw } from '../lib/dom.js';
 import { get } from '../lib/api.js';
-import { addDays, mdLabel, num, shortDate, suppressionHint } from '../lib/format.js';
+import { addDays, mdLabel, num, shortDate, suppressionHint, todayStr } from '../lib/format.js';
 import { copy, modal } from '../lib/ui.js';
 import { state } from '../state.js';
 
@@ -146,7 +146,7 @@ export function reportBoard(r) {
     <section class="report-board" aria-label="区间报告">
       <div class="report-head"><div><h2>区间报告</h2><span>${span(r.period).replaceAll('-', '.')}</span></div>
         <div class="report-actions">
-          ${r.daily ? html`<button type="button" data-agent>给 Agent</button>` : ''}
+          <button type="button" data-agent>给 Agent</button>
           <button type="button" data-print>打印报告</button>
         </div></div>
       <div class="report-metrics" role="group" aria-label="选择图表指标">
@@ -244,8 +244,28 @@ export function briefText(brief) {
   return lines.join('\n');
 }
 
+// Cache within one dialog and one selected scope; never request unchecked groups.
+export function weeklyBriefLoader(end, signal) {
+  const reports = new Map();
+  return keys => {
+    const metrics = [...new Set(keys.map(briefGroup))].sort().join(',');
+    if (!reports.has(metrics)) {
+      const pending = get('/api/report', {
+        start_date: addDays(end, -6), end_date: end, chart_metric: 'all', metrics,
+      }, { signal }).then(res => {
+        if (!res.ok) reports.delete(metrics);
+        return res;
+      });
+      reports.set(metrics, pending);
+    }
+    return reports.get(metrics);
+  };
+}
+
 function previewBrief(r, metric) {
   const choices = [...Object.values(CHARTS), ['avg_resting_heart_rate', '静息心率'], ['workout_kcal', '运动消耗']];
+  const isHistorical = r.period.end_date !== todayStr();
+  const weekLabel = isHistorical ? '末尾 7 天 vs 前 7 天' : '近 7 天 vs 前 7 天';
   const { el, close } = modal(html`
     <div class="brief-body">
       <div class="brief-head"><h2 class="card-title">给 Agent</h2>
@@ -258,22 +278,30 @@ function previewBrief(r, metric) {
         <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
       </fieldset>
       <select class="select" aria-label="比较范围" data-compare>
-        <option value="current">仅本期</option><option value="prior">本期 vs 等长上期</option>
-        <option value="week">近 7 天 vs 前 7 天</option>
+        <option value="current">仅本期</option>${r.previous_evidence ? html`<option value="prior">本期 vs 等长上期</option>` : ''}
+        <option value="week">${weekLabel}</option>
       </select>
       <textarea class="report-preview" readonly aria-label="摘要预览"></textarea>
     </div>
     <div class="actions"><button class="btn" data-close>关闭</button>
+      <button type="button" class="btn" data-retry-brief hidden>重试</button>
       <button class="btn btn-primary" data-copy-brief>复制摘要</button></div>`, {
-    onClose: () => document.removeEventListener('auth-changed', close),
+    onClose: () => {
+      document.removeEventListener('auth-changed', close);
+      weekAbort?.abort();
+    },
   });
   document.addEventListener('auth-changed', close);
   el.classList.add('brief-modal');
   const preview = el.querySelector('textarea'), button = el.querySelector('[data-copy-brief]');
+  const retryBtn = el.querySelector('[data-retry-brief]');
   const format = el.querySelector('[data-format]');
+  const weekAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const loadWeekReport = weeklyBriefLoader(r.period.end_date, weekAbort?.signal);
   let seq = 0, brief;
   function render() {
     if (!brief) return;
+    if (retryBtn) retryBtn.hidden = true;
     preview.value = format.value === 'json' ? JSON.stringify(brief, null, 2) : briefText(brief);
     preview.scrollTop = 0;
     button.disabled = false;
@@ -282,25 +310,28 @@ function previewBrief(r, metric) {
     if (event?.target === format) return render();
     const request = ++seq;
     brief = null;
+    if (retryBtn) retryBtn.hidden = true;
     const keys = Array.from(el.querySelectorAll('[data-brief]:checked'), box => box.value);
     const compare = el.querySelector('[data-compare]').value;
     button.disabled = true;
     preview.value = keys.length ? '正在准备…' : '请至少选择一个指标。';
     if (!keys.length) return;
     let report = r;
-    if (compare === 'week' && r.period.days !== 7) {
-      const end = r.period.end_date;
-      const groups = [...new Set(keys.map(briefGroup))];
-      const res = await get('/api/report', { start_date: addDays(end, -6), end_date: end,
-        chart_metric: 'all', metrics: groups.join(',') });
+    if (compare === 'week' && (r.period.days !== 7 || !r.previous_evidence)) {
+      const res = await loadWeekReport(keys);
       if (request !== seq || !el.isConnected) return;
-      if (!res.ok) { preview.value = '读取失败，请重新选择日期。'; return; }
+      if (!res.ok) {
+        preview.value = `读取失败：${res.error || '请检查网络连接后重试。'}`;
+        if (retryBtn) retryBtn.hidden = false;
+        return;
+      }
       report = res.data;
     }
     brief = agentBrief(report, keys, compare !== 'current');
     render();
   }
   el.addEventListener('change', refresh);
+  retryBtn?.addEventListener('click', refresh);
   button.addEventListener('click', async () => {
     if (!await copy(preview.value, '已复制所选摘要')) {
       preview.focus();
@@ -339,10 +370,24 @@ export function mountReport(root, r) {
       cursor.hidden = output.hidden = true;
       peak.hidden = false;
     }
+    const scrubToClientX = (clientX) => {
+      const rect = input.getBoundingClientRect?.();
+      if (!rect || !rect.width) return;
+      const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+      input.value = String(Math.round(ratio * (current.length - 1)));
+      show();
+    };
     input.addEventListener('input', show);
     input.addEventListener('focus', show);
     input.addEventListener('blur', hide);
+    input.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'touch') scrubToClientX(event.clientX);
+    });
     input.addEventListener('pointermove', (event) => {
+      if (event.pointerType === 'touch') {
+        scrubToClientX(event.clientX);
+        return;
+      }
       if (event.pointerType !== 'mouse' || event.buttons) return;
       input.value = Math.round(event.offsetX / input.clientWidth * (current.length - 1));
       show();

@@ -14,7 +14,7 @@ const CHARTS = {
   spo2: ['spo2'], stress: ['stress'],
 };
 const JOB_KEY = 'mi_fitness_sync_job';
-const ui = { picked: new Set(TYPES.map((t) => t[0])), avail: TYPES.map((t) => t[0]), full: false, start: '', end: '', job: null, timer: null, key: null, seq: 0 };
+const ui = { picked: new Set(TYPES.map((t) => t[0])), avail: TYPES.map((t) => t[0]), full: false, start: '', end: '', job: null, timer: null, abort: null, key: null, seq: 0 };
 const running = (job) => ['queued', 'running'].includes(job?.status);
 const readJobId = () => {
   try { return sessionStorage.getItem(JOB_KEY) || ''; } catch { return ''; }
@@ -85,23 +85,39 @@ export default {
 
   poll(root) {
     clearTimeout(ui.timer);
+    if (ui.abort) ui.abort.abort();
+    const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    ui.abort = ac;
     const job = ui.job?.id;
     const current = () => root.isConnected && state.view === 'sync' && ui.job?.id === job && ui.key === getKey();
+    let consecutiveErrors = 0;
     const tick = async () => {
       if (!job || !current()) return;
-      const res = await get(`/api/sync/${encodeURIComponent(job)}`);
+      const res = await get(`/api/sync/${encodeURIComponent(job)}`, undefined, ac ? { signal: ac.signal } : undefined);
       if (!current()) return;
       if (res.ok) {
+        consecutiveErrors = 0;
         ui.job = { id: job, ...res.raw };
-      } else if ([401, 404].includes(res.status)) {
+      } else if ([401, 403, 404].includes(res.status)) {
         saveJobId('');
-        ui.job = { status: 'error', error: '找不到当前任务。请确认账号未切换、服务未重启。' };
+        ui.job = {
+          status: 'error',
+          error: res.status === 403
+            ? '当前凭据缺少同步权限（sync），已停止轮询。请使用本机解锁会话或含 sync 权限的 Key。'
+            : '找不到当前任务。请确认账号未切换、服务未重启。',
+        };
       } else {
+        consecutiveErrors += 1;
         ui.job.pollError = res.error;
+        if (consecutiveErrors >= 5) {
+          saveJobId('');
+          ui.job = { status: 'error', error: `连续 ${consecutiveErrors} 次查询同步进度失败（${res.error || '网络异常'}），已停止轮询。请刷新后检查同步状态。` };
+        }
       }
       this.paintJob(root);
       if (running(ui.job)) {
-        ui.timer = setTimeout(tick, 1500);
+        const delay = consecutiveErrors ? Math.min(10000, 1500 * (2 ** consecutiveErrors)) : 1500;
+        ui.timer = setTimeout(tick, delay);
       } else {
         saveJobId('');
         const completed = ui.job;
@@ -158,6 +174,10 @@ export default {
   cleanup() {
     clearTimeout(ui.timer);
     ui.timer = null;
+    if (ui.abort) {
+      ui.abort.abort();
+      ui.abort = null;
+    }
   },
 
   paintJob(root) {

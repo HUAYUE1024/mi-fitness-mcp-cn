@@ -527,6 +527,20 @@ def test_trends_coverage_aggregation_and_measured_resting_only(tmp_path):
         assert.equal(calls.at(-1).get('aggregation'), 'avg');
         assert.match(root.innerHTML, /3,000 步/);
         assert.match(root.innerHTML, /有效 2 \/ 7 天 · 缺 5 天 · 最后记录 2026-04-07/);
+        await click('[data-aggregate]', { aggregate: 'sum' });
+        await click('[data-metric-opt]', { metricOpt: 'total_sleep_minutes' });
+        assert.equal(calls.at(-1).get('aggregation'), 'avg');
+        await click('[data-seg]', { seg: 'month' });
+        assert.equal(calls.at(-1).get('aggregation'), 'avg');
+        await click('[data-aggregate]', { aggregate: 'sum' });
+        assert.equal(calls.at(-1).get('aggregation'), 'sum');
+        await click('[data-metric-opt]', { metricOpt: 'sleep_minutes' });
+        assert.equal(calls.at(-1).get('aggregation'), 'avg');
+        await click('[data-metric-opt]', { metricOpt: 'total_sleep_minutes' });
+        // A cached response need not send another request.
+        assert.match(root.innerHTML, /6,000 分钟/);
+        await click('[data-metric-opt]', { metricOpt: 'steps' });
+        assert.equal(calls.at(-1).get('aggregation'), 'sum');
         await click('[data-seg]', { seg: 'day' });
         assert.equal(calls.at(-1).has('aggregation'), false);
         assert.doesNotMatch(root.innerHTML, /统计方式/);
@@ -1737,6 +1751,29 @@ def test_trends_custom_metric_popover_opens_selects_and_cleans_up(tmp_path):
         assert.equal(docListeners.has('keydown'), false);
     """)
 
+
+
+def test_weekly_agent_preview_fetches_only_selected_groups_and_retries(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { weeklyBriefLoader } = await import('./js/views/report.js');
+        const calls = [];
+        globalThis.fetch = async url => {
+          const params = new URL(url, 'http://localhost').searchParams;
+          calls.push(params.get('metrics'));
+          assert.equal(params.get('start_date'), '2026-04-06');
+          return Response.json({ data: {} }, { status: calls.length === 2 ? 503 : 200 });
+        };
+        const load = weeklyBriefLoader('2026-04-12', new AbortController().signal);
+        const sleep = ['avg_sleep_minutes'];
+        await Promise.all([load(sleep), load(sleep)]);
+        const heart = ['avg_resting_heart_rate', 'avg_heart_rate'];
+        assert.equal((await load(heart)).ok, false);
+        assert.equal((await load(heart)).ok, true);
+        await load(sleep);
+        await load(['workout_kcal', 'avg_daily_steps']);
+        assert.deepEqual(calls, ['sleep', 'heart_rate', 'heart_rate', 'steps,workouts']);
+    """)
 
 
 def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):

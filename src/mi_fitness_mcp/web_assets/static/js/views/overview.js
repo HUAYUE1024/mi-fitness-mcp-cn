@@ -80,7 +80,7 @@ function baseline(personal, o) {
   </section>`;
 }
 
-function primeTrendCache(start, end, series, evidence) {
+function primeTrendCache(start, end, series, evidence, totalSleepSeries) {
   if (!series || !evidence) return;
   for (const key of Object.keys(METRICS)) {
     const pts = series[key];
@@ -89,6 +89,12 @@ function primeTrendCache(start, end, series, evidence) {
     const raw = { status: 'ok', count: pts.length, data: pts, evidence: { [key]: ev } };
     seedCache('/api/metric-series', { metric: key, granularity: 'day', aggregation: null, start_date: start, end_date: end }, {
       ok: true, status: 200, error: null, method: 'GET', path: '/api/metric-series', ms: 0, raw, data: pts,
+    });
+  }
+  if (Array.isArray(totalSleepSeries) && evidence.total_sleep_minutes) {
+    const raw = { status: 'ok', count: totalSleepSeries.length, data: totalSleepSeries, evidence: { total_sleep_minutes: evidence.total_sleep_minutes } };
+    seedCache('/api/metric-series', { metric: 'total_sleep_minutes', granularity: 'day', aggregation: null, start_date: start, end_date: end }, {
+      ok: true, status: 200, error: null, method: 'GET', path: '/api/metric-series', ms: 0, raw, data: totalSleepSeries,
     });
   }
 }
@@ -122,7 +128,7 @@ export default {
       return;
     }
     const { overview: o, report, series, evidence, personal, total_sleep_series: totalSleepSeries } = res.data;
-    primeTrendCache(start, end, series, evidence);
+    primeTrendCache(start, end, series, evidence, totalSleepSeries);
     const t = o.today, night = o.sleep_last_night, sleepDay = o.sleep_summary;
     const sleepTotalMin = sleepDay?.has_sleep ? sleepDay.total_sleep_minutes : night?.time_asleep_minutes;
     const sleepDetailParts = [];

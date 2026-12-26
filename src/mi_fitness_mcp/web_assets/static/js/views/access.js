@@ -12,8 +12,8 @@ const ENDPOINTS = [
   ['POST', '/api/auth/token-login', 'userId + passToken 验证并直接登录'], ['POST', '/api/auth/login', '小米账号密码登录'],
 ];
 const ui = {
-  loginRun: 0, tokenLoginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrToken: null, qrRun: 0, seq: 0,
-  loginNotice: null, qrNotice: null, region: null, session: null,
+  loginRun: 0, tokenLoginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrToken: null, qrAbort: null, qrRun: 0, seq: 0,
+  loginNotice: null, qrNotice: null, region: null, session: null, refreshStatus: false,
   mcpClient: 'claude', mcpAgent: true, mcpSync: false, mcpDemo: false,
 };
 const MCP_CLIENTS = [
@@ -75,6 +75,13 @@ function buildMcpSnippet() {
 function mcpWorkbenchMarkup() {
   const code = buildMcpSnippet();
   const brief = ui.mcpClient === 'brief';
+  const targetHint = {
+    claude: '写入 Claude Desktop 配置文件（claude_desktop_config.json）后重启客户端。',
+    cursor: '写入 Cursor MCP 配置（~/.cursor/mcp.json 或项目 .cursor/mcp.json）。',
+    codex: '在终端执行上述命令，自动注册到 Codex CLI。',
+    uvx: '免预装：通过 uvx 直接拉起最新版 MCP Server，适用于任何标准 MCP 客户端。',
+    brief: '在本机终端执行，检查 JSON 后按需分享。纯聊天客户端可用「洞察 / 给 Agent」。',
+  }[ui.mcpClient] || '内置 4 个 Prompt 模板：晨间简报 / 周度复盘 / 睡眠排查 / 训练负荷';
   const modeNote = ui.mcpDemo
     ? '演示模式：使用本地合成数据，不读取真实账号或数据库。'
     : brief ? '本地只读，不联网。请先在本机完成同步。'
@@ -96,7 +103,7 @@ function mcpWorkbenchMarkup() {
       <button type="button" class="btn btn-primary btn-sm" data-copy-mcp>${raw(icon('copy'))}${brief ? '复制命令' : '复制配置'}</button>
     </div>
     <pre class="mcp-code" id="mcp-code-preview">${code}</pre>
-    <div class="mcp-foot"><span class="field-hint">${modeNote}</span><span class="field-hint">${brief ? '在本机终端执行，检查 JSON 后按需分享。纯聊天客户端可用「洞察 / 给 Agent」。' : '内置 4 个 Prompt 模板：晨间简报 / 周度复盘 / 睡眠排查 / 训练负荷'}</span></div>
+    <div class="mcp-foot"><span class="field-hint">${modeNote}</span><span class="field-hint">${targetHint}${brief ? '' : ' 内置 4 个 Prompt：晨间简报 / 周度复盘 / 睡眠排查 / 训练负荷。'}</span></div>
   </section>`;
 }
 const when = (v, fallback = '从未') => (v ? v.slice(0, 16).replace('T', ' ') : fallback);
@@ -124,7 +131,7 @@ function proxyGuide() {
     <pre data-proxy-config>MI_FITNESS_PUBLIC_ORIGIN=${https ? origin : 'https://fitness.example.org'}
 MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,${https ? hostname : 'fitness.example.org'}
 MI_FITNESS_ADMIN_VIA_PROXY=1
-MI_FITNESS_ADMIN_PROXY_IPS=127.0.0.1</pre>
+MI_FITNESS_ADMIN_PROXY_IPS=127.0.0.1,::1</pre>
     <p>示例假设同机回源。请核实实际代理连接 IP 和回源 Host，不要信任客户端转发的地址。</p>
     ${https ? html`<button type="button" class="btn btn-sm" data-copy-proxy>复制反代配置（不含密钥）</button>` : ''}
     <p>3. 使用 uv 时，可将上面四行保存到仓库外的 dashboard.env。单独配置 MI_FITNESS_API_KEY 和 MI_FITNESS_ADMIN_KEY，重启后在「此浏览器」分别填写。</p>
@@ -220,7 +227,7 @@ export default {
       const compat = root.querySelector?.('#qr-compat');
       if (compat) compat.checked = true;
       setQrNotice(root, null);
-      return this.startQr(root, button);
+      return this.startQr(root, root.querySelector?.('[data-qr]') || button);
     });
     on(root, 'click', '[data-focus-pw]', () => { root.querySelector?.('#pw-user')?.focus?.(); });
     on(root, 'click', '[data-cancel-verify]', () => { setLoginNotice(root, null); });
@@ -229,6 +236,7 @@ export default {
       if (!root.isConnected) return;
       if (!result.ok) return toast(result.error, 'error', '锁定失败');
       state.firstSync = null;
+      state.status = null;
       notifyAuthChanged();
       toast('已锁定当前浏览器的本机仪表盘会话', 'info');
       await this.load(root);
@@ -263,7 +271,7 @@ export default {
       await this.load(root);
     }));
     on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
-    on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; setLoginNotice(root, null); setKey(''); toast('已清除 X-API-Key', 'info'); this.load(root); });
+    on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; state.status = null; setLoginNotice(root, null); setKey(''); toast('已清除 X-API-Key', 'info'); this.load(root); });
     on(root, 'click', '[data-clear-admin-key]', () => { setLoginNotice(root, null); setAdminKey(''); toast('已清除 X-Admin-Key', 'info'); this.load(root); });
     on(root, 'click', '[data-revoke]', async (e, b) => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
@@ -290,6 +298,8 @@ export default {
           if (!root.isConnected) return;
           if (!res.ok) return toast(res.error, 'error', '解锁失败');
           form.reset?.();
+          state.status = null;
+          ui.refreshStatus = true;
           if (getKey() && !ui.session?.env_api_key) {
             setKey('');
           } else {
@@ -305,7 +315,11 @@ export default {
         setLoginNotice(root, null);
         setQrNotice(root, null);
         if (e.target.id === 'browser-api-key') {
-          if (value !== getKey()) state.firstSync = null;
+          if (value !== getKey()) {
+            state.firstSync = null;
+            state.status = null;
+            ui.refreshStatus = Boolean(value);
+          }
           setKey(value);
           toast(value ? 'X-API-Key 已保存，正在生效' : '已清除 X-API-Key', value ? 'ok' : 'info');
         } else {
@@ -450,6 +464,8 @@ export default {
     m.el.querySelector('[data-copy]').addEventListener('click', () => copy(key, 'Key 已复制'));
     m.el.querySelector('[data-use]').addEventListener('click', () => {
       state.firstSync = fromLogin ? { step: canSync ? 'check' : 'readonly', canSync } : null;
+      state.status = null;
+      ui.refreshStatus = true;
       setLoginNotice(root, null);
       setKey(key);
       toast('已保存到此浏览器', 'ok');
@@ -469,12 +485,17 @@ export default {
       const params = compat?.checked ? { region, allow_unconfirmed_region: true } : { region };
       if (ui.session?.unlocked === true) params.issue_key = false;
       else if (grantSync?.checked) params.grant_sync = true;
-      const check = await post('/api/auth/qr/preflight', {});
+      const preflightParams = ui.session?.unlocked === true ? { issue_key: false } : undefined;
+      const check = await post('/api/auth/qr/preflight', {}, preflightParams);
       if (runId !== ui.qrRun || !root.isConnected) return;
       if (!check.ok || check.raw?.ready !== true) {
-        setQrNotice(root, { blocked: true, message: qrAccessError(check) });
+        const showGuide = check.raw?.detail === 'Origin not allowed' || check.status === 503;
+        setQrNotice(root, { blocked: true, showGuide, message: qrAccessError(check) });
         const guide = root.querySelector?.('#qr-guide');
-        if (guide && (check.raw?.detail === 'Origin not allowed' || check.status === 503)) guide.open = true;
+        if (guide && showGuide) {
+          guide.hidden = false;
+          guide.open = true;
+        }
         return;
       }
       if (checkOnly) {
@@ -493,8 +514,9 @@ export default {
         return;
       }
       if (res.status === 409) {
-        setQrNotice(root, { message: res.error, canCompat: Boolean(compat && !compat.checked) });
-        if (compat && !compat.checked) compat.focus?.();
+        const canCompat = Boolean(compat && !compat.checked && /代理兼容扫码/.test(res.error || ''));
+        setQrNotice(root, { message: res.error, canCompat });
+        if (canCompat) compat.focus?.();
         else root.querySelector?.('#pw-user')?.focus?.();
         return;
       }
@@ -507,18 +529,20 @@ export default {
       setQrNotice(root, null);
       setLoginNotice(root, null);
       ui.qrToken = token;
+      const ac = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      ui.qrAbort = ac;
       const deadline = Date.now() + ttl * 1000;
       let polling = false;
       const m = modal(html`<h2 class="card-title" style="margin-bottom:4px">扫码登录</h2>
         <p class="muted" id="qr-msg" role="status" style="margin-bottom:16px">${res.raw.region_verified === false
           ? '票据区域未确认。请核对账号区域，扫码后还需验证运动健康服务会话。' : ''}手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
-        <div class="qr-frame"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
+        <div class="qr-frame is-loading"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
         <div style="display:flex;justify-content:space-between;align-items:center;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span>${url ? html`<button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button>` : ''}</div>
-        <div style="display:flex;justify-content:flex-end;gap:10px"><button type="button" hidden class="btn btn-primary" data-qr-again>重新生成</button><button class="btn" data-close>取消</button></div>`, { onClose: () => { ui.qr = null; this.stopQr(); } });
+        <div style="display:flex;justify-content:flex-end;gap:10px"><button type="button" hidden class="btn btn-primary" data-qr-again>重新生成</button><button class="btn" data-close>取消</button></div>`, { dismissOnBackdrop: false, onClose: () => { ui.qr = null; this.stopQr(); } });
       ui.qr = m;
       try {
         const { blob } = await import('../lib/api.js');
-        const objUrl = URL.createObjectURL(await blob(`/api/auth/qr/${token}.png`));
+        const objUrl = URL.createObjectURL(await blob(`/api/auth/qr/${token}.png`, undefined, ac ? { signal: ac.signal } : undefined));
         if (runId !== ui.qrRun || !m.el.isConnected) {
           URL.revokeObjectURL(objUrl);
           return;
@@ -527,6 +551,7 @@ export default {
         const img = m.el.querySelector('#qr-img');
         img.src = objUrl;
         await img.decode?.();
+        m.el.querySelector('.qr-frame')?.classList?.remove('is-loading');
       } catch {
         if (runId !== ui.qrRun || !m.el.isConnected) return;
         m.close();
@@ -549,6 +574,7 @@ export default {
         const retry = m.el.querySelector('[data-qr-again]');
         if (retry) {
           retry.hidden = false;
+          retry.focus?.({ preventScroll: true });
           retry.addEventListener('click', () => { m.close(); this.startQr(root, trigger); }, { once: true });
         }
       };
@@ -556,6 +582,8 @@ export default {
       const paint = () => {
         const left = Math.ceil((deadline - Date.now()) / 1000);
         if (left <= 0) {
+          clearInterval(ui.tick);
+          ui.tick = null;
           // A final long poll may still return the only copy of the new key.
           if (polling) hideTicket('正在等待最后一次扫码确认…');
           else finish(expired);
@@ -567,7 +595,7 @@ export default {
         if (runId !== ui.qrRun || !m.el.isConnected) return;
         if (Date.now() >= deadline) return finish(expired);
         polling = true;
-        const r = await get('/api/auth/qr/poll', { token });
+        const r = await get('/api/auth/qr/poll', { token }, ac ? { signal: ac.signal } : undefined);
         polling = false;
         if (runId !== ui.qrRun || !m.el.isConnected) return;
         if (r.ok && r.raw?.status === 'confirmed') {
@@ -609,6 +637,10 @@ export default {
     clearTimeout(ui.timer);
     clearInterval(ui.tick);
     ui.timer = ui.tick = null;
+    if (ui.qrAbort) {
+      ui.qrAbort.abort();
+      ui.qrAbort = null;
+    }
     if (ui.qrToken) {
       void cancelQrTicket(ui.qrToken);
       ui.qrToken = null;
@@ -651,16 +683,25 @@ export default {
     const hasSessionMeta = session && typeof session.unlocked === 'boolean';
     // Remote session metadata deliberately omits the server's key configuration.
     const remote = session?.direct_local === false;
-    const skipKeys = !demo && hasSessionMeta && (
+    const needStatus = ui.refreshStatus;
+    ui.refreshStatus = false;
+    if (needStatus && !demo && state.status == null && (unlocked || Boolean(getKey()))) {
+      const statusRes = await get('/api/status', { deep: false }).catch(() => null);
+      if (!root.isConnected || seq !== ui.seq) return;
+      if (statusRes?.ok && statusRes.data) state.status = statusRes.data;
+    }
+    const skipKeys = demo || (hasSessionMeta && (
       remote ? !getKey() || !getAdminKey()
-        : session.env_admin_key ? !getAdminKey() : !unlocked
-    );
+        : session.env_admin_key ? (!getAdminKey() || (session.env_api_key && !getKey())) : !unlocked
+    ));
     const res = skipKeys
       ? { ok: false, status: canUnlock ? 401 : 403, data: [], error: '' }
       : await get('/api/auth/keys');
     if (!root.isConnected || seq !== ui.seq) return;
     const keys = res.ok ? res.data : [];
     const loggedIn = !demo && state.status?.mode === 'mi_fitness_cloud' && Boolean(state.status?.user_id);
+    const usingIssuedKeyOnly = Boolean(getKey()) && getKey().startsWith('mif_sk_') && !unlocked;
+    const canIssueFromSession = loggedIn && !usingIssuedKeyOnly;
     const flow = state.firstSync;
     const activeRegion = regionMeta(ui.region || state.status?.region || 'cn').id;
     ui.region = activeRegion;
@@ -733,8 +774,8 @@ export default {
               <label class="check"><input type="checkbox" id="qr-compat"> 代理兼容扫码（仅限票据区域无法确认时）</label>
               ${unlocked ? '' : html`<label class="check"><input type="checkbox" id="qr-grant-sync"> 同时授予此登录 Key 同步权限（read + sync，默认仅只读）</label>`}
             </div>
-            ${remote || globalThis.location?.protocol === 'https:' ? proxyGuide() : ''}
             <div id="qr-notice-slot">${qrNoticeMarkup(ui.qrNotice)}</div>
+            ${remote || globalThis.location?.protocol === 'https:' || ui.qrNotice?.showGuide ? proxyGuide() : ''}
 
             <hr class="login-divider">
             <div class="login-section-head">
@@ -818,7 +859,7 @@ export default {
             <tbody>${keys.map((k) => html`<tr><td>${k.label || '未命名'}${k.revoked ? html` <span class="chip" style="margin-left:6px">已吊销</span>` : ''}</td><td class="mono">${k.key_masked}</td><td class="mono">${k.user_id}</td><td>${regionBadge(k.region)}</td><td class="faint">${when(k.last_used_at)}</td>
               <td class="r">${k.revoked ? '' : html`<button class="btn btn-ghost btn-sm btn-danger" data-revoke="${k.prefix}">${raw(icon('trash'))}吊销</button>`}</td></tr>`)}</tbody></table></div>`
           : empty('还没有为外部程序签发过 Key', demo ? '' : '本地仪表盘与 MCP 无需签发 Key；仅需对外开放脚本接口时再展开下方手动签发。', 'key')}
-        ${demo ? '' : html`${loggedIn ? html`<form id="session-key-form" autocomplete="off" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
+        ${demo ? '' : html`${canIssueFromSession ? html`<form id="session-key-form" autocomplete="off" style="margin-top:16px;padding-top:14px;border-top:1px solid var(--line)">
           <div class="login-section-head"><div><h3>从当前已登录账号签发 Key</h3><p>默认只读，无需重复粘贴 passToken；仅在确实需要外部触发同步时选择「只读 + 同步」。</p></div></div>
           <div class="form-row" style="margin-bottom:12px">
             <div class="field"><label for="sk-lb">标签（可选）</label><input id="sk-lb" class="input" name="label" placeholder="例如：家庭脚本"></div>

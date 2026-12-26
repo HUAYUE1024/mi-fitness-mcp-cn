@@ -35,7 +35,7 @@ const GROUPS = [
 const FLAT = Object.fromEntries(GROUPS.flatMap(([, items]) => items.map((m) => [m[0], m])));
 const GRAN = [['day', '按日'], ['week', '按周'], ['month', '按月']];
 const TOTALS = new Set(['steps', 'distance_m', 'active_kcal', 'sleep_minutes', 'total_sleep_minutes', 'nap_sleep_minutes', 'workout_minutes', 'workout_kcal']);
-const ui = { metric: 'steps', gran: 'day', aggregate: 'sum', seq: 0, open: false, onDocClick: null, onDocKey: null };
+const ui = { metric: 'steps', gran: 'day', aggregates: { sleep_minutes: 'avg', total_sleep_minutes: 'avg' }, seq: 0, open: false, onDocClick: null, onDocKey: null };
 
 function setMenuOpen(root, open, { focusSelected = false, focusTrigger = false } = {}) {
   ui.open = open;
@@ -113,8 +113,17 @@ export default {
         opts.at(-1)?.focus?.();
       }
     });
-    on(root, 'click', '[data-seg]', (e, b) => { ui.gran = b.dataset.seg; this.load(root); });
-    on(root, 'click', '[data-aggregate]', (e, b) => { ui.aggregate = b.dataset.aggregate; this.load(root); });
+    on(root, 'click', '[data-seg]', (e, b) => {
+      if (!b.dataset.seg || b.dataset.seg === ui.gran) return;
+      ui.gran = b.dataset.seg;
+      this.load(root, { focusSelector: `[data-seg="${ui.gran}"]` });
+    });
+    on(root, 'click', '[data-aggregate]', (e, b) => {
+      const { aggregate } = b.dataset;
+      if (!['avg', 'sum'].includes(aggregate) || aggregate === (ui.aggregates[ui.metric] ?? 'sum')) return;
+      ui.aggregates[ui.metric] = aggregate;
+      this.load(root, { focusSelector: `[data-aggregate="${aggregate}"]` });
+    });
 
     if (typeof document !== 'undefined' && document.addEventListener) {
       ui.onDocClick = (e) => {
@@ -139,13 +148,13 @@ export default {
     ui.onDocClick = ui.onDocKey = null;
   },
 
-  async load(root) {
+  async load(root, { focusSelector = null } = {}) {
     const seq = ++ui.seq;
     ui.open = false;
     const metric = ui.metric;
     const gran = ui.gran;
     const [, name, unit, color, kind, sym] = FLAT[metric];
-    const aggregation = gran !== 'day' && TOTALS.has(metric) ? ui.aggregate : null;
+    const aggregation = gran !== 'day' && TOTALS.has(metric) ? (ui.aggregates[metric] ?? 'sum') : null;
     const range = state.range;
     const res = await get('/api/metric-series', { metric, granularity: gran, aggregation, start_date: range.start, end_date: range.end });
     if (!root.isConnected || seq !== ui.seq) return;
@@ -154,7 +163,7 @@ export default {
     const coverage = evidence?.coverage;
     const label = aggregation === 'avg' ? `日均${name}` : name;
     const vals = data.map((d) => d.value);
-    const byDay = evidence?.weighting === 'day';
+    const byDay = evidence?.weighting === 'day' || evidence?.day_mean != null;
     const hideSummaryStats = ['field_missing', 'partial_sync'].includes(evidence?.source);
     const avg = hideSummaryStats ? null : (evidence?.day_mean ?? mean(vals));
     const maxVal = hideSummaryStats || !vals.length ? null : vals.reduce((a, b) => Math.max(a, b));
@@ -225,5 +234,6 @@ export default {
     `);
     const el = root.querySelector('#chart');
     if (el) chart(el, data, { type: kind, color, height: 300, label, fmt, dailyRange: gran === 'day' ? range : null });
+    if (focusSelector) root.querySelector?.(focusSelector)?.focus?.({ preventScroll: true });
   },
 };
