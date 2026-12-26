@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — 扫码登录错误分流、远程权限识别、HTTPS 反代排障 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — 可信反代外部地址、扫码预检、接入向导与失败重试 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
@@ -157,18 +157,19 @@ mi-fitness-mcp dashboard
 
 #### 域名访问，扫码报 403 怎么办？
 
-若 `POST /api/auth/qr/start` 返回 **`403 Origin not allowed`**（[议题 #15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)），仪表盘在向小米取票前就拒绝了请求。先核对浏览器地址的协议、主机名和端口。切换小米区域、勾选「代理兼容扫码」或改用密码都不会解决这个错误。仅本机使用时，直接打开启动终端给出的回环地址。
+`POST /api/auth/qr/start` 返回 **`403 Origin not allowed`**（[议题 #15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)）时，仪表盘在向小米取票前就拒绝了请求。切换小米账号区域或勾选「代理兼容扫码」解决不了来源校验。仅本机使用时，直接打开启动终端给出的回环地址。
 
-通过 HTTPS 域名访问时，以下示例假设 Nginx 与应用在同一主机，且只有可信代理能连接 HTTP 回源端口。将域名换成自己的，预先通过服务环境注入**不同**的强随机 `MI_FITNESS_API_KEY` 和 `MI_FITNESS_ADMIN_KEY`：
+**HTTPS 域名访问**：在「接入 → HTTPS 反代配置向导」查看按当前地址生成的示例。下例假设 Nginx 与服务同机、只有可信代理可访问 HTTP 回源，浏览器打开 `https://fitness.example.org:8443`。换成自己的域名、端口和实际代理 IP。预先通过服务环境注入**不同**的强随机 `MI_FITNESS_API_KEY` 与 `MI_FITNESS_ADMIN_KEY`。
 
 ```bash
 export MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,fitness.example.org
 export MI_FITNESS_ADMIN_VIA_PROXY=1
 export MI_FITNESS_ADMIN_PROXY_IPS=127.0.0.1
+export MI_FITNESS_PUBLIC_ORIGIN=https://fitness.example.org:8443
 uv run mi-fitness-mcp dashboard --no-browser
 ```
 
-在该域名的 **HTTPS** 虚拟主机内设置（不要用于明文入口）：
+在该域名的 **HTTPS** 虚拟主机内配置（勿用于明文入口）：
 
 ```nginx
 location / {
@@ -178,9 +179,10 @@ location / {
 }
 ```
 
-- `Host not allowed`：允许列表只填主机名。反代传递的 `Host` 则必须保留外部端口（例如 `:8443`），仅传 `X-Forwarded-Host` 不够。不要删除或改写 `Origin`。同源访问不需要设置 `MI_FITNESS_CORS_ORIGINS`。
-- `Origin not allowed`：除 Host 外，确认代理**覆盖**而非追加一个 `X-Forwarded-Proto: https`，且代理 IP 是应用实际看到的连接对端，不是浏览器 IP。Docker 见下文。
-- 重启应用、重载代理后，在「接入 → 此浏览器」分别填写 `X-API-Key` 与 `X-Admin-Key` 再扫码。缺少密钥或管理权限仍会被拒绝。终端解锁口令只用于本机直连，请勿开启反代回环免密。
+- **外部地址**：若反代原样保留 Host 和端口，可不设 `MI_FITNESS_PUBLIC_ORIGIN`。若反代改写为 `127.0.0.1:8321` 或丢失外部端口，设为浏览器使用的单个 HTTPS 来源（默认 443 可省略，不含路径、账号、查询参数、通配符）。只对可信 TLS 反代生效，认证接口按这个来源而非内部地址匹配，不采信 `X-Forwarded-Host`。
+- **Host not allowed**：`MI_FITNESS_ALLOWED_HOSTS` 应包含后端实际收到的主机名，如容器内的服务名。外部地址不会跳过 Host 白名单。
+- **Origin not allowed**：保留原始 Origin，代理必须**覆盖**单个 `X-Forwarded-Proto: https`。信任的是应用看到的代理连接 IP，不是浏览器 IP。不要开启回环免密，同源访问无需额外放开 CORS。
+- **检查并登录**：重启应用并重载代理，在「接入 → 此浏览器」分别填写 `X-API-Key` 和 `X-Admin-Key`。点向导中的「检查扫码权限」或直接点「扫码登录」。`POST /api/auth/qr/preflight` 只检查本地权限，不联系小米；实际取票仍独立鉴权。本机终端口令仅限本机直连。图片或轮询失败可点「重新生成」。
 
 ### 第三步：同步并确认有数据
 
@@ -437,6 +439,7 @@ docker compose up -d
 MI_FITNESS_ADMIN_KEY=请替换为独立强随机密钥
 MI_FITNESS_ADMIN_VIA_PROXY=1
 MI_FITNESS_ADMIN_PROXY_IPS=172.20.0.5
+MI_FITNESS_PUBLIC_ORIGIN=https://fitness.example.org
 MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,fitness.example.org
 ```
 

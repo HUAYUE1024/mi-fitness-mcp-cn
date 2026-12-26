@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — QR sign-in diagnostics, remote key detection, and HTTPS reverse-proxy configuration.
+**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — Pinned external HTTPS origin, a proxy setup guide, QR access preflight and retry.
 
 No database migration, new dependencies or re-sync are needed from 1.0.8. Restart the dashboard and reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
 
@@ -116,7 +116,9 @@ mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -
 
 **Local single-user unlock (released):** On a single-user loopback machine, `mi-fitness-mcp dashboard` with neither static key set opens a browser using a per-launch unlock secret. Loading the page alone grants no access. For `dashboard --no-browser`, enter the code from the interactive terminal on Access. Locking or restarting invalidates the browser session (24 h maximum). Direct login replaces the local default account; restart MCP clients and verify the account before syncing. To disable this flow, set `MI_FITNESS_DASHBOARD_NO_SESSION=1` and use the keys below.
 
-**QR sign-in: `403 Origin not allowed` ([#15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15))** occurs before Xiaomi is contacted. For a same-origin HTTPS dashboard, no CORS exception is needed. Allow the hostname in `MI_FITNESS_ALLOWED_HOSTS`, preserve the public Host including any non-default port, and leave Origin untouched. In the HTTPS-only Nginx location use `proxy_set_header Host $http_host;` and `proxy_set_header X-Forwarded-Proto https;`. Enable `MI_FITNESS_ADMIN_VIA_PROXY=1` only for an isolated upstream, set `MI_FITNESS_ADMIN_PROXY_IPS` to the actual proxy peer, and supply both access and admin keys. The terminal unlock code is local only.
+**QR sign-in behind HTTPS ([#15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)).** A 403 `Origin not allowed` happens before contacting Xiaomi. Open the reverse-proxy guide in Access, check the suggested browser origin, then confirm the real proxy peer yourself. For an isolated upstream set `MI_FITNESS_ADMIN_VIA_PROXY=1` and `MI_FITNESS_ADMIN_PROXY_IPS` to the actual proxy connection IP. Use `proxy_set_header Host $http_host;` and `proxy_set_header X-Forwarded-Proto https;` in the HTTPS-only Nginx location. Leave Origin untouched.
+
+If the proxy rewrites Host or drops the port, set `MI_FITNESS_PUBLIC_ORIGIN=https://fitness.example.org:8443` to the exact external HTTPS origin, with no path or wildcard. On trusted TLS proxy requests this pins the browser origin for sign-in instead of matching the internal address. The upstream host must still pass `MI_FITNESS_ALLOWED_HOSTS`. No CORS exception is needed. Restart the service, then enter both keys in Access. The guide and QR button use `POST /api/auth/qr/preflight` to check access without requesting a ticket. Actual QR requests always authenticate separately. If the image or poll fails, regenerate the code. Terminal unlock is local only.
 
 > **Reverse-proxy port isolation:** When running behind a reverse proxy, bind the upstream service to a dedicated loopback/internal port reachable only by the proxy so direct and proxied traffic do not share the same trusted peer; **never** enable `MI_FITNESS_TRUST_LOOPBACK=1` behind a proxy. External API keys now default to read-only (`["read"]`); triggering `/api/sync` requires explicit `"sync"` scope.
 
