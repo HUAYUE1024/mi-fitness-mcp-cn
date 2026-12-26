@@ -26,11 +26,11 @@
 
 ---
 
-**[v1.0.10](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.10) · SQLite v12** — Headless QR storage checks, reusable proxy settings, mobile fixes and consistent all-day sleep baselines.
+**[v1.0.11](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.11) · SQLite v12** — [Terminal QR login](#quick-setup-your-own-account), more reliable morning briefs and current-only reports. Weekly and monthly sleep trends weight observed days equally by default. Pass `aggregation="sum"` for totals.
 
-No database migration, new dependencies or re-sync are needed from 1.0.9. Restart the dashboard and reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
+Upgrading from 1.0.10 requires no database migration or re-sync. Pillow is installed automatically and loaded for terminal QR login. Restart MCP and the dashboard, then reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
 
-**Current auth & policy (1.0.10):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
+**Current auth & policy (1.0.11):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Phone confirmation and the Mi Fitness connection were tested in Windows Terminal. Long-term token rotation, other regions and other OS keyrings still require separate verification.
 
 > **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -46,7 +46,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.10)
+## 30-second demo (v1.0.11)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -107,10 +107,14 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 
 ## Quick Setup (Your Own Account)
 
+**Terminal QR login ([#16](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/16), 1.0.11+):** Check `mi-fitness-mcp --version`, then run `mi-fitness-mcp setup` (Enter: scan, 2: password, 3: existing credentials), or `mi-fitness-mcp setup --qr --region cn`. From a source checkout, prefix the command with `uv run --locked`.
+
+Use a private interactive UTF-8/ANSI terminal (SSH: request a TTY). Scan from Settings → Xiaomi Account and approve on the phone. The CLI renders Xiaomi's PNG locally with Pillow, never via a QR website or a Web server. Redirected I/O is rejected. Enlarge the terminal if prompted. Ctrl+C cancels a pending scan; rerun after expiry. Only a verified Mi Fitness session with the matching user replaces the default login. No API key is issued and no health data is synced. Restart existing MCP sessions. On headless servers, configure a stable `MI_FITNESS_SECRET_KEY_FILE` first. For **unknown** routing hints only, `--qr --allow-unconfirmed-region` still requires verification and does not override conflicting or mismatched regions.
+
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.10"
+uv tool install --force "mi-fitness-mcp[all]==1.0.11"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -159,7 +163,9 @@ mi-fitness-mcp sync --start-date 2026-01-01 -v
 
 For cloud agents, use **Insights → 给 Agent** to preview one or more metrics. Choose current only, equal preceding period or rolling seven days vs the previous seven ending at the chosen date. Only the checked aggregates and evidence are copied. In this checkout, choose conversational text or JSON. Access also offers a CLI brief command. Demo dashboards default to `--demo`; remove it only after preparing your local database. Or run `mi-fitness-mcp brief --demo --morning`: main sleep on the wake date (default today), yesterday’s steps and measured resting heart rate, each with its own prior 30-day baseline. Use `--end-date` to anchor the morning, not `--days` or `--start-date`. Remove `--demo` for the local account. Review before sharing; never supply credentials.
 
-Both JSON briefs include timezone-aware `generated_at`. An absent wake-date reading in the morning brief is one missing observation (`quality=empty, missing_days=1`). If the requested end precedes yesterday, `staleness_days` is the distance from the last reading to the requested end and `stale=false` does not imply completeness. Otherwise it is relative to today: unknown, future or older-than-yesterday readings are stale, except for pending workout upload days. This does not measure sync age.
+Both JSON briefs include timezone-aware `generated_at`. When today's main sleep is not available, the morning brief returns `value=null, observed_days=0, missing_days=0, in_progress_days=1`. Only a closed day counts as missing. Morning mode rejects future anchors and only reports main sleep. For all-day sleep use `mi-fitness-mcp brief --days 7 --metrics sleep --sleep-scope total` and check `total_stage_days` instead of `stage_nights`. If the requested end precedes yesterday, `staleness_days` is the distance from the last reading to the requested end and `stale=false` does not imply completeness. Otherwise it is relative to today. This does not measure sync age.
+
+For a current-only report or chart, use `compare="none"` on `get_period_report` or `get_health_context`; both default to the previous period. Only context has a separate `include_baseline` toggle. Omit `days` when using `start_date`. For personal insights, choose a 30- or 90-day window.
 
 > Morning prompt for dot or Muse: Use only this mi-fitness.brief.v1. In three sentences, state dates, coverage, last observation and units. Summarize sleep, steps and measured resting heart rate. Mention only reported deviations; stale values are not today’s readings. Never fill gaps with zeros or diagnose.
 
@@ -188,7 +194,7 @@ Personal insights default to yesterday when `end_date` is omitted. In Agent `get
 
 Read `metrics.*.threshold`, `reason`, `supporting_days` and `level`. Legacy `threshold_pct` is the sleep percentage only. These are notification filters, not clinical thresholds. An empty list may reflect missing data.
 
-Only with explicit permission to contact Xiaomi and write local records, replace demo args with `["serve","--agent","--allow-recent-sync"]`. This adds `sync_recent` instead of exposing full sync. Refresh only when authorized, then query again. 1–7 days including today (default 3), optional `data_types` (default activity, sleep and heart rate); one success per DB/account/hour across processes. A separate 60-second failure cooldown limits retry loops without blocking a corrected login for an hour. Respect `retry_after_seconds`; a pre-upgrade attempt can retain its original one-hour cooldown. Success data contains only distinct newly represented dates counted as `added_days` and the last in-window `data_through`. On failure request manual login or sync, never passwords. No changes to account settings; no demo sync.
+Only with explicit permission to contact Xiaomi and write local records, replace demo args with `["serve","--agent","--allow-recent-sync"]`. This adds `sync_recent` instead of exposing full sync. Refresh only when authorized, then query again. 1–7 days including today (default 3), optional `data_types` (default activity, sleep and heart rate); one success per DB/account/hour across processes. A separate 60-second failure cooldown limits retry loops without blocking a corrected login for an hour. Respect `retry_after_seconds`; a pre-upgrade attempt can retain its original one-hour cooldown. Success distinguishes the requested `window`, newly represented dates (`added_days`), the last in-window date (`window_data_through`, also `data_through`) and `local_data_through`. See `synced_at` and `cloud_verified` for the sync itself. On failure request manual login or sync, never passwords. No changes to account settings; no demo sync.
 
 ## Full MCP mode for local clients
 
