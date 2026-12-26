@@ -31,6 +31,7 @@ src/mi_fitness_mcp/
 ├── web.py               # Compatibility launcher delegating to unified FastAPI app
 ├── demo.py              # Deterministic synthetic demo dataset generator (isolated demo.db)
 ├── adapters/            # Cloud connection/paging plus separate activity, sleep, sample and measurement parsers
+├── annual/              # Modular Annual Health Report engine (metrics, persona, narrative, Liquid Glass HTML renderer)
 ├── services/
 │   ├── sync_service.py  # Bounded-concurrency chunked sync with atomic cursor progression
 │   ├── query_service.py # Column-projected readers & metric time series
@@ -39,7 +40,7 @@ src/mi_fitness_mcp/
 │   └── export.py        # Shared streaming CSV/JSON serializers (CLI + REST)
 ├── storage/
 │   ├── schema.py        # Declarative 8-table specs, covering indexes, compiled row encoders
-│   ├── migrations.py    # Atomic schema creation and upgrades through v11 (includes persistent sync_failures)
+│   ├── migrations.py    # Atomic schema creation and upgrades through v12 (sync_failures + scoped api_keys)
 │   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries
 │   └── __init__.py      # Thread-local WAL SQLite and atomic chunk writes
 └── web_assets/
@@ -50,9 +51,9 @@ src/mi_fitness_mcp/
         └── css/         # Design tokens, responsive layout, component & chart styles
 ```
 
-## MCP Tools Reference (24 Full Tools + Optional `sync_recent`)
+## MCP Tools Reference (25 Full Tools + Optional `sync_recent`)
 
-Full mode exposes **24 tools** (and `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool, 25 registered in total; 13 tools return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
+Full mode exposes **25 tools** (including `get_annual_report`; `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool, 26 registered in total; 14 tools return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
 
 | Category | Tool Name | Purpose |
 |---|---|---|
@@ -81,6 +82,7 @@ Full mode exposes **24 tools** (and `serve --agent --allow-recent-sync` adds `sy
 | | `get_heart_rate_summary` | Daily resting/min/avg/max BPM + intensity zone distribution + `evidence` |
 | | `get_personal_records` | All-time highs/lows & step-goal streaks + `evidence` |
 | | `find_data_gaps` | Contiguous missing-data date intervals + `evidence` |
+| | `get_annual_report` | Full-year health retrospective, real-data persona derivation & optional zero-network Liquid Glass HTML export |
 
 ## Environment Tuning
 

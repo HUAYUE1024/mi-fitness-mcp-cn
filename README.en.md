@@ -26,6 +26,18 @@
 
 ---
 
+**[v1.0.24](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · SQLite v12** — Introducing the **Annual Health Report** in an Apple Liquid Glass aesthetic (chapter-adaptive aurora, floating glass dock, 24h circadian sleep dial, Four Seasons quadrant, 8 real-data-derived personas, dual-theme zero-network standalone HTML with 1080×1920 PNG poster export, single-pass SQLite aggregation + singleflight cache, CLI `annual --demo --open`, MCP `get_annual_report`, and REST/Dashboard integration), built atop every fix in `v1.0.11`.
+
+<p align="center">
+  <img src="docs/images/annual-moonlight.jpg" alt="Annual Health Report — Moonlight Liquid Glass" width="265">
+  <img src="docs/images/annual-sleep.jpg" alt="Annual Health Report — 24h Circadian Sleep Dial" width="265">
+  <img src="docs/images/annual-persona.jpg" alt="Annual Health Report — Dawn Paper Glass Persona" width="265">
+</p>
+
+Preview the full-year interactive annual report immediately without an account via `uv run --locked mi-fitness-mcp annual --demo --open`, or upgrade with `uv tool install --force "mi-fitness-mcp[all]==1.0.24"`.
+
+---
+
 **[v1.0.11](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.11) · SQLite v12** — [Terminal QR login](#quick-setup-your-own-account), more reliable morning briefs and current-only reports. Weekly and monthly sleep trends weight observed days equally by default. Pass `aggregation="sum"` for totals.
 
 Upgrading from 1.0.10 requires no database migration or re-sync. Pillow is installed automatically and loaded for terminal QR login. Restart MCP and the dashboard, then reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
@@ -80,7 +92,9 @@ Open **http://127.0.0.1:8321** to explore overview cards, Chart.js trends, sleep
 
 ## What Can You Ask Your AI?
 
-Once connected to a local MCP client (24 tools in full mode; six read-only tools in the default agent profile):
+Once connected to a local MCP client (25 tools in full mode including `get_annual_report`; six read-only tools in the default agent profile):
+
+- *"Generate my 2026 annual health report and save an offline web version."* → `get_annual_report(year=2026, save_html=true)`
 
 - *"How am I doing today, and how did I sleep last night?"* → `get_health_overview`
 - *"Write my weekly health report and compare it with last week."* → `get_period_report`
@@ -114,7 +128,7 @@ Use a private interactive UTF-8/ANSI terminal (SSH: request a TTY). Scan from Se
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.11"
+uv tool install --force "mi-fitness-mcp[all]==1.0.24"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -153,7 +167,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json  # Read-only privacy-saf
 mi-fitness-mcp sync --start-date 2026-01-01 -v
 ```
 
-**Diagnostics & coverage:** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 4 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, `cloud_error`, `schema_incompatible`, `database_corrupted`, `missing_tables`, and `stored_but_filtered`. Evidence separates recency (`stale` / `freshness`) from coverage (`completeness`).
+**Diagnostics & coverage:** `get_data_coverage` and `/api/coverage` accept closed `start_date`/`end_date` pairs with per-type `sync` proof and `runtime.build_commit`; 5 built-in MCP Prompts (`morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, `annual_review`) are exposed; `doctor --diagnose <type>` runs a read-only, secret-free local + cloud probe distinguishing `upstream_empty`, `parse_skipped`, `pagination_incomplete`, `cloud_error`, `schema_incompatible`, `database_corrupted`, `missing_tables`, and `stored_but_filtered`. Evidence separates recency (`stale` / `freshness`) from coverage (`completeness`).
 
 ---
 
@@ -220,8 +234,14 @@ Use `["mi-fitness-mcp", "serve", "--demo"]` to try MCP immediately with syntheti
 Both the web dashboard (powered by locally vendored `Chart.js`, zero external CDN) and the REST API run in **one FastAPI process on port `8321`**:
 
 - Dashboard UI: `http://127.0.0.1:8321/`
-- REST API: `http://127.0.0.1:8321/api/overview`, `/api/report`, `/api/export`, `/api/sync`, etc.
+- REST API: `http://127.0.0.1:8321/api/overview`, `/api/report`, `/api/annual-report`, `/api/export`, `/api/sync`, etc.
 - Interactive OpenAPI docs: `http://127.0.0.1:8321/docs`
+
+<p align="center">
+  <img src="docs/images/dashboard-overview.jpg" alt="Dashboard Overview" width="265">
+  <img src="docs/images/dashboard-sleep.jpg" alt="Dashboard Sleep Hypnogram" width="265">
+  <img src="docs/images/dashboard-insights.jpg" alt="Dashboard Insights & Annual Report" width="265">
+</p>
 
 ### Dashboard and personal baselines
 
