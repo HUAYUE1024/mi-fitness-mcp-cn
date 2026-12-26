@@ -26,11 +26,11 @@
 
 ---
 
-**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — Pinned external HTTPS origin, a proxy setup guide, QR access preflight and retry.
+**[v1.0.10](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.10) · SQLite v12** — Headless QR storage checks, reusable proxy settings, mobile fixes and consistent all-day sleep baselines.
 
-No database migration, new dependencies or re-sync are needed from 1.0.8. Restart the dashboard and reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
+No database migration, new dependencies or re-sync are needed from 1.0.9. Restart the dashboard and reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
 
-**Current auth & policy (1.0.9):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
+**Current auth & policy (1.0.10):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
 
 > **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -46,7 +46,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.9)
+## 30-second demo (v1.0.10)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -110,7 +110,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.9"
+uv tool install --force "mi-fitness-mcp[all]==1.0.10"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -119,6 +119,12 @@ mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -
 **QR sign-in behind HTTPS ([#15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)).** A 403 `Origin not allowed` happens before contacting Xiaomi. Open the reverse-proxy guide in Access, check the suggested browser origin, then confirm the real proxy peer yourself. For an isolated upstream set `MI_FITNESS_ADMIN_VIA_PROXY=1` and `MI_FITNESS_ADMIN_PROXY_IPS` to the actual proxy connection IP. Use `proxy_set_header Host $http_host;` and `proxy_set_header X-Forwarded-Proto https;` in the HTTPS-only Nginx location. Leave Origin untouched.
 
 If the proxy rewrites Host or drops the port, set `MI_FITNESS_PUBLIC_ORIGIN=https://fitness.example.org:8443` to the exact external HTTPS origin, with no path or wildcard. On trusted TLS proxy requests this pins the browser origin for sign-in instead of matching the internal address. The upstream host must still pass `MI_FITNESS_ALLOWED_HOSTS`. No CORS exception is needed. Restart the service, then enter both keys in Access. The guide and QR button use `POST /api/auth/qr/preflight` to check access without requesting a ticket. Actual QR requests always authenticate separately. If the image or poll fails, regenerate the code. Terminal unlock is local only.
+
+**Headless QR login ([#15](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/15)):** The Web service skips backends containing `keyrings.alt.file`, including at startup, to avoid interactive prompts or plaintext storage. Use a non-interactive OS store or set `MI_FITNESS_SECRET_KEY_FILE` to the absolute path of a stable, private master key. Never overwrite an existing key. Back up the original store and configuration first: switching backends does not migrate credentials. Preflight checks known backend issues and encrypted vault readability, not future writes.
+
+Copy the four non-secret proxy settings from Access into a private file outside the checkout. Supply distinct access and admin keys privately. From the updated source tree, run `uv run --extra all --env-file ~/.config/mi-fitness-mcp/dashboard.env mi-fitness-mcp dashboard --no-browser`. Custom clients can release a pending ticket with `POST /api/auth/qr/cancel` and `{"token":"<qr_token>"}` under the original access, admin and origin checks. This does not revoke a committed login.
+
+**Personal Agent:** With `sleep_scope="total"`, baselines and correlations now use `total_sleep_minutes`, not main sleep. Weekly and monthly trend text shows the actual dates covered; structured results identify granularity and bucket aggregation. Mobile sharing dismisses stale previews when switching keys or leaving the page.
 
 > **Reverse-proxy port isolation:** When running behind a reverse proxy, bind the upstream service to a dedicated loopback/internal port reachable only by the proxy so direct and proxied traffic do not share the same trusted peer; **never** enable `MI_FITNESS_TRUST_LOOPBACK=1` behind a proxy. External API keys now default to read-only (`["read"]`); triggering `/api/sync` requires explicit `"sync"` scope.
 
