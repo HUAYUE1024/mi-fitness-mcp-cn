@@ -26,11 +26,11 @@
 
 ---
 
-**[v1.0.8](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.8) · SQLite v12** — Rounding-gap dedup regression fix, mixed-tz uncertainty guards, strict legacy schema checks, 30-day `Retry-After` tracking with truncation disclosure, and bounded locks.
+**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — QR sign-in diagnostics, remote key detection, and HTTPS reverse-proxy configuration.
 
-No migration or re-sync is needed from 1.0.7 (still SQLite v12, no new dependencies). Key fixes: preserves net sleep across per-segment rounding gaps without stretching the final stage or fabricating awake/deep minutes; flags suspected mixed-timezone duplicates (≥50% overlap not meeting safe merge rules) with `overlap_uncertain` / `suspected_mixed_tz_duplicate` instead of silent double-counting; enforces `v9/v10/v11` historical required tables before upgrading; validates calendar dates (`2026-02-30`) and non-string values in `doctor` without double-counting; aligns workout upload-grace `quality`/`completeness`/`freshness` across dashboard, report, and MCP; preserves real `Retry-After` deadlines (300s single-call blocking cap, 30-day persistence cap with `retry_after_truncated=true`); skips dangling symlinks when hashing static assets; and enforces bounded POSIX/Windows `file_lock` waits.
+No database migration, new dependencies or re-sync are needed from 1.0.8. Restart the dashboard and reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
 
-**Current auth & policy (1.0.8):** Un-unlocked QR/password logins mint strictly `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
+**Current auth & policy (1.0.9):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Real Xiaomi Cloud long-term `passToken` rotation, live QR scans, and production OS keyring behavior remain unverified.
 
 > **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -46,7 +46,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.8)
+## 30-second demo (v1.0.9)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -110,7 +110,7 @@ Xiaomi's cloud protocol is unofficial and can change without notice. This projec
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.8"
+uv tool install --force "mi-fitness-mcp[all]==1.0.9"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
@@ -126,7 +126,7 @@ mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -
 
 > **Remote integration scope:** Port `8321` serves the Web dashboard and REST API, **not** Streamable HTTP MCP. MCP currently supports local stdio transport only (`mi-fitness-mcp serve`).
 
-**v1.0.3 and static-key mode:** set a strong `MI_FITNESS_API_KEY` and enter it in Access. A valid issued key is also accepted via `X-API-Key`. Non-loopback binds (including Docker) require the static key at startup. Data, docs and OpenAPI are gated even on localhost. Only on a single-user machine **without a proxy** and no static key, `MI_FITNESS_TRUST_LOOPBACK=1` opts into headerless direct loopback (default only for `--demo` or `MI_FITNESS_DEMO=1`, disabled with explicit `MI_FITNESS_TRUST_LOOPBACK=0`). Both peer and Host must be local, with no Forwarded, X-Forwarded-*, Via, X-Real-IP, CF-Connecting-IP or True-Client-IP. A headerless local proxy may look identical; never enable this exception behind one.
+**Static-key mode:** set a strong `MI_FITNESS_API_KEY` and enter it in Access. A valid issued key is also accepted via `X-API-Key`. Non-loopback binds (including Docker) require the static key at startup. Data, docs and OpenAPI are gated even on localhost. Only on a single-user machine **without a proxy** and no static key, `MI_FITNESS_TRUST_LOOPBACK=1` opts into headerless direct loopback (default only for `--demo` or `MI_FITNESS_DEMO=1`, disabled with explicit `MI_FITNESS_TRUST_LOOPBACK=0`). Both peer and Host must be local, with no Forwarded, X-Forwarded-*, Via, X-Real-IP, CF-Connecting-IP or True-Client-IP. A headerless local proxy may look identical; never enable this exception behind one.
 
 For QR, password login and key management also set a distinct random `MI_FITNESS_ADMIN_KEY` and provide `X-Admin-Key`. Management requires direct loopback or HTTPS at the app by default. CLI login needs neither header. Web password failures are limited to five per 15 minutes per worker, socket peer and account digest. Forwarded IPs are ignored; 429 includes Retry-After. Success resets the counter; challenges do not count.
 

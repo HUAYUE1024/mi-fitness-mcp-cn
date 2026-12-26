@@ -26,15 +26,15 @@
 
 ---
 
-**[v1.0.8](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.8) · SQLite v12** — 分期取整回归与混合时区去重悬崖修复、严格历史库校验、冷却截断声明与有界锁 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
+**[v1.0.9](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.9) · SQLite v12** — 扫码登录错误分流、远程权限识别、HTTPS 反代排障 · [本轮变更与迁移](CHANGELOG.md) · [登录与同步](#接入你自己的小米账号) · [个人 Agent](#personal-agentdotmusegrok-bot--gorkbot) · [区间报告](#区间报告与-personal-agent)
 
 **30 秒 demo（在本源码目录）**：`uv run --locked --extra all mi-fitness-mcp dashboard --demo`。仅使用合成数据，首次安装依赖需要网络。想直接看晨报：`uv run --locked mi-fitness-mcp brief --demo --morning`。
 
-### 升级到 1.0.8
+### 升级到 1.0.9
 
-从 1.0.7 升级不改库（仍为 SQLite v12）、无新增依赖、不必重同步。修复分期取整缺口导致重复记录吞掉净睡的回归；对无法安全合并但重叠 ≥50% 的跨时区异 ID 睡眠保留两者并标记 `overlap_uncertain` / `suspected_mixed_tz_duplicate`；严格按 `v9/v10/v11` 历史必需表校验并拒绝升级损坏旧库；`doctor` 严格校验 `2026-02-30` 等非法日历日期及 BLOB；统一运动宽限期 `quality`/`completeness`/`freshness`；`Retry-After` 保留真实期限（单次阻塞上限 300s，持久化上限 30 天，超限返回 `retry_after_truncated=true`）。
+从 1.0.8 升级无需迁移数据库（SQLite v12），无新增依赖，不必重新同步。升级后重启仪表盘并刷新页面。通过域名扫码遇到 `403 Origin not allowed` 时，请按下方[反代配置示例](#域名访问扫码报-403-怎么办)检查协议、域名和端口；升级不会替你改写代理配置。
 
-**当前接入与权限策略（1.0.8）**：未解锁浏览器扫码/密码登录默认严格签发只读 Key（`["read"]`），勾选 `#qr-grant-sync`（`grant_sync=true`）才签发 `["read", "sync"]`；本机已解锁会话继续 `issue_key=false`。无头模式须同时配置访问密钥（`MI_FITNESS_API_KEY` 或已签发 `X-API-Key`）与 `MI_FITNESS_ADMIN_KEY`（仅设后者不能访问管理/扫码接口）。库对象默认 `region="ru"` 兼容策略不变，CLI/Web 扫码默认 `"cn"`。真实小米云端长期 `passToken` 轮换、真机扫码及生产 OS keyring 仍未做实机验证。
+**当前接入与权限策略（1.0.9）**：未解锁浏览器扫码/密码登录默认严格签发只读 Key（`["read"]`），勾选 `#qr-grant-sync`（`grant_sync=true`）才签发 `["read", "sync"]`；本机已解锁会话继续 `issue_key=false`。无头模式须同时配置访问密钥（`MI_FITNESS_API_KEY` 或已签发 `X-API-Key`）与 `MI_FITNESS_ADMIN_KEY`（仅设后者不能访问管理/扫码接口）。库对象默认 `region="ru"` 兼容策略不变，CLI/Web 扫码默认 `"cn"`。真实小米云端长期 `passToken` 轮换、真机扫码及生产 OS keyring 仍未做实机验证。
 
 ### 从 1.0.4.5 及更早版本升级（SQLite v12，含 1.0.5 的 API Key 权限变更）
 
@@ -126,7 +126,7 @@ cd mi-fitness-mcp-cn && pip install -e ".[all]"
 
 > **远程接入能力边界**：当前端口 `8321` 提供 Web 仪表盘与 REST API，**暂不提供 Streamable HTTP MCP 端点**；MCP 客户端当前仅支持本地 stdio 模式（`mi-fitness-mcp serve`）。
 
-**已发布 v1.0.3 和静态密钥模式：本地 Web 访问也需要密钥。** 启动前配置 `MI_FITNESS_API_KEY`，在「接入 → 此浏览器」输入相同的访问密钥。扫码、密码登录、Key 管理另需 `MI_FITNESS_ADMIN_KEY`，两者用不同的强随机值。CLI 登录不走 Web 门禁。PowerShell 7 示例：
+**静态密钥模式：本地 Web 访问也需要密钥。** 启动前配置 `MI_FITNESS_API_KEY`，在「接入 → 此浏览器」输入相同的访问密钥。扫码、密码登录、Key 管理另需 `MI_FITNESS_ADMIN_KEY`，两者用不同的强随机值。CLI 登录不走 Web 门禁。PowerShell 7 示例：
 
 ```powershell
 $env:MI_FITNESS_API_KEY = Read-Host '输入访问密钥' -MaskInput
