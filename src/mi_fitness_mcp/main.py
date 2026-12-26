@@ -79,13 +79,17 @@ async def _check_adapter_health(adapter) -> tuple[bool, list[str], str | None]:
         await adapter.close()
 
 
+def _interactive_terminal() -> bool:
+    return bool(sys.stdin and sys.stdout and sys.stdin.isatty() and sys.stdout.isatty())
+
+
 def _open_verification(url: str | None, *, no_browser: bool) -> None:
     """Only the interactive login command may launch an official challenge page."""
     import webbrowser
 
     from mi_fitness_mcp.security import xiaomi_https_url
 
-    if not url or not sys.stdin.isatty() or not sys.stdout.isatty():
+    if not url or not _interactive_terminal():
         _fail("需要二次验证，请在本机交互终端登录，或改用扫码。")
     url = xiaomi_https_url(url)
     if not no_browser:
@@ -102,7 +106,7 @@ def _setup_with_password(args) -> None:
     import getpass
 
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import ensure_secret_storage_ready, save_default_account
+    from mi_fitness_mcp.auth import ensure_secret_storage_ready
     from mi_fitness_mcp.auth.password_login import PasswordLoginError, login_with_password
 
     explicit_region = getattr(args, "region", None)
@@ -147,15 +151,55 @@ def _setup_with_password(args) -> None:
 
     if not result.user_id or not result.pass_token:
         _fail("小米登录未返回完整凭据，请稍后重试或改用扫码")
-    adapter = MiFitnessCloudAdapter(user_id=result.user_id, pass_token=result.pass_token, region=region)
+    _verify_and_save_login(result.user_id, result.pass_token, region)
+
+
+def _verify_and_save_login(user_id: str, pass_token: str, region: str) -> None:
+    import asyncio
+
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+    from mi_fitness_mcp.auth import save_default_account
+
+    adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=region)
     connected, _, _ = asyncio.run(_check_adapter_health(adapter))
-    if not connected or adapter.user_id != result.user_id or not adapter.pass_token:
+    if not connected or adapter.user_id != user_id or not adapter.pass_token:
         _fail("未验证运动健康服务会话，原登录未替换", adapter.last_error)
     try:
-        save_default_account(result.user_id, adapter.pass_token, region)
+        save_default_account(user_id, adapter.pass_token, region)
     except (RuntimeError, OSError) as exc:
         _fail(f"保存凭据失败：{exc}")
     print(f"✅ 已连接运动健康服务，配置已保存（区域: {region}），未同步健康数据。")
+
+
+def _setup_with_qr(args) -> None:
+    import asyncio
+
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import KNOWN_REGIONS
+    from mi_fitness_mcp.auth import ensure_secret_storage_ready
+    from mi_fitness_mcp.auth.qr_login import QRLoginError
+    from mi_fitness_mcp.security import WEB_CREDENTIALS
+
+    if not _interactive_terminal() or os.getenv("TERM") == "dumb":
+        _fail("扫码需要支持 ANSI 的交互终端，不要重定向输入输出。SSH 请使用 ssh -t。")
+    region = (args.region or "cn").strip().lower()
+    if region not in KNOWN_REGIONS:
+        _fail("扫码区域必须是 cn/de/i2/ru/sg/us 之一")
+    from mi_fitness_mcp.auth.terminal_qr import scan
+
+    marker = WEB_CREDENTIALS.set(True)
+    try:
+        try:
+            ensure_secret_storage_ready()
+        except RuntimeError as exc:
+            _fail(str(exc))
+        print(f"正在获取二维码（{region}）。在手机「设置 → 小米账号」扫码确认后，将替换本机默认登录，不会同步数据。")
+        try:
+            user_id, pass_token = asyncio.run(scan(region, allow_unconfirmed_region=getattr(args, "allow_unconfirmed_region", False)))
+        except QRLoginError as exc:
+            _fail(str(exc))
+        _verify_and_save_login(user_id, pass_token, region)
+    finally:
+        WEB_CREDENTIALS.reset(marker)
 
 
 def cmd_login(args):
@@ -166,9 +210,29 @@ def cmd_setup(args):
     from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import save_default_account
 
-    if getattr(args, "username", None) or getattr(args, "password_login", False):
-        _setup_with_password(args)
-        return
+    password_login = getattr(args, "username", None) is not None or getattr(args, "password_login", False)
+    qr = getattr(args, "qr", False)
+    token_login = args.user_id is not None or args.pass_token is not None
+    if qr and (password_login or token_login):
+        _fail("--qr 不能与账号密码或 passToken 参数混用")
+    if getattr(args, "allow_unconfirmed_region", False) and not qr:
+        _fail("--allow-unconfirmed-region 仅用于 setup --qr")
+    if qr:
+        return _setup_with_qr(args)
+    if password_login:
+        return _setup_with_password(args)
+    if not token_login and not args.mode and _interactive_terminal():
+        print(f"{PROGRAM_NAME} - 配置向导\n1. 终端扫码（推荐，默认 cn，其他区域请用 --region）\n2. 账号密码\n3. 已有 user_id 和 passToken")
+        try:
+            method = input("登录方式 [1]： ").strip() or "1"
+        except EOFError:
+            _fail("输入已中止")
+        if method == "1":
+            return _setup_with_qr(args)
+        if method == "2":
+            return _setup_with_password(args)
+        if method != "3":
+            _fail("请选择 1、2 或 3")
 
     if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
         user_id, pass_token = args.user_id.strip(), args.pass_token.strip()
@@ -189,7 +253,10 @@ def cmd_setup(args):
         region = MiFitnessCloudAdapter.normalize_region(raw_region)
     if not user_id or not pass_token:
         _fail("必须提供 user_id 和 passToken")
-    save_default_account(user_id, pass_token, region)
+    try:
+        save_default_account(user_id, pass_token, region)
+    except RuntimeError as exc:
+        _fail(f"保存凭据失败：{exc}")
     print(f"✅ 配置已保存（User ID: {user_id}，区域: {region}）")
     print(f"   下一步：{PROGRAM_NAME} doctor  验证连通性")
 
@@ -197,7 +264,6 @@ def cmd_setup(args):
 def _run_doctor_diagnose(args) -> None:
     import asyncio
 
-    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
     from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.config import Config, get_config_path, load_config
     from mi_fitness_mcp.security import clear_vault_cache
@@ -243,6 +309,8 @@ def _run_doctor_diagnose(args) -> None:
             tz = config.timezone
             region = config.region
             if user_id and pass_token and config.region.strip():
+                from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
                 adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
                 adapter.http_timeout = config.http_timeout_seconds
                 adapter.request_retries = config.request_retries
@@ -321,6 +389,11 @@ def _run_doctor_diagnose(args) -> None:
     print("\n说明：诊断结果仅含计数、日期、时区与错误类别，不含 Cookie、passToken、账号 ID 或原始记录。")
 
 
+def _timezone_hint(region: str, zone: str) -> None:
+    if region == "cn" and zone == "UTC":
+        print("ℹ️  提示：区域为 cn 但报表时区仍为 UTC；北京时间 00:00–08:00 的睡眠/步数可能被判定为未来日期。建议配置 MI_FITNESS_TIMEZONE=Asia/Shanghai 或 config.json 中的 timezone。")
+
+
 def cmd_doctor(args):
     if getattr(args, "diagnose", None):
         _run_doctor_diagnose(args)
@@ -329,10 +402,7 @@ def cmd_doctor(args):
     import sqlite3
 
     from mi_fitness_mcp import build_commit
-    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import load_default_account
     from mi_fitness_mcp.config import get_config_path, load_config
-    from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
     from mi_fitness_mcp.storage import SCHEMA_VERSION
     from mi_fitness_mcp.storage.migrations import pending_credential_migrations
 
@@ -341,6 +411,8 @@ def cmd_doctor(args):
     print(f"构建提交：{build_commit()}  目标数据库版本：v{SCHEMA_VERSION}")
     if not offline:
         from urllib.request import getproxies
+
+        from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
 
         try:
             asyncio.run(build_async_http_client().aclose())
@@ -360,9 +432,13 @@ def cmd_doctor(args):
         if offline:
             config = load_config(initialize=False)
         else:
+            from mi_fitness_mcp.auth import load_default_account
+
             config, user_id, pass_token = load_default_account()
         with reporting_time(config.timezone):
-            print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}，报表时区 {timezone_name()}）")
+            tz_label = timezone_name()
+            print(f"✅ 配置已加载（模式 {config.mode}，区域 {config.region}，报表时区 {tz_label}）")
+            _timezone_hint(config.region, tz_label)
         db_path = config.database_path.expanduser()
         print(f"\n数据库： {db_path}")
         if db_path.exists():
@@ -393,6 +469,8 @@ def cmd_doctor(args):
             if not config.region.strip():
                 _fail("请先配置账号区域，再检查连接。")
             print("✅ 已找到 Mi Fitness 凭据")
+            from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
             adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
             connected, data_types, _ = asyncio.run(_check_adapter_health(adapter))
             if not connected:
@@ -400,6 +478,17 @@ def cmd_doctor(args):
             print("   连接状态： ✅ 已连接")
             print(f"   可请求的数据类型（不代表所选日期有记录）： {', '.join(data_types)}")
         else:
+            from mi_fitness_mcp.auth import load_mi_fitness_token
+            from mi_fitness_mcp.security import secret_vault_configured
+
+            if config.mode == "mi_fitness_cloud" and secret_vault_configured():
+                try:
+                    load_mi_fitness_token(strict=True)
+                except Exception as exc:
+                    _fail(
+                        f"加密凭据库读取失败（{type(exc).__name__}）",
+                        "请核对 MI_FITNESS_SECRET_KEY / MI_FITNESS_SECRET_KEY_FILE 主密钥、文件权限与 secrets.enc。",
+                    )
             _fail("未找到 Mi Fitness 凭据", f"请运行： {PROGRAM_NAME} login")
     except Exception as e:
         _fail(f"诊断失败：{type(e).__name__}", "请检查配置文件、数据库和凭据库是否可用。")
@@ -420,6 +509,9 @@ async def cmd_sync_async(args):
         _fail("服务尚未配置", f"请运行： {PROGRAM_NAME} setup")
     if not user_id or not pass_token:
         _fail("未找到 Mi Fitness 凭据", f"请运行： {PROGRAM_NAME} setup")
+    if args.end_date is None:
+        print(f"同步截至 {_today()}（报表时区 {timezone_name()}）")
+        _timezone_hint(config.region, timezone_name())
 
     adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=config.region)
     adapter.http_timeout = config.http_timeout_seconds
@@ -553,23 +645,38 @@ def _arrow(change):
 
 def cmd_brief(args):
     """Portable aggregate-only JSON. Do not serialize the account label or the entire context."""
+    from mi_fitness_mcp.security import WEB_CREDENTIALS
     from mi_fitness_mcp.storage import DatabaseNotReadyError
 
+    marker = WEB_CREDENTIALS.set(WEB_CREDENTIALS.get() or not _interactive_terminal())
     try:
         service, _ = _open_service(args, read_only=True)
         with contextlib.closing(service.db):
             _print_brief(args, service)
     except DatabaseNotReadyError as exc:
         _fail(str(exc))
+    finally:
+        WEB_CREDENTIALS.reset(marker)
+
+
+def _brief_coverage(ev: dict) -> dict:
+    return {k: v for k, v in ev["coverage"].items()
+            if k in ("missing_days", "in_progress_days", "future_days", "complete_days",
+                     "denominator_days", "grace_days", "provisional_recorded_days")}
 
 
 def _print_brief(args, service):
     header = {"schema": "mi-fitness.brief.v1", "source": "demo" if args.demo else "local",
               "generated_at": local_now().isoformat(timespec="seconds"), "timezone": timezone_name()}
+    sleep_scope = getattr(args, "sleep_scope", "main") or "main"
     if args.morning:
         from mi_fitness_mcp.storage import validate_date
 
+        if sleep_scope != "main":
+            raise ValueError("晨报仅支持主睡眠；全天睡眠请用 brief --days 1 --metrics sleep --sleep-scope total")
         anchor = datetime.fromisoformat(validate_date(args.end_date if args.end_date is not None else _today(), "end_date")).date()
+        if anchor.isoformat() > _today():
+            raise ValueError("晨报日期不能晚于今天")
         if anchor.toordinal() < 32:
             raise ValueError("晨报需要此前 30 天的日期范围")
         yesterday = (anchor - timedelta(days=1)).isoformat()
@@ -586,7 +693,8 @@ def _print_brief(args, service):
                 ev = result["evidence"][name]
                 metrics[HEALTH_CONTEXT_METRICS[name][0]] = {
                     **item, "date": day, "baseline_period": result["baseline_period"],
-                    "missing_days": int(item["observed_days"] == 0),  # One expected reading per morning metric.
+                    **_brief_coverage(ev),
+                    **({"sleep_scope": "main"} if name == "sleep" else {}),
                     **{key: ev[key] for key in ("quality", "data_through", "staleness_days", "stale")},
                 }
             anomalies.extend({**item, "date": day} for item in result["anomalies"])
@@ -603,19 +711,35 @@ def _print_brief(args, service):
         start_date=args.start_date, end_date=args.end_date,
         days=7 if args.start_date is None and args.days is None else args.days,
         metrics=args.metrics or ["steps", "sleep"], compare="none", detail="summary",
+        sleep_scope=sleep_scope,
     )
     metrics = {}
     for name, entry in context["metrics"].items():
         statistic = HEALTH_CONTEXT_METRICS[name][0]
+        ev = context["evidence"][name]
+        extra: dict = {}
+        if name == "sleep":
+            if "sleep_scope" in ev:
+                extra["sleep_scope"] = ev["sleep_scope"]
+            stages = "total_stage_days" if sleep_scope == "total" else "stage_nights"
+            if stages in ev:
+                extra[stages] = ev[stages]
+            if sleep_scope == "main" and ev.get("avg_total_sleep_minutes") is not None:
+                extra["avg_total_sleep_minutes"] = ev["avg_total_sleep_minutes"]
+            elif sleep_scope == "total" and ev.get("avg_main_sleep_minutes") is not None:
+                extra["avg_main_sleep_minutes"] = ev["avg_main_sleep_minutes"]
+        elif name == "workouts":
+            kcal_fc = ev.get("fields", {}).get("workout_kcal", {}).get("field_coverage")
+            if isinstance(kcal_fc, dict) and kcal_fc.get("missing_records"):
+                extra["workout_kcal_field_coverage"] = kcal_fc
         metrics[statistic] = {
             "value": entry["value"],
             **{k: entry[k] for k in ("aggregation", "weighting", "source")
                if k in entry and name in ("sleep", "workouts", "heart_rate")},
-            **{k: v for k, v in context["evidence"][name]["coverage"].items()
-               if k in ("in_progress_days", "future_days", "complete_days", "denominator_days", "grace_days",
-                        "provisional_recorded_days")},
-            **{k: v for k, v in context["evidence"][name].items() if k == "note"},
-            **{k: entry[k] for k in ("unit", "observed_days", "missing_days", "data_through", "quality", "stale", "staleness_days")},
+            **_brief_coverage(ev),
+            **{k: v for k, v in ev.items() if k == "note"},
+            **extra,
+            **{k: entry[k] for k in ("unit", "observed_days", "data_through", "quality", "stale", "staleness_days")},
         }
     _print_json({
         **header,
@@ -811,6 +935,8 @@ def _ensure_allowed_hosts_for_bind(host: str) -> None:
         print("警告：已启用反代管理。可信代理须终止 TLS、保留外部 Host 或配置 MI_FITNESS_PUBLIC_ORIGIN，"
               "覆盖 X-Forwarded-Proto: https，"
               "限制 MI_FITNESS_ADMIN_PROXY_IPS 并禁止公网访问 HTTP 回源端口。", file=sys.stderr)
+        if not (os.environ.get("MI_FITNESS_API_KEY", "").strip() and os.environ.get("MI_FITNESS_ADMIN_KEY", "").strip()):
+            print("警告：反代模式下请同时配置 MI_FITNESS_API_KEY 和 MI_FITNESS_ADMIN_KEY，否则远程管理/扫码请求会被拒绝。", file=sys.stderr)
     if host in LOOPBACK:
         from mi_fitness_mcp.api._context import local_dashboard_token
 
@@ -889,6 +1015,7 @@ def cmd_dashboard(args):
         host in LOOPBACK
         and not is_demo
         and not explicit_keys
+        and os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") != "1"
         and os.getenv("MI_FITNESS_DASHBOARD_NO_SESSION") != "1"
     )
     session_token = enable_local_dashboard_session() if use_session else None
@@ -960,7 +1087,9 @@ def build_parser() -> argparse.ArgumentParser:
     login.add_argument("--no-browser", action="store_true", help="二次验证时仅在交互终端显示官方链接")
     login.set_defaults(func=cmd_login)
 
-    setup = sub.add_parser("setup", help="配置小米账号凭据（支持 passToken 或账号密码登录）")
+    setup = sub.add_parser("setup", help="配置小米账号（终端扫码、账号密码或已有 passToken）")
+    setup.add_argument("--qr", action="store_true", help="在本机交互终端直接扫码登录（默认区域 cn）")
+    setup.add_argument("--allow-unconfirmed-region", action="store_true", help="仅 --qr：允许未知票据区域，仍拒绝明确冲突")
     setup.add_argument("--mode", choices=["mi_fitness_cloud"], help="配置模式")
     setup.add_argument("--user-id", help="Mi Fitness user ID")
     setup.add_argument("--pass-token", help="Mi Fitness passToken")
@@ -1004,6 +1133,8 @@ def build_parser() -> argparse.ArgumentParser:
     span.add_argument("--start-date", help="起始日期（YYYY-MM-DD，含）")
     brief.add_argument("--end-date", help="截止日期（YYYY-MM-DD），默认今天")
     brief.add_argument("--metrics", nargs="+", choices=list(HEALTH_CONTEXT_METRICS))
+    brief.add_argument("--sleep-scope", choices=["main", "total"], default="main",
+                       help="睡眠口径：main（主睡眠，默认）或 total（全天总睡眠，含小睡与未知分类）；晨报仅支持 main")
     brief.add_argument("--demo", action="store_true", help="使用合成演示数据")
     brief.set_defaults(func=cmd_brief)
 

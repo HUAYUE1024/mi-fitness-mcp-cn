@@ -70,6 +70,9 @@ _BASE_SECURITY_HEADERS = (
 _ASSET_VERSION_RE = re.compile(r"^[a-f0-9]{12}$")
 _STATIC_VERSION_LOCK = threading.Lock()
 _STATIC_VERSION_CACHE: tuple[tuple[tuple[str, int, int, int, int], ...], str, str] | None = None
+_DEFAULT_WEB_ASSETS_DIR = WEB_ASSETS_DIR
+_INSTALLED_PACKAGE_REVISION = (PACKAGE_DIR / "_revision.txt").is_file()
+_INSTALLED_STATIC_VERSION: str | None = None
 _HTML_TEMPLATE_LOCK = threading.Lock()
 _HTML_TEMPLATE_CACHE: tuple[tuple[int, int, int] | None, bytes] | None = None
 _FILE_ETAG_CACHE: dict[tuple[str, int, int, int], str] = {}
@@ -77,7 +80,14 @@ _FILE_ETAG_CACHE: dict[tuple[str, int, int, int], str] = {}
 
 def _static_version_and_sig() -> str:
     """Compute a content-hash version bound to build_commit + all static files (thread-safe, TOCTOU-resilient)."""
-    global _STATIC_VERSION_CACHE
+    global _STATIC_VERSION_CACHE, _INSTALLED_STATIC_VERSION
+    if (
+        _INSTALLED_PACKAGE_REVISION
+        and WEB_ASSETS_DIR == _DEFAULT_WEB_ASSETS_DIR
+        and _STATIC_VERSION_CACHE is not None
+        and _INSTALLED_STATIC_VERSION is not None
+    ):
+        return _INSTALLED_STATIC_VERSION
     static_dir = WEB_ASSETS_DIR / "static"
     commit = build_commit() or __version__
     if not static_dir.is_dir():
@@ -106,6 +116,8 @@ def _static_version_and_sig() -> str:
             racy = any(0 <= now_ns - max(e[2], e[3]) < 1_000_000_000 for e in sig)
             cached = _STATIC_VERSION_CACHE
             if not racy and cached is not None and cached[0] == sig and cached[1] == commit:
+                if _INSTALLED_PACKAGE_REVISION and WEB_ASSETS_DIR == _DEFAULT_WEB_ASSETS_DIR:
+                    _INSTALLED_STATIC_VERSION = cached[2]
                 return cached[2]
             h = hashlib.sha256()
             h.update(f"{__version__}:{commit}\n".encode())
@@ -130,6 +142,8 @@ def _static_version_and_sig() -> str:
                 continue
             digest = h.hexdigest()[:12]
             _STATIC_VERSION_CACHE = (sig, commit, digest)
+            if _INSTALLED_PACKAGE_REVISION and WEB_ASSETS_DIR == _DEFAULT_WEB_ASSETS_DIR:
+                _INSTALLED_STATIC_VERSION = digest
             return digest
         cached = _STATIC_VERSION_CACHE
         if cached is not None and cached[1] == commit:
@@ -209,21 +223,39 @@ app.add_middleware(
 )
 
 
+_EARLY_SECURITY_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+}
+
+
+def _is_cross_site_fetch(headers: Headers) -> bool:
+    return any(
+        value.strip().lower() in ("cross-site", "same-site")
+        for value in headers.getlist("sec-fetch-site")
+    )
+
+
 def _allowed_origin(scope, host: str, public_origin: str = "") -> bool:
     headers = Headers(scope=scope)
     origins = headers.getlist("origin")
     if not origins:
-        return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
+        return not _is_cross_site_fetch(headers)
     if len(origins) != 1:
         return False
     trusted = _trusted_tls_proxy(Request(scope))
     scheme = "https" if trusted else scope["scheme"]
     authority = host.strip().lower().removesuffix(":443" if scheme == "https" else ":80")
+    if ":" in authority and not authority.startswith("[") and authority.count(":") >= 2:
+        authority = f"[{authority}]"
     # A trusted terminator may rewrite Host. Pin *instead of* also accepting its internal address.
     expected = public_origin if trusted and public_origin else f"{scheme}://{authority}"
     if origins[0] == expected:
-        return headers.get("sec-fetch-site") not in ("cross-site", "same-site")
-    if trusted and public_origin and scope["path"].startswith("/api/auth/"):
+        return not _is_cross_site_fetch(headers)
+    # Never allow cross-origin access to auth endpoints via CORS regardless of public_origin.
+    if scope["path"].startswith("/api/auth/"):
         return False
     return origins[0] in _CORS_ORIGINS and (
         scope["method"] == "OPTIONS" or bool(headers.get("x-api-key"))
@@ -252,7 +284,11 @@ class LocalSecurityMiddleware:
             return
         hosts = [v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"host"]
         if len(hosts) != 1:
-            await JSONResponse({"detail": "Host not allowed"}, status_code=403)(scope, receive, send)
+            await JSONResponse(
+                {"detail": "Host not allowed"},
+                status_code=403,
+                headers=_EARLY_SECURITY_HEADERS,
+            )(scope, receive, send)
             return
         host = hosts[0]
         path = scope.get("path", "")
@@ -261,16 +297,20 @@ class LocalSecurityMiddleware:
             method == "GET" and path == "/healthz" and host_allowed(host, LOOPBACK_HOSTS)
         )
         if not is_loopback_healthz and not host_allowed(host, self.allowed_hosts):
-            await JSONResponse({
-                "detail": "Host not allowed",
-                "hint": "请核对访问域名与 MI_FITNESS_ALLOWED_HOSTS（只填主机名，不带协议或端口）。",
-            }, status_code=403)(scope, receive, send)
+            await JSONResponse(
+                {
+                    "detail": "Host not allowed",
+                    "hint": "请核对访问域名与 MI_FITNESS_ALLOWED_HOSTS（只填主机名，不带协议或端口）。",
+                },
+                status_code=403,
+                headers=_EARLY_SECURITY_HEADERS,
+            )(scope, receive, send)
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
         if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host, self.public_origin):
             request = Request(scope)
-            if request.headers.get("sec-fetch-site") in ("cross-site", "same-site"):
+            if _is_cross_site_fetch(request.headers):
                 hint = "请直接打开仪表盘，从同一来源操作，不要在其他站点内嵌或跨站调用。"
             elif _trusted_tls_proxy(request):
                 hint = ("请核对 MI_FITNESS_PUBLIC_ORIGIN 与浏览器地址的协议、域名和端口。"
@@ -279,7 +319,11 @@ class LocalSecurityMiddleware:
             else:
                 hint = ("请从同源页面操作。HTTPS 反代需覆盖 X-Forwarded-Proto: https，"
                         "核对 MI_FITNESS_ADMIN_VIA_PROXY 和 MI_FITNESS_ADMIN_PROXY_IPS。")
-            await JSONResponse({"detail": "Origin not allowed", "hint": hint}, status_code=403)(scope, receive, send)
+            await JSONResponse(
+                {"detail": "Origin not allowed", "hint": hint},
+                status_code=403,
+                headers=_EARLY_SECURITY_HEADERS,
+            )(scope, receive, send)
             return
 
         # FastAPI's built-in schema and documentation routes skip global dependencies.

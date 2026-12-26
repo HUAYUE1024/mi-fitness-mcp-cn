@@ -11,11 +11,13 @@ import logging
 from mi_fitness_mcp import config as config_store
 from mi_fitness_mcp.security import (
     SERVICE_NAME,
+    WEB_CREDENTIALS,
     delete_secrets,
     load_secret,
     load_secrets,
     secret_vault_configured,
     store_secrets,
+    web_keyring_problem,
 )
 
 _DEFAULT_LOAD_SECRET = load_secret
@@ -33,6 +35,8 @@ def _secret_storage_error_message() -> str:
             "Failed to access the encrypted secret vault. "
             "Verify MI_FITNESS_SECRET_KEY / MI_FITNESS_SECRET_KEY_FILE is non-empty and matches any existing vault."
         )
+    if WEB_CREDENTIALS.get() and (problem := web_keyring_problem()):
+        return problem
     return (
         "No OS keyring backend is available (e.g. headless Linux or Docker). "
         "Set MI_FITNESS_SECRET_KEY or MI_FITNESS_SECRET_KEY_FILE to enable "

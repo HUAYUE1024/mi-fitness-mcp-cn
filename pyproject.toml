@@ -40,6 +40,7 @@ dependencies = [
     "httpx[socks]>=0.28.1",
     "cryptography>=42.0.0",
     "platformdirs>=4.0.0",
+    "pillow>=12.0.0",
     "keyring>=25.0.0",
     "tzdata>=2024.1",
 ]

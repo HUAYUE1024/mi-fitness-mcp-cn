@@ -389,6 +389,37 @@ def test_morning_brief_wake_date_and_missing_night(capsys, brief_demo):
         assert entry["missing_days"] == 1
 
 
+def test_morning_brief_open_wake_day_is_not_missing(capsys, tmp_path, monkeypatch, brief_demo):
+    monkeypatch.setattr(demo_module, "demo_database", lambda: Database(tmp_path / "empty.db"))
+    result = json.loads(run(capsys, "brief", "--demo", "--morning"))
+    sleep = result["metrics"]["avg_sleep_minutes"]
+    assert sleep["value"] is None and sleep["observed_days"] == sleep["missing_days"] == 0
+    assert sleep["in_progress_days"] == 1 and sleep["denominator_days"] == 0
+    assert sleep["sleep_scope"] == "main" and not result["morning"]["anomalies"]
+    assert result["metrics"]["avg_daily_steps"]["missing_days"] == 1
+
+
+@pytest.mark.parametrize("extra", [("--sleep-scope", "total"), ("--end-date", "2026-12-21", "--metrics", "steps")])
+def test_morning_brief_rejects_unsupported_scope_or_future_anchor(capsys, brief_demo, extra):
+    with pytest.raises(SystemExit) as exc:
+        run(capsys, "brief", "--demo", "--morning", *extra)
+    assert exc.value.code == 1 and "晨报" in capsys.readouterr().out
+
+
+def test_brief_unattended_does_not_prompt_for_credentials(capsys, tmp_path, monkeypatch):
+    from mi_fitness_mcp.security import WEB_CREDENTIALS
+
+    def account(*, local_only):
+        assert local_only and WEB_CREDENTIALS.get()
+        return SimpleNamespace(timezone="UTC", database_path=tmp_path / "absent.db"), "fixture", None
+
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_default_account", account)
+    monkeypatch.setattr(cli_module, "_interactive_terminal", lambda: False)
+    with pytest.raises(SystemExit):
+        run(capsys, "brief")
+    assert not WEB_CREDENTIALS.get()
+
+
 def test_brief_calendar_and_invalid_zone(capsys, monkeypatch):
     monkeypatch.setenv("MI_FITNESS_TIMEZONE", "America/Los_Angeles")
     brief = json.loads(run(capsys, "brief", "--demo", "--days", "1", "--metrics", "steps"))

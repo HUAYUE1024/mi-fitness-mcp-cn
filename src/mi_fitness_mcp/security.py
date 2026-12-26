@@ -15,6 +15,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import ipaddress
 import json
 import logging
 import os
@@ -27,6 +28,7 @@ from collections.abc import Iterable, Iterator
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -96,15 +98,38 @@ def _valid_port(port: str) -> bool:
     return 0 < len(port) <= 5 and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
 
 
+def normalize_peer_ip(raw: str | None) -> str | None:
+    """Canonicalize an IPv4/IPv6 peer IP (strips brackets, unwraps ::ffff: IPv4-mapped addresses)."""
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.startswith("[") and text.endswith("]"):
+        text = text[1:-1].strip()
+    try:
+        addr = ipaddress.ip_address(text)
+    except ValueError:
+        return None
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped is not None:
+        addr = addr.ipv4_mapped
+    return str(addr)
+
+
+def is_loopback_ip(raw: str | None) -> bool:
+    """True when the socket peer is IPv4 or IPv6 loopback (including ::ffff:127.0.0.1)."""
+    return normalize_peer_ip(raw) in ("127.0.0.1", "::1")
+
+
 def host_allowed(host: str | None, allowed_hosts: set[str]) -> bool:
     """Verify the HTTP Host header against the allowlist (validates optional port and IPv6)."""
-    if "*" in allowed_hosts:
-        return True
     if not host:
         return False
     h = host.strip().lower()
     if not h or any(c.isspace() for c in h):
         return False
+    if "*" in allowed_hosts:
+        return True
     if h.startswith("["):
         end = h.find("]")
         if end == -1:
@@ -150,10 +175,38 @@ def public_origin_from_env() -> str:
     return f"https://{host}" + (f":{int(port)}" if port and int(port) != 443 else "")
 
 
+def _normalize_cors_origin(raw: str) -> str | None:
+    candidate = raw.strip()
+    if not candidate:
+        return None
+    parts = urlsplit(candidate)
+    scheme = parts.scheme.lower()
+    if scheme not in ("http", "https") or parts.username or parts.password or parts.query or parts.fragment:
+        return None
+    if parts.path not in ("", "/"):
+        return None
+    host = (parts.hostname or "").lower()
+    if not host:
+        return None
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    default_port = 443 if scheme == "https" else 80
+    suffix = f":{port}" if port is not None and port != default_port else ""
+    return f"{scheme}://{host}{suffix}"
+
+
 def cors_origins_from_env() -> list[str]:
-    """Only explicit origins, never a wildcard or an opaque origin."""
+    """Only explicit canonical origins, never a wildcard or an opaque origin."""
     origins = os.environ.get("MI_FITNESS_CORS_ORIGINS", "").split(",")
-    return [o.strip() for o in origins if o.strip().startswith(("http://", "https://"))]
+    normalized: list[str] = []
+    for item in origins:
+        if (origin := _normalize_cors_origin(item)) and origin not in normalized:
+            normalized.append(origin)
+    return normalized
 
 
 class ProxyConfigurationError(ValueError):
@@ -179,8 +232,8 @@ def _vault_passphrase() -> bytes | None:
     key_file = os.environ.get("MI_FITNESS_SECRET_KEY_FILE", "").strip()
     if key_file:
         text = Path(key_file).read_text(encoding="utf-8").strip()
-        if text:
-            return text.encode("utf-8")
+        # Fail closed when an explicit key file is empty instead of falling back to another env var.
+        return text.encode("utf-8") if text else None
     raw = os.environ.get("MI_FITNESS_SECRET_KEY", "").strip()
     return raw.encode("utf-8") if raw else None
 
@@ -278,11 +331,9 @@ def file_lock(lock_path: Path, *, wait: bool = True, timeout: float = 5.0) -> It
                     msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
                     break
                 except OSError as exc:
-                    if not wait:
-                        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
-                            raise FileLockBusyError("File lock is held") from exc
+                    if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EDEADLK, None):
                         raise
-                    if time.monotonic() >= deadline:
+                    if not wait or time.monotonic() >= deadline:
                         raise FileLockBusyError("File lock is held") from exc
                     time.sleep(0.05)
             try:
@@ -381,26 +432,116 @@ def _write_vault(passphrase: bytes, secrets_map: dict[str, str]) -> None:
         raise
 
 
+def _unwrap_keyring_backends(root: Any) -> list[Any]:
+    """Recursively unwrap ChainedKeyring (.backends) and wrapper (.keyring) backends."""
+    found: list[Any] = []
+    seen: set[int] = set()
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        children: list[Any] = []
+        raw_backends = getattr(current, "backends", None)
+        if isinstance(raw_backends, (list, tuple)):
+            children.extend(raw_backends)
+        inner = getattr(current, "keyring", None)
+        if inner is not None and inner is not current:
+            children.append(inner)
+        if children:
+            stack.extend(reversed(children))
+        else:
+            found.append(current)
+    return found
+
+
+def _is_plaintext_backend(backend: Any) -> bool:
+    cls = type(backend).__name__.lower()
+    return "plaintext" in cls
+
+
+def _is_interactive_third_party_module(mod: str) -> bool:
+    return (
+        mod == "keyrings.alt"
+        or mod.startswith("keyrings.alt.")
+        or mod == "keyrings.cryptfile"
+        or mod.startswith("keyrings.cryptfile.")
+    )
+
+
+def _secret_service_locked_problem(backend: Any) -> str | None:
+    """Check SecretService lock state without invoking unlock() or prompting a GUI dialog."""
+    if type(backend).__module__ != "keyring.backends.SecretService" or type(backend).__name__ != "Keyring":
+        return None
+    try:
+        import secretstorage
+
+        bus = secretstorage.dbus_init()
+        try:
+            # get_default_collection() creates a missing collection and can prompt.
+            if hasattr(backend, "preferred_collection"):
+                collection = secretstorage.Collection(bus, backend.preferred_collection)
+            else:
+                collection = secretstorage.Collection(bus)
+            if collection.is_locked():
+                return (
+                    "系统 Secret Service 凭据库已锁定，非交互会话无法弹窗解锁。"
+                    "请解锁桌面钥匙串，或配置 MI_FITNESS_SECRET_KEY_FILE 后重启。"
+                )
+        finally:
+            with contextlib.suppress(Exception):
+                bus.close()
+    except Exception:
+        return (
+            "系统 Secret Service 凭据库当前不可用。"
+            "无桌面服务请配置 MI_FITNESS_SECRET_KEY_FILE 后重启，再检查扫码权限。"
+        )
+    return None
+
+
+def _plaintext_keyring_problem(keyring_mod: Any) -> str | None:
+    try:
+        backends = _unwrap_keyring_backends(keyring_mod.get_keyring())
+    except Exception:
+        return None
+    if any(_is_plaintext_backend(b) for b in backends):
+        return (
+            "检测到明文 keyring 后端（PlaintextKeyring），已拒绝以防凭据明文落盘。"
+            "请配置 MI_FITNESS_SECRET_KEY_FILE 或使用系统安全凭据库。"
+        )
+    return None
+
+
 def web_keyring_problem() -> str | None:
-    """Detect known unusable Web backends without reading or writing a credential."""
+    """Detect known unusable Web/non-interactive backends without reading or writing a credential."""
     try:
         import keyring
 
-        backend = keyring.get_keyring()
-        # A chained lookup may fall through to the file backend for a new account.
-        modules = {type(b).__module__ for b in getattr(backend, "backends", [backend])}
+        backends = _unwrap_keyring_backends(keyring.get_keyring())
     except Exception:
-        modules = set()
-    if "keyrings.alt.file" in modules:
-        return "keyrings.alt 文件后端可能等待终端密码或使用明文。请配置 MI_FITNESS_SECRET_KEY_FILE 或非交互系统凭据库后重启。"
+        backends = []
+    if any(_is_plaintext_backend(b) for b in backends):
+        return (
+            "检测到明文 keyring 后端（PlaintextKeyring），已拒绝以防凭据明文落盘。"
+            "请配置 MI_FITNESS_SECRET_KEY_FILE 或使用系统安全凭据库后重启。"
+        )
+    modules = {type(b).__module__ for b in backends}
+    if any(_is_interactive_third_party_module(m) for m in modules):
+        return "keyrings.alt / cryptfile 文件后端可能等待终端密码或使用明文。请配置 MI_FITNESS_SECRET_KEY_FILE 或非交互系统凭据库后重启。"
     if not modules or modules <= {"keyring.backends.fail", "keyring.backends.null"}:
         return "没有可用的系统 keyring。无桌面服务请配置 MI_FITNESS_SECRET_KEY_FILE 并重启，再检查扫码权限。"
+    for b in backends:
+        if locked_msg := _secret_service_locked_problem(b):
+            return locked_msg
     return None
 
 
 def _system_keyring():
     import keyring
 
+    if plaintext_problem := _plaintext_keyring_problem(keyring):
+        raise RuntimeError(plaintext_problem)
     if WEB_CREDENTIALS.get() and (problem := web_keyring_problem()):
         raise RuntimeError(problem)
     return keyring
@@ -471,9 +612,10 @@ def load_secrets(accounts: Iterable[str], *, strict: bool = False) -> dict[str, 
             with _VAULT_LOCK, _vault_file_lock(_vault_path()):
                 data = _read_vault(passphrase)
                 return {account: data.get(account) for account in targets}
-        except Exception:
+        except Exception as exc:
             if strict:
                 raise
+            logger.warning("Failed to read encrypted secret vault (%s)", type(exc).__name__)
             return dict.fromkeys(targets)
     try:
         keyring = _system_keyring()
@@ -554,3 +696,8 @@ def load_api_key_secret(api_key: str) -> str | None:
 
 def delete_api_key_secret(api_key: str) -> None:
     delete_secret(_account_for(api_key))
+
+
+def delete_api_key_secrets(api_keys: Iterable[str]) -> None:
+    """Batch-delete multiple API key secrets in a single vault lock/write."""
+    delete_secrets(_account_for(k) for k in api_keys)

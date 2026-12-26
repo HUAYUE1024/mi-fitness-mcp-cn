@@ -24,6 +24,7 @@ import httpx
 from mi_fitness_mcp.adapters.mi_fitness_cloud import XIAOMI_USER_AGENT
 from mi_fitness_mcp.config import config_lock, load_config, save_config
 from mi_fitness_mcp.security import (
+    FileLockBusyError,
     ProxyConfigurationError,
     build_async_http_client,
     xiaomi_https_url,
@@ -131,7 +132,15 @@ async def login_with_password(
     cleaned_user, raw_password = _validate_inputs(username, password)
     pw_hash = hashlib.md5(raw_password.encode("utf-8")).hexdigest().upper()
     del raw_password, password
-    device_id = await asyncio.to_thread(_login_device_id)
+    try:
+        device_id = await asyncio.to_thread(_login_device_id)
+    except (FileLockBusyError, OSError, ValueError) as exc:
+        logger.warning("Failed to read or initialize login_device_id (%s)", type(exc).__name__)
+        raise PasswordLoginError(
+            "本机配置不可读写或配置锁忙，请检查配置目录权限后重试",
+            code="config_error",
+            status_code=503,
+        ) from None
 
     client_timeout = httpx.Timeout(
         connect=min(5.0, timeout),

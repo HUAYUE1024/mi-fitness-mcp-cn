@@ -919,7 +919,7 @@ def test_overview_uses_the_date_in_its_cache_key(client, monkeypatch):
 def test_qr_client_has_the_same_user_agent_as_the_adapter(monkeypatch):
     monkeypatch.setattr(auth_routes, "build_async_http_client", lambda **kw: kw)
     assert auth_routes._get_qr_http_client({"device_id": "synthetic"})["headers"] == {
-        "User-Agent": auth_routes.XIAOMI_USER_AGENT,
+        "User-Agent": auth_routes.qr_login.XIAOMI_USER_AGENT,
     }
 
 
@@ -947,7 +947,7 @@ def test_qr_start_rejects_invalid_expiry_before_fetching_png(client, monkeypatch
     monkeypatch.setattr(client.app.state, "demo", False)
 
     async def get(url, **_):
-        assert url == auth_routes.LOGIN_URL_ENDPOINT
+        assert url == auth_routes.qr_login.LOGIN_URL_ENDPOINT
         return httpx.Response(200, json={
             "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll",
             "dc": "cn", "timeout": timeout,

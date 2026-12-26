@@ -48,6 +48,7 @@ from mi_fitness_mcp.storage.migrations import (
 )
 
 logger = logging.getLogger(__name__)
+_DEFAULT_DELETE_API_KEY_SECRET = delete_api_key_secret
 MAX_USER_CONTEXTS = 64
 API_KEY_SECRET_TTL_SECONDS = 300.0
 LAST_USED_TOUCH_INTERVAL_SECONDS = 60.0
@@ -447,6 +448,32 @@ def _make_rotation_handler(
                         expected is None or cur_creds is None or cur_creds[1] in (expected, new_token)
                     ):
                         state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
+        elif expected_old_token is not None:
+            # Best-effort CAS update if a non-default key rotated a passToken shared with the default account.
+            expected_def = default_predecessor or expected_old_token
+            with state.context_lock:
+                cur_def_creds = getattr(state, "default_credentials", None)
+                matches_default = (
+                    cur_def_creds is not None
+                    and cur_def_creds[0] == new_uid
+                    and cur_def_creds[2] == ctx.region
+                    and cur_def_creds[1] in (expected_def, new_token)
+                )
+            if matches_default:
+                try:
+                    if persist_default_token_rotation(new_uid, new_token, expected_old_token=expected_def):
+                        default_predecessor = new_token
+                        with state.context_lock:
+                            cur_creds = getattr(state, "default_credentials", None)
+                            if (
+                                cur_creds is not None
+                                and cur_creds[0] == new_uid
+                                and cur_creds[2] == ctx.region
+                                and cur_creds[1] in (expected_def, new_token)
+                            ):
+                                state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
+                except Exception as exc:
+                    logger.warning("Sibling default credential persistence failed (%s)", type(exc).__name__)
 
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
         def _run_locked() -> bool:
@@ -480,8 +507,9 @@ def _make_rotation_handler(
                     try:
                         # Never use a cached secret to authorize overwriting a newer vault value.
                         current = load_api_key_secret(kid)
-                        if not is_bound and current != expected_old_token and current != new_token:
-                            # Rotate cold siblings only when they share the exact old token;
+                        allowed_cold = predecessors.get(kid, (expected_old_token,))
+                        if not is_bound and current != new_token and current not in allowed_cold:
+                            # Rotate cold siblings only when they share the exact old token (or our own prior partial attempt);
                             # never disturb independent login sessions or newer tokens.
                             continue
                         has_target = True
@@ -595,8 +623,14 @@ def _migrate_key_secrets(db: Database) -> None:
         revoked = [r["key"] for r in conn.execute("SELECT key FROM api_keys WHERE revoked = 1")]
         conn.commit()
         finish_secret_cleanup(conn)
-    for key in revoked:
-        delete_api_key_secret(key)
+    if revoked:
+        from mi_fitness_mcp.security import delete_api_key_secrets
+
+        if delete_api_key_secret is _DEFAULT_DELETE_API_KEY_SECRET:
+            delete_api_key_secrets(revoked)
+        else:
+            for key in revoked:
+                delete_api_key_secret(key)
 
 
 @asynccontextmanager
@@ -709,9 +743,11 @@ def _secret_equals(provided: str | None, expected: str | None) -> bool:
 
 
 def _direct_local(request: Request) -> bool:
+    from mi_fitness_mcp.security import is_loopback_ip
+
     return (
         request.client is not None
-        and request.client.host in ("127.0.0.1", "::1")
+        and is_loopback_ip(request.client.host)
         and host_allowed(request.headers.get("host", ""), LOOPBACK_HOSTS)
         and not any(
             name.startswith("x-forwarded-") or name in {
@@ -787,14 +823,17 @@ def _resolve_context(request: Request) -> UserContext:
         if row is None or row["revoked"]:
             raise HTTPException(status_code=401, detail="Invalid API key")
         identifier = row["key"]
-        # passToken 优先读内存短 TTL 缓存 → 系统 keyring → DB 降级列
+        # passToken 优先读内存短 TTL 缓存 → 系统 keyring → DB 降级列（禁止负缓存空凭据）
         secret_cache: TTLCache | None = getattr(state, "secret_cache", None)
+        pass_token = ""
         if secret_cache is not None:
-            pass_token = secret_cache.get_or_set(
-                identifier,
-                lambda: load_api_key_secret(identifier) or row["pass_token"],
-                API_KEY_SECRET_TTL_SECONDS,
-            )
+            hit, cached = secret_cache.get(identifier)
+            if hit and cached:
+                pass_token = cached
+            else:
+                pass_token = load_api_key_secret(identifier) or row["pass_token"]
+                if pass_token:
+                    secret_cache.set(identifier, pass_token, API_KEY_SECRET_TTL_SECONDS)
         else:
             pass_token = load_api_key_secret(identifier) or row["pass_token"]
         if not pass_token:
@@ -802,8 +841,9 @@ def _resolve_context(request: Request) -> UserContext:
         cache_key = _context_cache_key(row["user_id"], pass_token, row["region"])
         with state.context_lock:
             ctx = state.contexts.get(cache_key)
-        if ctx is None:
-            # Serialize a cache miss's publication against revocation, without
+            already_bound = ctx is not None and identifier in ctx.bound_key_ids
+        if ctx is None or not already_bound:
+            # Serialize a cache miss or new key binding against revocation, without
             # reading credentials or SQLite under the context-map lock.
             with state.db._write_lock:
                 current = state.db.api_key_row(header)
@@ -824,8 +864,9 @@ def _resolve_context(request: Request) -> UserContext:
                             _attach_rotation_handler(ctx.adapter, state, state.db, ctx)
                         state.contexts[cache_key] = ctx
                         _evict_excess_contexts_locked(state)
+                    else:
+                        ctx.bound_key_ids.add(identifier)
         with state.context_lock:
-            ctx.bound_key_ids.add(identifier)
             if isinstance(state.contexts, OrderedDict) and state.contexts.get(cache_key) is ctx:
                 state.contexts.move_to_end(cache_key)
             now_mono = time.monotonic()
@@ -840,7 +881,7 @@ def _resolve_context(request: Request) -> UserContext:
         if should_touch:
             with state.db._write_connection() as conn:
                 conn.execute(
-                    "UPDATE api_keys SET last_used_at = ? WHERE key = ?",
+                    "UPDATE api_keys SET last_used_at = ? WHERE key = ? AND revoked = 0",
                     (datetime.now(UTC).isoformat(), identifier),
                 )
     if ctx is None or ctx.query_service is None:
@@ -849,12 +890,20 @@ def _resolve_context(request: Request) -> UserContext:
 
 
 def _trusted_tls_proxy(request: Request) -> bool:
+    from mi_fitness_mcp.security import normalize_peer_ip
+
     if os.getenv("MI_FITNESS_ADMIN_VIA_PROXY") != "1" or request.client is None:
         return False
+    peer = normalize_peer_ip(request.client.host)
+    if peer is None:
+        return False
     # Match the socket peer, never a forwarded client IP. Require a single rewritten scheme.
-    peers = os.getenv("MI_FITNESS_ADMIN_PROXY_IPS", "127.0.0.1,::1").split(",")
-    return (request.client.host in {ip.strip() for ip in peers if ip.strip()}
-            and [v.lower() for v in request.headers.getlist("x-forwarded-proto")] == ["https"])
+    raw_peers = os.getenv("MI_FITNESS_ADMIN_PROXY_IPS", "127.0.0.1,::1").split(",")
+    allowed_peers = {p for raw in raw_peers if (p := normalize_peer_ip(raw)) is not None}
+    return (
+        peer in allowed_peers
+        and [v.lower() for v in request.headers.getlist("x-forwarded-proto")] == ["https"]
+    )
 
 
 def _require_admin(request: Request) -> None:
