@@ -413,6 +413,7 @@ def test_qr_first_login_e2e_readonly_and_grant_sync(client, db, monkeypatch, tmp
     from mi_fitness_mcp.services.sync_service import SyncService
 
     monkeypatch.setattr(config_mod, "get_config_path", lambda: tmp_path / "cfg.json")
+    monkeypatch.setattr("keyring.get_keyring", lambda: object())
     secret_cfg: dict[str, str] = {}
     monkeypatch.setattr(auth_mod, "store_secrets", lambda d: (secret_cfg.update(d) or True))
     monkeypatch.setattr(auth_mod, "load_secret", lambda k, *, strict=False: secret_cfg.get(k))

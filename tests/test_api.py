@@ -45,6 +45,9 @@ def local_test_access(monkeypatch):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY", raising=False)
+    monkeypatch.delenv("MI_FITNESS_SECRET_KEY_FILE", raising=False)
+    monkeypatch.setattr("keyring.get_keyring", lambda: SimpleNamespace())
     monkeypatch.setattr(auth_routes, "_login_device_id", lambda: "A" * 16)
     db_path = tmp_path / "api.db"
     generate_demo_data(Database(db_path), days=30)
@@ -939,6 +942,22 @@ def test_qr_start_rejects_invalid_provider_responses(client, monkeypatch, respon
     assert not client.app.state.qr_sessions
 
 
+@pytest.mark.parametrize("timeout", [0, False, 1.5, "0", 3601])
+def test_qr_start_rejects_invalid_expiry_before_fetching_png(client, monkeypatch, timeout):
+    monkeypatch.setattr(client.app.state, "demo", False)
+
+    async def get(url, **_):
+        assert url == auth_routes.LOGIN_URL_ENDPOINT
+        return httpx.Response(200, json={
+            "qr": "https://account.xiaomi.com/image", "lp": "https://account.xiaomi.com/poll",
+            "dc": "cn", "timeout": timeout,
+        })
+
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    assert client.post("/api/auth/qr/start").status_code == 502
+    assert not client.app.state.qr_sessions
+
+
 def test_qr_image_failure_is_distinct_from_ticket_failure(client, monkeypatch):
     monkeypatch.setattr(client.app.state, "demo", False)
 
@@ -969,6 +988,28 @@ def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch):
     assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 502
 
 
+@pytest.mark.parametrize("payload", [
+    {"code": 0, "userId": "private-id"},
+    {"code": 0, "userId": "private-id", "passToken": "  "},
+    {"code": 0, "passToken": "private-token"},
+    {"code": False, "userId": "private-id", "passToken": "private-token"},
+])
+def test_qr_incomplete_confirmation_never_reports_login(client, monkeypatch, payload):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    seed_qr_session(state)
+
+    async def get(*_, **__):
+        return httpx.Response(200, json=payload)
+
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    path = "/api/auth/qr/poll?token=fixture"
+    r = client.get(path)
+    assert r.status_code == 502 and "private" not in r.text
+    assert client.get(path).json() == {"status": "expired"}
+    assert "lp" not in state.qr_sessions["fixture"]
+
+
 @pytest.mark.parametrize("save_fails", [False, True])
 def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(client, monkeypatch, save_fails):
     state = client.app.state
@@ -992,6 +1033,7 @@ def test_first_qr_sets_up_default_account_without_losing_key_on_config_failure(c
     monkeypatch.setattr(config_module, "save_config", persist)
     response = client.get("/api/auth/qr/poll", params={"token": "fixture"})
     assert response.status_code == 200 and response.json()["api_key"].startswith("mif_sk_")
+    assert client.post("/api/auth/qr/cancel", json={"token": "fixture"}).json() == {"status": "confirmed"}
     assert saved[0][:2] == ("mi_fitness_cloud", "sg") and "worker" in saved[0][2].lower()
     if save_fails:
         assert state.default_context is None and state.config.mode == "not_configured"
@@ -1363,10 +1405,84 @@ def test_password_login_endpoint_guards_success_and_challenges(client, monkeypat
     assert r_big.status_code == 200 and r_big.headers.get("content-encoding") != "gzip"
 
 
+@pytest.mark.parametrize("backend", ["keyring.backends.fail", "keyring.backends.null", "keyrings.alt.file"])
+def test_qr_rejects_unavailable_or_interactive_store_before_ticket(client, monkeypatch, backend):
+    monkeypatch.setattr(client.app.state, "demo", False)
+    candidate = type("Keyring", (), {"__module__": backend})()
+    if backend == "keyrings.alt.file":
+        candidate = SimpleNamespace(backends=[SimpleNamespace(), candidate])
+    monkeypatch.setattr("keyring.get_keyring", lambda: candidate)
+    monkeypatch.setattr("keyring.get_password", lambda *_: pytest.fail("interactive credential read"))
+    monkeypatch.setattr(auth_routes, "_login_device_id", lambda: pytest.fail("unexpected ticket request"))
+    for action in ("preflight", "start"):
+        response = client.post("/api/auth/qr/" + action)
+        assert response.status_code == 503 and "MI_FITNESS_SECRET_KEY_FILE" in response.json()["detail"]
+    assert not client.app.state.qr_sessions
+
+
+def test_web_startup_with_existing_account_never_prompts_in_terminal(tmp_path, monkeypatch):
+    for name in ("MI_FITNESS_SECRET_KEY", "MI_FITNESS_SECRET_KEY_FILE", "MI_FITNESS_API_KEY", "MI_FITNESS_DEMO"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "test-admin")
+    monkeypatch.setattr(config_module, "get_config_path", lambda: tmp_path / "config.json")
+    config = Config(mode="mi_fitness_cloud", database_path=tmp_path / "api.db", logs_path=tmp_path / "logs")
+    monkeypatch.setattr(config_module, "load_config", lambda **_: config)
+    backend = type("Keyring", (), {"__module__": "keyrings.alt.file"})()
+    monkeypatch.setattr("keyring.get_keyring", lambda: backend)
+    calls = []
+    monkeypatch.setattr("keyring.get_password", lambda *_: calls.append("read"))
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as c:
+        response = c.post("/api/auth/qr/preflight", headers={"X-Admin-Key": "test-admin"})
+        assert response.status_code == 503
+    assert not calls
+    # A separate CLI session can still access the original store.
+    auth.load_default_account()
+    assert calls
+
+
+def test_qr_preflight_checks_vault_without_saving_a_probe(client, monkeypatch, tmp_path):
+    from mi_fitness_mcp.security import store_secret
+
+    monkeypatch.setattr(client.app.state, "demo", False)
+    monkeypatch.setattr("keyring.get_keyring", lambda: pytest.fail("should prefer configured vault"))
+    key_file = tmp_path / "private-name"
+    vault = tmp_path / "secrets.enc"
+    monkeypatch.setenv("MI_FITNESS_SECRET_KEY_FILE", str(key_file))
+    monkeypatch.setenv("MI_FITNESS_SECRET_VAULT", str(vault))
+    path = "/api/auth/qr/preflight"
+    assert client.post(path).status_code == 503
+    key_file.write_text("fixture", encoding="utf-8")
+    assert client.post(path).json()["ready"] and not vault.exists()
+    assert store_secret("fixture", "private-content")
+    saved = vault.read_bytes()
+    key_file.write_text("wrong-key", encoding="utf-8")
+    result = client.post(path)
+    assert result.status_code == 503 and "private" not in result.text and "wrong-key" not in result.text
+    assert vault.read_bytes() == saved
+
+
+def test_expired_browser_key_does_not_block_unlocked_dashboard_qr(client, monkeypatch):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    key = auth_routes._create_key_record(state.db, "fixture", "fixture", "cn", "qr-login")
+    headers = {"X-API-Key": key}
+    monkeypatch.setattr(api_context, "_has_valid_dashboard_session", lambda _: True)
+    session = "/api/auth/session"
+    assert client.get(session, headers=headers).json()["stale_api_key"] is False
+    with state.db._write_connection() as conn:
+        conn.execute("UPDATE api_keys SET expires_at='2000-01-01T00:00:00Z'")
+    assert client.post("/api/auth/qr/preflight", headers=headers).status_code == 401
+    assert client.get(session, headers=headers).json()["stale_api_key"] is True
+    assert client.post("/api/auth/qr/preflight").json()["ready"] is True
+    monkeypatch.setattr(api_context, "_has_valid_dashboard_session", lambda _: False)
+    assert client.get(session, headers=headers).json()["stale_api_key"] is False
+
+
 def test_local_is_not_admin_and_browser_origin_enforced(client, monkeypatch):
     monkeypatch.delenv("MI_FITNESS_ADMIN_KEY")
     assert client.get("/api/auth/keys").status_code == 403
     assert client.post("/api/auth/qr/start").status_code == 403
+    assert client.post("/api/auth/qr/cancel", json={"token": "fixture"}).status_code == 403
     for headers in (
         {"Origin": "null"},
         {"Origin": "http://127.0.0.1:3000"},
@@ -1581,9 +1697,18 @@ def test_qr_ticket_region_and_session_cookies(client, monkeypatch):
         assert client.get("/api/auth/qr/poll", params={"token": token}).json()["status"] == "waiting"
     assert len(clients) == 3 and clients[1] is not clients[2]
     assert len(seen) == 2 and all("ticket=demo" in cookie for cookie in seen)
+    cancel = "/api/auth/qr/cancel"
+    assert client.post(cancel, json={"token": token}, headers={"Origin": "null"}).status_code == 403
+    assert len(state.qr_sessions) == 2
+    for _ in range(2):
+        assert client.post(cancel, json={"token": token}).json() == {"status": "expired"}
+    assert token not in state.qr_sessions and len(state.qr_sessions) == 1
+    assert clients[2].is_closed and not clients[1].is_closed
+    assert client.get(data["qr_image"]).status_code == 404
 
 
-async def test_qr_poll_single_inflight(monkeypatch):
+@pytest.mark.parametrize("end", ["waiting", "cancel", "expire"])
+async def test_qr_poll_single_inflight(monkeypatch, end):
     started, finish = asyncio.Event(), asyncio.Event()
     calls = []
 
@@ -1591,7 +1716,9 @@ async def test_qr_poll_single_inflight(monkeypatch):
         calls.append(1)
         started.set()
         await finish.wait()
-        return httpx.Response(200, json={"code": 1})
+        if end == "waiting":
+            return httpx.Response(200, json={"code": 1})
+        return httpx.Response(200, json={"code": 0, "userId": "test", "passToken": "test"})
 
     state = SimpleNamespace(demo=False, qr_sessions={})
     seed_qr_session(state)
@@ -1602,9 +1729,15 @@ async def test_qr_poll_single_inflight(monkeypatch):
         await asyncio.wait_for(started.wait(), 2)
         assert await asyncio.wait_for(auth_routes.qr_poll("fixture", req), 2) == {"status": "waiting"}
         assert calls == [1]
+        if end == "cancel":
+            assert await auth_routes.qr_cancel(req, "fixture") == {"status": "expired"}
+            assert not state.qr_sessions
+        elif end == "expire":
+            state.qr_sessions["fixture"]["expires_at_mono"] = time.monotonic() - 1
     finally:
         finish.set()
-        await task
+        result = await task
+    assert result == {"status": "waiting" if end == "waiting" else "expired"}
 
 
 def test_qr_proxy_error_has_no_credentials(client, monkeypatch):

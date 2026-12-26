@@ -38,6 +38,7 @@ from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.reporting import reporting_time, timezone_name
 from mi_fitness_mcp.security import (
     LOOPBACK_HOSTS,
+    WEB_CREDENTIALS,
     cors_origins_from_env,
     default_allowed_hosts,
     host_allowed,
@@ -238,6 +239,14 @@ class LocalSecurityMiddleware:
         self.public_origin = public_origin_from_env()
 
     async def __call__(self, scope, receive, send):
+        # Include lifespan: an existing account may be read before the first HTTP request.
+        marker = WEB_CREDENTIALS.set(True)
+        try:
+            await self._dispatch(scope, receive, send)
+        finally:
+            WEB_CREDENTIALS.reset(marker)
+
+    async def _dispatch(self, scope, receive, send):
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return

@@ -12,7 +12,7 @@ const ENDPOINTS = [
   ['POST', '/api/auth/token-login', 'userId + passToken 验证并直接登录'], ['POST', '/api/auth/login', '小米账号密码登录'],
 ];
 const ui = {
-  loginRun: 0, tokenLoginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrRun: 0, seq: 0,
+  loginRun: 0, tokenLoginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrToken: null, qrRun: 0, seq: 0,
   loginNotice: null, qrNotice: null, region: null, session: null,
   mcpClient: 'claude', mcpAgent: true, mcpSync: false, mcpDemo: false,
 };
@@ -121,14 +121,24 @@ function proxyGuide() {
     <summary>HTTPS 反代配置向导</summary>
     <p>1. ${https ? `检测到 ${origin}。请先核实这是你管理的外部地址。` : '请先用正式 HTTPS 域名打开仪表盘，或改用本机直连。'}</p>
     <p>2. 仅允许可信代理访问回源端口。代理须覆盖单个 X-Forwarded-Proto: https，不要改写 Origin。应用环境示例：</p>
-    <pre>MI_FITNESS_PUBLIC_ORIGIN=${https ? origin : 'https://fitness.example.org'}
+    <pre data-proxy-config>MI_FITNESS_PUBLIC_ORIGIN=${https ? origin : 'https://fitness.example.org'}
 MI_FITNESS_ALLOWED_HOSTS=127.0.0.1,localhost,${https ? hostname : 'fitness.example.org'}
 MI_FITNESS_ADMIN_VIA_PROXY=1
 MI_FITNESS_ADMIN_PROXY_IPS=127.0.0.1</pre>
     <p>示例假设同机回源。请核实实际代理连接 IP 和回源 Host，不要信任客户端转发的地址。</p>
-    <p>3. 在服务端配置独立的 MI_FITNESS_API_KEY 和 MI_FITNESS_ADMIN_KEY，重启后在「此浏览器」分别填写。检查仅验证本地权限，不向小米取票。</p>
+    ${https ? html`<button type="button" class="btn btn-sm" data-copy-proxy>复制反代配置（不含密钥）</button>` : ''}
+    <p>3. 使用 uv 时，可将上面四行保存到仓库外的 dashboard.env。单独配置 MI_FITNESS_API_KEY 和 MI_FITNESS_ADMIN_KEY，重启后在「此浏览器」分别填写。</p>
+    <pre>uv run --extra all --env-file ~/.config/mi-fitness-mcp/dashboard.env mi-fitness-mcp dashboard --no-browser</pre>
+    <p>4. 无桌面或终端提示设置 keyring 密码？请在服务端配置 MI_FITNESS_SECRET_KEY_FILE 指向只允许服务账号读取的固定主密钥文件，再重启。已有凭据请先备份，不要覆盖原密钥。检查不向小米取票。</p>
     <button type="button" class="btn btn-sm" data-qr-check>检查扫码权限</button>
   </details>`;
+}
+
+async function cancelQrTicket(token) {
+  const res = await post('/api/auth/qr/cancel', { token });
+  if (res.raw?.status === 'issuing' || res.raw?.status === 'confirmed') {
+    toast('扫码确认已提交，关闭窗口不会撤销登录。请检查当前账号和已签发的 Key。', 'info');
+  }
 }
 
 function qrAccessError(res) {
@@ -203,6 +213,8 @@ export default {
   init(root) {
     bindRegionPickers(root, (nextRegion) => { ui.region = nextRegion; });
     on(root, 'click', '[data-qr]', (e, button) => this.startQr(root, button));
+    on(root, 'click', '[data-copy-proxy]', () =>
+      copy(root.querySelector('[data-proxy-config]').textContent, '已复制四项反代配置，不含任何密钥'));
     on(root, 'click', '[data-qr-check]', (e, button) => this.startQr(root, button, true));
     on(root, 'click', '[data-qr-compat-retry]', (e, button) => {
       const compat = root.querySelector?.('#qr-compat');
@@ -462,16 +474,20 @@ export default {
       if (!check.ok || check.raw?.ready !== true) {
         setQrNotice(root, { blocked: true, message: qrAccessError(check) });
         const guide = root.querySelector?.('#qr-guide');
-        if (guide && check.raw?.detail === 'Origin not allowed') guide.open = true;
+        if (guide && (check.raw?.detail === 'Origin not allowed' || check.status === 503)) guide.open = true;
         return;
       }
       if (checkOnly) {
         const mode = check.raw.transport === 'trusted_proxy' ? '已识别可信 HTTPS 反代' : '已验证直连';
-        setQrNotice(root, { checked: true, message: `${mode}，扫码权限检查通过，尚未取票。` });
+        setQrNotice(root, { checked: true, message: `${mode}，扫码权限与凭据库预检通过，尚未取票。` });
         return;
       }
       const res = await post('/api/auth/qr/start', {}, params);
-      if (runId !== ui.qrRun || !root.isConnected) return;
+      const { qr_token: token, expires_in: ttl, login_url: url } = res.raw || {};
+      if (runId !== ui.qrRun || !root.isConnected) {
+        if (res.ok && token) void cancelQrTicket(token);
+        return;
+      }
       if (res.status === 401 || res.status === 403) {
         setQrNotice(root, { blocked: true, message: qrAccessError(res) });
         return;
@@ -482,17 +498,19 @@ export default {
         else root.querySelector?.('#pw-user')?.focus?.();
         return;
       }
-      const { qr_token: token, expires_in: ttl, login_url: url } = res.raw || {};
       if (!res.ok || !token || !Number.isInteger(ttl) || ttl <= 0) {
+        if (res.ok && token) void cancelQrTicket(token);
         const message = res.error?.startsWith('已取票') ? res.error : `扫码取票失败：${res.error || '返回的票据不完整'}`;
         setQrNotice(root, { blocked: true, retry: true, message });
         return;
       }
       setQrNotice(root, null);
       setLoginNotice(root, null);
-      let left = ttl;
+      ui.qrToken = token;
+      const deadline = Date.now() + ttl * 1000;
+      let polling = false;
       const m = modal(html`<h2 class="card-title" style="margin-bottom:4px">扫码登录</h2>
-        <p class="muted" id="qr-msg" style="margin-bottom:16px">${res.raw.region_verified === false
+        <p class="muted" id="qr-msg" role="status" style="margin-bottom:16px">${res.raw.region_verified === false
           ? '票据区域未确认。请核对账号区域，扫码后还需验证运动健康服务会话。' : ''}手机打开「设置 / 小米账号」扫一扫，在手机上确认。</p>
         <div class="qr-frame"><img id="qr-img" alt="登录二维码" width="220" height="220" style="display:block"></div>
         <div style="display:flex;justify-content:space-between;align-items:center;color:var(--text-3);font-size:12.5px;margin-bottom:16px"><span id="qr-left" class="num"></span>${url ? html`<button class="btn btn-ghost btn-sm" data-copy-url>复制登录链接</button>` : ''}</div>
@@ -517,52 +535,72 @@ export default {
       }
       if (runId !== ui.qrRun || !m.el.isConnected) return;
       if (url) m.el.querySelector('[data-copy-url]')?.addEventListener('click', () => copy(url, '登录链接已复制'));
-      const finish = (message) => {
-        this.stopQr();
+      const hideTicket = (message) => {
         m.el.querySelector('#qr-msg').textContent = message;
         const frame = m.el.querySelector('.qr-frame');
         if (frame) frame.hidden = true;
         const copyUrl = m.el.querySelector('[data-copy-url]');
         if (copyUrl) copyUrl.hidden = true;
         m.el.querySelector('#qr-left').textContent = '';
+      };
+      const finish = (message) => {
+        this.stopQr();
+        hideTicket(message);
         const retry = m.el.querySelector('[data-qr-again]');
         if (retry) {
           retry.hidden = false;
           retry.addEventListener('click', () => { m.close(); this.startQr(root, trigger); }, { once: true });
         }
       };
-      const paint = () => { const el = m.el.querySelector('#qr-left'); if (el) el.textContent = `有效期剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`; };
-      paint();
-      ui.tick = setInterval(() => {
-        left -= 1;
-        paint();
-        if (left <= 0) finish('二维码已过期，请重新生成。');
-      }, 1000);
+      const expired = '二维码已过期，请重新生成。';
+      const paint = () => {
+        const left = Math.ceil((deadline - Date.now()) / 1000);
+        if (left <= 0) {
+          // A final long poll may still return the only copy of the new key.
+          if (polling) hideTicket('正在等待最后一次扫码确认…');
+          else finish(expired);
+          return;
+        }
+        m.el.querySelector('#qr-left').textContent = `有效期剩余 ${Math.floor(left / 60)}:${String(left % 60).padStart(2, '0')}`;
+      };
       const pollNext = async () => {
         if (runId !== ui.qrRun || !m.el.isConnected) return;
+        if (Date.now() >= deadline) return finish(expired);
+        polling = true;
         const r = await get('/api/auth/qr/poll', { token });
+        polling = false;
         if (runId !== ui.qrRun || !m.el.isConnected) return;
         if (r.ok && r.raw?.status === 'confirmed') {
+          ui.qrToken = null;
+          if (!r.raw.logged_in && !r.raw.api_key) {
+            return finish('扫码已确认，但本页未收到登录结果。请先检查接入状态或已签发的 Key。');
+          }
           this.stopQr();
           setLoginNotice(root, null);
           m.close();
           if (r.raw.logged_in && !r.raw.api_key) {
             await completeDirectLogin(root, { userId: r.raw.user_id, region: r.raw.region || region }, this);
-          } else if (r.raw.api_key) {
-            this.reveal(root, r.raw.api_key, true, Array.isArray(r.raw.scopes) && r.raw.scopes.includes('sync'));
           } else {
-            toast(r.raw.note || '已确认，但没有拿到凭据', 'info', '扫码完成');
-            this.load(root);
+            this.reveal(root, r.raw.api_key, true, Array.isArray(r.raw.scopes) && r.raw.scopes.includes('sync'));
           }
           return;
         }
-        if (r.raw?.status === 'expired' || r.status === 404) return finish('二维码已过期，请重新生成。');
+        if (r.raw?.status === 'expired' || r.status === 404) {
+          ui.qrToken = null;
+          return finish(expired);
+        }
         if (!r.ok || r.raw?.status !== 'waiting') {
+          if (r.status === 503 && /凭据|keyring/i.test(r.error)) {
+            return finish(`登录保存失败：${r.error}`);
+          }
           return finish(`扫码轮询失败：${r.error || '未收到有效状态'}`);
         }
+        if (Date.now() >= deadline) return finish(expired);
         ui.timer = setTimeout(pollNext, 1000);
       };
       ui.timer = setTimeout(pollNext, 1000);
+      ui.tick = setInterval(paint, 1000);
+      paint();
     });
   },
 
@@ -571,6 +609,10 @@ export default {
     clearTimeout(ui.timer);
     clearInterval(ui.tick);
     ui.timer = ui.tick = null;
+    if (ui.qrToken) {
+      void cancelQrTicket(ui.qrToken);
+      ui.qrToken = null;
+    }
     if (ui.qrUrl) {
       URL.revokeObjectURL(ui.qrUrl);
       ui.qrUrl = null;

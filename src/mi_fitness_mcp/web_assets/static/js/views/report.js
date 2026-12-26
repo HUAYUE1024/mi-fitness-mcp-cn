@@ -246,7 +246,7 @@ export function briefText(brief) {
 
 function previewBrief(r, metric) {
   const choices = [...Object.values(CHARTS), ['avg_resting_heart_rate', '静息心率'], ['workout_kcal', '运动消耗']];
-  const { el } = modal(html`
+  const { el, close } = modal(html`
     <div class="brief-body">
       <div class="brief-head"><h2 class="card-title">给 Agent</h2>
         <select class="select" data-format aria-label="摘要格式">
@@ -264,7 +264,10 @@ function previewBrief(r, metric) {
       <textarea class="report-preview" readonly aria-label="摘要预览"></textarea>
     </div>
     <div class="actions"><button class="btn" data-close>关闭</button>
-      <button class="btn btn-primary" data-copy-brief>复制摘要</button></div>`);
+      <button class="btn btn-primary" data-copy-brief>复制摘要</button></div>`, {
+    onClose: () => document.removeEventListener('auth-changed', close),
+  });
+  document.addEventListener('auth-changed', close);
   el.classList.add('brief-modal');
   const preview = el.querySelector('textarea'), button = el.querySelector('[data-copy-brief]');
   const format = el.querySelector('[data-format]');

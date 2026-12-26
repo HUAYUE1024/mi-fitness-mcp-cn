@@ -107,8 +107,14 @@ function browserKey(name, openStorage) {
   return { get, set };
 }
 
-export const { get: getKey, set: setKey } = browserKey('mi_fitness_api_key', () => globalThis.localStorage);
+const API_KEY_STORAGE = 'mi_fitness_api_key';
+export const { get: getKey, set: setKey } = browserKey(API_KEY_STORAGE, () => globalThis.localStorage);
 export const { get: getAdminKey, set: setAdminKey } = browserKey('mi_fitness_admin_key', () => globalThis.sessionStorage);
+
+// Other tabs share the API key, but not the current report or pending requests.
+globalThis.addEventListener?.('storage', event => {
+  if (event.key === API_KEY_STORAGE || event.key === null) location.reload();
+});
 
 function keyHeaders(path) {
   const headers = {};
@@ -177,6 +183,7 @@ export async function request(method, path, { body, params, signal, cache } = {}
         body: body === undefined ? undefined : JSON.stringify(body),
       };
       if (signal) init.signal = signal;
+      if (path === '/api/auth/qr/cancel') init.keepalive = true;
       const res = await fetch(url, init);
       status = res.status;
       const serverAssetVer = res.headers?.get?.('X-Asset-Version');

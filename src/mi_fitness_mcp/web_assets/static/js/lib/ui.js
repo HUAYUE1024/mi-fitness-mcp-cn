@@ -51,16 +51,20 @@ export function modal(content, { onClose } = {}) {
     closed = true;
     scrim.remove();
     document.removeEventListener('keydown', onKey);
+    globalThis.removeEventListener?.('hashchange', close);
+    globalThis.removeEventListener?.('pagehide', close);
     prev?.focus?.();
     onClose?.();
   };
+  const focusables = () => [...dlg.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
+    .filter(el => !el.closest?.('[hidden]'));
   const onKey = (e) => {
     if (e.key === 'Escape') {
       close();
       return;
     }
     if (e.key === 'Tab' && dlg.querySelectorAll) {
-      const focusable = [...dlg.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')];
+      const focusable = focusables();
       if (!focusable.length) return;
       const first = focusable[0], last = focusable.at(-1);
       if (dlg.contains && !dlg.contains(document.activeElement)) {
@@ -78,8 +82,10 @@ export function modal(content, { onClose } = {}) {
   scrim.addEventListener('mousedown', (e) => { if (e.target === scrim) close(); });
   dlg.addEventListener('click', (e) => { if (e.target.closest('[data-close]')) close(); });
   document.addEventListener('keydown', onKey);
+  globalThis.addEventListener?.('hashchange', close);
+  globalThis.addEventListener?.('pagehide', close);
   document.body.append(scrim);
-  dlg.querySelector('input, button')?.focus();
+  if (dlg.querySelectorAll) focusables()[0]?.focus({ preventScroll: true });
   return { el: dlg, close };
 }
 

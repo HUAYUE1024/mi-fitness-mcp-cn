@@ -643,7 +643,15 @@ def test_admin_key_memory_override_survives_session_storage_write_failures(tmp_p
           headers.push(opts.headers);
           return new Response('{"data":[]}');
         };
+        let reloads = 0, storageChanged;
+        globalThis.location = { reload() { reloads++; } };
+        globalThis.addEventListener = (type, fn) => { if (type === 'storage') storageChanged = fn; };
         const { get, getAdminKey, setAdminKey } = await import('./js/lib/api.js');
+        storageChanged({key: 'mi_fitness_range'});
+        assert.equal(reloads, 0);
+        storageChanged({key: 'mi_fitness_api_key'});
+        storageChanged({key: null});
+        assert.equal(reloads, 2);
         setAdminKey('adm-mem');
         setAdminKey('adm-mem');
         assert.equal(getAdminKey(), 'adm-mem');
@@ -946,7 +954,9 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         let clearedTimeouts = 0;
         globalThis.setTimeout = (fn) => { scheduled.push(fn); return scheduled.length; };
         globalThis.clearTimeout = () => { clearedTimeouts++; };
-        globalThis.setInterval = () => 99;
+        let tick, now = 0;
+        Date.now = () => now;
+        globalThis.setInterval = fn => { tick = fn; return 99; };
         globalThis.clearInterval = () => {};
 
         let inFlight = 0, maxInFlight = 0, pollCount = 0;
@@ -1012,6 +1022,14 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.deepEqual(attempts, [check]);
         assert.match(notice.innerHTML, /403.*Origin not allowed.*X-Forwarded-Proto/);
         assert.doesNotMatch(notice.innerHTML, /data-qr-compat-retry|data-focus-pw/);
+        const guide = {open: false};
+        globalThis.fetch = async (url) => {
+          assert.equal(url, check);
+          return Response.json({detail:'请配置 MI_FITNESS_SECRET_KEY_FILE'}, {status:503});
+        };
+        await access.startQr({isConnected: true, querySelector: s => s === '#qr-guide' ? guide : qrRoot.querySelector(s)});
+        assert.equal(guide.open, true);
+        assert.match(notice.innerHTML, /MI_FITNESS_SECRET_KEY_FILE/);
         globalThis.fetch = async () => new Response('proxy HTML', {status: 403});
         await access.startQr(qrRoot);
         assert.match(notice.innerHTML, /403.*代理访问规则/);
@@ -1035,9 +1053,18 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         const compat = {checked:true};
         const original = regionRoot.querySelector;
         regionRoot.querySelector = (s) => s === '#qr-compat' ? compat : original(s);
-        let requested = '';
-        globalThis.fetch = async (url) => {
+        let requested = '', releaseLast;
+        const cancelled = [];
+        globalThis.fetch = async (url, init) => {
           if (url === check) return pass();
+          if (url === '/api/auth/qr/cancel') {
+            if (init.keepalive) cancelled.push(JSON.parse(init.body).token);
+            return Response.json({status: 'expired'});
+          }
+          if (url.startsWith('/api/auth/qr/poll')) {
+            await new Promise(resolve => { releaseLast = resolve; });
+            return Response.json({status:'confirmed', api_key:'once'});
+          }
           if (url.startsWith('/api/auth/qr/start')) {
             requested = url;
             return new Response(JSON.stringify({qr_token:'test', region_verified:false, expires_in:120}));
@@ -1048,13 +1075,27 @@ def test_qr_poll_runs_sequentially_and_revokes_object_url_on_cleanup(tmp_path):
         assert.equal(requested, '/api/auth/qr/start?allow_unconfirmed_region=true&region=cn');
         assert.match(modalEl.innerHTML, /票据区域未确认/);
         access.stopQr();
+        assert.deepEqual(cancelled, ['test']);
         scheduled.length = 0;
+        let revealed;
+        access.reveal = (_, key) => { revealed = key; };
+        await access.startQr(regionRoot);
+        const last = scheduled.shift()();
+        now += 121000; // timers were throttled while the phone was confirming
+        tick();
+        assert.match(modalEl._msg.textContent, /等待最后/);
+        releaseLast();
+        await last;
+        assert.equal(revealed, 'once');
+        assert.deepEqual(cancelled, ['test']);
+        modalEl.isConnected = true;
         modalEl._img.decode = async () => { throw new Error('invalid image'); };
         await access.startQr(qrRoot);
         assert.match(notice.innerHTML, /图片加载失败/);
+        assert.deepEqual(cancelled, ['test', 'test']);
         assert.match(notice.innerHTML, /重新生成/);
         assert.equal(scheduled.length, 0);
-        assert.equal(revoked.length, 3);
+        assert.equal(revoked.length, 4);
     """
     done = subprocess.run(
         [node, "--input-type=module", "-e", script], cwd=tmp_path,
@@ -1384,7 +1425,7 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
           innerHTML: '',
           setAttribute(k, v) { dlgAttrs[k] = v; },
           querySelector: (sel) => (sel === 'h2, h3' ? heading : btn1),
-          querySelectorAll: () => [btn1, btn2],
+          querySelectorAll: () => [{ closest: () => true }, btn1, btn2],
           addEventListener() {},
         };
         const scrim = { firstChild: dlg, className: '', innerHTML: '', addEventListener() {}, remove() {} };
@@ -1396,7 +1437,11 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
           removeEventListener() {},
         };
         const { modal } = await import('./js/lib/ui.js');
-        const m = modal('<h2>标题</h2><button>A</button><button>B</button>');
+        const win = new EventTarget();
+        globalThis.addEventListener = win.addEventListener.bind(win);
+        globalThis.removeEventListener = win.removeEventListener.bind(win);
+        let closed = 0;
+        const m = modal('<h2>标题</h2><button>A</button><button>B</button>', {onClose: () => closed++});
         assert.ok(heading.id.startsWith('modal-title-'));
         assert.equal(dlgAttrs['aria-labelledby'], heading.id);
         assert.equal(focused, btn1);
@@ -1406,7 +1451,10 @@ def test_sleep_in_place_switch_insights_partial_goal_and_modal_focus_trap(tmp_pa
         docListeners.get('keydown')({ key: 'Tab', shiftKey: false, preventDefault() { prevented++; } });
         assert.equal(focused, btn1);
         assert.equal(prevented, 2);
+        win.dispatchEvent(new Event('hashchange'));
+        assert.equal(closed, 1);
         m.close();
+        assert.equal(closed, 1);
     """)
 
 

@@ -338,6 +338,7 @@ asyncio.run(run())
 """
     isolated = {k: v for k, v in env.items() if not k.lower().endswith("_proxy")}
     isolated["ALL_PROXY"] = "socks5://127.0.0.1:1"
+    isolated["MI_FITNESS_SECRET_KEY"] = "offline-smoke-fixture"
     subprocess.run([sys.executable, "-I", "-c", check], env=isolated, cwd=home, check=True, timeout=15)
     print("PASS installed SOCKS QR start/poll (mock, offline)", flush=True)
 

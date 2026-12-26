@@ -227,7 +227,6 @@
   display: flex; flex-direction: column; gap: 12px; padding: 16px;
   max-height: calc(100dvh - 32px - env(safe-area-inset-bottom)); overflow: hidden;
 }
-body:has(.brief-modal) { overflow: hidden; }
 .brief-body { overflow: auto; overscroll-behavior: contain; padding: 3px; }
 .brief-head { display: flex; align-items: center; justify-content: space-between; }
 .brief-head .select { width: auto; }
@@ -301,6 +300,8 @@ body:has(.brief-modal) { overflow: hidden; }
   background: color-mix(in srgb, var(--warn) 8%, var(--surface-2));
 }
 .notice-box p { margin: 0 0 10px; font-size: 13px; }
+.qr-frame img { max-width: 100%; height: auto; }
+.modal:has(#qr-msg) .btn { min-height: 44px; }
 .qr-frame {
   display: grid; place-items: center; padding: 16px; border-radius: var(--r-md);
   background: #fff; margin-bottom: 14px;
@@ -476,9 +477,11 @@ body:has(.brief-modal) { overflow: hidden; }
 }
 .toast b { display: block; font-weight: 620; margin-bottom: 1px; }
 .toast[data-kind="error"] { border-color: color-mix(in srgb, var(--bad) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--bad), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
-.toast[data-kind="ok"] { border-color: color-mix(in srgb, var(--good) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--good), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
+.toast[data-kind="ok"]:not(:last-child) { display: none; }
+.toast[data-kind="ok"] { pointer-events: none; border-color: color-mix(in srgb, var(--good) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--good), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
 @media (max-width: 910px) { .toasts { left: 14px; right: 14px; bottom: calc(86px + env(safe-area-inset-bottom)); align-items: stretch; } .toast { max-width: none; } }
 
 /* ---------- modal ---------- */
+body:has(.scrim) { overflow: hidden; }
 .scrim { position: fixed; inset: 0; z-index: 60; background: rgba(7, 10, 22, .52); -webkit-backdrop-filter: blur(8px); backdrop-filter: blur(8px); display: grid; place-items: center; padding: 16px; animation: rise 0.2s var(--ease) both; }
-.modal { width: min(440px, 100%); max-height: 100%; overflow: auto; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--r-lg); padding: 24px; box-shadow: var(--bevel), 0 32px 84px -20px rgba(0, 0, 0, .68); }
+.modal { overscroll-behavior: contain; width: min(440px, 100%); max-height: 100%; overflow: auto; background: var(--surface); border: 1px solid var(--edge); border-radius: var(--r-lg); padding: 24px; box-shadow: var(--bevel), 0 32px 84px -20px rgba(0, 0, 0, .68); }

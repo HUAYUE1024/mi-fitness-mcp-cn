@@ -24,12 +24,14 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterable, Iterator
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
 SERVICE_NAME = "mi-fitness-mcp"
+WEB_CREDENTIALS = ContextVar("web_credentials", default=False)
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1", "[::1]"}
 _XIAOMI_DOMAINS = ("xiaomi.com", "io.mi.com")
 _DNS_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
@@ -379,6 +381,31 @@ def _write_vault(passphrase: bytes, secrets_map: dict[str, str]) -> None:
         raise
 
 
+def web_keyring_problem() -> str | None:
+    """Detect known unusable Web backends without reading or writing a credential."""
+    try:
+        import keyring
+
+        backend = keyring.get_keyring()
+        # A chained lookup may fall through to the file backend for a new account.
+        modules = {type(b).__module__ for b in getattr(backend, "backends", [backend])}
+    except Exception:
+        modules = set()
+    if "keyrings.alt.file" in modules:
+        return "keyrings.alt 文件后端可能等待终端密码或使用明文。请配置 MI_FITNESS_SECRET_KEY_FILE 或非交互系统凭据库后重启。"
+    if not modules or modules <= {"keyring.backends.fail", "keyring.backends.null"}:
+        return "没有可用的系统 keyring。无桌面服务请配置 MI_FITNESS_SECRET_KEY_FILE 并重启，再检查扫码权限。"
+    return None
+
+
+def _system_keyring():
+    import keyring
+
+    if WEB_CREDENTIALS.get() and (problem := web_keyring_problem()):
+        raise RuntimeError(problem)
+    return keyring
+
+
 def store_secrets(items: dict[str, str]) -> bool:
     """Atomically store multiple secrets in the encrypted vault, or roll back on keyring failure."""
     if not items:
@@ -396,7 +423,7 @@ def store_secrets(items: dict[str, str]) -> bool:
         except Exception:
             return False
     try:
-        import keyring
+        keyring = _system_keyring()
 
         previous: dict[str, Any] = {}
         written: list[str] = []
@@ -449,7 +476,7 @@ def load_secrets(accounts: Iterable[str], *, strict: bool = False) -> dict[str, 
                 raise
             return dict.fromkeys(targets)
     try:
-        import keyring
+        keyring = _system_keyring()
 
         return {account: keyring.get_password(SERVICE_NAME, account) for account in targets}
     except Exception:
@@ -486,7 +513,7 @@ def delete_secrets(accounts: Iterable[str]) -> None:
             logger.warning("Failed to delete secret(s) from vault (%s)", type(exc).__name__)
         return
     try:
-        import keyring
+        keyring = _system_keyring()
 
         for account in targets:
             try:

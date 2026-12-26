@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlsplit
 
 import anyio
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
 
@@ -34,6 +34,9 @@ from mi_fitness_mcp.security import (
     ProxyConfigurationError,
     api_key_id,
     build_async_http_client,
+    load_secret,
+    secret_vault_configured,
+    web_keyring_problem,
     xiaomi_https_url,
 )
 from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -99,7 +102,7 @@ async def get_dashboard_session_state(request: Request) -> dict[str, bool]:
     header = request.headers.get("x-api-key")
     if unlocked and not env_api_key and header:
         row = await anyio.to_thread.run_sync(request.app.state.db.api_key_row, header)
-        stale_api_key = row is None or bool(row["revoked"])
+        stale_api_key = row is None or bool(row["revoked"]) or contexts._is_key_expired(dict(row))
     return {
         "unlocked": unlocked,
         "can_unlock": can_unlock,
@@ -235,7 +238,7 @@ def _create_key_record(
             with suppress(Exception):
                 if contexts.load_api_key_secret(identifier) is not None:
                     logger.warning("凭据写入失败后读回仍存在残留（未发放 API Key，请检查系统凭据库）")
-        raise HTTPException(status_code=503, detail="系统 keyring 不可用，未发放 API Key")
+        raise HTTPException(503, "未发放 API Key：凭据保存失败。请检查系统 keyring 或加密凭据库的解锁状态和写入权限。")
     if contexts.load_api_key_secret(identifier) != pass_token:
         contexts.delete_api_key_secret(identifier)
         raise HTTPException(status_code=503, detail="系统凭据库读回校验失败，未发放 API Key")
@@ -941,10 +944,24 @@ def _check_ticket_region(
     raise HTTPException(409, f"{reason}。请核对账号区域，并检查服务端的代理 / VPN 出口，或改用密码登录。")
 
 
+def _check_qr_storage() -> None:
+    """Reject known unusable stores before requesting a ticket; never prompt or write a probe secret."""
+    if secret_vault_configured():
+        try:
+            load_secret("qr_storage_probe", strict=True)
+        except Exception:
+            raise HTTPException(503, "加密凭据库不可读。请核对原主密钥、MI_FITNESS_SECRET_KEY_FILE 和文件权限，不要覆盖已有密钥。") from None
+        return
+
+    if problem := web_keyring_problem():
+        raise HTTPException(503, problem)
+
+
 @router.post("/api/auth/qr/preflight")
 async def qr_preflight(request: Request) -> dict:
     """Exercise the same Origin, key and admin checks as start without requesting a ticket."""
     _require_real_login(request.app.state)
+    await anyio.to_thread.run_sync(_check_qr_storage)
     transport = "trusted_proxy" if contexts._trusted_tls_proxy(request) else request.url.scheme
     return {"ready": True, "transport": transport}
 
@@ -963,6 +980,7 @@ async def qr_start(
     if not issue_key:
         _require_default_access(request)
     region = _normalize_region(region)
+    await anyio.to_thread.run_sync(_check_qr_storage)
     await _prune_qr_sessions(state.qr_sessions)
     params = {
         "_qrsize": "480",
@@ -984,7 +1002,11 @@ async def qr_start(
         data = _parse_login_payload(resp.text)
         if "qr" not in data or "lp" not in data:
             raise HTTPException(status_code=502, detail="小米未返回完整二维码")
-        expires_in = int(data.get("timeout") or 300)
+        timeout = data.get("timeout", 300)
+        if type(timeout) not in (int, str):
+            raise ValueError("invalid expiry")
+        expires_in = int(timeout)
+        issued_at = time.monotonic()
         poll_url = xiaomi_https_url(data["lp"])
         login_url = data.get("loginUrl", "") or ""
         if login_url:
@@ -1002,6 +1024,9 @@ async def qr_start(
             raise HTTPException(502, "已取票，但从小米下载二维码图片失败，请检查网络后重新生成") from None
         if not qr_resp.content or len(qr_resp.content) > 2 * 1024 * 1024:
             raise HTTPException(502, "已取票，但二维码图片为空或过大，请重新生成")
+        expires_in -= int(time.monotonic() - issued_at)
+        if expires_in <= 0:
+            raise HTTPException(502, "已取票，但下载图片时二维码已过期，请重新生成")
         await _prune_qr_sessions(state.qr_sessions)
         session.update(
             lp=poll_url,
@@ -1049,6 +1074,24 @@ async def qr_png(token: str, request: Request) -> Response:
     return Response(content=png, media_type="image/png")
 
 
+@router.post("/api/auth/qr/cancel")
+async def qr_cancel(request: Request, token: str = Body(embed=True, min_length=1, max_length=64)) -> dict:
+    """撤销尚未确认的票据；已进入提交阶段的登录不再撤销。"""
+    state = request.app.state
+    _require_real_login(state)
+    sess = state.qr_sessions.get(token)
+    if sess is None:
+        return {"status": "expired"}
+    if not sess.get("issue_key", True):
+        _require_default_access(request)
+    if sess["status"] in ("issuing", "confirmed"):
+        return {"status": sess["status"]}
+    sess["status"] = "expired"
+    state.qr_sessions.pop(token)
+    await _close_qr(sess)
+    return {"status": "expired"}
+
+
 @router.get("/api/auth/qr/poll")
 async def qr_poll(token: str, request: Request) -> dict:
     state = request.app.state
@@ -1074,41 +1117,39 @@ async def qr_poll(token: str, request: Request) -> dict:
     try:
         client = _get_qr_http_client(sess)
         resp = await client.get(sess["lp"], timeout=15)
+        # During a long poll the browser may cancel the ticket, or its grace period may end.
+        if sess["status"] == "expired" or _qr_session_expired(sess):
+            sess["status"] = "expired"
+            await _close_qr(sess)
+            return {"status": "expired"}
         if resp.status_code in (204, 408):
             return {"status": "waiting"}
         if resp.status_code != 200:
             raise HTTPException(502, "小米扫码轮询异常，请检查网络和代理设置")
         body = _parse_login_payload(resp.text)
     except httpx.ReadTimeout:
-        return {"status": "waiting"}
+        return {"status": sess["status"]}
     except ProxyConfigurationError as exc:
         raise HTTPException(503, str(exc)) from None
     except httpx.HTTPError:
+        if sess["status"] == "expired":
+            return {"status": "expired"}
         raise HTTPException(502, "无法连接小米扫码服务，请检查网络和代理设置") from None
     except ValueError as exc:
         raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
     finally:
         sess.pop("polling", None)
     code = body.get("code")
-    user_id = _normalize_xiaomi_user_id(body.get("userId"))
-    if not (type(code) is int and code == 0 and user_id):
+    if type(code) is int and code != 0:
         return {"status": "waiting"}
+    user_id = _normalize_xiaomi_user_id(body.get("userId"))
     raw_pass_token = body.get("passToken")
     pass_token = raw_pass_token.strip() if isinstance(raw_pass_token, str) else ""
-    verify_session = sess.get("region_verified") is False
-    if not pass_token:
-        if verify_session:
-            sess["status"] = "expired"
-            await _close_qr(sess)
-            raise HTTPException(502, "扫码未获得完整登录结果，未保存登录")
-        sess.update(status="confirmed", user_id=user_id)
+    if type(code) is not int or not user_id or not pass_token:
+        sess["status"] = "expired"
         await _close_qr(sess)
-        return {
-            "status": "confirmed",
-            "user_id": user_id,
-            "api_key": None,
-            "note": "小米未在扫码结果中返回 passToken，请改用 POST /api/auth/keys 手动发放",
-        }
+        raise HTTPException(502, "扫码未获得完整登录结果，未保存登录")
+    verify_session = sess.get("region_verified") is False
     sess["status"] = "issuing"
     issue_key = sess.get("issue_key", True)
     try:
