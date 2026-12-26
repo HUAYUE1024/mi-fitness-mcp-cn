@@ -80,8 +80,8 @@ def _comparable(key: str, ev: dict) -> bool:
     if key == "weight_kg_end":
         return cov["observed_days"] > 0
     closed = cov.get("denominator_days", cov["days_in_range"])
-    if key == "avg_sleep_minutes" and ev["includes_in_progress_day"]:
-        closed += 1  # The wake date can still be in progress, the recorded night is complete.
+    if key == "avg_sleep_minutes" and ev["includes_in_progress_day"] and ev.get("sleep_scope", "main") == "main":
+        closed += 1  # The wake date can still be in progress, the recorded main night is complete.
     if not closed:
         return False
     observed = closed - cov["missing_days"]
@@ -301,21 +301,39 @@ class AnalyticsService(QueryService):
         prior = _previous_period(start_date, length) if compare else None
         today = local_today_str()
 
+        def _slice_group_part(source_part: dict[str, Any], groups: tuple[str, ...]) -> dict[str, Any]:
+            group_metric_keys = {
+                "steps": ("total_steps", "avg_daily_steps", "days_with_activity", "total_distance_km", "total_active_kcal"),
+                "sleep": ("avg_sleep_minutes",),
+                "heart_rate": ("avg_heart_rate", "avg_resting_heart_rate"),
+                "spo2": ("avg_spo2", "min_spo2"),
+                "stress": ("avg_stress",),
+                "workouts": ("workout_count", "workout_minutes", "workout_kcal"),
+                "weight": ("weight_kg_start", "weight_kg_end", "weight_kg_change"),
+            }
+            group_cov_keys = {
+                "steps": ("steps_days", "steps_missing_days", "steps_data_through", "activity_days"),
+                "sleep": ("sleep_days",),
+                "heart_rate": ("heart_rate_samples", "resting_heart_rate_samples", "heart_rate_days", "resting_heart_rate_days"),
+                "spo2": ("spo2_samples", "spo2_days"),
+                "stress": ("stress_samples", "stress_days"),
+                "workouts": ("workout_kcal_records",),
+                "weight": (),
+            }
+            m_keys = {k for g in groups for k in group_metric_keys.get(g, ())}
+            c_keys = {k for g in groups for k in group_cov_keys.get(g, ())}
+            return {
+                "metrics": {k: v for k, v in source_part["metrics"].items() if k in m_keys},
+                "evidence": {k: v for k, v in source_part["evidence"].items() if k in m_keys},
+                "coverage": {k: v for k, v in source_part["coverage"].items() if k in c_keys},
+            }
+
         def _compute() -> dict[str, Any]:
             options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh, "sleep_scope": sleep_scope}
             current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard)
             cov = {"current": current["coverage"]}
             result = {**current, "coverage": cov, "change_pct": {},
                       "period": {"start_date": start_date, "end_date": end_date, "days": length}}
-            if "steps" in wanted and end_date == today and start_date < today and "avg_daily_steps" in result["evidence"]:
-                closed_end = (end - timedelta(days=1)).isoformat()
-                closed_part = self._period_metrics(
-                    start_date, closed_end, wanted=("steps",), activity=all_activity,
-                    force_refresh=force_refresh, summary=False, sleep_scope=sleep_scope,
-                )
-                closed_mean = closed_part["metrics"].get("avg_daily_steps")
-                if closed_mean is not None:
-                    result["evidence"]["avg_daily_steps"]["closed_day_mean"] = closed_mean
             if prior:
                 previous = self._period_metrics(**prior, **options, summary=False)
                 cov["previous"] = previous["coverage"]
@@ -331,7 +349,11 @@ class AnalyticsService(QueryService):
                 trims = dict.fromkeys(wanted, trim)
                 if "weight" in trims:
                     trims["weight"] = 0
-                if "sleep" in trims and current["evidence"]["avg_sleep_minutes"]["includes_in_progress_day"]:
+                if (
+                    "sleep" in trims
+                    and sleep_scope == "main"
+                    and current["evidence"]["avg_sleep_minutes"]["includes_in_progress_day"]
+                ):
                     trims["sleep"] = 0
                 if "workouts" in trims and not blocked:
                     trims["workouts"] = max(0, (end - workout_cutoff()).days)
@@ -347,20 +369,25 @@ class AnalyticsService(QueryService):
                                 unavailable.update(("workout_count", "workout_minutes", "workout_kcal"))
                             continue
                         pair = {}
-                        for field, first, target in (("period", start, left),
-                                                     ("previous_period", start - timedelta(days=length), right)):
+                        for field, first, target, reuse_src in (
+                            ("period", start, left, current),
+                            ("previous_period", start - timedelta(days=length), right, previous),
+                        ):
                             bounds = {"start_date": first.isoformat(),
                                       "end_date": (first + timedelta(days=length - skip - 1)).isoformat()}
                             pair[field] = {**bounds, "days": length - skip}
-                            part = self._period_metrics(
-                                **bounds,
-                                wanted=groups,
-                                activity=all_activity,
-                                force_refresh=force_refresh,
-                                summary=False,
-                                sleep_scope=sleep_scope,
-                                daily_samples=for_dashboard and field == "period" and skip == 0,
-                            )
+                            if skip == 0:
+                                # Exact same bounds as current/previous: reuse without redundant DB/dedup scans.
+                                part = _slice_group_part(reuse_src, groups)
+                            else:
+                                part = self._period_metrics(
+                                    **bounds,
+                                    wanted=groups,
+                                    activity=all_activity,
+                                    force_refresh=force_refresh,
+                                    summary=False,
+                                    sleep_scope=sleep_scope,
+                                )
                             for k in target:
                                 target[k].update(part[k])
                         windows[skip] = pair
@@ -493,6 +520,11 @@ class AnalyticsService(QueryService):
             for key, field, unit in (("total_steps", "total_steps", "steps"), ("avg_daily_steps", "avg_steps", "steps/day")):
                 values[key] = stats[field]
                 evidence[key] = metric_evidence(start, end_date, unit, len(days), stats["data_through"])
+            if start < end_date == local_today_str():
+                # Use the same daily snapshot as the display average, even when compare is off.
+                closed = [r["steps"] for r in rows if r["date"] < end_date and r["steps"] is not None]
+                if closed:
+                    evidence["avg_daily_steps"]["closed_day_mean"] = round(statistics.fmean(closed))
             put("days_with_activity", sum((r["steps"] or 0) > 0 for r in rows) if days else None, "days", days)
             if activity:
                 dates = {r["date"] for r in rows}
@@ -773,7 +805,11 @@ class AnalyticsService(QueryService):
                 reason = "needs_repeated_deviation"
             z_score = (
                 round((value - prior) / prior_std, 2)
-                if value is not None and prior is not None and prior_std is not None and prior_std > 0
+                if reason != "insufficient_observations"
+                and value is not None
+                and prior is not None
+                and prior_std is not None
+                and prior_std > 0
                 else None
             )
             item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
@@ -886,6 +922,18 @@ class AnalyticsService(QueryService):
             force_refresh=force_refresh,
         )
 
+    def _best_main_sleep_score(self, uid: str) -> dict[str, Any] | None:
+        """Return highest valid main-sleep score (1..100), handling legacy text is_nap safely."""
+        with self.db._get_connection() as conn:
+            row = conn.execute(
+                "SELECT start_at, sleep_score, time_asleep_minutes FROM sleep_sessions "
+                "WHERE user_id = ? AND (is_nap = 0 OR lower(CAST(is_nap AS TEXT)) IN ('0', 'false')) "
+                "AND typeof(sleep_score) IN ('integer', 'real') AND sleep_score > 0 AND sleep_score <= 100 "
+                "ORDER BY sleep_score DESC, end_at DESC LIMIT 1",
+                (uid,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def get_personal_records(
         self, step_goal: int = 8000, *, force_refresh: bool = False
     ) -> dict[str, Any]:
@@ -940,13 +988,7 @@ class AnalyticsService(QueryService):
                     "calories_kcal",
                     columns=("start_at", "activity_type", "calories_kcal"),
                 ),
-                "best_sleep_score": self.db.top(
-                    "sleep",
-                    uid,
-                    "sleep_score",
-                    where={"is_nap": 0},
-                    columns=("start_at", "sleep_score", "time_asleep_minutes"),
-                ),
+                "best_sleep_score": self._best_main_sleep_score(uid),
                 "lowest_resting_heart_rate": self.db.top(
                     "heart_rate",
                     uid,
@@ -981,9 +1023,11 @@ class AnalyticsService(QueryService):
         end_date: str,
         data_types: list[str] | None = None,
         *,
-        force_refresh: bool = False, primary_only: bool = False,
+        force_refresh: bool = False, primary_only: bool = False, sleep_scope: str = "main",
     ) -> list[dict[str, Any]]:
         """每类数据在区间内没有任何记录的日期，合并成连续区间，帮助判断是没戴还是没同步。"""
+        if sleep_scope not in ("main", "total"):
+            raise ValueError("sleep_scope must be 'main' or 'total'")
         if data_types is not None and not data_types:
             raise ValueError("data_types must not be empty")
         wanted = data_types or list(DEFAULT_GAP_TYPES)
@@ -998,7 +1042,8 @@ class AnalyticsService(QueryService):
 
         def _compute() -> list[dict[str, Any]]:
             report = []
-            primary = {"daily_activity": "steps", "sleep": "sleep_minutes", "heart_rate": "resting_heart_rate"}
+            sleep_metric = "total_sleep_minutes" if sleep_scope == "total" else "sleep_minutes"
+            primary = {"daily_activity": "steps", "sleep": sleep_metric, "heart_rate": "resting_heart_rate"}
             for data_type in wanted:
                 present = set()
                 if primary_only and data_type in primary:
@@ -1045,7 +1090,7 @@ class AnalyticsService(QueryService):
 
         return self._cached(
             "data_gaps",
-            {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only},
+            {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only, "ss": sleep_scope},
             end_date,
             _compute,
             force_refresh=force_refresh,
@@ -1120,7 +1165,7 @@ class AnalyticsService(QueryService):
                         sleep_scope=sleep_scope,
                     )["metrics"],
                 }
-                if rep_evidence.get("avg_sleep_minutes", {}).get("includes_in_progress_day"):
+                if sleep_scope == "main" and rep_evidence.get("avg_sleep_minutes", {}).get("includes_in_progress_day"):
                     comparison["metric_periods"] = {"sleep": {"period": report["period"]}}
             compared = comparison or report
             rep_prev = compared.get("previous_metrics", {})
@@ -1161,7 +1206,9 @@ class AnalyticsService(QueryService):
                     if field in ev:
                         entry[field] = ev[field]
                 comparison_value = None if day_not_closed else compared["metrics"].get(rep_key)
-                if anchor == local_today_str() and (name == "weight" or name == "sleep" and ev["includes_in_progress_day"]):
+                if anchor == local_today_str() and (
+                    name == "weight" or (name == "sleep" and sleep_scope == "main" and ev["includes_in_progress_day"])
+                ):
                     comparison_value = val
                 if comparison:
                     entry["comparison_value"] = comparison_value
@@ -1230,7 +1277,9 @@ class AnalyticsService(QueryService):
                 result["sleep"] = report["sleep"]
             if gap_types and detail != "summary" and start < local_today_str():
                 last = min(anchor, (date.fromisoformat(local_today_str()) - timedelta(days=1)).isoformat())
-                gaps = self.find_data_gaps(start, last, gap_types, force_refresh=force_refresh, primary_only=True)
+                gaps = self.find_data_gaps(
+                    start, last, gap_types, force_refresh=force_refresh, primary_only=True, sleep_scope=sleep_scope
+                )
                 result["gaps"] = [
                     {
                         "data_type": g["data_type"],

@@ -217,10 +217,14 @@ def workout_evidence(
         cov.update(not_applicable_days=len(empty), denominator_days=denominator, missing_days=missing,
                    ratio=(denominator - missing) / denominator if denominator else 0.0)
     ev["quality"] = _quality_label(cov)
+    provisional_recorded = int(cov.get("provisional_recorded_days") or 0)
     if cov.get("future_days") == cov["days_in_range"]:
         ev["completeness"] = "future"
     elif not cov["observed_days"]:
-        ev["completeness"] = "empty"
+        if total > 0 and measured > 0 and provisional_recorded > 0:
+            ev["completeness"] = "in_progress" if not cov["missing_days"] else "partial"
+        else:
+            ev["completeness"] = "empty"
     else:
         # denominator_days already excludes confirmed rest days for non-additive readings.
         denom = cov.get("denominator_days", cov["days_in_range"])
@@ -253,6 +257,8 @@ def workout_evidence(
         ev["source"] = "device_recorded"
         if (cov.get("grace_days") or cov.get("in_progress_days")) and not cov["missing_days"]:
             ev["quality"] = "in_progress"
+        elif not cov["observed_days"] and provisional_recorded > 0:
+            ev["quality"] = "partial"
     if measured < total:
         name = "热量" if unit.startswith("kcal") else "距离"
         ev["note"] = f"仅统计有{name}记录的运动" if measured else f"运动未记录{name}"
@@ -619,12 +625,24 @@ class QueryService:
         visible = [] if start > through else [w for w in workouts if w["start_at"][:10] <= through]
         # No match for a filter does not prove an empty workout day.
         synced = None if filtered or start > through else set(self.db.synced_days(self.user_id, "workouts", start, through))
+        grace_synced = False
+        if not filtered and start <= through and not synced and not visible:
+            with self.db._get_connection() as conn:
+                grace_synced = (
+                    conn.execute(
+                        "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
+                        (self.user_id, start, through),
+                    ).fetchone()
+                    is not None
+                )
         days = {w["start_at"][:10] for w in visible}
         n = len(visible)
 
         def evidence(unit: str, known: list[dict]) -> dict:
             observed = {w["start_at"][:10] for w in known}
-            return workout_evidence(start, end, unit, synced, days, observed, total=n, measured=len(known))
+            return workout_evidence(
+                start, end, unit, synced, days, observed, total=n, measured=len(known), grace_synced=grace_synced
+            )
 
         fields = {"count": evidence("sessions", visible)}
         result = {"count": n, "evidence": fields, "count_scope": "matching_records"}
@@ -983,14 +1001,16 @@ class QueryService:
 
         data_type, column, natural = SERIES_METRICS[metric]
         how = aggregation or natural
-        day_mean = how == "avg" and (data_type == "heart_rate" or (include_day_mean and granularity != "day"))
+        day_mean = how == "avg" and (
+            data_type == "heart_rate" or (granularity != "day" and (include_day_mean or data_type == "sleep"))
+        )
 
         def _compute() -> tuple[list[dict[str, Any]], dict[str, Any]]:
             is_resting = metric == "resting_heart_rate"
             daily_how = natural
             if (
                 (granularity == "day" and metric != "max_heart_rate")
-                or (data_type == "workouts" and how == "latest")
+                or (data_type == "workouts" and how in ("min", "max", "latest"))
                 or (data_type != "daily_activity" and natural != "sum" and how in ("min", "max", "latest"))
             ):
                 daily_how = how
@@ -1036,11 +1056,12 @@ class QueryService:
                 evidence.update(source=("resting" if is_resting else "all_samples") if daily else "none",
                                 daily_aggregation=daily_how, aggregation=how, quality=_quality_label(evidence["coverage"]))
                 if how == "avg":
-                    if granularity == "day":
-                        evidence.update(aggregation="mean_of_samples", weighting="sample")
+                    if daily_how == "max":
+                        evidence.update(aggregation="mean_of_daily_maxima", weighting="day")
+                    elif is_resting or granularity != "day":
+                        evidence.update(aggregation="mean_of_daily_means", weighting="day")
                     else:
-                        method = "mean_of_daily_means" if daily_how == "avg" else "mean_of_daily_maxima"
-                        evidence.update(aggregation=method, weighting="day")
+                        evidence.update(aggregation="mean_of_samples", weighting="sample")
 
             if granularity == "day":
                 points = [{"date": d, "value": _round(v, 2)} for d, v in daily]

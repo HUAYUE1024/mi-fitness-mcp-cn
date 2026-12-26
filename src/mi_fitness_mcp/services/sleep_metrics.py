@@ -444,21 +444,24 @@ def _resolve_all_sessions(
     return resolved
 
 
-def aggregate_sleep_days(
+def _aggregate_sleep_days_bundle(
     sessions: list[dict[str, Any]],
     *,
     start_date: str | None = None,
     end_date: str | None = None,
     include_stages: bool = False,
-) -> list[dict[str, Any]]:
-    """Aggregate all sleep records into unified per-wake-date totals with full dedup provenance."""
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
+    """Aggregate sleep days once, returning (days, selected_all_mains, unbucketed_invalid_reasons)."""
     if not sessions:
-        return []
+        return [], [], Counter()
     resolved = _resolve_all_sessions(sessions, include_stages=include_stages)
     by_day: dict[str, list[dict[str, Any]]] = {}
+    unbucketed_invalid_reasons: Counter[str] = Counter()
     for item in resolved:
         day = item["wake_date"]
         if not day:
+            if item["excluded_as_invalid"] and item["invalid_reason"]:
+                unbucketed_invalid_reasons[item["invalid_reason"]] += 1
             continue
         if start_date is not None and day < start_date:
             continue
@@ -642,6 +645,20 @@ def aggregate_sleep_days(
                 "sessions": public_items,
             }
         )
+    return days_out, selected_all_mains, unbucketed_invalid_reasons
+
+
+def aggregate_sleep_days(
+    sessions: list[dict[str, Any]],
+    *,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    include_stages: bool = False,
+) -> list[dict[str, Any]]:
+    """Aggregate all sleep records into unified per-wake-date totals with full dedup provenance."""
+    days_out, _, _ = _aggregate_sleep_days_bundle(
+        sessions, start_date=start_date, end_date=end_date, include_stages=include_stages
+    )
     return days_out
 
 
@@ -655,11 +672,12 @@ def summarize_sleep_days(
     main_summary_builder: Any = None,
 ) -> dict[str, Any]:
     """Build unified sleep summary preserving every legacy main-sleep field."""
-    days = aggregate_sleep_days(all_sessions, start_date=start_date, end_date=end_date)
+    days, selected_all_main, unbucketed_invalid_reasons = _aggregate_sleep_days_bundle(
+        all_sessions, start_date=start_date, end_date=end_date
+    )
 
-    # Deduplicate valid main sessions across the entire loaded window first for window invariance.
+    # Reuse the deduplicated main sessions from the single global pass above.
     if main_summary_builder is not None:
-        selected_all_main = select_main_sleep([s for s in all_sessions if classify_sleep_session(s) == "main"])
         in_range_selected_main = [
             s for s in selected_all_main
             if (start_date is None or str(s.get("end_at") or "")[:10] >= start_date)
@@ -687,24 +705,8 @@ def summarize_sleep_days(
     invalid_reason_totals: Counter[str] = Counter()
     for d in days:
         invalid_reason_totals.update(d.get("invalid_reason_counts") or {})
-    unbucketed_invalid = 0
-    for row in all_sessions:
-        check = _validate_sleep_row(row)
-        if check["invalid_reason"] is None:
-            continue
-        end_at = str(row.get("end_at") or "")
-        valid_day = False
-        if len(end_at) >= 10:
-            try:
-                from datetime import date as _date
-
-                _date.fromisoformat(end_at[:10])
-                valid_day = True
-            except ValueError:
-                valid_day = False
-        if not valid_day:
-            unbucketed_invalid += 1
-            invalid_reason_totals[check["invalid_reason"]] += 1
+    unbucketed_invalid = sum(unbucketed_invalid_reasons.values())
+    invalid_reason_totals.update(unbucketed_invalid_reasons)
     total_stage_minutes: dict[str, int] = {}
     for d in days:
         for st_name, st_mins in d["stage_minutes"].items():

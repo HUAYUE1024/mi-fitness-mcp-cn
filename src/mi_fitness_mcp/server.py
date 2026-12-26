@@ -309,7 +309,11 @@ def _agent_text(name: str, payload: dict) -> str:
     for key, ev in evidence.items():
         cov = ev["coverage"]
         item = data.get("metrics", {}).get(key)
-        label = "静息心率（按有效日等权）" if key == "heart_rate" and ev.get("source") == "resting" else key
+        label = (
+            "静息心率（按有效日等权）"
+            if key == "heart_rate" and (ev.get("source") == "resting" or name in ("get_health_context", "get_anomalies"))
+            else key
+        )
         value = item.get("value") if isinstance(item, dict) else item
         if name == "query_metric_series":
             value = data.get("summary", {}).get("avg")
@@ -347,6 +351,10 @@ def _agent_text(name: str, payload: dict) -> str:
                 desc += "，深睡时长未知"
         if all_sleep:
             desc += " 口径=全天总睡眠（含主睡眠、小睡及未知）"
+            if ev.get("avg_main_sleep_minutes") is not None and ev["avg_main_sleep_minutes"] != value:
+                desc += f' 主睡眠均值={ev["avg_main_sleep_minutes"]} min/night'
+            elif "avg_main_sleep_minutes" in ev and ev["avg_main_sleep_minutes"] is None and cov["observed_days"]:
+                desc += " 无主睡眠记录"
         elif ev.get("sleep_scope") == "main":
             desc += " 口径=主睡眠（醒来日）"
             if ev.get("avg_total_sleep_minutes") is not None and ev["avg_total_sleep_minutes"] != value:
@@ -400,6 +408,9 @@ def _agent_text(name: str, payload: dict) -> str:
                     desc += " 无本地记录，不代表测量值为零"
         if ev.get("note"):
             desc += " " + ev["note"]
+            fc = ev.get("field_coverage")
+            if isinstance(fc, dict) and fc.get("total_records") and name in ("get_period_report", "query_metric_series"):
+                desc += f'（{fc["observed_records"]}/{fc["total_records"]} 次）'
         parts.append(desc)
     if name == "get_health_context" and data.get("detail") == "full" and "sleep" in evidence:
         sleep = data.get("sleep") or {}
@@ -409,14 +420,16 @@ def _agent_text(name: str, payload: dict) -> str:
             if sleep.get("bedtime_variability_minutes") is not None:
                 parts.append(f'入睡时间标准差 {sleep["bedtime_variability_minutes"]} 分钟')
             parts.append(f'不足 6 小时 {sleep["short_nights_under_6h"]}/{sleep["nights"]} 晚')
-    if name == "get_personal_insights" and data.get("associations"):
+    if name in ("get_personal_insights", "get_health_context") and data.get("associations"):
         for pair in data["associations"]:
             lag = "次日" if pair["lag_days"] else "同日"
             result = "数值恒定" if pair["reason"] == "constant" else "配对不足"
             if pair["pearson_r"] is not None:
                 result = f'r={pair["pearson_r"]}'
             parts.append(f'{pair["left"]} 与{lag} {pair["right"]}：{pair["pairs"]} 对，{result}')
-        parts.append(data["note"].rstrip("。"))
+        assoc_note = data.get("association_note") or data.get("note")
+        if assoc_note:
+            parts.append(assoc_note.rstrip("。"))
     if name == "get_health_context" and "workouts" in evidence:
         workout = data["metrics"]["workouts"]
         if workout["workout_minutes"] is not None:
@@ -448,8 +461,7 @@ def _agent_text(name: str, payload: dict) -> str:
 def _compact_context(data: dict) -> dict:
     """Trim duplicate Agent evidence without modifying the shared cached response."""
     result = {k: v for k, v in data.items() if k != "sleep"}  # Stage breakdown is full-only.
-    repeated = {"unit", "coverage", "observed_days", "missing_days", "source", "aggregation", "weighting",
-                "change_pct_suppressed"}
+    repeated = {"unit", "coverage", "observed_days", "missing_days", "source", "aggregation", "weighting"}
     metrics = result["metrics"] = {
         name: {k: v for k, v in item.items() if k not in repeated}
         for name, item in data["metrics"].items()
@@ -581,8 +593,9 @@ async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
 
     if name == "morning_brief":
         text = (
-            f'get_health_context(days=1, end_date="{end}", metrics=["sleep"], compare="none", detail="full") '
-            f'查询该醒来日的主睡眠与分期覆盖；get_anomalies(days=1, end_date="{end - timedelta(days=1)}", '
+            f'get_health_context(days=1, end_date="{end}", metrics=["sleep"], compare="none", '
+            'include_baseline=true, detail="full") '
+            f'查询该醒来日的主睡眠、30 天基线与分期覆盖；get_anomalies(days=1, end_date="{end - timedelta(days=1)}", '
             'metrics=["steps","heart_rate"]) 查看昨日步数和静息心率相对各自此前 30 天均值的变化。'
         )
     elif name == "sleep_audit":
@@ -835,8 +848,23 @@ class ToolSpec:
                 "retry_after_seconds": {"type": "integer", "minimum": 1},
                 "retry_after_truncated": {"type": "boolean"},
                 "data": {"type": "object", "required": ["added_days", "data_through"],
-                         "properties": {"added_days": {"type": "integer", "minimum": 0},
-                                        "data_through": {"type": ["string", "null"]}},
+                         "properties": {
+                             "added_days": {"type": "integer", "minimum": 0},
+                             "data_through": {"type": ["string", "null"]},
+                             "window": {
+                                 "type": "object",
+                                 "required": ["start_date", "end_date"],
+                                 "properties": {
+                                     "start_date": {"type": "string"},
+                                     "end_date": {"type": "string"},
+                                 },
+                                 "additionalProperties": False,
+                             },
+                             "window_data_through": {"type": ["string", "null"]},
+                             "local_data_through": {"type": ["string", "null"]},
+                             "synced_at": {"type": "string"},
+                             "cloud_verified": {"type": "boolean"},
+                         },
                          "additionalProperties": False},
             }}
         is_mutating = name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache"}
@@ -877,7 +905,11 @@ def _enabled(name: str) -> bool:
 
 
 async def list_tools() -> list[Tool]:
-    return [spec.tool(name) for name, spec in TOOLS.items() if _enabled(name)]
+    return [
+        spec.tool(name)
+        for name, spec in TOOLS.items()
+        if _enabled(name) and not (name == "sync_recent" and demo_mode)
+    ]
 
 
 def _serialize(payload: dict[str, Any]) -> str:
@@ -1476,8 +1508,11 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
             _last_recent_retry_after_truncated = truncated
         return ok
     finally:
+        from mi_fitness_mcp.security import clear_vault_cache
+
         client = adapter
         adapter = sync_service = _lazy_credentials = None
+        clear_vault_cache()
         if client is not None:
             with suppress(Exception):
                 await asyncio.shield(client.close())
@@ -1612,6 +1647,7 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
     from mcp.server.stdio import stdio_server
 
     from mi_fitness_mcp.config import Config
+    from mi_fitness_mcp.security import WEB_CREDENTIALS
 
     if allow_recent_sync and not agent:
         raise ValueError("--allow-recent-sync 只能配合 --agent 使用")
@@ -1623,6 +1659,8 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
     db = adapter = sync_service = query_service = None
     _lazy_credentials = None
     pool = None
+    # MCP stdio is strictly non-interactive: never allow interactive keyring prompts to hang/corrupt JSON-RPC.
+    non_interactive_marker = WEB_CREDENTIALS.set(True)
     try:
         if demo:
             config = Config()
@@ -1669,6 +1707,7 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
                 with suppress(Exception):
                     await adapter.close()
         finally:
+            WEB_CREDENTIALS.reset(non_interactive_marker)
             agent_mode = recent_sync_enabled = False
             if db and hasattr(db, "close"):
                 db.close()

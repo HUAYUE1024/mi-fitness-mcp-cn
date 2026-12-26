@@ -60,7 +60,7 @@ SERIES_METRICS: dict[str, tuple[str, str, str]] = {
     "distance_m": ("daily_activity", "distance_m", "sum"),
     "active_kcal": ("daily_activity", "active_kcal", "sum"),
     "sleep_minutes": ("sleep", "time_asleep_minutes", "avg"),
-    "total_sleep_minutes": ("sleep", "time_asleep_minutes", "sum"),
+    "total_sleep_minutes": ("sleep", "time_asleep_minutes", "avg"),
     "nap_sleep_minutes": ("sleep", "time_asleep_minutes", "sum"),
     "workout_minutes": ("workouts", "duration_minutes", "sum"),
     "workout_kcal": ("workouts", "calories_kcal", "sum"),

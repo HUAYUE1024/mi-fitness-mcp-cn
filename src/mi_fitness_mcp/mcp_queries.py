@@ -36,6 +36,10 @@ if TYPE_CHECKING:
 DATE = {"type": "string", "description": "YYYY-MM-DD"}
 START = {"start_date": {**DATE, "description": "Start date (YYYY-MM-DD)"}}
 RANGE = {**START, "end_date": {**DATE, "description": "End date (YYYY-MM-DD)"}}
+COMPARE = {
+    "type": "string", "enum": ["previous_period", "none"], "default": "previous_period",
+    "description": "Use none to skip the previous period, including its chart points.",
+}
 LIMIT = {
     "limit": {
         "type": "integer",
@@ -239,8 +243,13 @@ def register_query_tools(
     default_sample_limit: Callable[[], int | None],
 ) -> None:
     """Register query tools in the published order."""
-    # Pin the running build before an in-place upgrade can replace its wheel stamp.
-    revision = build_commit()
+    # Lazily pin the running build on first runtime-info lookup to avoid git subprocesses at import time.
+    pinned_revision: list[str] = []
+
+    def _revision() -> str:
+        if not pinned_revision:
+            pinned_revision.append(build_commit())
+        return pinned_revision[0]
 
     @tool(
         "get_daily_summary",
@@ -478,36 +487,49 @@ def register_query_tools(
         fields = _parse_fields(arguments.get("fields"), _SLEEP_FIELDS)
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         qs = _need_query()
-        # Fetch all when unknown records might be requested separately from naps.
-        fetch_all = include_naps or include_unknown
-        sessions = qs.get_sleep_sessions(
-            arguments["start_date"],
-            arguments["end_date"],
-            include_naps=fetch_all,
-            compact_stages=not raw_stages and detail != "summary",
-            force_refresh=force,
-        )
-        if not include_naps:
-            sessions = [s for s in sessions if s.get("is_nap") is not True]
-        if not include_unknown:
-            sessions = [s for s in sessions if s.get("is_nap") is not None]
         if detail == "summary":
             from mi_fitness_mcp.services.sleep_metrics import summarize_sleep_days
 
             today = local_today_str()
             start, end = arguments["start_date"], min(arguments["end_date"], today)
-            if not include_naps or not include_unknown:
-                filtered = [s for s in sessions if s["end_at"][:10] <= today] if start <= end else []
-                summary = summarize_sleep_days(
-                    filtered,
-                    start_date=start if start <= end else arguments["start_date"],
-                    end_date=end if start <= end else arguments["end_date"],
-                    main_summary_builder=qs._summarize_sleep_sessions,
+            if include_naps and include_unknown:
+                # Short-circuit directly to cached sleep_summary without a second SQLite scan.
+                summary = qs.get_sleep_summary(
+                    start if start <= end else arguments["start_date"],
+                    end if start <= end else arguments["end_date"],
+                    force_refresh=force,
                 )
-            elif start <= end:
-                summary = qs.get_sleep_summary(start, end, force_refresh=force)
+                return _ok({
+                    "summary": summary,
+                    "total_sleep_days": summary.get("total_sleep_days", 0),
+                    "avg_total_sleep_minutes": summary.get("avg_total_sleep_minutes"),
+                    "nap_count": summary.get("nap_count", 0),
+                    "unknown_count": summary.get("unknown_count", 0),
+                    "overlap_excluded": summary.get("total_overlap_excluded", 0),
+                    "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
+                    "count": int(summary.get("session_count", 0)),
+                })
+            if start <= end:
+                pad_start, pad_end = qs._sleep_padded_bounds(start, end)
+                padded = qs.get_sleep_sessions(
+                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force
+                )
             else:
-                summary = qs.get_sleep_summary(arguments["start_date"], arguments["end_date"], force_refresh=force)
+                padded = []
+            if not include_naps:
+                padded = [s for s in padded if s.get("is_nap") is not True]
+            if not include_unknown:
+                padded = [s for s in padded if s.get("is_nap") is not None]
+            summary = summarize_sleep_days(
+                padded,
+                start_date=start if start <= end else arguments["start_date"],
+                end_date=end if start <= end else arguments["end_date"],
+                main_summary_builder=qs._summarize_sleep_sessions,
+            )
+            in_range_count = sum(
+                1 for s in padded
+                if start <= str(s.get("end_at") or "")[:10] <= end
+            ) if start <= end else 0
             return _ok({
                 "summary": summary,
                 "total_sleep_days": summary.get("total_sleep_days", 0),
@@ -516,8 +538,21 @@ def register_query_tools(
                 "unknown_count": summary.get("unknown_count", 0),
                 "overlap_excluded": summary.get("total_overlap_excluded", 0),
                 "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
-                "count": len([s for s in sessions if s["end_at"][:10] <= today]),
+                "count": in_range_count,
             })
+        # Fetch all when unknown records might be requested separately from naps.
+        fetch_all = include_naps or include_unknown
+        sessions = qs.get_sleep_sessions(
+            arguments["start_date"],
+            arguments["end_date"],
+            include_naps=fetch_all,
+            compact_stages=not raw_stages,
+            force_refresh=force,
+        )
+        if not include_naps:
+            sessions = [s for s in sessions if s.get("is_nap") is not True]
+        if not include_unknown:
+            sessions = [s for s in sessions if s.get("is_nap") is not None]
         compact = [_compact_dict(s) for s in sessions]
         if detail == "compact" and fields is None:
             compact = [
@@ -573,9 +608,11 @@ def register_query_tools(
         )
         if detail == "summary":
             return _ok(result)
+        through = min(end, local_today_str())
+        visible_workouts = [] if start > through else [w for w in workouts if str(w.get("start_at") or "")[:10] <= through]
         if detail == "compact" and fields is None:
             fields = ["activity_type", "start_at", "duration_minutes", "distance_m", "calories_kcal"]
-        rows = _project_rows(workouts, fields)
+        rows = _project_rows(visible_workouts, fields)
         if detail == "compact":
             rows = [_compact_dict(w) for w in rows]
         return _ok({**result, "workouts": rows})
@@ -707,6 +744,7 @@ def register_query_tools(
             **RANGE,
             "data_types": {
                 "type": "array",
+                "minItems": 1,
                 "items": {"type": "string", "enum": list(DATA_TYPES)},
                 "description": "Types to inspect (default: all)",
             },
@@ -740,7 +778,7 @@ def register_query_tools(
                 ev["sync"] = row["sync"]
             evidence[row["data_type"]] = ev
         return _ok({"coverage": coverage, "evidence": evidence,
-                    "runtime": {"version": __version__, "build_commit": revision}})
+                    "runtime": {"version": __version__, "build_commit": _revision()}})
 
     # ------------------------------------------------------------------ analytics
 
@@ -760,7 +798,7 @@ def register_query_tools(
         "get_health_context",
         "日常/睡眠：metrics=['sleep']; 近一周比前一周：days=7, compare='previous_period'. "
         "Use start_date OR days; compare='none' skips previous, include_baseline controls baseline. "
-        "For sleep, stage_nights counts nights with verified stages; no stages does not mean zero deep sleep. "
+        "For sleep stages use stage_nights (main) or total_stage_days (total); no stages does not mean zero deep sleep. "
         "Steps are daily mean; heart_rate.value weights measured resting days equally, "
         "avg_heart_rate is separate. Check evidence.workouts.fields.workout_kcal for missing calories.",
         {
@@ -771,20 +809,15 @@ def register_query_tools(
                 "type": "integer",
                 "minimum": 1,
                 "maximum": 365,
-                "default": 30,
-                "description": "Window length in days",
+                "description": "Window length (30 if both days and start_date are omitted). Never combine with start_date.",
             },
             "metrics": {
                 "type": "array",
+                "minItems": 1,
                 "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)},
                 "description": "Metrics to include (default: sleep, steps, heart_rate, stress, spo2)",
             },
-            "compare": {
-                "type": "string",
-                "enum": ["previous_period", "none"],
-                "default": "previous_period",
-                "description": "Comparison baseline",
-            },
+            "compare": COMPARE,
             "baseline_window": {
                 "type": "integer",
                 "enum": [30, 90],
@@ -850,7 +883,7 @@ def register_query_tools(
         "get_personal_insights",
         "个人基线：默认昨天，window=30. Optional end_date defaults to yesterday. Compare a day against its prior 30/90 days with non-causal correlations.",
         {"end_date": DATE, "window": {"type": "integer", "enum": [30, 90], "default": 30},
-         "metrics": {"type": "array", "items": {"type": "string", "enum": list(BASELINE_SERIES)}},
+         "metrics": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(BASELINE_SERIES)}},
          **FORCE_REFRESH},
     )
     def _handle_personal_insights(arguments: dict) -> dict:
@@ -870,7 +903,8 @@ def register_query_tools(
         "check evidence.workout_kcal.field_coverage. A single chart scopes the report unless metrics are supplied.",
         {
             **RANGE, **DETAIL, **FORCE_REFRESH,
-            "metrics": {"type": "array", "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)}},
+            "compare": COMPARE,
+            "metrics": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": list(HEALTH_CONTEXT_METRICS)}},
             "sleep_scope": {
                 "type": "string",
                 "enum": ["main", "total"],
@@ -887,6 +921,7 @@ def register_query_tools(
     )
     def _handle_get_period_report(arguments: dict) -> dict:
         detail = _strict_enum(arguments.get("detail"), "detail", _DETAIL_LEVELS, default="full")
+        compare = _strict_enum(arguments.get("compare"), "compare", ("previous_period", "none"), default="previous_period")
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         chart = _strict_enum(arguments.get("chart_metric"), "chart_metric", (*REPORT_CHARTS, "all"))
         sleep_scope = _strict_enum(arguments.get("sleep_scope"), "sleep_scope", ("main", "total"), default="main")
@@ -895,12 +930,14 @@ def register_query_tools(
             arguments["end_date"],
             force_refresh=force,
             chart_metric=chart, metrics=_optional_str_list(arguments.get("metrics"), "metrics"),
-            sleep_scope=sleep_scope,
+            sleep_scope=sleep_scope, compare=compare == "previous_period",
         )
         if detail != "full":
-            keys = ["period", "previous_period", "metrics", "change_pct", "change_pct_suppressed", "evidence"]
-            # Include the actual operands, not a second pair of untrimmed values.
-            keys.append("comparison" if "comparison" in report else "previous_metrics")
+            keys = ["period", "metrics", "evidence"]
+            if "previous_period" in report:
+                keys.extend(("previous_period", "change_pct", "change_pct_suppressed"))
+                # Include the actual operands, not a second pair of untrimmed values.
+                keys.append("comparison" if "comparison" in report else "previous_metrics")
             if detail == "compact" and "sleep" in report:
                 keys.append("sleep")
             if chart:

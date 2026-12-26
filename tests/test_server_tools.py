@@ -929,6 +929,8 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
         assert "2000-05-06–2000-05-07" in text and "2000-05-01" not in text
     _, text = await ask(**window, metric="steps")
     assert "2000-05-06=0" in text and "2000-05-08=200" in text
+    _, text = await ask(**window, metric="total_sleep_minutes")
+    assert "全天总睡眠" in text and "无主睡眠" not in text
     for granularity in ("day", "week", "month"):
         data, text = await ask(**window, metric="sleep_minutes", granularity=granularity, detail="summary")
         assert data["summary"]["avg"] == 400 and data["summary"]["avg_weighting"] == "day"
@@ -960,6 +962,27 @@ async def test_agent_text_shows_observations_and_real_bucket_bounds(demo_server,
     assert data["evidence"]["sleep"]["stage_nights"] == 0
     assert data["evidence"]["sleep"]["total_stage_days"] == 1
     assert "分期 1/1 天" in text and "分期 0/1 晚" not in text
+    assert "无主睡眠" in text
+
+
+async def test_agent_current_only_report_and_explicit_dates(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    schemas = {t.name: t.input_schema["properties"] for t in await server.list_tools()}
+    assert "default" not in schemas["get_health_context"]["days"]  # Hosts inject defaults even with start_date.
+    assert schemas["get_period_report"]["compare"]["default"] == "previous_period"
+    args = {"start_date": "0001-01-01", "end_date": "0001-01-02", "compare": "none", "chart_metric": "steps"}
+    for detail in ("summary", "compact", "full"):
+        result = await server._on_call_tool(None, SimpleNamespace(
+            name="get_period_report", arguments={**args, "detail": detail},
+        ))
+        assert not result.is_error
+        data = result.structured_content["data"]
+        assert not {"previous_metrics", "previous_period", "comparison"} & data.keys()
+        assert data["daily"]["steps"]["current"] == [None, None]
+        assert not data["daily"]["steps"].get("previous")
+        assert "上期" not in result.content[0].text
 
 
 async def test_agent_sleep_audit_text_matches_filtered_data(fixed_agent_day, monkeypatch):

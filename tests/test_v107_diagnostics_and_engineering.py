@@ -133,7 +133,9 @@ def test_upload_grace_not_empty_fresh():
     assert e["source"] == "upload_grace" and e["quality"] != "empty" and e["freshness"] != "fresh"
 
 
-def test_period_report_closed_day_mean(db):
+def test_period_report_closed_day_mean(db, monkeypatch):
+    from unittest.mock import Mock
+
     t = date.fromisoformat(local_today_str())
     a, b = (t - timedelta(days=2)).isoformat(), (t - timedelta(days=1)).isoformat()
     db.upsert(
@@ -143,8 +145,11 @@ def test_period_report_closed_day_mean(db):
             for i, (d, n) in enumerate(((a, 6000), (b, 8000), (t.isoformat(), 500)))
         ],
     )
+    read = Mock(wraps=db.daily_activity_days)
+    monkeypatch.setattr(db, "daily_activity_days", read)
     r = AnalyticsService(db, UID).get_period_report(a, t.isoformat(), metrics=["steps"], compare=False)
     assert r["evidence"]["avg_daily_steps"]["closed_day_mean"] == 7000
+    read.assert_called_once_with(UID, a, t.isoformat())
 
 
 def test_retry_after_smaller_wait_does_not_overwrite_until_expired():

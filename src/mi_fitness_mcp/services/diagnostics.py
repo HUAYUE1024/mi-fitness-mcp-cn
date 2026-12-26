@@ -6,22 +6,23 @@ import contextlib
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from mi_fitness_mcp import __version__, build_commit
 from mi_fitness_mcp.adapters.base import IncompletePageError, InvalidRecordError
 from mi_fitness_mcp.adapters.cloud_records import SyncDiagnostics, collect_sync_diagnostics
-from mi_fitness_mcp.adapters.mi_fitness_cloud import KNOWN_REGIONS, MiFitnessCloudAdapter
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.sleep_metrics import classify_sleep_session
-from mi_fitness_mcp.services.sync_service import ADAPTER_ITERATORS
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database, DatabaseNotReadyError, validate_date
 from mi_fitness_mcp.storage.migrations import missing_api_key_columns, missing_required_tables
 from mi_fitness_mcp.storage.schema import TABLES
 
-_VALID_REGIONS = frozenset(KNOWN_REGIONS)
+if TYPE_CHECKING:
+    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
+_VALID_REGIONS = frozenset(("cn", "de", "i2", "ru", "sg", "us"))
 
 
 def _validate_region(region: str) -> str:
@@ -29,7 +30,7 @@ def _validate_region(region: str) -> str:
         raise ValueError("region must be a string")
     normalized = region.strip().lower()
     if normalized not in _VALID_REGIONS:
-        raise ValueError(f"Unsupported region; choose from: {', '.join(KNOWN_REGIONS)}")
+        raise ValueError(f"Unsupported region; choose from: {', '.join(sorted(_VALID_REGIONS))}")
     return normalized
 
 
@@ -291,6 +292,8 @@ async def _probe_cloud(
             if not connected:
                 cloud["error_code"] = "connection_failed"
                 return cloud
+
+            from mi_fitness_mcp.services.sync_service import ADAPTER_ITERATORS
 
             iterator = getattr(adapter, ADAPTER_ITERATORS[data_type], None)
             if iterator is None:

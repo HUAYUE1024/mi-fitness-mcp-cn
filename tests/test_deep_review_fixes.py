@@ -14,7 +14,8 @@ import pytest
 
 import mi_fitness_mcp.cache as cache_mod
 from mi_fitness_mcp import server
-from mi_fitness_mcp.api import _allowed_origin, _auth
+from mi_fitness_mcp.api import _allowed_origin
+from mi_fitness_mcp.auth import qr_login
 from mi_fitness_mcp.cache import TTLCache, _clone
 from mi_fitness_mcp.mcp_queries import _strict_number
 from mi_fitness_mcp.models import DailyActivity, HeartRateSample, SleepSession, SleepStage
@@ -250,12 +251,12 @@ def test_overview_picks_detailed_watch_sleep_before_stage_compaction(tmp_path):
 
 
 def test_qr_ticket_region_null_and_blank_dc_and_strict_xiaomi_url():
-    assert _auth._check_ticket_region(
+    assert qr_login._check_ticket_region(
         {"dc": None},
         ("https://cn.account.xiaomi.com/poll?dc=", "https://account.xiaomi.com/qr"),
         "cn",
     ) is True
-    assert _auth._check_ticket_region(
+    assert qr_login._check_ticket_region(
         {"dc": ""},
         ("https://account.xiaomi.com/poll", "https://account.xiaomi.com/qr"),
         "cn",
