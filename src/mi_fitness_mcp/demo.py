@@ -178,7 +178,6 @@ def generate_annual_demo_data(
     db: Database, year: int | None = None, seed: int = 1024
 ) -> dict[str, dict[str, int]]:
     """写入一整年（年初至今日或年末）的合成演示数据，用于预览年度健康报告。"""
-    import calendar
     import math
 
     from mi_fitness_mcp.models import (
@@ -199,7 +198,7 @@ def generate_annual_demo_data(
     start_day = date(target_year, 1, 1)
     end_day = min(date(target_year, 12, 31), now_local.date())
     if start_day > end_day:
-        end_day = date(target_year, 12, 31)
+        return {}
     total_days = (end_day - start_day).days + 1
     rng = random.Random(seed + target_year)
 
@@ -425,7 +424,6 @@ def generate_annual_demo_data(
                 )
             )
 
-    _ = calendar.isleap(target_year)
     window_start = start_day.isoformat()
     window_end = end_day.isoformat()
     stats = {}
@@ -445,10 +443,12 @@ def annual_demo_database(year: int | None = None, path: Path | str | None = None
     db = Database(db_path)
     start_str = f"{target_year}-01-01"
     end_str = min(date(target_year, 12, 31), local_now().date()).isoformat()
-    if start_str <= end_str:
-        expected_days = (date.fromisoformat(end_str) - date(target_year, 1, 1)).days + 1
-        if db.count("daily_activity", DEMO_USER_ID, start_str, end_str) >= max(1, int(expected_days * 0.7)):
-            return db
+    if start_str > end_str:
+        return db
+    # A row-count threshold can reuse a stale snapshot for months. Check the generated window instead.
+    state = db.get_sync_state(DEMO_USER_ID, "daily_activity")
+    if state and state.get("completed_through") == end_str:
+        return db
     generate_annual_demo_data(db, year=target_year)
     return db
 

@@ -141,7 +141,8 @@ def compact_report_for_mcp(report: dict[str, Any], *, detail: str = "summary") -
                 "kicker": ch["kicker"],
                 "title": ch["title"],
                 "lead": ch["lead"],
-                "prose": ch["prose"],
+                # Summary preserves each chapter's opening; full returns the entire narrative.
+                "prose": ch["prose"][:1],
                 "footnote": ch.get("footnote"),
             }
             for ch in report["chapters"]

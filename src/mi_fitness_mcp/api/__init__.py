@@ -174,7 +174,11 @@ def _dashboard_html() -> HTMLResponse:
     # Rewrite /static/... URLs to /static/v/<hash>/... so CSS, vendor Chart.js,
     # app.js, and every relative ES module import/lazy view automatically bust cache on upgrade.
     versioned = html.replace('"/static/', f'"/static/v/{version}/')
-    return HTMLResponse(content=versioned, headers={"X-Asset-Version": version})
+    # Authenticated Blob previews inherit the dashboard policy, not the API's nonce header.
+    from mi_fitness_mcp.annual.renderer import ANNUAL_SCRIPT_HASH
+
+    policy = DASHBOARD_CSP.replace("script-src 'self'", f"script-src 'self' '{ANNUAL_SCRIPT_HASH}'")
+    return HTMLResponse(content=versioned, headers={"X-Asset-Version": version, "Content-Security-Policy": policy})
 
 
 def _weak_etag_for_file(target: Path, asset_version: str) -> str:

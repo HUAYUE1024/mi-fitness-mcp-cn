@@ -6,6 +6,13 @@
   min-width: 0;
 }
 .card-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; margin-bottom: 18px; flex-wrap: wrap; }
+.annual-actions { display: grid; grid-template-columns: 96px 152px auto auto; align-items: end; gap: 10px; }
+@media (max-width: 640px) {
+  .annual-actions { width: 100%; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); }
+  .annual-actions :is(.input, .select, .btn) { min-height: 44px; }
+  .annual-actions :is(.input, .select) { font-size: 16px; }
+  .annual-actions .btn { padding-inline: 6px; }
+}
 .card-head h2, .card-title { font-size: 17px; font-weight: 650; letter-spacing: -0.01em; }
 .card-head p { font-size: 12.5px; color: var(--text-3); margin-top: 3px; }
 .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.1em; text-transform: uppercase; color: var(--text-3); }

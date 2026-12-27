@@ -104,16 +104,16 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
         prose: list[str] = []
         echo = _distance_echo(dist_km)
         if dist_km is not None:
-            line1 = f"在有步数记录的 {activity['recorded_days']} 天里，你一共走过 {total_steps:,} 步，日均 {avg_steps:,} 步，累计约 {dist_km:,.1f} 公里。"
+            line1 = f"在有步数记录的 {activity['recorded_days']} 天里，你一共走过 {total_steps:,} 步，日均 {avg_steps:,} 步。同期记录的活动距离约 {dist_km:,.1f} 公里。"
             if echo:
                 line1 += f"{echo}。"
         else:
             line1 = f"在有步数记录的 {activity['recorded_days']} 天里，你一共走过 {total_steps:,} 步，平均每天 {avg_steps:,} 步。"
         prose.append(line1)
 
-        if activity["peak_day"]:
+        if activity["peak_day"] and total_steps > 0:
             pd = activity["peak_day"]
-            peak_line = f"走得最远的是 {_fmt_cn_date(pd['date'])}，单日落下 {pd['steps']:,} 步"
+            peak_line = f"步数最多的是 {_fmt_cn_date(pd['date'])}，单日落下 {pd['steps']:,} 步"
             if pd.get("distance_km"):
                 peak_line += f"（约 {pd['distance_km']:.1f} 公里）"
             peak_line += "——不知那一天，你是穿过了一座城的晚风，还是奔赴了一场久违的相见。"
@@ -125,13 +125,13 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
                 f"{_fmt_cn_date(sr['start_date'])} 至 {_fmt_cn_date(sr['end_date'])}，"
                 f"你曾连续 {activity['longest_streak_days']} 天走满 {activity['step_goal']:,} 步，像一段从容不迫的连绵山脊。"
             )
-        elif activity["peak_month"]:
+        elif activity["peak_month"] and total_steps > 0:
             pm = activity["peak_month"]
             prose.append(f"四季流转里，你在 {pm['label']} 走得最为轻快，单月累计 {pm['total_steps']:,} 步。")
 
         wk_avg = activity.get("weekday_avg_steps")
         we_avg = activity.get("weekend_avg_steps")
-        if activity.get("most_active_weekday"):
+        if activity.get("most_active_weekday") and total_steps > 0:
             mw = activity["most_active_weekday"]
             prose.append(
                 f"一周七日里，你在{mw['label']}走得最轻快，平均留下 {mw['avg_steps']:,} 步的足迹。"
@@ -170,7 +170,7 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             )
         else:
             prose.append(
-                f"这一年共有 {sleep['total_sleep_days']} 天记录下零星小睡与短休，累计净睡约 {total_hours:,.1f} 小时。"
+                f"这一年共有 {sleep['total_sleep_days']} 天记录下睡眠，但未识别出主睡眠，累计净睡约 {total_hours:,.1f} 小时。"
             )
 
         if sleep["latest_bedtime_night"]:
@@ -196,7 +196,7 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
         elif sleep["longest_sleep_night"]:
             ls = sleep["longest_sleep_night"]
             prose.append(
-                f"{_fmt_cn_date(ls['wake_date'])} 那一夜睡得最沉也最久，整整 {_fmt_hm(ls['asleep_minutes'])}，把所有风尘都洗得柔软。"
+                f"{_fmt_cn_date(ls['wake_date'])} 醒来的主睡眠最长，共 {_fmt_hm(ls['asleep_minutes'])}，把所有风尘都洗得柔软。"
             )
 
         if sleep.get("weekend_catchup_minutes") is not None and abs(sleep["weekend_catchup_minutes"]) >= 15:
@@ -204,11 +204,11 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             if diff > 0:
                 prose.append(f"周末的清晨总更慷慨些——你平均比工作日多睡了 {diff} 分钟，替奔波的五日慢慢补回气力。")
             else:
-                prose.append(f"即便到了周末，你也比工作日早醒约 {abs(diff)} 分钟，把晨光留给了自己的热爱。")
+                prose.append(f"周末的日均净睡时长比工作日少约 {abs(diff)} 分钟。")
 
-        foot_parts = [f"全天日均 {_fmt_hm(avg_total)}" if avg_total else ""]
+        foot_parts = [f"全天日均 {_fmt_hm(avg_total)}" if avg_total is not None else ""]
         if sleep.get("longest_good_sleep_streak_days", 0) >= 3:
-            foot_parts.append(f"最长连续 {sleep['longest_good_sleep_streak_days']} 晚净睡 ≥7 小时")
+            foot_parts.append(f"最长连续 {sleep['longest_good_sleep_streak_days']} 晚主睡眠 ≥7 小时")
         if avg_main is not None and avg_main != avg_total:
             foot_parts.append(f"主睡眠均值 {_fmt_hm(avg_main)}")
         if sleep.get("bedtime_variability_minutes") is not None:
@@ -242,14 +242,14 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             )
         if workouts["longest_workout"]:
             lw = workouts["longest_workout"]
-            dist_part = f"、{lw['distance_km']} 公里" if lw.get("distance_km") else ""
+            dist_part = f"、{lw['distance_km']} 公里" if lw.get("distance_km") is not None else ""
             prose.append(
                 f"{_fmt_cn_date(lw['date'])} 的那场{lw['label']}持续了 {lw['duration_minutes']} 分钟{dist_part}，"
                 "是这一年里最尽兴的一次长途奔赴。"
             )
         foot_parts = []
         if workouts["total_distance_km"] is not None:
-            foot_parts.append(f"专项里程 {workouts['total_distance_km']:,.1f} km")
+            foot_parts.append(f"专项里程 {workouts['total_distance_km']:,} km")
         if workouts["total_calories_kcal"] is not None:
             if workouts["kcal_recorded_sessions"] < workouts["total_sessions"]:
                 foot_parts.append(
@@ -280,7 +280,7 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
 
         if hr["has_data"]:
             if hr.get("avg_resting_bpm") is not None:
-                line = f"全年共录得 {hr['total_samples']:,} 次脉搏跳动，实测静息心率均值为 {hr['avg_resting_bpm']} bpm。"
+                line = f"全年共录得 {hr['total_samples']:,} 条心率样本，实测静息心率均值为 {hr['avg_resting_bpm']} bpm。"
                 if hr.get("lowest_resting_day"):
                     lr = hr["lowest_resting_day"]
                     line += f"{_fmt_cn_date(lr['date'])} 那天，你的静息心率轻缓地落到 {lr['bpm']} bpm，像深潭无波。"
@@ -288,7 +288,7 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             else:
                 prose.append(
                     f"这一年共有 {hr['observed_days']} 天留存了 {hr['total_samples']:,} 条心率记录，"
-                    f"平均心率 {hr['avg_all_bpm']} bpm。"
+                    f"按样本平均心率 {hr['avg_all_bpm']} bpm。"
                 )
             if hr.get("highest_bpm_moment"):
                 hm = hr["highest_bpm_moment"]
@@ -305,14 +305,14 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
 
         if sp["has_data"] and sp.get("avg_spo2") is not None:
             prose.append(
-                f"血氧饱和度在 {sp['observed_days']} 个记录日里保持均值 {sp['avg_spo2']}%，每一次深呼吸都安稳清澈。"
+                f"血氧饱和度覆盖 {sp['observed_days']} 个记录日，按样本计算的均值为 {sp['avg_spo2']}%。"
             )
 
         if bd["has_data"]:
             if bd.get("weight_delta_kg") is not None:
                 delta = bd["weight_delta_kg"]
                 direction = "轻了" if delta < 0 else "多了" if delta > 0 else "与年初持平，"
-                delta_str = f"{direction} {abs(delta):.1f} kg" if delta != 0 else "几乎未曾偏移"
+                delta_str = f"{direction} {abs(delta)} kg" if delta != 0 else "几乎未曾偏移"
                 prose.append(
                     f"这一年共留下 {bd['measurement_count']} 次称重印记，体重从 {bd['start_weight_kg']} kg 行至 {bd['end_weight_kg']} kg（{delta_str}）。"
                 )
@@ -325,6 +325,8 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             hero_val, hero_unit = f"{st['avg_stress']}", "分 日均压力"
         elif sp.get("avg_spo2") is not None:
             hero_val, hero_unit = f"{sp['avg_spo2']}%", "平均血氧"
+        elif hr.get("avg_all_bpm") is not None:
+            hero_val, hero_unit = f"{hr['avg_all_bpm']}", "bpm 心率样本均值"
         else:
             hero_val, hero_unit = f"{bd['end_weight_kg']}", "kg 最近体重"
 

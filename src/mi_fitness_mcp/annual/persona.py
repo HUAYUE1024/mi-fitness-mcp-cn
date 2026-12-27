@@ -151,7 +151,7 @@ def derive_annual_persona(metrics: dict[str, Any]) -> dict[str, Any]:
     avg_wake_min = _clock_to_minutes(sleep.get("avg_wake_time"))
     after_ratio = sleep.get("after_midnight_ratio")
     bed_var = sleep.get("bedtime_variability_minutes")
-    avg_main_sleep = sleep.get("avg_main_sleep_minutes") or sleep.get("avg_total_sleep_minutes")
+    avg_main_sleep = sleep.get("avg_main_sleep_minutes")
     avg_sleep_score = sleep.get("avg_sleep_score")
     deep_pct = (sleep.get("stage_share_pct") or {}).get("deep")
 
@@ -166,7 +166,7 @@ def derive_annual_persona(metrics: dict[str, Any]) -> dict[str, Any]:
             reasons_by_id["midnight_stargazer"].append(f"平均入睡时刻在 {sleep['avg_bedtime']}")
         if sleep.get("latest_bedtime_night"):
             ln = sleep["latest_bedtime_night"]
-            reasons_by_id["midnight_stargazer"].append(f"最晚一夜合眼于 {ln['wake_date']} {ln['bed_clock']}")
+            reasons_by_id["midnight_stargazer"].append(f"最晚一夜合眼于 {ln['bed_date']} {ln['bed_clock']}")
 
         if avg_wake_min is not None and 4 * 60 <= avg_wake_min <= 7 * 60 + 20:
             scores["dawn_walker"] += 32.0
@@ -211,7 +211,7 @@ def derive_annual_persona(metrics: dict[str, Any]) -> dict[str, Any]:
             reasons_by_id["dawn_walker"].append(f"搭配日均 {avg_steps:,} 步的稳健日常")
 
     # --- Workout signals ---
-    w_sessions = workouts.get("total_sessions", 0)
+    w_sessions = workouts.get("total_sessions") or 0
     w_hours = workouts.get("total_hours") or 0.0
     companion_weeks = max(1.0, overview["companion_days"] / 7.0)
     sessions_per_week = w_sessions / companion_weeks
@@ -288,7 +288,7 @@ def _derive_traits(metrics: dict[str, Any]) -> list[str]:
 
     if workouts.get("favorite_sport"):
         tags.append(f"偏爱{workouts['favorite_sport']['label']}")
-    elif workouts.get("total_sessions", 0) > 0:
+    elif (workouts.get("total_sessions") or 0) > 0:
         tags.append("以动舒怀")
 
     rhr = vitals["heart_rate"].get("avg_resting_bpm")
@@ -319,7 +319,7 @@ def _compose_persona_reflection(persona_id: str, metrics: dict[str, Any]) -> str
     if persona_id == "midnight_stargazer":
         late = slp.get("latest_bedtime_night")
         tail = (
-            f"尤其记得 {late['wake_date']}，直到 {late['bed_clock']} 才合上眼。"
+            f"尤其记得 {late['bed_date']}，直到 {late['bed_clock']} 才合上眼。"
             if late
             else ""
         )
@@ -345,7 +345,7 @@ def _compose_persona_reflection(persona_id: str, metrics: dict[str, Any]) -> str
             "那些看似微小的每日累积，回头望去，竟已连成了一段足够辽阔的山河。"
         )
     if persona_id == "deep_tide_sleeper":
-        mins = slp.get("avg_main_sleep_minutes") or slp.get("avg_total_sleep_minutes") or 0
+        mins = slp.get("avg_main_sleep_minutes") or 0
         return (
             f"在快节奏的 {year} 年里，你依然替自己守住了平均 {mins // 60} 小时 {mins % 60} 分钟的安眠。"
             "懂得在夜晚好好松手，本身就是对生活最深沉的善待。"

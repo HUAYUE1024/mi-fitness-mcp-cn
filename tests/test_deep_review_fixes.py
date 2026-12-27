@@ -278,7 +278,7 @@ async def test_mcp_all_tools_have_annotations_and_prompts_work(monkeypatch):
     assert len(tools) >= 24
     for t in tools:
         assert t.annotations is not None, f"Missing ToolAnnotations on {t.name}"
-        if t.name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache"}:
+        if t.name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache", "get_annual_report"}:
             assert t.annotations.read_only_hint is False
         else:
             assert t.annotations.read_only_hint is True

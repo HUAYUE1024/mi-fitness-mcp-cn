@@ -105,7 +105,9 @@ mi-fitness-mcp annual --year 2026 --theme paper -o 2026.html # 导出晨雾素�
 mi-fitness-mcp annual --year 2026 --json                    # 输出结构化 JSON
 ```
 
-- **MCP 对话**：在完整模式使用 `get_annual_report` 或 `annual_review` 提示词。默认返回精简结构化摘要；传 `save_html=true` 可在本机导出 HTML，并在结果中附加 `html_export` 路径等元数据，不把整份 HTML 发给模型。只读 `--agent` 模式的工具集保持不变。
+- **MCP 对话**：完整模式使用 `get_annual_report` 或 `annual_review` 提示词。`summary` 保留指标、证据和各章首段，`full` 包含月表与完整文案。显式传 `save_html=true` 才写本地文件，同名会替换，返回路径而非 HTML。只读 `--agent` 的 `annual_review` 改用已有的 `get_period_report`，不导出文件。
+- **如何读数**：全天净睡眠含小睡和分类未知片段；「最长一夜」、主睡眠日均及连续 ≥7 小时按醒来日合计去重主睡眠。作息与评分取当日净睡贡献最多的主睡片段，夜间分布只看 18:00–06:59。分期覆盖是有分期时长占记录总时长的比例，不是完整夜数。
+- **缺测不等于零**：最低步数包含设备明确记录的 0。没有运动记录时，只有已同步确认的日期才能计零；未确认月份返回 `null`。里程和热量的记录数见 `evidence.workouts.fields`。全部心率和血氧按样本统计，静息心率只用实测静息样本、按有效日等权。体重首末按实际时间排序，活动距离不要求同日有步数。演示模式下 CLI 年报使用专用合成年库，Web/MCP 默认使用近 90 天演示库，比较时请使用同一份数据。
 - **Web 仪表盘**：打开「洞察」页顶部卡片，选择年份与「月色液态玻璃 / 晨雾素笺玻璃」主题，点击 **「沉浸预览」** 或 **「保存离线版」**；对应只读 REST 接口为 `GET /api/annual-report` 与 `GET /api/annual-report/html`。
 
 ---

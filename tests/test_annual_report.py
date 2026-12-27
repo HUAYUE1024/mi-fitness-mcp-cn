@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import re
 from datetime import datetime, timedelta, timezone
@@ -205,12 +207,152 @@ def test_empty_future_sparse_and_steps_zero_vs_missing_degradation(tmp_path):
         assert sparse["activity"]["recorded_days"] == 2
         assert sparse["activity"]["avg_daily_steps"] == 3000
         assert sparse["activity"]["total_steps"] == 6000
+        assert sparse["activity"]["quietest_day"] == {"date": "2025-02-01", "steps": 0}
         assert sparse["sleep"]["has_data"] is False
         assert sparse["workouts"]["has_data"] is False
         # Missing dimensions never spawn bogus chapters.
         chapter_ids = [c["id"] for c in sparse["chapters"]]
         assert "activity" in chapter_ids
         assert "sleep" not in chapter_ids and "workouts" not in chapter_ids and "vitals" not in chapter_ids
+    finally:
+        db.close()
+
+
+def test_2026_sleep_wake_days_not_sessions_or_naps(tmp_path, monkeypatch):
+    monkeypatch.setattr("mi_fitness_mcp.annual.metrics.local_today_str", lambda: "2026-12-27")
+    db = Database(tmp_path / "wake.db")
+    try:
+        svc = AnalyticsService(db, "u1")
+        start = datetime(2026, 1, 1, 0, 15, tzinfo=TZ_SH)
+        db.upsert("sleep", [
+            _sleep("nap", start + timedelta(hours=13), start + timedelta(hours=15),
+                   is_nap=True, awake=0, with_stages=False),
+        ])
+        naps = build_annual_report(svc, year=2026)["sleep"]
+        assert naps["total_sleep_minutes"] == 120
+        assert naps["longest_sleep_night"] is None and naps["avg_main_sleep_minutes"] is None
+        db.upsert("sleep", [
+            _sleep("first", start, start + timedelta(hours=4), awake=0, score=94),
+            _sleep("second", start + timedelta(hours=5), start + timedelta(hours=7), awake=0),
+            _sleep("next", start + timedelta(days=1), start + timedelta(days=1, hours=7), awake=0),
+        ])
+        report = build_annual_report(svc, year=2026)
+        sleep = report["sleep"]
+        assert sleep["total_sleep_minutes"] == 900 and sleep["avg_total_sleep_minutes"] == 450
+        assert sleep["main_sleep_nights"] == sleep["after_midnight_nights"] == 2
+        assert sleep["avg_main_sleep_minutes"] == sleep["monthly"][0]["avg_main_sleep_minutes"] == 390
+        assert sleep["longest_good_sleep_streak_days"] == 1 and sleep["short_nights_under_6h"] == 0
+        assert sleep["best_sleep_night"]["asleep_minutes"] == 360
+        assert sleep["longest_sleep_night"]["asleep_minutes"] == 420
+        assert sleep["longest_sleep_night"]["wake_date"] == "2026-01-02"
+        assert sleep["stage_coverage_ratio"] == round(780 / 900, 3)
+        assert "覆盖记录时长 86.7%" in render_annual_html(report)
+    finally:
+        db.close()
+
+
+def test_annual_workouts_require_evidence_for_zero(tmp_path):
+    db = Database(tmp_path / "workouts.db")
+    try:
+        svc = AnalyticsService(db, "u1")
+        year = 2024  # fully closed leap year
+        report = build_annual_report(svc, year=year)
+        assert report["workouts"]["total_sessions"] is None
+        assert report["evidence"]["workouts"]["source"] == "no_sync_evidence"
+        assert all(s["workout_sessions"] is None for s in report["seasons"])
+        db.upsert_with_cursor("workouts", [], "u1", completed=("2024-01-01", "2024-02-28"))
+        partial = build_annual_report(svc, year=year)["workouts"]
+        assert partial["total_sessions"] is None
+        assert partial["monthly"][0]["sessions"] == 0
+        assert partial["monthly"][1]["sessions"] is None
+        db.upsert_with_cursor("workouts", [], "u1", completed=("2024-02-29", "2024-12-31"))
+        empty = build_annual_report(svc, year=year)
+        assert empty["evidence"]["workouts"]["source"] == "synced_empty"
+        assert empty["workouts"]["total_sessions"] == empty["workouts"]["total_minutes"] == 0
+        assert all(s["workout_sessions"] == 0 for s in empty["seasons"])
+        start = datetime(2024, 3, 1, 8, tzinfo=TZ_SH)
+        db.upsert("workouts", [
+            Workout(id="w", workout_id="w", activity_type="walk", start_at=start,
+                    end_at=start + timedelta(minutes=13), duration_minutes=13, distance_m=0, calories_kcal=0.3, **BASE),
+        ])
+        wk = build_annual_report(svc, year=year)["workouts"]
+        assert wk["total_distance_km"] == wk["longest_workout"]["distance_km"] == 0
+        assert wk["total_calories_kcal"] == 0.3 and wk["monthly"][2]["sessions"] == 1
+    finally:
+        db.close()
+
+
+def test_annual_vitals_and_seasons_without_rounding_months_twice(tmp_path):
+    db = Database(tmp_path / "seasons.db")
+    try:
+        svc = AnalyticsService(db, "u1")
+        day = datetime(2025, 1, 1, 0, tzinfo=TZ_SH)
+        db.upsert("heart_rate", [HeartRateSample(id="h", timestamp=day, bpm=88, sample_type="passive", **BASE)])
+        report = build_annual_report(svc, year=2025)
+        chapter = next(c for c in report["chapters"] if c["id"] == "vitals")
+        assert chapter["hero_value"] == "88.0" and "样本" in chapter["hero_unit"]
+        assert report["evidence"]["heart_rate"]["coverage"]["observed_days"] == 1
+        assert report["evidence"]["resting_heart_rate"]["coverage"]["observed_days"] == 0
+        for i, minutes in enumerate([420, 421, 421]):
+            d = day + timedelta(days=[0, 1, 31][i])
+            db.upsert("sleep", [_sleep(str(i), d, d + timedelta(minutes=minutes), awake=0)])
+        # January daily mean 60 + 1/3, February 60: raw winter mean 60.166..., not 60.15.
+        for i, bpm in enumerate([60, 60, 61, 60]):
+            d = day + timedelta(days=31 if i == 3 else 0, minutes=i + 1)
+            db.upsert("heart_rate", [HeartRateSample(id=f"r{i}", timestamp=d, bpm=bpm, sample_type="resting", **BASE)])
+        report = build_annual_report(svc, year=2025)
+        winter = next(s for s in report["seasons"] if s["id"] == "winter")
+        assert winter["avg_sleep_minutes"] == report["sleep"]["avg_total_sleep_minutes"] == 421
+        assert winter["avg_resting_bpm"] == 60.2
+        assert report["vitals"]["heart_rate"]["avg_resting_bpm"] == 60.17
+    finally:
+        db.close()
+
+
+def test_annual_agrees_with_agent_on_uneven_samples_offsets_and_distances(tmp_path):
+    db = Database(tmp_path / "weights.db")
+    try:
+        svc = AnalyticsService(db, "u1")
+        db.upsert("daily_activity", [
+            _activity("2025-01-01", 1000),
+            _activity("2025-01-02", 1000, steps_recorded=False),
+        ])
+        start = datetime(2025, 1, 1, 10, tzinfo=TZ_SH)
+        for i, pct in enumerate((96, 96, 96, 100)):
+            ts = start + timedelta(days=int(i == 3), minutes=i)
+            db.upsert("spo2", [SpO2Sample(id=str(i), timestamp=ts, spo2_pct=pct, **BASE)])
+            db.upsert("heart_rate", [
+                HeartRateSample(id=str(i), timestamp=ts, bpm=60 + int(i == 3), sample_type="passive", **BASE),
+            ])
+        db.upsert("body_measurements", [
+            BodyMeasurement(id="a", timestamp=datetime.fromisoformat("2025-01-01T11:00:00+08:00"), weight_kg=65.25, **BASE),
+            BodyMeasurement(id="b", timestamp=datetime.fromisoformat("2025-01-01T09:00:00+00:00"), weight_kg=65.78, **BASE),
+        ])
+        annual = build_annual_report(svc, year=2025)
+        period = svc.get_period_report("2025-01-01", "2025-12-31", compare=False)["metrics"]
+        v = annual["vitals"]
+        assert annual["activity"]["total_steps"] == period["total_steps"] == 1000
+        assert annual["activity"]["total_distance_km"] == period["total_distance_km"] == 1.4
+        assert v["spo2"]["avg_spo2"] == period["avg_spo2"] == 97
+        assert annual["evidence"]["spo2"]["sample_count"] == 4
+        assert v["heart_rate"]["avg_all_bpm"] == period["avg_heart_rate"] == 60.3
+        assert v["body"]["weight_delta_kg"] == period["weight_kg_change"] == 0.53
+        assert v["body"]["end_weight_kg"] == period["weight_kg_end"] == 65.78
+    finally:
+        db.close()
+
+
+def test_annual_theme_reuses_metrics_without_changing_cached_theme(tmp_path, monkeypatch):
+    import mi_fitness_mcp.annual as annual
+
+    db = Database(tmp_path / "theme.db")
+    try:
+        svc = AnalyticsService(db, "u1")
+        first = build_annual_report(svc, year=2025, theme="paper")
+        monkeypatch.setattr(annual, "extract_annual_metrics", lambda *a, **k: pytest.fail("unexpected recompute"))
+        second = build_annual_report(svc, year=2025, theme="moonlight")
+        assert second["theme"] == "moonlight" and first["theme"] == "paper"
+        assert second["generated_at"] == first["generated_at"]
     finally:
         db.close()
 
@@ -346,6 +488,25 @@ def test_html_renderer_security_offline_escaping_and_atomic_export(tmp_path):
         db.close()
 
 
+def test_annual_demo_refreshes_when_calendar_advances_not_by_row_count(tmp_path, monkeypatch):
+    now = datetime(2026, 5, 20, 18, tzinfo=TZ_SH)
+    monkeypatch.setattr("mi_fitness_mcp.demo.local_now", lambda: now)
+    path = tmp_path / "demo.db"
+    for day in (20, 21):
+        now = now.replace(day=day)
+        db = annual_demo_database(year=2026, path=path)
+        try:
+            state = db.get_sync_state(DEMO_USER_ID, "daily_activity")
+            assert state["completed_through"] == now.date().isoformat()
+        finally:
+            db.close()
+    db = annual_demo_database(year=2027, path=tmp_path / "future.db")
+    try:
+        assert db.get_sync_state(DEMO_USER_ID, "daily_activity") is None
+    finally:
+        db.close()
+
+
 def test_annual_demo_and_cli_flows(tmp_path, monkeypatch, capsys):
     db_path = tmp_path / "demo_annual.db"
     db = annual_demo_database(year=2025, path=db_path)
@@ -418,7 +579,8 @@ async def test_mcp_get_annual_report_and_prompt(tmp_path, monkeypatch):
         tools = await server.list_tools()
         spec = next((t for t in tools if t.name == "get_annual_report"), None)
         assert spec is not None
-        assert spec.annotations.read_only_hint is True
+        assert not spec.annotations.read_only_hint and spec.annotations.destructive_hint
+        assert not spec.annotations.idempotent_hint and not spec.annotations.open_world_hint
         assert spec.output_schema is not None
         # Pure English tool description & properties (compatible with existing bilingual contract).
         assert not any("\u4e00" <= ch <= "\u9fff" for ch in (spec.description or ""))
@@ -466,6 +628,24 @@ async def test_mcp_get_annual_report_and_prompt(tmp_path, monkeypatch):
         db.close()
 
 
+@pytest.mark.asyncio
+async def test_agent_annual_review_only_recommends_available_tools(monkeypatch):
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "local_today_str", lambda: "2026-03-05")
+    tools = {t.name for t in await server.list_tools()}
+    assert {"get_period_report", "query_metric_series"} <= tools and "get_annual_report" not in tools
+
+    async def prompt(args):
+        result = await server._on_get_prompt(None, SimpleNamespace(name="annual_review", arguments=args))
+        return result.messages[0].content.text
+
+    text = await prompt({})
+    assert 'get_period_report(start_date="2026-01-01", end_date="2026-03-05"' in text
+    assert "get_annual_report" not in text and "save_html" not in text
+    assert 'end_date="2024-12-31"' in await prompt({"year": "2024"})
+    assert "尚未开始" in await prompt({"year": "2027"})
+
+
 def test_rest_annual_report_json_and_nonce_csp_html(monkeypatch):
     monkeypatch.setenv("MI_FITNESS_DEMO", "1")
     monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "1")
@@ -484,7 +664,12 @@ def test_rest_annual_report_json_and_nonce_csp_html(monkeypatch):
         csp = r_html.headers.get("content-security-policy", "")
         nonce_match = re.search(r"script-src 'nonce-([^']+)'", csp)
         assert nonce_match is not None
-        assert f'nonce="{nonce_match.group(1)}"' in r_html.text
+        script = re.search(r'<script nonce="([^"]+)">(.*?)</script>', r_html.text, re.S)
+        assert script and script[1] == nonce_match[1]
+        digest = base64.b64encode(hashlib.sha256(script[2].encode()).digest()).decode()
+        dashboard_csp = client.get("/dashboard").headers["content-security-policy"]
+        assert f"'sha256-{digest}'" in dashboard_csp and f"'sha256-{digest}'" in r_html.text
+        assert "'unsafe-inline'" not in dashboard_csp.split("script-src")[1].split(";")[0]
         assert 'data-theme="paper"' in r_html.text
 
         bad = client.get("/api/annual-report", params={"theme": "unknown"})

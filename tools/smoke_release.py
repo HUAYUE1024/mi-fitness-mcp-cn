@@ -254,6 +254,9 @@ async def smoke_mcp(home: Path, env: dict[str, str], installed: str, window: dic
         await client.initialize()
         tools = (await client.list_tools()).tools
         assert len(tools) == 6 and all(t.annotations.read_only_hint and t.output_schema for t in tools)
+        prompt = await client.get_prompt("annual_review", {"year": window["end_date"][:4]})
+        annual = prompt.messages[0].content.text
+        assert "get_period_report(" in annual and "get_annual_report" not in annual and "save_html" not in annual
         report_tool = next(t for t in tools if t.name == "get_period_report")
         hint = report_tool.input_schema["properties"]["chart_metric"]["description"]
         assert "31" in hint and "366" not in hint and "query_metric_series" in hint

@@ -553,7 +553,7 @@ _PROMPTS = {
     "weekly_review": ("周报：对比前一周和个人基线。", "end_date", "结束日期 YYYY-MM-DD，默认昨天"),
     "sleep_audit": ("睡眠时长、规律、分期覆盖和历史关联。", "days", "天数 1–365，默认 30"),
     "training_load_check": ("训练量、步数与恢复趋势。", "days", "天数 1–365，默认 14"),
-    "annual_review": ("年度健康报告：回顾全年真实数据与专属健康人格。", "year", "年份 YYYY，默认当年或最近有数据的年份"),
+    "annual_review": ("年度健康回顾：按记录覆盖情况总结指定年份。", "year", "年份 YYYY，默认报告时区的当年"),
 }
 
 
@@ -586,11 +586,20 @@ async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
         ):
             raise ValueError("year must be a 4-digit year between 1970 and 2100")
         target_year = int(raw)
-        text = (
-            f"get_annual_report(year={target_year}, detail=\"summary\") 获取 {target_year} 年的年度健康回顾、"
-            "真实里程碑与专属健康人格。请以克制细腻的中文呈现年度故事，标明覆盖天数、时区与缺测边界，"
-            "不编造未记录指标，不作医学诊断；若用户需要离线浏览器版本，可再调用 save_html=true 导出单文件页面。"
-        )
+        if agent_mode:
+            end = min(today, date(target_year, 12, 31))
+            text = (
+                f'get_period_report(start_date="{target_year}-01-01", end_date="{end}", '
+                'compare="none", sleep_scope="total", detail="summary")。'
+                '按需用 query_metric_series 查询相同日期范围的单项月趋势（granularity="month"）。'
+                '说明统计区间、时区与各项覆盖天数。全天睡眠含小睡；进行中日期不是完整日，缺测不当零，不作诊断。'
+            ) if target_year <= today.year else f"{target_year} 年尚未开始，不查询其他年份代替。"
+        else:
+            text = (
+                f"get_annual_report(year={target_year}, detail=\"summary\") 获取 {target_year} 年的年度健康回顾、"
+                "真实里程碑与专属健康人格。请以克制细腻的中文呈现年度故事，标明覆盖天数、时区与缺测边界，"
+                "不编造未记录指标，不作医学诊断；仅在用户明确要求导出并确认目标路径后，才可用 save_html=true 保存（同名文件将被替换）。"
+            )
         return GetPromptResult(description=desc, messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))])
     if arg == "days":
         raw = args.get(arg, "30" if name == "sleep_audit" else "14")
@@ -644,6 +653,7 @@ app = Server(
     version=__version__,
     instructions=(
         "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
+        "年度回顾→annual_review 提示词；只读模式用 get_period_report 汇总年初到报告日，省略 chart_metric。"
         "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30)，默认昨天; "
         "覆盖→get_data_coverage(include_fields=true)，排查缺测时同时传起止日查看 sync，核对进程版本看 runtime。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
         "历史区间的 staleness_days 相对末日，stale=false 不代表完整。仅近期 stale=true 才提示过期，须说明截至日或未知。仅当用户授权且工具可用时调用 sync_recent 再查询；"
@@ -887,12 +897,14 @@ class ToolSpec:
                          },
                          "additionalProperties": False},
             }}
-        is_mutating = name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache"}
+        # Hints apply to every invocation: save_html can replace an existing file.
+        can_export = name == "get_annual_report"
+        is_mutating = can_export or name in {"sync_data", "sync_recent", "cancel_sync", "clear_cache"}
         is_open_world = name in {"sync_data", "sync_recent", "get_connection_status"}
         annotations = ToolAnnotations(
             readOnlyHint=not is_mutating,
-            destructiveHint=False,
-            idempotentHint=name not in {"sync_data", "sync_recent"},
+            destructiveHint=can_export,
+            idempotentHint=not can_export and name not in {"sync_data", "sync_recent"},
             openWorldHint=is_open_world,
         )
         return Tool(
@@ -1663,8 +1675,8 @@ async def _handle_sync_recent(arguments: dict) -> dict:
         "year": {"type": "integer", "minimum": 1970, "maximum": 2100, "description": "Calendar year YYYY; defaults to current year or latest year with records"},
         "step_goal": {"type": "integer", "minimum": 1, "default": 8000, "description": "Daily step goal for streak statistics"},
         "theme": {"type": "string", "enum": ["moonlight", "paper"], "default": "moonlight", "description": "Visual theme for optional HTML export"},
-        "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary omits monthly arrays for lower token cost; full includes monthly breakdowns"},
-        "save_html": {"type": "boolean", "default": False, "description": "Write a standalone offline HTML report to disk and return its path"},
+        "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary omits monthly arrays and includes chapter excerpts; full includes monthly breakdowns and full prose"},
+        "save_html": {"type": "boolean", "default": False, "description": "Only on explicit request: write a standalone HTML report, replacing the target if it exists"},
         "output_path": {"type": "string", "description": "Optional .html output path when save_html is true"},
         **FORCE_REFRESH,
     },

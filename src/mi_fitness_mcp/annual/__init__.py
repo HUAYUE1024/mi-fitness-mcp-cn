@@ -42,7 +42,6 @@ def build_annual_report(
     cache_params = {
         "y": year,
         "g": step_goal,
-        "t": spec.id,
         "s": source,
         "tz": tz,
     }
@@ -54,7 +53,7 @@ def build_annual_report(
         persona = derive_annual_persona(metrics)
         chapters = compose_chapters(metrics, persona)
         notes = [
-            "基于本机 SQLite 真实健康记录生成，缺测日期不补零、不虚构维度",
+            "基于本机 SQLite 记录生成，缺测日期不补零、不虚构维度",
             "睡眠按设备本地醒来日归属，静息心率与压力按有效日等权统计",
             "仅供个人岁末回顾与节奏觉察，不构成任何医学建议或诊断",
         ]
@@ -64,7 +63,6 @@ def build_annual_report(
             "schema": ANNUAL_REPORT_SCHEMA,
             "version": __version__,
             "source": source,
-            "theme": spec.id,
             "available_themes": list(list_themes()),
             "generated_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "timezone": tz,
@@ -76,8 +74,11 @@ def build_annual_report(
 
     cached_fn = getattr(service, "_cached", None)
     if callable(cached_fn):
-        return cached_fn("annual_report", cache_params, end_hint, _compute, force_refresh=force_refresh)
-    return _compute()
+        report = cached_fn("annual_report", cache_params, end_hint, _compute, force_refresh=force_refresh)
+    else:
+        report = _compute()
+    # Theme affects only presentation. Never mutate the cached report on a theme switch.
+    return {**report, "theme": spec.id}
 
 
 def default_annual_html_path(

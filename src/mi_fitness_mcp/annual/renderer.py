@@ -12,6 +12,8 @@ Design & performance architecture:
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import html
 import json
 import math
@@ -305,7 +307,7 @@ def _render_bedtime(distribution: list[dict[str, Any]]) -> str:
         columns.append(_bar_column(label, f"{n}晚", n * 100 / peak, idx >= 3, detail))
     return (
         '<div class="glass-card viz-card"><div class="viz-head">入睡时段'
-        '<span class="viz-sub">当地钟点 · 主睡眠</span></div>'
+        '<span class="viz-sub">当地 18:00–06:59 · 主睡眠</span></div>'
         f'<div class="rhythm bedtime">{"".join(columns)}</div></div>'
     )
 
@@ -337,7 +339,7 @@ def _render_workouts_viz(workouts: dict[str, Any]) -> str:
     rows_html = []
     for item in by_type[:5]:
         pct = max(5.0, item["sessions"] / max_s * 100.0)
-        extra = f" · {item['distance_km']} km" if item.get("distance_km") else ""
+        extra = f" · {item['distance_km']} km" if item.get("distance_km") is not None else ""
         rows_html.append(
             '<div class="sport-row">'
             f'<div class="sport-meta"><b>{_e(item["label"])}</b>'
@@ -346,15 +348,16 @@ def _render_workouts_viz(workouts: dict[str, Any]) -> str:
             "</div>"
         )
     monthly = workouts.get("monthly") or []
-    max_m = max((m["sessions"] for m in monthly), default=0)
+    max_m = max((m["sessions"] or 0 for m in monthly), default=0)
     dots = []
     if max_m:
         for m in monthly:
             s = m["sessions"]
-            scale = 0.25 if s == 0 else 0.45 + 0.55 * (s / max_m)
+            label = "记录未确认" if s is None else f'{s} 次 · {m["minutes"]} 分钟'
+            scale = 0.25 if not s else 0.45 + 0.55 * (s / max_m)
             active_cls = " wk-dot-on" if s else ""
             dots.append(
-                f'<div class="wk-m" title="{_e(m["label"])}：{s} 次 · {m["minutes"]} 分钟">'
+                f'<div class="wk-m" title="{_e(m["label"])}：{label}">'
                 f'<span class="wk-dot{active_cls}" style="transform:scale({scale:.2f})"></span>'
                 f'<small>{m["month"]}月</small></div>'
             )
@@ -506,7 +509,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
         act = report["activity"]
         tiles = [_stat_tile("日均步数", f"{act['avg_daily_steps']:,} 步", f"有效记录 {act['recorded_days']} 天")]
         if act["total_distance_km"] is not None:
-            tiles.append(_stat_tile("累计距离", f"{act['total_distance_km']:,.1f} km", "步履总里程"))
+            tiles.append(_stat_tile("累计距离", f"{act['total_distance_km']:,.1f} km", "活动距离记录"))
         if act["peak_day"]:
             tiles.append(_stat_tile("单日最高", f"{act['peak_day']['steps']:,} 步", _fmt_date_dots(act["peak_day"]["date"])))
         if act["longest_streak_days"] >= 2:
@@ -527,7 +530,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             tiles.append(_stat_tile("平均作息", f"{slp['avg_bedtime']} → {slp['avg_wake_time']}", "设备当地时间"))
         if slp.get("latest_bedtime_night"):
             ln = slp["latest_bedtime_night"]
-            tiles.append(_stat_tile("最晚合眼", ln["bed_clock"], _fmt_date_dots(ln["wake_date"])))
+            tiles.append(_stat_tile("最晚合眼", ln["bed_clock"], _fmt_date_dots(ln["bed_date"])))
         if slp.get("earliest_wake_day"):
             ew = slp["earliest_wake_day"]
             tiles.append(_stat_tile("最早迎晨", ew["wake_clock"], _fmt_date_dots(ew["wake_date"])))
@@ -541,11 +544,12 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
         stats = f'<div class="glass-card tile-grid">{"".join(tiles)}</div>' if tiles else ""
         top_bento = f'<div class="sleep-bento">{dial}<div>{stats}{bedtime}</div></div>' if dial else stats + bedtime
         stage_pct = slp.get("stage_share_pct") or {}
-        stage_days = slp.get("total_stage_days") or slp.get("stage_nights") or 0
+        stage_days = slp.get("total_stage_days") or 0
+        coverage = slp.get("stage_coverage_ratio")
         stage_card = (
             _render_ribbon_card(
                 "睡眠分期结构",
-                f"仅统计有完整分期的 {stage_days} 天",
+                f"有分期 {stage_days} 天" + (f" · 覆盖记录时长 {coverage:.1%}" if coverage is not None else ""),
                 [
                     ("深睡", stage_pct.get("deep", 0), "var(--c-deep)"),
                     ("REM", stage_pct.get("rem", 0), "var(--c-rem)"),
@@ -553,7 +557,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
                     ("清醒", stage_pct.get("awake", 0), "var(--c-awake)"),
                 ],
             )
-            if stage_days
+            if stage_days and stage_pct
             else ""
         )
         return top_bento + stage_card
@@ -565,7 +569,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             fav = wk["favorite_sport"]
             tiles.append(_stat_tile("最爱项目", fav["label"], f"{fav['sessions']} 次奔赴"))
         if wk.get("total_distance_km") is not None:
-            tiles.append(_stat_tile("专项里程", f"{wk['total_distance_km']:,.1f} km", "含记录距离项目"))
+            tiles.append(_stat_tile("专项里程", f"{wk['total_distance_km']:,} km", "含记录距离项目"))
         if wk.get("preferred_time_label"):
             tiles.append(_stat_tile("常出发于", wk["preferred_time_label"], "最偏爱的运动时段"))
         return f'<div class="glass-card tile-grid">{"".join(tiles)}</div>' + _render_workouts_viz(wk)
@@ -588,7 +592,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             tiles.append(_stat_tile("平均血氧", f"{sp['avg_spo2']}%", sub))
         if bd.get("end_weight_kg") is not None:
             delta_s = (
-                f"年内变化 {bd['weight_delta_kg']:+.1f} kg"
+                f"年内变化 {bd['weight_delta_kg']:+.2f} kg"
                 if bd.get("weight_delta_kg") is not None
                 else f"记录 {bd['measurement_count']} 次"
             )
@@ -598,7 +602,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             "心率强度织带",
             "全年心率样本区间占比",
             [
-                ("静息 <60", z.get("rest", 0), "var(--c-oxygen)"),
+                ("低于 60", z.get("rest", 0), "var(--c-oxygen)"),
                 ("轻度 60–99", z.get("light", 0), "var(--c-mint)"),
                 ("中等 100–139", z.get("moderate", 0), "var(--c-amber)"),
                 ("高强 ≥140", z.get("vigorous", 0), "var(--c-rose)"),
@@ -1461,6 +1465,7 @@ _JS = r"""
     const parts = [];
     const seenM = new Set();
     const tips = new Array(total);
+    const number = new Intl.NumberFormat('en-US');
     for (let i = 0; i < total; i++) {
       const slot = hm.firstWd + i;
       const col = (slot / 7) | 0;
@@ -1477,7 +1482,7 @@ _JS = r"""
       const st = hm.steps[i];
       const lv = hm.levels[i] === '-' ? null : Number(hm.levels[i]);
       const iso = hm.year + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
-      tips[i] = iso + ' · ' + (i >= hm.elapsed ? '尚未到来' : st === null ? '未记录' : st.toLocaleString('en-US') + ' 步');
+      tips[i] = iso + ' · ' + (i >= hm.elapsed ? '尚未到来' : st === null ? '未记录' : number.format(st) + ' 步');
       const cls = i >= hm.elapsed ? 'hm-future' : lv === null ? 'hm-empty' : ('hm-l' + lv);
       parts.push('<rect class="hm-cell ' + cls + '" x="' + x + '" y="' + y + '" width="' + cell + '" height="' + cell + '" rx="2.3" data-i="' + i + '"/>');
     }
@@ -1489,11 +1494,12 @@ _JS = r"""
     const svgEl = mount.firstElementChild;
     const picker = document.getElementById('hm-index');
     if (!svgEl || !picker || !total) return;
+    const cells = svgEl.querySelectorAll('.hm-cell');
     let selected = null;
     function selectDay(i, reveal) {
       if (!Number.isInteger(i) || i < 0 || i >= total) return;
       selected?.classList.remove('is-selected');
-      selected = svgEl.querySelector('[data-i="' + i + '"]');
+      selected = cells[i];
       selected?.classList.add('is-selected');
       picker.value = String(i);
       picker.setAttribute('aria-valuetext', tips[i]);
@@ -1831,6 +1837,8 @@ _CSS_MIN = re.sub(
 _JS_MIN = re.sub(r";\n", ";", "\n".join(
     line.strip() for line in _JS.splitlines() if line.strip() and not line.lstrip().startswith("//")
 ))
+# Only this immutable script may run inside an authenticated Blob preview.
+ANNUAL_SCRIPT_HASH = "sha256-" + base64.b64encode(hashlib.sha256(_JS_MIN.encode()).digest()).decode("ascii")
 
 
 def render_annual_html(
@@ -1893,6 +1901,9 @@ def render_annual_html(
         '  <meta charset="utf-8">\n'
         '  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">\n'
         '  <meta name="referrer" content="no-referrer">\n'
+        '  <meta http-equiv="Content-Security-Policy" content="'
+        f"default-src 'none'; script-src '{ANNUAL_SCRIPT_HASH}'; style-src 'unsafe-inline'; "
+        "img-src data: blob:; base-uri 'none'; form-action 'none'\">\n"
         f"  <title>{year} · 年度健康报告 — Mi Fitness</title>\n"
         f"  <style>{_CSS_MIN}</style>\n"
         "</head>\n"

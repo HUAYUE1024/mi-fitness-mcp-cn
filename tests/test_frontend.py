@@ -686,6 +686,55 @@ def test_admin_key_memory_override_survives_session_storage_write_failures(tmp_p
     """)
 
 
+def test_annual_preview_reserves_tab_before_fetch_and_discards_stale_result(tmp_path):
+    _run_module_test(tmp_path, r"""
+        import assert from 'node:assert/strict';
+        const { default: insights } = await import('./js/views/insights.js');
+        let key = 'test-a', valid = false, pending, tab, requested, opens = 0, blocked = false;
+        globalThis.localStorage = { getItem: () => key };
+        globalThis.window = {open(url) {
+          assert.equal(url, 'about:blank');
+          opens++;
+          if (blocked) return null;
+          return tab = {document:{body:{}}, close(){this.closed = true;},
+                        location:{replace(url){this.url = url;}}};
+        }};
+        globalThis.fetch = (url, init) => {
+          assert.equal(tab.opener, null);
+          assert.equal(init.headers['X-API-Key'], key);
+          assert.equal(url, '/api/annual-report/html?step_goal=8000&theme=paper&year=2026');
+          requested = true;
+          return new Promise(resolve => { pending = () => resolve(new Response('demo', {headers:{'Content-Type':'text/html'}})); });
+        };
+        const year = {valueAsNumber:2026, reportValidity:()=>valid};
+        const handlers = [];
+        const root = {contains:()=>true, isConnected:true,
+          querySelector:q=>q==='#annual-year'?year:{value:'paper'},
+          addEventListener:(kind,fn)=>{if(kind==='click') handlers.push(fn);}};
+        const target = {closest:s=>s.includes('[data-annual-open]')?target:null,
+          hasAttribute:()=>false, classList:{add(){},remove(){}}};
+        insights.init(root);
+        const tap = async () => { handlers.forEach(fn=>fn({target})); await new Promise(setImmediate); };
+        await tap();
+        assert.equal(opens, 0);
+        valid = true; blocked = true;
+        await tap();
+        assert.equal(opens, 1);
+        assert.ok(!requested);
+        blocked = false;
+        await tap();
+        key = 'test-b';
+        pending(); await new Promise(setImmediate);
+        assert.ok(tab.closed && !tab.location.url);
+        const timer = globalThis.setTimeout;
+        globalThis.setTimeout = (fn,ms,...args) => timer(fn,ms,...args).unref();
+        await tap();
+        pending(); await new Promise(setImmediate);
+        assert.match(tab.location.url, /^blob:/);
+        URL.revokeObjectURL(tab.location.url);
+    """)
+
+
 def test_sleep_failed_summary_and_fractional_insight_goal(tmp_path):
     _run_module_test(tmp_path, r"""
         import assert from 'node:assert/strict';
