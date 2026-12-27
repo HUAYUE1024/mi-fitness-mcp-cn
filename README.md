@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24"><img src="https://img.shields.io/badge/release-v1.0.24-d4a664.svg" alt="Release v1.0.24"></a>
+  <a href="#v1024--源码预览"><img src="https://img.shields.io/badge/source-preview%201.0.24-d4a664.svg" alt="Source preview 1.0.24"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -41,16 +41,16 @@
 
 ---
 
-## v1.0.24 · 年度健康报告与液态玻璃更新
+## v1.0.24 · 源码预览
 
-**[`v1.0.24`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24)（SQLite v12）** 承接 `v1.0.11` 全部稳定性与终端扫码加固，全新带来 **Apple 液态玻璃（Liquid Glass）** 美学的 **「年度健康报告」**，并同步完成底层单通道聚合查询与单文件前端性能的深度优化。
+当前源码在 `v1.0.11` 基础上加入年度报告（SQLite v12）。**本节是源码预览，不代表 PyPI / Docker 已发布 1.0.24**；已发布版本与安装方式见 [Releases](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases) 和 [PyPI](https://pypi.org/project/mi-fitness-mcp/)。
 
-- **零迁移无缝升级**：仍沿用 **SQLite v12**，无表结构迁移、无新增依赖，`1.0.24 > 1.0.11` 可直接通过 PyPI / `uv` / Docker 无缝升级，已有历史数据、同步游标、凭据库与 MCP 兼容契约完整保留。
-- **快而轻盈**：单通道 SQLite 覆盖索引聚合 + TTL 单飞缓存（热查询 **< 0.3 ms**），全套交互、矢量图表与本地海报渲染浓缩进 **~75 KB** 零外链单文件 HTML。
+- **数据库兼容**：沿用 **SQLite v12**，无表结构迁移、无新增依赖。源码预览只读取本地数据生成报告，不要求重新同步。
+- **离线轻量**：复用 SQLite 聚合与 TTL 单飞缓存；2025 合成演示的交互、矢量图表和本地海报渲染包含在约 79 KB 的单文件 HTML 中，无外链。
 - **30 秒免账号体验**：
   ```bash
-  # 直接在浏览器打开一整年的液态玻璃年度健康报告（合成演示数据，不联网、不写真实库）
-  uv run --locked mi-fitness-mcp annual --demo --open
+  # 在含 1.0.24 代码的源码目录中，用合成数据打开年度报告
+  uv run --locked mi-fitness-mcp annual --demo --year 2025 --open
 
   # 或启动本地 Web 仪表盘体验完整交互
   uv run --locked --extra all mi-fitness-mcp dashboard --demo
@@ -68,7 +68,9 @@
   <img src="docs/images/annual-persona.jpg" alt="年度健康报告 · 晨雾素笺玻璃与年度人格" width="265">
 </p>
 
-年度报告采用 **Apple 液态玻璃（Liquid Glass）** 光学材质、随章节流转的极光氛围光晕与底部悬浮玻璃胶囊导航，内置 **「月色液态玻璃」** 与 **「晨雾素笺玻璃」** 双主题即时切换；完全基于本机 SQLite 中**真实存在的健康记录**生成——没有记录的月份安静留白，缺失的维度自然退场，从不虚构数字，也不把缺测伪装成零。
+年度报告是一份可离线浏览的健康手记：以记录覆盖环开篇，先看图表，再读章节手记；双主题、悬浮章节导航与轻量过渡可随时切换。封面覆盖率是**任一健康维度有记录的日期 / 已过日期**，不是健康评分，也不代表每项指标都完整。月柱图用「0」表示确实记录了零步，短横线表示没有步数值。选中月份可区分「未记录」和「尚未到来」。
+
+**怎么用**：点「翻开这一年」或章节导航（宽屏在顶部，手机在底部）。在「步履」中，点按月柱或用 Tab 聚焦后按左右方向键，查看当月总步数和有记录的天数。点热力图或移动「日期游标」可逐日查看。右上角可切换主题与动态效果；系统设置「减弱动态」时会自动遵循。图表进入视野才展开，指标直接显示实际值。终章可在本机生成 PNG，或打印 / 保存 PDF。HTML 与海报不上传数据；分享文件前请检查其中的健康信息。
 
 ### 你会翻开怎样的七幕回忆
 
@@ -113,9 +115,10 @@ mi-fitness-mcp annual --year 2026 --json                    # 输出紧凑结构
 只需一条命令，用本地合成数据立刻走进全部界面与分析体验，不联网、不触碰真实数据库：
 
 ```bash
-# 方式 1：uvx 运行已发布包，直接打开年度报告或本地仪表盘
-uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp annual --demo --open
+# 方式 1：体验已发布包的本地仪表盘
 uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
+# 年度报告源码预览：在含 1.0.24 代码的仓库目录运行
+uv run --locked mi-fitness-mcp annual --demo --year 2025 --open
 
 # 方式 2：一行 Docker（Self-hosted 首选；先设置 MI_FITNESS_API_KEY，再于接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -158,7 +161,7 @@ docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=
 
 ```bash
 # 方式 A：uv tool 全局安装（推荐）
-uv tool install --force "mi-fitness-mcp[all]==1.0.24"
+uv tool install --force "mi-fitness-mcp[all]==1.0.11"
 
 # 方式 B：pip 安装
 pip install -U "mi-fitness-mcp[all]"

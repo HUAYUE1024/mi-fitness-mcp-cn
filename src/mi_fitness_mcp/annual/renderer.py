@@ -4,8 +4,8 @@ Design & performance architecture:
 - Apple-inspired Liquid Glass optical material: refractive frosted surfaces, specular edge bevels,
   chapter-adaptive ambient aurora orbs, and a floating glass capsule navigation dock.
 - Dual live-switchable themes: Moonlight Glass (`moonlight`) and Dawn Paper Glass (`paper`).
-- Rich real-data visuals: 24h Circadian Sleep Dial SVG, 12-Month Silk Bars, Weekday Rhythm strip,
-  lazy-hydrated compact 53x7 Year Rhythm Tapestry (single delegated event listener -> ~55% smaller HTML),
+- Rich real-data visuals: 24h Circadian Sleep Dial SVG, keyboard-accessible monthly bars, weekday rhythm,
+  compact calendar heatmap with delegated events and a date slider,
   Four Seasons Glass Quadrant, Resting Pulse curve, Stress & HR Zone ribbons, and 1080x1920 Retina PNG poster.
 - 100% offline, zero external URLs, strict XSS escaping, and per-response CSP nonce compatible.
 """
@@ -187,33 +187,25 @@ def _render_circadian_dial_svg(avg_bed: str | None, avg_wake: str | None, avg_mi
         return cx + r * math.cos(angle), cy + r * math.sin(angle)
 
     span = (w_min - b_min) % 1440
-    if span <= 0:
-        span = 420
-    large_arc = 1 if span > 720 else 0
+    if not span:
+        return ""  # Equal clock readings do not define a sleep arc.
+    large_arc = int(span > 720)
     sx, sy = polar(b_min)
     ex, ey = polar(w_min)
-
-    ticks = []
-    for hour in range(24):
-        ang = (hour / 24.0) * 2.0 * math.pi - math.pi / 2.0
-        inner_r = r - (8.0 if hour % 6 == 0 else 4.0)
-        x1, y1 = cx + inner_r * math.cos(ang), cy + inner_r * math.sin(ang)
-        x2, y2 = cx + (r - 1.5) * math.cos(ang), cy + (r - 1.5) * math.sin(ang)
-        op = "0.45" if hour % 6 == 0 else "0.18"
-        ticks.append(f'<line x1="{x1:.1f}" y1="{y1:.1f}" x2="{x2:.1f}" y2="{y2:.1f}" stroke="var(--ink)" stroke-opacity="{op}" stroke-width="1.2"/>')
-
-    dur_text = _fmt_hm(avg_mins) if avg_mins else f"{span // 60}h {span % 60:02d}m"
+    dur_text = _fmt_hm(avg_mins)
     return (
         '<div class="glass-card dial-card">'
-        '<div class="viz-head"><span>子夜星盘</span><span class="viz-sub">24 小时平均入梦弧线</span></div>'
-        '<svg class="dial-svg" viewBox="0 0 200 200" role="img" aria-label="24小时平均入睡与醒来弧线">'
+        '<div class="viz-head"><span>作息钟</span><span class="viz-sub">24 小时 · 设备当地时间</span></div>'
+        f'<svg class="dial-svg" viewBox="0 0 200 200" role="img" aria-label="平均入睡 {_e(avg_bed)}，醒来 {_e(avg_wake)}，主睡眠 {_e(dur_text)}">'
         '<defs><linearGradient id="sleepArcGrad" x1="0%" y1="0%" x2="100%" y2="100%">'
         '<stop offset="0%" stop-color="var(--c-rem)"/>'
         '<stop offset="100%" stop-color="var(--accent)"/>'
         "</linearGradient></defs>"
         f'<circle cx="{cx:.0f}" cy="{cy:.0f}" r="{r:.0f}" fill="none" stroke="var(--line)" stroke-width="11"/>'
-        f"{''.join(ticks)}"
-        f'<path d="M {sx:.2f} {sy:.2f} A {r:.0f} {r:.0f} 0 {large_arc} 1 {ex:.2f} {ey:.2f}" '
+        '<g fill="none" stroke="var(--ink-3)" transform="rotate(-90 100 100)">'
+        '<circle cx="100" cy="100" r="62" pathLength="24" stroke-dasharray=".07 .93" stroke-width="3"/>'
+        '<circle cx="100" cy="100" r="60" pathLength="4" stroke-dasharray=".015 .985" stroke-width="7"/></g>'
+        f'<path class="trace" pathLength="1" d="M {sx:.2f} {sy:.2f} A {r:.0f} {r:.0f} 0 {large_arc} 1 {ex:.2f} {ey:.2f}" '
         'fill="none" stroke="url(#sleepArcGrad)" stroke-width="11" stroke-linecap="round"/>'
         f'<circle cx="{sx:.2f}" cy="{sy:.2f}" r="4.5" fill="var(--bg)" stroke="var(--c-rem)" stroke-width="2.4"/>'
         f'<circle cx="{ex:.2f}" cy="{ey:.2f}" r="4.5" fill="var(--bg)" stroke="var(--accent)" stroke-width="2.4"/>'
@@ -222,85 +214,60 @@ def _render_circadian_dial_svg(avg_bed: str | None, avg_wake: str | None, avg_mi
         '<text class="dial-mark" x="100" y="194" text-anchor="middle">12</text>'
         '<text class="dial-mark" x="12" y="104" text-anchor="middle">18</text>'
         f'<text class="dial-center-num" x="100" y="96" text-anchor="middle">{_e(dur_text)}</text>'
-        f'<text class="dial-center-sub" x="100" y="116" text-anchor="middle">{_e(avg_bed)} → {_e(avg_wake)}</text>'
+        '<text class="dial-center-sub" x="100" y="116" text-anchor="middle">平均主睡眠</text>'
         "</svg></div>"
     )
 
 
-def _render_monthly_steps_svg(monthly: list[dict[str, Any]], peak_month: dict[str, Any] | None) -> str:
-    vals = [m["total_steps"] for m in monthly if m.get("total_steps")]
-    if not vals:
+def _render_monthly_steps(activity: dict[str, Any], end_date: str) -> str:
+    # Native radios: one tab stop, arrow-key navigation and a full-height touch target.
+    peak = activity["peak_month"]
+    if not peak:
         return ""
-    max_val = max(vals)
-    peak_num = peak_month["month"] if peak_month else None
-    bars: list[str] = []
-    width, height = 660, 178
-    pad_x, top_y, base_y = 28, 24, 146
-    span = width - pad_x * 2
-    step_x = span / 12.0
-    bar_w = 22.0
-    for idx, m in enumerate(monthly):
-        cx = pad_x + step_x * idx + step_x / 2.0
-        bx = cx - bar_w / 2.0
-        total = m.get("total_steps")
-        is_peak = m["month"] == peak_num
+    bars = []
+    for month in activity["monthly"]:
+        number, total = month["month"], month["total_steps"]
+        selected = " checked" if number == peak["month"] else ""
         if total is None:
-            bars.append(f'<circle cx="{cx:.1f}" cy="{base_y - 4:.1f}" r="2.2" fill="var(--line-strong)"/>')
+            detail = "尚未到来" if number > int(end_date[5:7]) else "未记录"
+            bar = "<i></i>"
         else:
-            bh = max(7.0, (total / max_val) * (base_y - top_y))
-            by = base_y - bh
-            cls = "bar-peak" if is_peak else "bar-fill"
-            label_k = f"{total / 10000:.1f}万" if total >= 10000 else f"{total:,}"
-            bars.append(
-                f'<rect class="{cls}" x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="7">'
-                f"<title>{_e(m['label'])}：{total:,} 步（有效 {m['observed_days']} 天）</title></rect>"
-            )
-            if is_peak:
-                bars.append(
-                    f'<text class="chart-val-peak" x="{cx:.1f}" y="{by - 8:.1f}" text-anchor="middle">{_e(label_k)}</text>'
-                )
+            detail = f'{total:,} 步 · {month["observed_days"]} 天有记录'
+            height = total * 100 / (peak["total_steps"] or 1)
+            bar = f'<i style="height:{height:.3f}%"></i>' if total else '<i class="zero" aria-hidden="true">0</i>'
         bars.append(
-            f'<text class="chart-axis" x="{cx:.1f}" y="{base_y + 20:.1f}" text-anchor="middle">{m["month"]}月</text>'
+            f'<label><input class="sr-only" type="radio" name="step-month" value="{number}"{selected}>'
+            f'<span>{number} 月 · {detail}</span>{bar}<small aria-hidden="true">{number}</small></label>'
         )
     return (
-        '<div class="glass-card viz-card">'
-        '<div class="viz-head"><span>月度步履起伏</span><span class="viz-sub">按月累计步数 · 无记录月份留白</span></div>'
-        f'<svg class="viz-svg" viewBox="0 0 {width} {height}" role="img" aria-label="年度各月步数分布">'
-        f'<line x1="{pad_x}" y1="{base_y}" x2="{width - pad_x}" y2="{base_y}" stroke="var(--line)" stroke-width="1"/>'
-        f"{''.join(bars)}</svg></div>"
+        '<div class="glass-card viz-card monthly" role="radiogroup" aria-label="月度累计步数">'
+        '<div class="viz-head">月度步数<span class="viz-sub">点选月份</span></div>'
+        f'<div class="month-plot">{"".join(bars)}</div></div>'
+    )
+
+
+def _bar_column(label: str, value: str, height: float, accent: bool, title: str) -> str:
+    cls = ' class="peak"' if accent else ''
+    return (
+        f'<div{cls} title="{_e(title)}"><b>{_e(value)}</b><i style="height:{height:.2f}%"></i>'
+        f'<small>{_e(label)}</small></div>'
     )
 
 
 def _render_weekday_strip(profile: list[dict[str, Any]], most_active: dict[str, Any] | None) -> str:
-    vals = [w["avg_steps"] for w in profile if w.get("avg_steps") is not None]
-    if len(vals) < 3:
+    if not most_active:
         return ""
-    max_v = max(vals) or 1
-    top_wd = most_active["weekday"] if most_active else -1
     cols = []
-    for w in profile:
-        v = w["avg_steps"]
-        pct = 0 if v is None else max(10, round((v / max_v) * 100))
-        is_top = w["weekday"] == top_wd
-        val_txt = "—" if v is None else (f"{v / 1000:.1f}k" if v >= 1000 else str(v))
-        cols.append(
-            f'<div class="wd-col{" wd-peak" if is_top else ""}">'
-            f'<span class="wd-val">{_e(val_txt)}</span>'
-            f'<div class="wd-bar-wrap"><i style="height:{pct}%"></i></div>'
-            f'<span class="wd-lbl">{_e(w["label"])}</span>'
-            "</div>"
-        )
-    wd_sub = (
-        f"最轻快：{most_active['label']}（日均 {most_active['avg_steps']:,} 步）"
-        if most_active
-        else "按有效日均值"
-    )
+    for day in profile:
+        v = day["avg_steps"]
+        label = "—" if v is None else (f"{v / 1000:.1f}k" if v >= 1000 else str(v))
+        height = (v or 0) * 100 / (most_active["avg_steps"] or 1)
+        detail = "未记录" if v is None else f'日均 {v:,} 步 · {day["observed_days"]} 天有记录'
+        cols.append(_bar_column(day["label"], label, height, day["weekday"] == most_active["weekday"], detail))
     return (
-        '<div class="glass-card viz-card">'
-        '<div class="viz-head"><span>周内七日步履节律</span>'
-        f'<span class="viz-sub">{_e(wd_sub)}</span></div>'
-        f'<div class="wd-grid">{"".join(cols)}</div>'
-        "</div>"
+        '<div class="glass-card viz-card"><div class="viz-head">星期节律'
+        f'<span class="viz-sub">日均 · {_e(most_active["label"])} {most_active["avg_steps"]:,} 步</span></div>'
+        f'<div class="rhythm">{"".join(cols)}</div></div>'
     )
 
 
@@ -311,58 +278,35 @@ def _render_heatmap_shell(heatmap: list[dict[str, Any]], year: int) -> str:
     recorded_cnt = sum(1 for c in heatmap if c["steps"] is not None)
     return (
         '<div class="glass-card viz-card">'
-        f'<div class="viz-head"><span>{year} 时光热力织锦</span>'
-        '<span class="viz-sub" id="hm-readout">轻触或悬停方格查看每日步数</span></div>'
+        f'<div class="viz-head"><span>{year} 每日步数</span>'
+        '<span class="viz-sub" id="hm-readout">选择日期查看步数</span></div>'
         f'<div class="hm-scroll" id="hm-mount" data-year="{year}">'
-        f'<noscript><p class="viz-sub">本年共留存 {recorded_cnt} 天步数记录（启用脚本可浏览完整 53 周热力织锦）。</p></noscript>'
+        f'<noscript><p class="viz-sub">本年共留存 {recorded_cnt} 天步数记录。</p></noscript>'
         "</div>"
-        '<div class="hm-legend"><span>浅淡</span>'
-        '<i class="hm-swatch hm-empty"></i><i class="hm-swatch hm-l1"></i><i class="hm-swatch hm-l2"></i>'
-        '<i class="hm-swatch hm-l3"></i><i class="hm-swatch hm-l4"></i><span>炽热</span></div>'
+        '<label class="hm-picker" hidden>日期游标'
+        '<input id="hm-index" type="range" min="0" value="0" aria-describedby="hm-readout">'
+        '</label>'
+        '<div class="hm-legend"><span id="hm-future" hidden>未到</span><span>未记录</span>'
+        '<i class="hm-swatch hm-empty"></i><span>0 步</span><i class="hm-swatch hm-l0"></i><span>少</span><i class="hm-swatch hm-l1"></i><i class="hm-swatch hm-l2"></i>'
+        '<i class="hm-swatch hm-l3"></i><i class="hm-swatch hm-l4"></i><span>多</span></div>'
         "</div>"
     )
 
 
-def _render_bedtime_svg(distribution: list[dict[str, Any]]) -> str:
-    if not distribution or not any(b["nights"] > 0 for b in distribution):
+def _render_bedtime(distribution: list[dict[str, Any]]) -> str:
+    peak = max((b["nights"] for b in distribution), default=0)
+    if not peak:
         return ""
-    max_n = max(b["nights"] for b in distribution)
-    width, height = 640, 174
-    pad_x, top_y, base_y = 32, 24, 134
-    col_w = (width - pad_x * 2) / len(distribution)
-    bar_w = 40.0
-    elems: list[str] = []
-    mid_x = pad_x + col_w * 3
-    elems.append(
-        f'<line x1="{mid_x:.1f}" y1="{top_y - 8}" x2="{mid_x:.1f}" y2="{base_y + 4}" '
-        'stroke="var(--accent)" stroke-dasharray="3 4" stroke-opacity="0.55"/>'
-        f'<text class="chart-mid" x="{mid_x:.1f}" y="{top_y - 12}" text-anchor="middle">00:00 子夜</text>'
-    )
-    for idx, b in enumerate(distribution):
-        cx = pad_x + col_w * idx + col_w / 2.0
-        bx = cx - bar_w / 2.0
-        n = b["nights"]
-        after_mid = idx >= 3
-        if n > 0:
-            bh = max(7.0, (n / max_n) * (base_y - top_y - 6))
-            by = base_y - bh
-            cls = "sleep-bar-late" if after_mid else "sleep-bar"
-            elems.append(
-                f'<rect class="{cls}" x="{bx:.1f}" y="{by:.1f}" width="{bar_w:.1f}" height="{bh:.1f}" rx="8">'
-                f"<title>{_e(b['label'])}：{n} 晚（{b['pct']}%）</title></rect>"
-                f'<text class="chart-val" x="{cx:.1f}" y="{by - 6:.1f}" text-anchor="middle">{n}晚</text>'
-            )
-        else:
-            elems.append(f'<circle cx="{cx:.1f}" cy="{base_y - 4:.1f}" r="2.2" fill="var(--line-strong)"/>')
-        elems.append(
-            f'<text class="chart-axis" x="{cx:.1f}" y="{base_y + 20:.1f}" text-anchor="middle">{_e(b["label"])}</text>'
-        )
+    columns = []
+    for idx, bucket in enumerate(distribution):
+        n = bucket["nights"]
+        label = bucket["label"].replace(":00", "").replace(" ", "")
+        detail = f'{bucket["label"]} · {n} 晚（{bucket["pct"]}%）'
+        columns.append(_bar_column(label, f"{n}晚", n * 100 / peak, idx >= 3, detail))
     return (
-        '<div class="glass-card viz-card">'
-        '<div class="viz-head"><span>入睡时刻分布</span><span class="viz-sub">按设备当地时间统计主睡眠入睡钟点</span></div>'
-        f'<svg class="viz-svg" viewBox="0 0 {width} {height}" role="img" aria-label="入睡时刻分布图">'
-        f'<line x1="{pad_x}" y1="{base_y}" x2="{width - pad_x}" y2="{base_y}" stroke="var(--line)" stroke-width="1"/>'
-        f"{''.join(elems)}</svg></div>"
+        '<div class="glass-card viz-card"><div class="viz-head">入睡时段'
+        '<span class="viz-sub">当地钟点 · 主睡眠</span></div>'
+        f'<div class="rhythm bedtime">{"".join(columns)}</div></div>'
     )
 
 
@@ -451,7 +395,7 @@ def _render_resting_hr_svg(monthly_rhr: list[dict[str, Any]]) -> str:
             cur_seg.append(f"L{x:.1f} {y:.1f}")
         else:
             if len(cur_seg) >= 2:
-                segments.append(f'<path class="pulse-line" d="{" ".join(cur_seg)}"/>')
+                segments.append(f'<path class="pulse-line trace" pathLength="1" d="{" ".join(cur_seg)}"/>')
             cur_seg = [f"M{x:.1f} {y:.1f}"]
         prev_idx = idx
         dots.append(
@@ -460,7 +404,7 @@ def _render_resting_hr_svg(monthly_rhr: list[dict[str, Any]]) -> str:
             f'<text class="chart-val" x="{x:.1f}" y="{y - 10:.1f}" text-anchor="middle">{val:.0f}</text>'
         )
     if len(cur_seg) >= 2:
-        segments.append(f'<path class="pulse-line" d="{" ".join(cur_seg)}"/>')
+        segments.append(f'<path class="pulse-line trace" pathLength="1" d="{" ".join(cur_seg)}"/>')
 
     axes = [
         f'<text class="chart-axis" x="{pad_x + (i / 11.0) * span_x:.1f}" y="{bot_y + 22:.1f}" text-anchor="middle">{i + 1}月</text>'
@@ -503,50 +447,76 @@ def _render_seasons_quadrant(seasons: list[dict[str, Any]]) -> str:
 def _stat_tile(label: str, value: str, sub: str = "") -> str:
     sub_html = f'<small class="tile-sub">{_e(sub)}</small>' if sub else ""
     return (
-        '<div class="glass-card stat-tile">'
+        '<div class="stat-tile">'
         f'<span class="tile-label">{_e(label)}</span>'
         f'<strong class="tile-val">{_e(value)}</strong>'
         f"{sub_html}</div>"
     )
 
 
-def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
-    if chapter_id == "opening":
-        ov = report["overview"]
-        period = report["period"]
-        source_badge = "演示示例档案" if report["source"] == "demo" else "本地离线档案"
-        dim_names = {
-            "steps": "步履", "sleep": "睡眠", "workouts": "运动",
-            "heart_rate": "心率", "stress": "压力", "spo2": "血氧", "body": "体重",
-        }
-        pills = "".join(
-            f'<span class="glass-pill meta-pill">{dim_names.get(d, d)}</span>'
-            for d in ov["available_dimensions"]
-        )
-        pill_block = f'<div class="pill-row">{pills}</div>' if pills else ""
-        span_note = f"{_fmt_date_dots(period['start_date'])} — {_fmt_date_dots(period['end_date'])}"
-        return (
-            '<div class="opening-meta">'
-            f'<div class="opening-badge">{_e(source_badge)} · {_e(report["timezone"])}</div>'
-            f'<div class="opening-span">{_e(span_note)}</div>'
-            f"{pill_block}"
-            '<button type="button" class="cta-btn" data-scroll-next>翻开这一年</button>'
-            "</div>"
-        )
+def _render_cover(report: dict[str, Any], chapter: dict[str, Any]) -> str:
+    """Editorial cover: the ring measures days with any record, not a health score."""
+    overview, period = report["overview"], report["period"]
+    recorded, elapsed = overview["companion_days"], overview["days_elapsed"]
+    percent = min(100, max(0, recorded / elapsed * 100)) if elapsed else 0
+    source = "演示档案" if report["source"] == "demo" else "本地离线档案"
+    span = f'{period["start_date"]} 至 {period["end_date"]}'
+    status = "尚未开始" if period["is_future_year"] else "年度进行中" if period["is_partial_year"] else "年度回顾"
+    prose = "".join(f"<p>{_e(p)}</p>" for p in chapter.get("prose") or [])
+    next_id = report["chapters"][1]["id"] if len(report["chapters"]) > 1 else "opening"
+    orbit_fill = (
+        f'<circle class="orbit-fill" cx="160" cy="160" r="119" fill="none" stroke-width="13" '
+        f'pathLength="100" stroke-dasharray="{percent:.3f} 100" style="--cover-p:{percent:.3f}px" '
+        'transform="rotate(-90 160 160)"/>' if percent else ""
+    )
+    return (
+        '<div class="cover-grid">'
+        '<div class="cover-copy">'
+        f'<p class="cover-eyebrow"><span class="brand-dot" aria-hidden="true"></span>{_e(status)} · {_e(source)}</p>'
+        f'<h1 class="chapter-title">{_e(chapter["title"])}</h1>'
+        f'<p class="cover-year">{report["year"]}<span>年度健康手记</span></p>'
+        f'<div class="prose">{prose}</div>'
+        f'<div class="cover-meta">{_e(span)}</div>'
+        f'<a class="cta-btn cover-next" href="#chapter-{_e(next_id)}">翻开这一年 <span aria-hidden="true">→</span></a>'
+        '</div>'
+        '<figure class="cover-figure">'
+        '<div class="cover-orbit" aria-hidden="true">'
+        '<svg viewBox="0 0 320 320" focusable="false">'
+        '<defs><linearGradient id="cover-arc" x1="0" y1="0" x2="1" y2="1">'
+        '<stop stop-color="var(--accent-2)"/><stop offset="1" stop-color="var(--accent)"/>'
+        '</linearGradient></defs>'
+        '<circle class="orbit-ticks" cx="160" cy="160" r="143" fill="none" stroke-width="4" '
+        'pathLength="120" stroke-dasharray="0.25 1.75"/>'
+        '<circle class="orbit-ticks" cx="160" cy="160" r="149" fill="none" stroke-width="5" '
+        'pathLength="12" stroke-dasharray="0.035 0.965"/>'
+        '<circle class="orbit-track" cx="160" cy="160" r="119" fill="none" stroke-width="13"/>'
+        f"{orbit_fill}"
+        '<circle class="orbit-guide" cx="160" cy="160" r="105" fill="none" stroke-dasharray="1 4"/>'
+        '</svg>'
+        f'<div class="orbit-value"><strong>{recorded:,}</strong><span>记录日</span></div>'
+        '</div>'
+        f'<figcaption><strong>记录覆盖 · {recorded:,} / {elapsed:,} 天</strong>'
+        '<span>任一健康维度有记录的日期；不代表每项指标均有记录。</span></figcaption>'
+        '</figure></div>'
+    )
 
+
+def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
     if chapter_id == "activity":
         act = report["activity"]
         tiles = [_stat_tile("日均步数", f"{act['avg_daily_steps']:,} 步", f"有效记录 {act['recorded_days']} 天")]
         if act["total_distance_km"] is not None:
             tiles.append(_stat_tile("累计距离", f"{act['total_distance_km']:,.1f} km", "步履总里程"))
         if act["peak_day"]:
-            tiles.append(_stat_tile("最远一日", f"{act['peak_day']['steps']:,} 步", _fmt_date_dots(act["peak_day"]["date"])))
+            tiles.append(_stat_tile("单日最高", f"{act['peak_day']['steps']:,} 步", _fmt_date_dots(act["peak_day"]["date"])))
         if act["longest_streak_days"] >= 2:
-            tiles.append(_stat_tile("最长连步", f"{act['longest_streak_days']} 天", f"连续达标 {act['step_goal']:,} 步"))
+            tiles.append(_stat_tile("连续达标", f"{act['longest_streak_days']} 天", f"目标 {act['step_goal']:,} 步"))
         return (
-            f'<div class="tile-grid">{"".join(tiles)}</div>'
-            + _render_monthly_steps_svg(act["monthly"], act["peak_month"])
+            f'<div class="glass-card tile-grid">{"".join(tiles)}</div>'
+            + '<div class="step-plots">'
+            + _render_monthly_steps(act, report["period"]["end_date"])
             + _render_weekday_strip(act.get("weekday_profile") or [], act.get("most_active_weekday"))
+            + "</div>"
             + _render_heatmap_shell(act["heatmap"], report["year"])
         )
 
@@ -554,7 +524,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
         slp = report["sleep"]
         tiles = []
         if slp.get("avg_bedtime") and slp.get("avg_wake_time"):
-            tiles.append(_stat_tile("平均作息", f"{slp['avg_bedtime']} — {slp['avg_wake_time']}", "设备当地时间"))
+            tiles.append(_stat_tile("平均作息", f"{slp['avg_bedtime']} → {slp['avg_wake_time']}", "设备当地时间"))
         if slp.get("latest_bedtime_night"):
             ln = slp["latest_bedtime_night"]
             tiles.append(_stat_tile("最晚合眼", ln["bed_clock"], _fmt_date_dots(ln["wake_date"])))
@@ -563,15 +533,13 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             tiles.append(_stat_tile("最早迎晨", ew["wake_clock"], _fmt_date_dots(ew["wake_date"])))
         if slp.get("longest_sleep_night"):
             ls = slp["longest_sleep_night"]
-            tiles.append(_stat_tile("最沉一夜", _fmt_hm(ls["asleep_minutes"]), _fmt_date_dots(ls["wake_date"])))
+            tiles.append(_stat_tile("最长一夜", _fmt_hm(ls["asleep_minutes"]), _fmt_date_dots(ls["wake_date"])))
         dial = _render_circadian_dial_svg(
-            slp.get("avg_bedtime"), slp.get("avg_wake_time"), slp.get("avg_main_sleep_minutes") or slp.get("avg_total_sleep_minutes")
+            slp.get("avg_bedtime"), slp.get("avg_wake_time"), slp.get("avg_main_sleep_minutes")
         )
-        top_bento = (
-            f'<div class="sleep-bento">{dial}<div class="tile-grid tile-grid-2">{"".join(tiles)}</div></div>'
-            if dial
-            else f'<div class="tile-grid">{"".join(tiles)}</div>'
-        )
+        bedtime = _render_bedtime(slp["bedtime_distribution"])
+        stats = f'<div class="glass-card tile-grid">{"".join(tiles)}</div>' if tiles else ""
+        top_bento = f'<div class="sleep-bento">{dial}<div>{stats}{bedtime}</div></div>' if dial else stats + bedtime
         stage_pct = slp.get("stage_share_pct") or {}
         stage_days = slp.get("total_stage_days") or slp.get("stage_nights") or 0
         stage_card = (
@@ -588,7 +556,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             if stage_days
             else ""
         )
-        return top_bento + _render_bedtime_svg(slp["bedtime_distribution"]) + stage_card
+        return top_bento + stage_card
 
     if chapter_id == "workouts":
         wk = report["workouts"]
@@ -600,7 +568,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             tiles.append(_stat_tile("专项里程", f"{wk['total_distance_km']:,.1f} km", "含记录距离项目"))
         if wk.get("preferred_time_label"):
             tiles.append(_stat_tile("常出发于", wk["preferred_time_label"], "最偏爱的运动时段"))
-        return f'<div class="tile-grid">{"".join(tiles)}</div>' + _render_workouts_viz(wk)
+        return f'<div class="glass-card tile-grid">{"".join(tiles)}</div>' + _render_workouts_viz(wk)
 
     if chapter_id == "vitals":
         vt = report["vitals"]
@@ -647,7 +615,7 @@ def _render_chapter_visuals(chapter_id: str, report: dict[str, Any]) -> str:
             ],
         )
         return (
-            f'<div class="tile-grid">{"".join(tiles)}</div>'
+            f'<div class="glass-card tile-grid">{"".join(tiles)}</div>'
             + _render_resting_hr_svg(vt["monthly_resting_hr"])
             + hr_ribbon
             + stress_ribbon
@@ -727,8 +695,10 @@ def _build_embedded_payload(report: dict[str, Any]) -> dict[str, Any]:
         hm_compact = {
             "year": report["year"],
             "firstWd": hm_rows[0]["weekday"],
+            "elapsed": report["overview"]["days_elapsed"],
             "steps": [c["steps"] for c in hm_rows],
-            "levels": [c["level"] for c in hm_rows],
+            # One character per day; '-' is missing, while '0' is a recorded zero.
+            "levels": "".join("-" if c["level"] is None else str(c["level"]) for c in hm_rows),
         }
 
     return {
@@ -771,7 +741,7 @@ _CSS = r"""
   --font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI Variable Text",
     "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei UI", sans-serif;
   --font-mono: ui-monospace, "SF Mono", "Cascadia Mono", Consolas, monospace;
-  --ease: cubic-bezier(0.22, 0.82, 0.28, 1);
+  --ease: cubic-bezier(0.2, 0.76, 0.19, 1);
   --c-deep: #6b80ff;
   --c-rem: #ba96ff;
   --c-light: #6ecbe0;
@@ -784,26 +754,26 @@ _CSS = r"""
 
 :root, :root[data-theme="moonlight"] {
   color-scheme: dark;
-  --bg: #060914;
-  --bg-2: #0e1529;
+  --bg: #08111f;
+  --bg-2: #101b2e;
   --ink: #f7f4ec;
   --ink-2: #c8d0e2;
-  --ink-3: #8c97b3;
-  --accent: #ecd099;
-  --accent-2: #8fb0ff;
-  --glass-hi: rgba(255, 255, 255, 0.105);
+  --ink-3: #abbad0;
+  --accent: #ffda98;
+  --accent-2: #75e6d6;
+  --glass-hi: rgba(220, 241, 255, 0.087);
   --glass-lo: rgba(255, 255, 255, 0.032);
   --glass-strong: rgba(20, 28, 52, 0.78);
-  --glass-edge: rgba(255, 255, 255, 0.16);
+  --glass-edge: rgba(230, 243, 255, 0.14);
   --glass-edge-hi: rgba(255, 255, 255, 0.30);
-  --specular-top: rgba(255, 255, 255, 0.34);
+  --specular-top: rgba(255, 255, 255, 0.19);
   --specular-bot: rgba(255, 255, 255, 0.05);
   --sheen: rgba(255, 255, 255, 0.14);
   --line: rgba(255, 255, 255, 0.11);
   --line-strong: rgba(255, 255, 255, 0.24);
-  --orb-1: rgba(96, 118, 245, 0.34);
-  --orb-2: rgba(236, 200, 134, 0.22);
-  --orb-3: rgba(74, 204, 218, 0.20);
+  --orb-1: rgba(80, 125, 210, 0.34);
+  --orb-2: rgba(58, 190, 181, 0.26);
+  --orb-3: rgba(205, 142, 84, 0.16);
   --hm-0: rgba(255, 255, 255, 0.055);
   --hm-1: rgba(236, 208, 153, 0.24);
   --hm-2: rgba(236, 208, 153, 0.46);
@@ -811,18 +781,18 @@ _CSS = r"""
   --hm-4: #f4d28c;
   --btn-bg: linear-gradient(135deg, #f3dca8, #d8aa65);
   --btn-ink: #171209;
-  --glass-shadow: 0 24px 64px -26px rgba(0, 0, 0, 0.72), 0 4px 16px -4px rgba(0, 0, 0, 0.35);
+  --glass-shadow: 0 18px 46px -24px rgba(0, 4, 18, 0.48);
 }
 
 :root[data-theme="paper"] {
   color-scheme: light;
-  --bg: #f5f0e6;
-  --bg-2: #e9e0cf;
+  --bg: #fbf9f4;
+  --bg-2: #e8edf0;
   --ink: #1b202b;
   --ink-2: #484f60;
-  --ink-3: #717889;
-  --accent: #b54c35;
-  --accent-2: #2c7c74;
+  --ink-3: #535d70;
+  --accent: #9c3e29;
+  --accent-2: #166e68;
   --glass-hi: rgba(255, 255, 255, 0.76);
   --glass-lo: rgba(255, 253, 248, 0.44);
   --glass-strong: rgba(255, 253, 249, 0.88);
@@ -852,7 +822,10 @@ body[data-mood="sleep"] { --orb-1: rgba(154, 124, 255, 0.34); --orb-2: rgba(124,
 body[data-mood="workouts"] { --orb-1: rgba(255, 124, 78, 0.30); --orb-2: rgba(245, 198, 112, 0.24); --orb-3: rgba(238, 106, 142, 0.18); }
 body[data-mood="vitals"] { --orb-1: rgba(86, 208, 220, 0.30); --orb-2: rgba(238, 112, 146, 0.22); --orb-3: rgba(114, 150, 245, 0.20); }
 body[data-mood="milestones"] { --orb-1: rgba(236, 186, 118, 0.28); --orb-2: rgba(98, 202, 178, 0.22); --orb-3: rgba(176, 154, 255, 0.20); }
-body[data-mood="persona"] { --orb-1: var(--persona-orb-1, var(--orb-1)); --orb-2: var(--persona-orb-2, var(--orb-2)); }
+body[data-mood="persona"] {
+  --orb-1: var(--persona-orb-1, rgba(96, 118, 245, 0.34));
+  --orb-2: var(--persona-orb-2, rgba(236, 200, 134, 0.22));
+}
 
 *, *::before, *::after { box-sizing: border-box; }
 html {
@@ -865,54 +838,20 @@ html {
 body {
   margin: 0;
   min-height: 100vh;
-  background: linear-gradient(180deg, var(--bg) 0%, var(--bg-2) 100%);
+  background: linear-gradient(165deg, var(--bg), var(--bg-2));
   overflow-x: hidden;
   position: relative;
 }
 
-/* Living GPU-composited atmospheric aurora */
-.atmos {
-  position: fixed;
-  inset: 0;
-  pointer-events: none;
-  z-index: 0;
-  overflow: hidden;
-}
+/* The soft focus follows the chapter, without continuously moving a blurred layer. */
+.atmos { position: fixed; inset: 0; overflow: hidden; pointer-events: none; }
 .orb {
-  position: absolute;
-  border-radius: 50%;
-  filter: blur(88px);
-  opacity: 0.92;
-  transition: background 1100ms var(--ease);
-  transform: translate3d(0, 0, 0);
+  position: absolute; width: 86vmax; aspect-ratio: 1;
+  background: radial-gradient(closest-side, currentColor, transparent); transition: color 850ms var(--ease);
 }
-.orb-a {
-  width: min(62vw, 680px);
-  height: min(62vw, 680px);
-  left: -12vw;
-  top: -10vh;
-  background: radial-gradient(circle, var(--orb-1) 0%, transparent 70%);
-  animation: driftA 22s ease-in-out infinite alternate;
-}
-.orb-b {
-  width: min(56vw, 620px);
-  height: min(56vw, 620px);
-  right: -12vw;
-  top: 12vh;
-  background: radial-gradient(circle, var(--orb-2) 0%, transparent 70%);
-  animation: driftB 26s ease-in-out infinite alternate;
-}
-.orb-c {
-  width: min(64vw, 720px);
-  height: min(52vw, 560px);
-  left: 22vw;
-  bottom: -18vh;
-  background: radial-gradient(circle, var(--orb-3) 0%, transparent 72%);
-  animation: driftC 30s ease-in-out infinite alternate;
-}
-@keyframes driftA { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(4vw, 5vh, 0) scale(1.08); } }
-@keyframes driftB { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(-5vw, 4vh, 0) scale(1.06); } }
-@keyframes driftC { from { transform: translate3d(0, 0, 0) scale(1); } to { transform: translate3d(3vw, -5vh, 0) scale(1.07); } }
+.orb-a { left: -42vmax; top: -37vmax; color: var(--orb-1); }
+.orb-b { right: -24vmax; top: -24vmax; color: var(--orb-2); }
+.orb-c { left: 8vw; bottom: -61vmax; color: var(--orb-3); }
 
 /* Apple Liquid Glass primitives */
 .glass-card, .glass-pill, .glass-dock {
@@ -926,6 +865,8 @@ body {
   border-radius: 24px;
   position: relative;
   overflow: hidden;
+  -webkit-backdrop-filter: blur(18px) saturate(150%);
+  backdrop-filter: blur(18px) saturate(150%);
   transition: border-color 260ms var(--ease), transform 260ms var(--ease);
 }
 .glass-card::after {
@@ -945,47 +886,46 @@ body {
   top: 0;
   left: 0;
   height: 2.5px;
-  width: 0%;
+  width: 100%;
   background: linear-gradient(90deg, var(--accent-2), var(--accent));
   z-index: 65;
   transform-origin: left;
+  transform: scaleX(0);
 }
 
 .top-chrome {
   position: fixed;
-  top: max(14px, env(safe-area-inset-top));
+  top: 0;
   left: 0;
   right: 0;
-  padding: 0 clamp(16px, 4vw, 40px);
+  padding: max(12px, env(safe-area-inset-top)) clamp(16px, 4vw, 40px) 14px;
+  background: linear-gradient(180deg, var(--bg), transparent);
   display: flex;
   justify-content: space-between;
   align-items: center;
   pointer-events: none;
   z-index: 55;
 }
-.brand-mark, .theme-toggle {
-  pointer-events: auto;
-  border-radius: 999px;
-  font-size: 12.5px;
-  letter-spacing: 0.08em;
-  padding: 8px 15px;
+.chrome-actions {
+  display: flex; pointer-events: auto; padding: 3px; border-radius: 30px; gap: 2px;
 }
-.brand-mark { display: inline-flex; align-items: center; gap: 8px; color: var(--ink-2); }
-.brand-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 12px var(--accent); }
+.brand-mark {
+  display: inline-flex; align-items: center; gap: 10px; color: var(--ink);
+  font-size: 12px; font-weight: 650; letter-spacing: .1em;
+}
+.brand-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
 .theme-toggle {
-  cursor: pointer;
-  font-family: inherit;
-  color: var(--ink);
-  background: var(--glass-strong);
-  transition: border-color 180ms var(--ease), transform 180ms var(--ease);
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  min-height: 44px; border: 0; border-radius: 24px; padding: 0 14px;
+  font: 500 13px var(--font-sans); color: var(--ink); background: none; cursor: pointer;
+  transition: transform 180ms var(--ease), background 180ms;
 }
-.theme-toggle:hover, .theme-toggle:focus-visible {
-  border-color: var(--accent);
-  color: var(--ink);
-  background: var(--glass-strong);
-  transform: translateY(-1px);
-  outline: none;
-}
+.theme-toggle[hidden], .chrome-actions:not(:has(button:not([hidden]))) { display: none; }
+.theme-toggle:disabled { color: var(--ink-3); cursor: default; }
+.theme-toggle::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--accent-2); }
+.theme-toggle[aria-pressed="false"]::before { background: var(--ink-3); }
+#theme-toggle::before { width: 14px; height: 14px; border: 1px solid; background: linear-gradient(110deg, currentColor 50%, transparent 50%); }
+#theme-toggle, .theme-toggle:enabled:hover { background-color: var(--glass-strong); }
 
 /* Floating Liquid Glass Capsule Dock */
 .glass-dock {
@@ -998,31 +938,44 @@ body {
   display: inline-flex;
   align-items: center;
   gap: 2px;
+  background: var(--glass-strong);
   z-index: 55;
   max-width: calc(100vw - 24px);
   overflow-x: auto;
   scrollbar-width: none;
 }
 .glass-dock::-webkit-scrollbar { display: none; }
+@media screen and (min-width: 960px) {
+  .glass-dock { top: max(10px, env(safe-area-inset-top)); bottom: auto; }
+}
+.dock-indicator {
+  display: none; position: absolute; left: 0; top: 5px; bottom: 5px; pointer-events: none;
+  border-radius: 999px; background: var(--glass-hi); border: 1px solid var(--glass-edge);
+  box-shadow: inset 0 1px 0 var(--specular-top), 0 2px 8px rgba(0, 0, 0, 0.14);
+  transition: transform 380ms var(--ease), width 380ms var(--ease);
+}
+.glass-dock.has-indicator .dock-indicator { display: block; }
 .dock-item {
+  position: relative; z-index: 1;
   border: none;
   background: transparent;
   color: var(--ink-3);
   font-family: inherit;
   font-size: 12px;
   letter-spacing: 0.06em;
-  padding: 7px 13px;
+  padding: 7px 16px;
   border-radius: 999px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 220ms var(--ease), color 220ms var(--ease);
+  transition: color 220ms var(--ease), transform 180ms var(--ease);
 }
 .dock-item:hover { color: var(--ink); }
-.dock-item[aria-current="true"] {
+.dock-item[aria-current="location"] {
   background: var(--glass-strong);
-  color: var(--ink);
+  color: var(--accent);
   box-shadow: inset 0 1px 0 var(--specular-top), 0 2px 8px rgba(0, 0, 0, 0.14);
 }
+.has-indicator .dock-item[aria-current="location"] { background: transparent; box-shadow: none; }
 
 main { width: 100%; position: relative; z-index: 2; }
 .chapter {
@@ -1032,84 +985,116 @@ main { width: 100%; position: relative; z-index: 2; }
   justify-content: center;
   padding: clamp(82px, 10vh, 114px) clamp(18px, 5vw, 56px) clamp(96px, 12vh, 128px);
   position: relative;
+  scroll-margin-top: 0;
 }
 .chapter:not([data-chapter="opening"]) {
   contain: layout style;
 }
 .chapter-inner {
   width: 100%;
-  max-width: 820px;
+  max-width: 1040px;
+  font-variant-numeric: tabular-nums;
   margin: 0 auto;
-  transition: opacity 720ms var(--ease), transform 720ms var(--ease);
+  min-width: 0;
 }
-.js-ready .chapter-inner { opacity: 0.14; transform: translateY(24px); }
-.js-ready .chapter.is-visible .chapter-inner { opacity: 1; transform: translateY(0); }
+/* Animate only nodes as they arrive, and never replace a number with an intermediate value. */
+.enter, .cover-copy { animation: rise 520ms var(--ease) backwards; }
+.enter .hero-line, .cover-figure { animation: rise 640ms var(--ease) 80ms backwards; }
+.enter .persona-emblem-wrap { animation: bloom 750ms var(--ease) 100ms backwards; }
+@keyframes bloom { from { transform: scale(.76); opacity: .25; } }
+.enter .trace { stroke-dasharray: 1; animation: draw 850ms var(--ease) 100ms backwards; }
+.enter :is(.month-plot, .rhythm) i:not(.zero) {
+  transform-origin: center bottom; animation: grow 540ms var(--ease) var(--lag, 0ms) backwards;
+}
+.enter :is(.sport-track i, .stage-ribbon) {
+  transform-origin: left; animation: extend 650ms var(--ease) 80ms backwards;
+}
+@keyframes rise { from { opacity: .56; transform: translateY(14px); } }
+@keyframes grow { from { transform: scaleY(.06); } }
+@keyframes extend { from { transform: scaleX(.12); } }
+@keyframes draw { from { stroke-dashoffset: 1; } }
+.sr-only {
+  position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+  overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0;
+}
 
-.kicker {
-  font-size: 12px;
-  letter-spacing: 0.24em;
-  text-transform: uppercase;
-  color: var(--accent);
-  margin: 0 0 12px;
+.chapter-head {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center;
+  column-gap: 42px; margin-bottom: 32px;
 }
+.kicker {
+  display: flex; align-items: center; gap: 12px;
+  font-size: 13px; font-weight: 550; letter-spacing: .15em; color: var(--accent); margin: 0 0 16px;
+}
+.kicker::before { content: ""; height: 1px; width: 26px; background: currentColor; }
 .chapter-title {
-  font-family: var(--font-serif);
-  font-weight: 500;
-  font-size: clamp(28px, 4.6vw, 46px);
-  line-height: 1.26;
-  letter-spacing: 0.03em;
-  margin: 0 0 16px;
+  font-weight: 600; font-size: clamp(27px, 3.2vw, 40px);
+  line-height: 1.28; text-wrap: balance; letter-spacing: -.01em; margin: 0;
 }
 .hero-line {
-  display: flex;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 10px 14px;
-  margin: 18px 0 22px;
+  grid-area: 1 / 2 / 4; display: flex; align-items: baseline; gap: 10px;
+  color: var(--accent-2);
 }
-.hero-num {
-  font-family: var(--font-serif);
-  font-size: clamp(46px, 8vw, 78px);
-  line-height: 1.02;
-  font-variant-numeric: tabular-nums;
-  letter-spacing: -0.03em;
-  background: linear-gradient(125deg, var(--ink) 22%, var(--accent) 100%);
-  -webkit-background-clip: text;
-  background-clip: text;
-  color: transparent;
+.hero-num { font-size: clamp(44px, 6.5vw, 78px); font-weight: 580; line-height: 1; letter-spacing: -.055em; }
+.hero-unit { font-size: 15px; color: var(--ink-2); letter-spacing: .06em; }
+.prose { display: grid; gap: 10px; max-width: 620px; }
+.prose p { margin: 0; font-size: 15px; line-height: 1.84; text-wrap: pretty; color: var(--ink-2); }
+.chapter-head .prose { margin-top: 14px; }
+.chapter-head p, .cover-copy .prose p { text-wrap: balance; }
+.chapter-foot { font-size: 13px; line-height: 1.7; color: var(--ink-3); margin: 18px 0 0; }
+.chapter-notes {
+  display: grid; grid-template-columns: 1fr 4fr; gap: 24px; padding: 24px 0;
+  margin-top: 32px; border-block: 1px solid var(--line);
 }
-.hero-unit { font-size: clamp(14px, 2vw, 18px); color: var(--ink-2); letter-spacing: 0.08em; }
-.prose { display: flex; flex-direction: column; gap: 12px; margin: 0 0 26px; max-width: 660px; }
-.prose p { margin: 0; font-size: clamp(15px, 1.85vw, 16.5px); line-height: 1.92; color: var(--ink-2); letter-spacing: 0.02em; }
-.chapter-foot {
-  margin: 22px 0 0;
-  font-size: 12.5px;
-  line-height: 1.7;
-  color: var(--ink-3);
-  border-top: 1px solid var(--line);
-  padding-top: 14px;
-}
+.chapter-notes h3 { margin: 3px 0; font-size: 14px; letter-spacing: .12em; color: var(--accent); }
+.chapter-notes .prose { max-width: 45em; }
 
 /* Cover opening */
-.chapter[data-chapter="opening"] .chapter-inner { text-align: center; max-width: 680px; }
-.chapter[data-chapter="opening"] .prose { margin-left: auto; margin-right: auto; }
-.chapter[data-chapter="opening"] .hero-line { justify-content: center; }
-.opening-halo {
-  position: absolute;
-  width: min(76vw, 540px);
-  height: min(76vw, 540px);
-  left: 50%;
-  top: 50%;
-  transform: translate(-50%, -50%);
-  pointer-events: none;
-  opacity: 0.34;
-  z-index: -1;
+.cover-grid {
+  display: grid; grid-template-columns: 1.09fr 1fr; align-items: center;
+  gap: clamp(32px, 6vw, 92px);
 }
-.opening-meta { display: flex; flex-direction: column; align-items: center; gap: 14px; margin-top: 10px; }
-.opening-badge { font-size: 12px; letter-spacing: 0.14em; color: var(--ink-3); }
-.opening-span { font-family: var(--font-mono); font-size: 13px; color: var(--ink-2); letter-spacing: 0.08em; }
-.pill-row, .trait-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
-.meta-pill, .trait-tag {
+.cover-eyebrow {
+  display: flex; align-items: center; gap: 10px;
+  color: var(--accent); font-size: 13px; font-weight: 550; letter-spacing: .12em; margin: 0 0 24px;
+}
+.cover-copy .chapter-title { font-family: var(--font-serif); font-weight: 550; font-size: clamp(28px,3.5vw,45px); }
+.cover-year {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 16px;
+  margin: 6px 0 24px; font-size: clamp(68px,9vw,112px); font-weight: 600;
+  line-height: 1.08; letter-spacing: -.07em; font-variant-numeric: tabular-nums;
+}
+.cover-year span { font-size: 16px; letter-spacing: .1em; color: var(--ink-2); font-weight: 450; }
+.cover-meta { margin-top: 20px; color: var(--ink-3); font-size: 13px; font-variant-numeric: tabular-nums; }
+.cover-next { display: inline-flex; align-items: center; gap: 22px; text-decoration: none; }
+.cover-copy .cover-next { margin-top: 24px; }
+.cover-next span { font-size: 18px; line-height: 1; transition: transform 270ms var(--ease); }
+.cover-next:hover span { transform: translateX(4px); }
+.cover-figure { margin: 0; min-width: 0; }
+.cover-orbit {
+  position: relative; width: min(100%, 392px); aspect-ratio: 1; margin: auto; border-radius: 50%;
+  background: linear-gradient(145deg, var(--glass-hi), transparent 55%, var(--glass-lo));
+  box-shadow: inset 0 1px 1px var(--specular-top), inset 0 -1px 2px var(--glass-edge), var(--glass-shadow);
+}
+.cover-orbit::before {
+  content: ""; position: absolute; inset: 20%; border-radius: 50%;
+  background: linear-gradient(155deg, var(--glass-hi), transparent);
+  box-shadow: inset 0 1px 1px var(--specular-top);
+}
+.cover-orbit svg { display: block; width: 100%; height: 100%; }
+.orbit-ticks { stroke: var(--ink-2); opacity: .6; }
+.orbit-track, .orbit-guide { stroke: var(--line-strong); }
+.orbit-fill { stroke: url(#cover-arc); stroke-linecap: round; animation: cover-draw 1100ms var(--ease) 100ms backwards; }
+@keyframes cover-draw { from { stroke-dashoffset: var(--cover-p); } }
+.orbit-value {
+  position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 8px;
+}
+.orbit-value strong { font: 580 clamp(44px, 7vw, 86px)/1 var(--font-sans); letter-spacing: -.055em; }
+.orbit-value span, .cover-figure figcaption span { color: var(--ink-3); font-size: 13px; }
+.cover-figure figcaption { text-align: center; display: grid; gap: 4px; line-height: 1.65; margin-top: 24px; }
+.cover-figure figcaption strong { color: var(--ink); font-size: 15px; font-weight: 600; }
+.trait-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.trait-tag {
   font-size: 12px;
   padding: 5px 13px;
   border-radius: 999px;
@@ -1144,71 +1129,86 @@ main { width: 100%; position: relative; z-index: 2; }
 }
 .ghost-btn:hover { border-color: var(--accent); color: var(--accent); transform: translateY(-2px); }
 
-/* Bento Tiles & Viz */
-.tile-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(168px, 1fr)); gap: 12px; margin-bottom: 16px; }
-.tile-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); margin-bottom: 0; }
-.stat-tile { padding: 17px 19px; display: flex; flex-direction: column; gap: 6px; border-radius: 20px; }
-.tile-label { font-size: 12px; color: var(--ink-3); letter-spacing: 0.08em; }
-.tile-val { font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums; color: var(--ink); }
-.tile-sub { font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-
-.sleep-bento {
-  display: grid;
-  grid-template-columns: minmax(210px, 240px) 1fr;
-  gap: 14px;
-  margin-bottom: 16px;
-  align-items: stretch;
+/* A single stat strip leaves the heavier material for the charts. */
+.tile-grid {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(138px, 1fr));
+  padding: 20px 0; margin-bottom: 16px; gap: 18px 0;
 }
-.dial-card { padding: 16px; display: flex; flex-direction: column; justify-content: space-between; }
-.dial-svg { width: 100%; max-width: 196px; margin: 4px auto 0; display: block; }
-.dial-mark { fill: var(--ink-3); font-size: 10px; font-family: var(--font-mono); }
-.dial-center-num { fill: var(--ink); font-family: var(--font-serif); font-size: 22px; font-weight: 500; }
-.dial-center-sub { fill: var(--ink-3); font-size: 10.5px; font-family: var(--font-mono); }
-
-.viz-card { padding: 18px 20px; margin-bottom: 16px; }
+.tile-grid:empty { display: none; }
+.stat-tile { padding: 0 clamp(14px,2vw,26px); display: grid; align-content: start; gap: 6px; }
+.stat-tile + .stat-tile { border-left: 1px solid var(--line-strong); }
+.tile-label, .tile-sub { font-size: 13px; color: var(--ink-2); }
+.tile-sub { color: var(--ink-3); font-size: 12px; }
+.tile-val { font-size: clamp(18px,2vw,24px); font-weight: 580; letter-spacing: -.02em; overflow-wrap: anywhere; }
+.step-plots, .sleep-bento { display: grid; grid-template-columns: 1.52fr 1fr; gap: 16px; }
+.step-plots > :only-child { grid-column: 1 / -1; }
+.sleep-bento { grid-template-columns: .84fr 1.32fr; }
+.sleep-bento .tile-grid { grid-template-columns: 1fr 1fr; }
+.sleep-bento .stat-tile:nth-child(odd) { border: 0; }
+.sleep-bento .stat-tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
+.dial-card { display: grid; grid-template-rows: auto 1fr; }
+.dial-svg { width: 100%; max-width: 320px; align-self: center; margin: auto; }
+.dial-mark { fill: var(--ink-3); font-size: 10px; }
+.dial-center-num { fill: var(--ink); font-size: 21px; letter-spacing: -.04em; font-weight: 600; }
+.dial-center-sub { fill: var(--ink-2); font-size: 9px; }
+.dial-card, .viz-card { padding: 22px 24px; margin-bottom: 16px; min-width: 0; }
 .viz-head {
-  display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  flex-wrap: wrap;
-  gap: 6px 12px;
-  margin-bottom: 14px;
-  font-size: 13.5px;
-  font-weight: 500;
-  color: var(--ink);
+  display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;
+  gap: 6px 12px; margin-bottom: 16px; font-size: 16px; font-weight: 600;
 }
-.viz-sub { font-size: 12px; font-weight: 400; color: var(--ink-3); }
+.viz-sub { font-size: 13px; font-weight: 400; color: var(--ink-3); }
 .viz-svg { width: 100%; height: auto; display: block; overflow: visible; }
-.bar-fill { fill: var(--accent-2); fill-opacity: 0.64; transition: fill-opacity 180ms; }
-.bar-fill:hover { fill-opacity: 0.94; }
-.bar-peak { fill: var(--accent); }
-.sleep-bar { fill: var(--c-rem); fill-opacity: 0.72; }
-.sleep-bar-late { fill: var(--accent); fill-opacity: 0.90; }
-.chart-axis { fill: var(--ink-3); font-size: 11px; }
-.chart-val { fill: var(--ink-2); font-size: 10.5px; font-variant-numeric: tabular-nums; }
-.chart-val-peak { fill: var(--accent); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
-.chart-mid { fill: var(--accent); font-size: 10.5px; letter-spacing: 0.06em; }
+.chart-axis { fill: var(--ink-3); font-size: 10px; }
+.chart-val { fill: var(--ink-2); font-size: 11px; }
 .pulse-line { fill: none; stroke: var(--accent); stroke-width: 2.3; stroke-linecap: round; stroke-linejoin: round; }
 .pulse-dot { fill: var(--bg); stroke: var(--accent); stroke-width: 2.1; }
-
-/* Weekday strip */
-.wd-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 8px; align-items: end; padding-top: 6px; }
-.wd-col { display: flex; flex-direction: column; align-items: center; gap: 6px; }
-.wd-val { font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
-.wd-bar-wrap { height: 58px; width: 100%; max-width: 28px; display: flex; align-items: flex-end; background: var(--hm-0); border-radius: 999px; padding: 3px; }
-.wd-bar-wrap i { display: block; width: 100%; border-radius: 999px; background: var(--accent-2); opacity: 0.72; }
-.wd-peak .wd-bar-wrap i { background: var(--accent); opacity: 1; }
-.wd-peak .wd-val, .wd-peak .wd-lbl { color: var(--accent); font-weight: 600; }
-.wd-lbl { font-size: 11.5px; color: var(--ink-2); }
+.month-plot, .rhythm {
+  position: relative; display: flex; height: 174px; padding: 36px 0 26px;
+}
+.month-plot label, .rhythm > div {
+  flex: 1; display: flex; align-items: end; justify-content: center; min-width: 0;
+}
+.month-plot label { cursor: pointer; touch-action: manipulation; }
+.month-plot i, .rhythm i {
+  width: min(54%, 28px); background-color: var(--accent-2); opacity: .77;
+  border-radius: 10px 10px 4px 4px; transition: opacity .2s, background-color .25s;
+}
+.month-plot i:not([style],.zero) { height: 2px; background: var(--ink-3); }
+.month-plot .zero { background: none; color: var(--ink); font: 500 12px var(--font-sans); text-align: center; }
+.month-plot span {
+  position: absolute; left: 0; top: 0; color: var(--accent); font-size: 14px;
+  pointer-events: none; opacity: 0; transform: translateY(3px); transition: transform 240ms var(--ease);
+}
+.month-plot :checked + span { opacity: 1; transform: none; }
+.month-plot label:hover i { opacity: 1; }
+.month-plot label:active i { transform: scaleX(.9); }
+.month-plot i[style], .rhythm i {
+  background-image: linear-gradient(180deg, rgba(255,255,255,.13), transparent 45%, rgba(0,0,0,.12));
+}
+.month-plot i[style] { min-height: 1px; }
+.month-plot small, .rhythm small { position: absolute; bottom: 0; font-size: 12px; color: var(--ink-2); }
+.month-plot :focus-visible ~ small { outline: 2px solid var(--accent); outline-offset: 3px; }
+.month-plot :checked ~ small, .rhythm .peak b { color: var(--accent); font-weight: 650; }
+.month-plot :checked ~ i:not(.zero), .rhythm .peak i { background-color: var(--accent); opacity: 1; }
+.rhythm b { position: absolute; top: 2px; font-size: 12px; font-weight: 500; color: var(--ink-2); }
+.bedtime { height: 138px; }
+.bedtime i { background-color: var(--c-rem); }
 
 /* Heatmap */
-.hm-scroll { overflow-x: auto; padding-bottom: 4px; }
+.hm-scroll { overflow-x: auto; padding-bottom: 4px; scrollbar-width: thin; scrollbar-color: var(--line-strong) transparent; }
 .hm-svg { width: 100%; min-width: 560px; height: auto; display: block; }
 .hm-month, .hm-wd { fill: var(--ink-3); font-size: 9.5px; }
-.hm-cell { cursor: default; }
+.hm-cell { cursor: pointer; }
 .hm-cell:hover { opacity: 0.78; stroke: var(--ink); stroke-width: 0.9; }
+.hm-cell.is-selected { stroke: var(--ink); stroke-width: 1.5; }
+.hm-picker:not([hidden]) {
+  display: flex; align-items: center; gap: 12px; color: var(--ink-2); font-size: 13px; margin-top: 10px;
+}
+.hm-picker input { flex: 1; min-width: 0; min-height: 44px; accent-color: var(--accent); }
 .hm-empty { fill: var(--hm-0); }
-.hm-l0 { fill: var(--hm-0); stroke: var(--line); stroke-width: 0.6; }
+.hm-future { fill: transparent; stroke: var(--line-strong); stroke-width: .6; stroke-dasharray: 2; }
+#hm-future::after { content: ""; display: inline-block; width: 10px; height: 10px; margin-left: 5px; border: 1px dashed var(--line-strong); }
+.hm-l0 { fill: none; stroke: var(--ink-3); stroke-width: .8; }
 .hm-l1 { fill: var(--hm-1); }
 .hm-l2 { fill: var(--hm-2); }
 .hm-l3 { fill: var(--hm-3); }
@@ -1216,6 +1216,7 @@ main { width: 100%; position: relative; z-index: 2; }
 .hm-legend { display: flex; align-items: center; justify-content: flex-end; gap: 5px; margin-top: 8px; font-size: 11px; color: var(--ink-3); }
 .hm-swatch { width: 10px; height: 10px; border-radius: 2.5px; display: inline-block; }
 .hm-swatch.hm-empty { background: var(--hm-0); }
+.hm-swatch.hm-l0 { border: 1px solid var(--ink-3); }
 .hm-swatch.hm-l1 { background: var(--hm-1); }
 .hm-swatch.hm-l2 { background: var(--hm-2); }
 .hm-swatch.hm-l3 { background: var(--hm-3); }
@@ -1255,10 +1256,10 @@ main { width: 100%; position: relative; z-index: 2; }
 .ticket-detail { margin: 0; font-size: 13px; color: var(--ink-2); line-height: 1.65; }
 
 /* Persona Finale */
-.chapter[data-chapter="persona"] .chapter-head-default { display: none; }
+.chapter[data-chapter="persona"] .chapter-inner { max-width: 820px; }
 .persona-shell {
-  --accent: var(--p-accent, var(--accent));
-  --accent-2: var(--p-accent-2, var(--accent-2));
+  --accent: var(--p-accent, #ecd099);
+  --accent-2: var(--p-accent-2, #8fb0ff);
   border-radius: 32px;
   padding: clamp(30px, 5vw, 52px);
   text-align: center;
@@ -1304,33 +1305,113 @@ main { width: 100%; position: relative; z-index: 2; }
 
 .colophon { text-align: center; padding: 18px 20px 88px; font-size: 12px; line-height: 1.9; color: var(--ink-3); position: relative; z-index: 2; }
 
-@media (max-width: 760px) {
-  .top-chrome {
-    top: 0;
-    padding-top: max(12px, env(safe-area-inset-top));
-    padding-bottom: 14px;
-    background: linear-gradient(180deg, var(--bg) 42%, transparent 100%);
+.dock-item { display: inline-flex; align-items: center; justify-content: center; min-height: 44px; text-decoration: none; }
+:where(a, button, input):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.theme-toggle:focus-visible { outline: 2px solid var(--accent); }
+.dock-item:active, .theme-toggle:active, .cta-btn:active, .ghost-btn:active { transform: scale(0.96); }
+@supports not (backdrop-filter: blur(1px)) {
+  .glass-card, .glass-pill, .glass-dock { background: var(--glass-strong); }
+}
+@media screen and (max-width: 800px) {
+  .top-chrome { background: linear-gradient(180deg, var(--bg) 40%, transparent); }
+  body::after {
+    content: ""; position: fixed; inset: auto 0 0; height: calc(94px + env(safe-area-inset-bottom));
+    z-index: 50; background: linear-gradient(transparent, var(--bg)); pointer-events: none;
   }
-  .chapter { padding-left: 16px; padding-right: 16px; padding-bottom: 96px; }
-  .viz-card { padding: 14px 14px; }
-  .sleep-bento { grid-template-columns: 1fr; }
-  .season-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .tile-grid, .tile-grid-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .dock-item { padding: 7px 10px; font-size: 11.5px; }
+  .theme-toggle { padding-inline: 11px; font-size: 12px; }
+  .chapter { padding: max(86px, calc(env(safe-area-inset-top) + 74px)) 16px max(96px, calc(env(safe-area-inset-bottom) + 80px)); }
+  .chapter-inner { max-width: 580px; }
+  .chapter-head, .chapter-notes, .step-plots, .sleep-bento { display: block; }
+  .chapter-head { margin-bottom: 20px; }
+  .kicker { margin-bottom: 10px; font-size: 12px; }
+  .chapter-title { font-size: clamp(24px, 6vw, 34px); }
+  .hero-line { flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+  .hero-num { font-size: clamp(38px, 11.6vw, 58px); }
+  .hero-unit { font-size: 14px; }
+  .prose p { font-size: 14px; line-height: 1.75; }
+  .chapter-notes { margin-top: 24px; padding: 20px 0; }
+  .chapter-notes h3 { margin-bottom: 12px; }
+  .cover-grid { grid-template-columns: 1fr; gap: 24px; }
+  .cover-eyebrow, .cover-year { margin-bottom: 14px; }
+  .cover-meta, .cover-copy .cover-next { margin-top: 16px; }
+  .cover-figure { display: grid; grid-template-columns: min(44%, 205px) 1fr; align-items: center; gap: 18px; }
+  .cover-figure figcaption { text-align: left; margin-top: 0; }
+  .orbit-value { gap: 3px; }
+  .orbit-value strong { font-size: clamp(30px, 9vw, 44px); }
+  .glass-card { -webkit-backdrop-filter: none; backdrop-filter: none; }
+  .glass-dock, .glass-pill { -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px); }
+  .dock-item { padding: 7px 10px; }
+  .season-grid, .tile-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .season-card { padding: 14px; }
+  .tile-grid { padding: 16px 0; }
+  .stat-tile { padding: 0 14px; }
+  .stat-tile:nth-child(odd) { border: 0; }
+  .stat-tile:last-child:nth-child(odd) { grid-column: 1 / -1; }
+  .tile-val { font-size: clamp(16px, 4.5vw, 21px); }
+  .viz-card, .dial-card { padding: 16px; }
+  .viz-head { margin-bottom: 12px; }
+  .dial-svg { max-width: 232px; }
+  .month-plot, .rhythm { height: 148px; }
+  .bedtime { height: 126px; }
+  .hm-legend { flex-wrap: wrap; }
+  .chart-axis, .chart-val { font-size: 19px; }
+}
+@media screen and (max-width: 480px) {
+  .wk-months { grid-template-columns: repeat(6, 1fr); row-gap: 12px; }
+  .rhythm small, .rhythm b { font-size: 11px; }
+  .cover-figure figcaption strong { font-size: 14px; }
+  .persona-poem { padding-inline: 0; }
+  .persona-shell { padding: 28px 22px; }
+}
+@media screen and (max-width: 380px) {
+  .top-chrome { padding-inline: 12px; }
+  .dock-item { padding-inline: 6px; min-width: min(44px, 12vw); letter-spacing: 0; }
+  .brand-mark { letter-spacing: 0; gap: 6px; }
+  .brand-mark, .theme-toggle { font-size: 11px; }
+  .theme-toggle { padding-inline: 8px; }
+  .cover-figure { gap: 12px; }
+  .cover-figure figcaption span, .viz-sub { font-size: 12px; }
+  .stat-tile, .season-card, .viz-card { padding-inline: 10px; }
+  .rhythm b { font-size: 10px; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  .glass-card, .glass-pill, .glass-dock, .cover-orbit {
+    background: var(--bg-2); -webkit-backdrop-filter: none; backdrop-filter: none;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  html { scroll-behavior: auto; }
-  .orb { animation: none !important; transition: none !important; }
-  .js-ready .chapter-inner { opacity: 1; transform: none; transition: none; }
+  html { scroll-behavior: auto !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+html[data-motion="off"] { scroll-behavior: auto !important; }
+html[data-motion="off"] *, html[data-motion="off"] *::before, html[data-motion="off"] *::after {
+  animation: none !important; transition: none !important;
 }
 
+@media (forced-colors: active) {
+  .month-plot i[style], .rhythm i { background: CanvasText; forced-color-adjust: none; }
+  .month-plot :checked ~ i:not(.zero) { background: Highlight; forced-color-adjust: none; }
+  .hero-num { color: CanvasText; }
+  .orbit-fill, .hm-cell.is-selected { stroke: Highlight; }
+  .dock-item[aria-current="location"] { outline: 2px solid Highlight; outline-offset: -2px; }
+}
 @media print {
+  :root, :root[data-theme] {
+    color-scheme: light; background: #fff; --ink: #181b24; --ink-2: #343946; --ink-3: #505667;
+    --bg: white; --accent: #88351f; --accent-2: #306d70; --line: #d6d9e2; --line-strong: #a2a8b4;
+    --hm-0: #eff0f2; --hm-1: #eed6c3; --hm-2: #dea785; --hm-3: #cb7652; --hm-4: #963d22;
+  }
   body { background: #ffffff !important; color: #181b24 !important; }
   .atmos, .progress-line, .top-chrome, .glass-dock, .keepsake-actions, .cta-btn, .poster-status { display: none !important; }
-  .chapter { min-height: auto; padding: 20px 10px; break-inside: avoid; content-visibility: visible !important; }
-  .js-ready .chapter-inner { opacity: 1 !important; transform: none !important; }
-  .glass-card, .glass-pill { background: #ffffff !important; box-shadow: none !important; backdrop-filter: none !important; border-color: #d6d9e2 !important; }
+  .chapter { min-height: auto; padding: 20px 10px; display: block; }
+  .chapter-head { break-after: avoid; }
+  .month-plot, .rhythm, .stage-ribbon, .sport-track, .hm-svg { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .glass-card, .cover-figure, .stat-tile { break-inside: avoid; }
+  .hero-num { color: var(--ink); -webkit-text-fill-color: var(--ink); background: none; }
+  .hm-picker { display: none !important; }
+  .glass-card, .glass-pill, .cover-orbit { background: #ffffff !important; box-shadow: none !important; backdrop-filter: none !important; border-color: #d6d9e2 !important; }
+  *, *::before, *::after { animation: none !important; transition: none !important; }
 }
 """
 
@@ -1338,14 +1419,28 @@ main { width: 100%; position: relative; z-index: 2; }
 _JS = r"""
 (() => {
   const docEl = document.documentElement;
-  docEl.classList.add('js-ready');
-
   const dataNode = document.getElementById('annual-report-data');
   const payload = dataNode ? JSON.parse(dataNode.textContent || '{}') : {};
   const chapters = Array.from(document.querySelectorAll('.chapter'));
   const dockBtns = Array.from(document.querySelectorAll('.dock-item'));
   const progress = document.getElementById('progress-line');
-  const reducedMotion = window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
+  const motionBtn = document.getElementById('motion-toggle');
+  let motionOff = false;
+  const motionAllowed = () => !motionOff && !motionQuery?.matches;
+  function syncMotion() {
+    docEl.dataset.motion = motionAllowed() ? 'on' : 'off';
+    if (!motionAllowed()) document.querySelectorAll('.enter').forEach(node => node.classList.remove('enter'));
+    if (!motionBtn) return;
+    motionBtn.hidden = false;
+    motionBtn.textContent = motionAllowed() ? '动效开' : '动效关';
+    motionBtn.disabled = !!motionQuery?.matches;
+    motionBtn.setAttribute('aria-pressed', String(motionAllowed()));
+    motionBtn.title = motionQuery?.matches ? '已遵循系统的减弱动态设置' : '切换动态效果';
+  }
+  syncMotion();
+  motionQuery?.addEventListener?.('change', syncMotion);
+  motionBtn?.addEventListener('click', () => { motionOff = !motionOff; syncMotion(); });
 
   // Bind persona aura colors for Finale atmospheric mood
   if (payload.persona && payload.persona.accent_hex) {
@@ -1357,7 +1452,7 @@ _JS = r"""
     const mount = document.getElementById('hm-mount');
     const hm = payload.heatmap;
     if (!mount || !hm || !Array.isArray(hm.steps)) return;
-    const cell = 9, gap = 3, pitch = 12, padL = 22, padT = 18;
+    const cell = 9, pitch = 12, padL = 22, padT = 18;
     const total = hm.steps.length;
     const weeks = Math.ceil((hm.firstWd + total) / 7);
     const svgW = padL + weeks * pitch + 8;
@@ -1380,10 +1475,10 @@ _JS = r"""
         parts.push('<text class="hm-month" x="' + x + '" y="11">' + mm + '月</text>');
       }
       const st = hm.steps[i];
-      const lv = hm.levels[i];
+      const lv = hm.levels[i] === '-' ? null : Number(hm.levels[i]);
       const iso = hm.year + '-' + String(mm).padStart(2, '0') + '-' + String(dd).padStart(2, '0');
-      tips[i] = iso + ' · ' + (st === null ? '未记录' : st.toLocaleString('en-US') + ' 步');
-      const cls = lv === null ? 'hm-empty' : ('hm-l' + lv);
+      tips[i] = iso + ' · ' + (i >= hm.elapsed ? '尚未到来' : st === null ? '未记录' : st.toLocaleString('en-US') + ' 步');
+      const cls = i >= hm.elapsed ? 'hm-future' : lv === null ? 'hm-empty' : ('hm-l' + lv);
       parts.push('<rect class="hm-cell ' + cls + '" x="' + x + '" y="' + y + '" width="' + cell + '" height="' + cell + '" rx="2.3" data-i="' + i + '"/>');
     }
     const wds = [[0, '一'], [2, '三'], [4, '五'], [6, '日']].map(
@@ -1392,96 +1487,109 @@ _JS = r"""
     mount.innerHTML = '<svg class="hm-svg" viewBox="0 0 ' + svgW + ' ' + svgH + '" role="img" aria-label="' + hm.year + ' 年每日步数热力图">' + wds + parts.join('') + '</svg>';
     const readout = document.getElementById('hm-readout');
     const svgEl = mount.firstElementChild;
-    const showTip = (ev) => {
-      const t = ev.target;
-      if (!t || !t.dataset || t.dataset.i == null) return;
-      if (readout) readout.textContent = tips[Number(t.dataset.i)] || '';
-    };
-    svgEl?.addEventListener('pointerover', showTip, { passive: true });
-    svgEl?.addEventListener('click', showTip);
+    const picker = document.getElementById('hm-index');
+    if (!svgEl || !picker || !total) return;
+    let selected = null;
+    function selectDay(i, reveal) {
+      if (!Number.isInteger(i) || i < 0 || i >= total) return;
+      selected?.classList.remove('is-selected');
+      selected = svgEl.querySelector('[data-i="' + i + '"]');
+      selected?.classList.add('is-selected');
+      picker.value = String(i);
+      picker.setAttribute('aria-valuetext', tips[i]);
+      if (readout) readout.textContent = tips[i];
+      if (reveal && selected) {
+        const cell = selected.getBoundingClientRect(), view = mount.getBoundingClientRect();
+        if (cell.left < view.left || cell.right > view.right) {
+          mount.scrollLeft += cell.left - view.left - view.width / 2;
+        }
+      }
+    }
+    document.getElementById('hm-future').hidden = hm.elapsed >= total;
+    picker.max = String(total - 1);
+    picker.parentElement.hidden = false;
+    picker.addEventListener('input', () => selectDay(Number(picker.value), true));
+    svgEl.addEventListener('pointerover', (ev) => {
+      if (ev.pointerType === 'mouse' && ev.target.dataset?.i != null) selectDay(Number(ev.target.dataset.i), false);
+    }, { passive: true });
+    svgEl.addEventListener('click', (ev) => {
+      if (ev.target.dataset?.i != null) selectDay(Number(ev.target.dataset.i), false);
+    });
+    let lastRecorded = total - 1;
+    while (lastRecorded >= 0 && hm.steps[lastRecorded] === null) lastRecorded--;
+    selectDay(lastRecorded < 0 ? 0 : lastRecorded, true);
+    if ('ResizeObserver' in window) {
+      new ResizeObserver(() => selectDay(Number(picker.value), true)).observe(mount);
+    }
   }
   hydrateHeatmap();
 
-  function animateHeroNum(section) {
-    if (reducedMotion || section.dataset.counted || section.dataset.chapter === 'opening') return;
-    section.dataset.counted = '1';
-    const el = section.querySelector('.hero-num[data-val]');
-    if (!el) return;
-    const raw = el.getAttribute('data-val') || '';
-    const cleaned = raw.replace(/,/g, '').replace(/%$/, '');
-    const target = Number(cleaned);
-    if (!Number.isFinite(target) || target <= 0) return;
-    const hasComma = raw.includes(',');
-    const hasPct = raw.endsWith('%');
-    const dec = cleaned.includes('.') ? cleaned.split('.')[1].length : 0;
-    let t0 = null;
-    const dur = 640;
-    const tick = (now) => {
-      if (t0 === null) t0 = now;
-      const p = Math.min(1, Math.max(0, (now - t0) / dur));
-      const eased = 1 - Math.pow(1 - p, 3);
-      const cur = target * eased;
-      let txt = dec ? cur.toFixed(dec) : String(Math.round(cur));
-      if (hasComma) {
-        const segs = txt.split('.');
-        segs[0] = Number(segs[0]).toLocaleString('en-US');
-        txt = segs.join('.');
-      }
-      el.textContent = hasPct ? txt + '%' : txt;
-      if (p < 1) requestAnimationFrame(tick);
-      else el.textContent = raw;
-    };
-    requestAnimationFrame(tick);
+  let activeIdx = -1;
+  const indicator = document.querySelector('.dock-indicator');
+  function placeIndicator(index) {
+    const link = dockBtns[index];
+    if (!indicator || !link) return;
+    indicator.style.width = link.offsetWidth + 'px';
+    indicator.style.transform = 'translate3d(' + link.offsetLeft + 'px,0,0)';
+    link.parentElement.classList.add('has-indicator');
   }
-
-  let activeIdx = 0;
   function setActive(index) {
+    if (index === activeIdx || !chapters[index]) return;
     activeIdx = index;
-    dockBtns.forEach((btn, i) => btn.setAttribute('aria-current', i === index ? 'true' : 'false'));
+    placeIndicator(index);
+    dockBtns.forEach((btn, i) => btn.setAttribute('aria-current', i === index ? 'location' : 'false'));
     const mood = chapters[index]?.dataset?.chapter;
     if (mood) document.body.dataset.mood = mood;
+    const link = dockBtns[index], dock = link?.parentElement;
+    if (dock && link && dock.scrollWidth > dock.clientWidth) {
+      const a = link.getBoundingClientRect(), b = dock.getBoundingClientRect();
+      if (a.left < b.left || a.right > b.right) {
+        dock.scrollTo({ left: dock.scrollLeft + a.left - b.left - (b.width - a.width) / 2,
+          behavior: motionAllowed() ? 'smooth' : 'auto' });
+      }
+    }
   }
 
   if ('IntersectionObserver' in window) {
     const io = new IntersectionObserver((entries) => {
       entries.forEach((entry) => {
         if (entry.isIntersecting) {
-          entry.target.classList.add('is-visible');
-          animateHeroNum(entry.target);
-          const idx = chapters.indexOf(entry.target);
-          if (idx >= 0) setActive(idx);
+          if (motionAllowed()) entry.target.classList.add('enter');
+          io.unobserve(entry.target);
         }
       });
-    }, { threshold: 0.28 });
-    chapters.forEach((ch) => io.observe(ch));
-  } else {
-    chapters.forEach((ch) => ch.classList.add('is-visible'));
-  }
-  const hashTarget = location.hash ? document.getElementById(location.hash.slice(1)) : null;
-  const startIdx = hashTarget ? chapters.indexOf(hashTarget) : 0;
-  const initIdx = startIdx >= 0 ? startIdx : 0;
-  if (chapters[initIdx]) {
-    chapters[initIdx].classList.add('is-visible');
-    setActive(initIdx);
-    if (initIdx > 0) chapters[initIdx].scrollIntoView({ behavior: 'instant' });
+    }, { threshold: 0, rootMargin: '0px 0px -64px' });
+    document.querySelectorAll('.month-plot,.rhythm').forEach(plot => {
+      Array.from(plot.children).forEach((col, i) => col.style.setProperty('--lag', (24 * i) + 'ms'));
+    });
+    document.querySelectorAll('.chapter-head,.glass-card,.chapter-notes').forEach(node => io.observe(node));
   }
 
   let scrollRaf = 0;
   function updateProgress() {
     scrollRaf = 0;
-    if (!progress) return;
     const max = Math.max(1, document.documentElement.scrollHeight - window.innerHeight);
-    progress.style.width = Math.min(100, Math.max(0, (window.scrollY / max) * 100)).toFixed(1) + '%';
+    if (progress) progress.style.transform = 'scaleX(' + Math.min(1, Math.max(0, window.scrollY / max)) + ')';
+    // A viewport anchor works even when a chapter is many screens tall.
+    const line = Math.max(90, window.innerHeight * 0.35);
+    let index = 0;
+    chapters.forEach((ch, i) => { if (ch.getBoundingClientRect().top <= line) index = i; });
+    setActive(index);
   }
-  window.addEventListener('scroll', () => {
+  function scheduleProgress() {
     if (!scrollRaf) scrollRaf = requestAnimationFrame(updateProgress);
-  }, { passive: true });
+  }
+  window.addEventListener('scroll', scheduleProgress, { passive: true });
+  window.addEventListener('resize', () => { placeIndicator(activeIdx); scheduleProgress(); }, { passive: true });
+  document.fonts?.ready.then(() => placeIndicator(activeIdx));
+  window.addEventListener('hashchange', scheduleProgress);
   updateProgress();
 
   // Delegated Liquid Glass cursor specular sheen (desktop only, rAF-throttled)
-  if (!reducedMotion && window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
+  if (window.matchMedia && window.matchMedia('(pointer: fine)').matches) {
     let sheenRaf = 0, lastEv = null;
     document.addEventListener('pointermove', (ev) => {
+      if (!motionAllowed()) return;
       lastEv = ev;
       if (sheenRaf) return;
       sheenRaf = requestAnimationFrame(() => {
@@ -1495,34 +1603,22 @@ _JS = r"""
     }, { passive: true });
   }
 
-  dockBtns.forEach((btn, i) => {
-    btn.addEventListener('click', () => chapters[i]?.scrollIntoView({ behavior: 'smooth' }));
-  });
-  document.querySelector('[data-scroll-next]')?.addEventListener('click', () => {
-    chapters[1]?.scrollIntoView({ behavior: 'smooth' });
-  });
-
-  document.addEventListener('keydown', (ev) => {
-    if (ev.target && /INPUT|TEXTAREA|SELECT|BUTTON/.test(ev.target.tagName)) return;
-    if (ev.key !== 'ArrowDown' && ev.key !== 'ArrowUp' && ev.key !== 'PageDown' && ev.key !== 'PageUp') return;
-    const dir = (ev.key === 'ArrowDown' || ev.key === 'PageDown') ? 1 : -1;
-    const next = Math.min(chapters.length - 1, Math.max(0, activeIdx + dir));
-    if (next !== activeIdx) {
-      ev.preventDefault();
-      chapters[next]?.scrollIntoView({ behavior: 'smooth' });
-    }
-  });
-
   const themeBtn = document.getElementById('theme-toggle');
   function syncThemeLabel() {
     if (!themeBtn) return;
+    themeBtn.hidden = false;
     const cur = docEl.dataset.theme || 'moonlight';
-    themeBtn.textContent = cur === 'moonlight' ? '切换晨雾素笺' : '切换月色玻璃';
+    themeBtn.textContent = cur === 'moonlight' ? '晨雾' : '月色';
+    themeBtn.setAttribute('aria-label', cur === 'moonlight' ? '切换晨雾素笺' : '切换月色玻璃');
   }
   syncThemeLabel();
-  themeBtn?.addEventListener('click', () => {
+  function switchTheme() {
     docEl.dataset.theme = (docEl.dataset.theme === 'paper') ? 'moonlight' : 'paper';
     syncThemeLabel();
+  }
+  themeBtn?.addEventListener('click', () => {
+    if (motionAllowed() && document.startViewTransition) document.startViewTransition(switchTheme);
+    else switchTheme();
   });
 
   document.getElementById('btn-print-report')?.addEventListener('click', () => window.print());
@@ -1729,7 +1825,12 @@ _CSS_MIN = re.sub(
     r"\s*([{};,])\s*",
     r"\1",
     re.sub(r":\s+", ":", re.sub(r"\s+", " ", re.sub(r"/\*.*?\*/", "", _CSS, flags=re.S))),
-).strip()
+).replace(";}", "}").strip()
+
+# Keep ASI-sensitive line breaks; explicit statement terminators can be joined.
+_JS_MIN = re.sub(r";\n", ";", "\n".join(
+    line.strip() for line in _JS.splitlines() if line.strip() and not line.lstrip().startswith("//")
+))
 
 
 def render_annual_html(
@@ -1746,48 +1847,42 @@ def render_annual_html(
     embedded_json = _safe_json_for_script(_build_embedded_payload(report))
 
     dock_items = "".join(
-        f'<button type="button" class="dock-item" aria-label="{_e(ch["kicker"])}" '
-        f'aria-current="{"true" if idx == 0 else "false"}">{_e(_CHAPTER_SHORT_LABELS.get(ch["id"], ch["kicker"]))}</button>'
+        f'<a class="dock-item" href="#chapter-{_e(ch["id"])}" aria-label="{_e(ch["kicker"])}" '
+        f'aria-current="{"location" if idx == 0 else "false"}">{_e(_CHAPTER_SHORT_LABELS.get(ch["id"], ch["kicker"]))}</a>'
         for idx, ch in enumerate(chapters)
-    )
-
-    opening_halo = (
-        '<svg class="opening-halo" viewBox="0 0 400 400" aria-hidden="true">'
-        '<circle cx="200" cy="200" r="176" fill="none" stroke="var(--line)" stroke-width="1"/>'
-        '<circle cx="200" cy="200" r="140" fill="none" stroke="var(--accent)" stroke-opacity="0.28" stroke-dasharray="2 7"/>'
-        '<circle cx="200" cy="200" r="102" fill="none" stroke="var(--line)" stroke-width="0.8"/>'
-        "</svg>"
     )
 
     sections: list[str] = []
     for ch in chapters:
         ch_id = ch["id"]
-        prose_html = "".join(f"<p>{_e(p)}</p>" for p in ch.get("prose") or [])
-        foot_html = f'<p class="chapter-foot">{_e(ch["footnote"])}</p>' if ch.get("footnote") else ""
-        visuals = _render_chapter_visuals(ch_id, report)
-        head_cls = "chapter-head-default" if ch_id == "persona" else ""
-        hero_html = ""
-        if ch_id != "persona":
-            hero_html = (
-                '<div class="hero-line">'
-                f'<span class="hero-num" data-val="{_e(ch["hero_value"])}">{_e(ch["hero_value"])}</span>'
-                f'<span class="hero-unit">{_e(ch["hero_unit"])}</span>'
-                "</div>"
+        if ch_id == "opening":
+            sections.append(
+                '<section class="chapter" id="chapter-opening" data-chapter="opening" '
+                f'aria-label="{_e(ch["kicker"])}"><div class="chapter-inner">'
+                f'{_render_cover(report, ch)}</div></section>'
             )
-        halo_html = opening_halo if ch_id == "opening" else ""
+            continue
+        visuals = _render_chapter_visuals(ch_id, report)
+        heading = notes = ""
+        if ch_id != "persona":
+            prose = ch.get("prose") or []
+            lead = f'<div class="prose"><p>{_e(prose[0])}</p></div>' if prose else ""
+            heading = (
+                '<header class="chapter-head">'
+                f'<p class="kicker">{_e(ch["kicker"])}</p>'
+                f'<h2 class="chapter-title">{_e(ch["title"])}</h2>'
+                f'<div class="hero-line"><strong class="hero-num">{_e(ch["hero_value"])}</strong>'
+                f'<span class="hero-unit">{_e(ch["hero_unit"])}</span></div>'
+                f"{lead}</header>"
+            )
+            if len(prose) > 1:
+                paragraphs = "".join(f"<p>{_e(p)}</p>" for p in prose[1:])
+                notes = f'<aside class="chapter-notes"><h3>本章手记</h3><div class="prose">{paragraphs}</div></aside>'
+            if ch.get("footnote"):
+                notes += f'<p class="chapter-foot">{_e(ch["footnote"])}</p>'
         sections.append(
             f'<section class="chapter" id="chapter-{_e(ch_id)}" data-chapter="{_e(ch_id)}" aria-label="{_e(ch["kicker"])}">'
-            f"{halo_html}"
-            '<div class="chapter-inner">'
-            f'<div class="{head_cls}">'
-            f'<p class="kicker">{_e(ch["kicker"])}</p>'
-            f'<h1 class="chapter-title">{_e(ch["title"])}</h1>'
-            f"{hero_html}"
-            f'<div class="prose">{prose_html}</div>'
-            "</div>"
-            f"{visuals}"
-            f"{foot_html if ch_id != 'persona' else ''}"
-            "</div></section>"
+            f'<div class="chapter-inner">{heading}{visuals}{notes}</div></section>'
         )
 
     notes_text = " · ".join(report.get("notes") or [])
@@ -1805,17 +1900,19 @@ def render_annual_html(
         '  <div class="atmos" aria-hidden="true"><i class="orb orb-a"></i><i class="orb orb-b"></i><i class="orb orb-c"></i></div>\n'
         '  <div class="progress-line" id="progress-line" aria-hidden="true"></div>\n'
         '  <header class="top-chrome">\n'
-        f'    <div class="glass-pill brand-mark"><i class="brand-dot" aria-hidden="true"></i><span>MI FITNESS · {year}</span></div>\n'
-        '    <button type="button" class="glass-pill theme-toggle" id="theme-toggle">切换主题</button>\n'
+        f'    <div class="brand-mark"><i class="brand-dot" aria-hidden="true"></i><span>MI FITNESS · {year}</span></div>\n'
+        '    <div class="glass-pill chrome-actions">'
+        '    <button type="button" class="theme-toggle" id="motion-toggle" aria-label="动态效果" hidden>动态</button>'
+        '    <button type="button" class="theme-toggle" id="theme-toggle" hidden>切换主题</button></div>\n'
         "  </header>\n"
-        f'  <nav class="glass-dock" aria-label="章节导航">{dock_items}</nav>\n'
+        f'  <nav class="glass-dock" aria-label="章节导航"><span class="dock-indicator" aria-hidden="true"></span>{dock_items}</nav>\n'
         f'  <main>{"".join(sections)}</main>\n'
         '  <footer class="colophon">\n'
         f'    <div>Mi Fitness MCP v{_e(report["version"])} · 生成于 {_e(report["generated_at"])} · 时区 {_e(report["timezone"])}</div>\n'
         f"    <div>{_e(notes_text)}</div>\n"
         "  </footer>\n"
         f'  <script type="application/json" id="annual-report-data">{embedded_json}</script>\n'
-        f"  <script{nonce_attr}>{_JS}</script>\n"
+        f"  <script{nonce_attr}>{_JS_MIN}</script>\n"
         "</body>\n"
         "</html>\n"
     )

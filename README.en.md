@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.24](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · SQLite v12** — Introducing the **Annual Health Report** in an Apple Liquid Glass aesthetic (chapter-adaptive aurora, floating glass dock, 24h circadian sleep dial, Four Seasons quadrant, 8 real-data-derived personas, dual-theme zero-network standalone HTML with 1080×1920 PNG poster export, single-pass SQLite aggregation + singleflight cache, CLI `annual --demo --open`, MCP `get_annual_report`, and REST/Dashboard integration), built atop every fix in `v1.0.11`.
+**1.0.24 source preview · SQLite v12** — The working source adds an **Annual Health Report** with two Liquid Glass themes, a record-coverage cover, chart-first chapters, a 24h sleep dial, seasonal comparisons and a local 1080×1920 PNG keepsake. Available through CLI, full MCP mode and the dashboard. This is a source preview, not a claim that PyPI or Docker has released 1.0.24; check [Releases](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases) and [PyPI](https://pypi.org/project/mi-fitness-mcp/) for published versions.
 
 <p align="center">
   <img src="docs/images/annual-moonlight.jpg" alt="Annual Health Report — Moonlight Liquid Glass" width="265">
@@ -34,7 +34,7 @@
   <img src="docs/images/annual-persona.jpg" alt="Annual Health Report — Dawn Paper Glass Persona" width="265">
 </p>
 
-Preview the full-year interactive annual report immediately without an account via `uv run --locked mi-fitness-mcp annual --demo --open`, or upgrade with `uv tool install --force "mi-fitness-mcp[all]==1.0.24"`.
+From a checkout containing the preview, run `uv run --locked mi-fitness-mcp annual --demo --year 2025 --open`. First-time dependency installation may need network access; the report uses synthetic data and is self-contained. The cover shows days with **any** recorded health dimension, not a health score or complete coverage of every metric. The chapter dock sits at the top on wide screens and near your thumb on phones. Tap a monthly bar or focus the chart and use the arrow keys to see steps and recorded days. A recorded zero is distinct from a gap or a future date. Charts animate as they enter view, without counting through invented values. Use the date slider to explore individual days. Compact mobile layouts and system reduced-motion preferences are supported. Print to PDF or save a PNG at the end. Review exported files before sharing.
 
 ---
 
@@ -128,7 +128,7 @@ Use a private interactive UTF-8/ANSI terminal (SSH: request a TTY). Scan from Se
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.24"
+uv tool install --force "mi-fitness-mcp[all]==1.0.11"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 

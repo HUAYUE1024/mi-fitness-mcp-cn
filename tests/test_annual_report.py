@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from datetime import datetime, timedelta, timezone
+from html import escape
 from types import SimpleNamespace
 
 import pytest
@@ -184,6 +185,10 @@ def test_empty_future_sparse_and_steps_zero_vs_missing_degradation(tmp_path):
 
         assert future_rep["period"]["is_future_year"] is True
         assert future_rep["overview"]["data_richness"] == "empty"
+        future_html = render_annual_html(future_rep)
+        assert "尚未开始" in future_html and "记录覆盖 · 0 / 0 天" in future_html
+        assert 'href="#chapter-persona"' in future_html
+        assert 'class="orbit-fill"' not in future_html
 
         # Add only 3 activity rows: one recorded 0, one positive, one unrecorded steps_recorded=False.
         db.upsert(
@@ -208,6 +213,28 @@ def test_empty_future_sparse_and_steps_zero_vs_missing_degradation(tmp_path):
         assert "sleep" not in chapter_ids and "workouts" not in chapter_ids and "vitals" not in chapter_ids
     finally:
         db.close()
+
+
+def test_month_picker_distinguishes_zero_missing_future_and_peak(tmp_path, monkeypatch):
+    monkeypatch.setattr("mi_fitness_mcp.annual.metrics.local_today_str", lambda: "2025-03-05")
+    db = Database(tmp_path / "months.db")
+    try:
+        db.upsert("daily_activity", [_activity("2025-01-05", 0)])
+        with reporting_time("Asia/Shanghai"):
+            only_zero = build_annual_report(AnalyticsService(db, "u1"), year=2025)
+            db.upsert("daily_activity", [_activity("2025-03-02", 4000), _activity("2025-03-03", 0)])
+            mixed = build_annual_report(AnalyticsService(db, "u1"), year=2025)
+    finally:
+        db.close()
+
+    assert 'value="1" checked><span>1 月 · 0 步 · 1 天有记录' in render_annual_html(only_zero)
+    plot = render_annual_html(mixed).split('class="month-plot">', 1)[1].split("</div>", 1)[0]
+    assert plot.count('name="step-month"') == 12
+    assert plot.count(" checked") == 1
+    assert '1 月 · 0 步 · 1 天有记录</span><i class="zero"' in plot
+    assert "2 月 · 未记录</span><i></i>" in plot
+    assert 'value="3" checked><span>3 月 · 4,000 步 · 2 天有记录' in plot
+    assert "4 月 · 尚未到来</span><i></i>" in plot
 
 
 def test_persona_derivation_for_nocturnal_and_runner_profiles(tmp_path):
@@ -337,7 +364,29 @@ def test_annual_demo_and_cli_flows(tmp_path, monkeypatch, capsys):
         assert len(report["milestones"]) >= 4
         html_doc = render_annual_html(report)
         assert "glass-dock" in html_doc and "dial-svg" in html_doc and "season-grid" in html_doc
-        assert len(html_doc.encode("utf-8")) < 80_000
+        # The extra motion and adaptive navigation are still bounded in the offline demo.
+        assert len(html_doc.encode("utf-8")) < 84_000
+        # The cover describes record coverage, not a synthetic health score.
+        overview = report["overview"]
+        assert f"记录覆盖 · {overview['companion_days']:,} / {overview['days_elapsed']:,} 天" in html_doc
+        assert "任一健康维度有记录的日期" in html_doc
+        main = html_doc.split("<main>", 1)[1].split("</main>", 1)[0]
+        assert main.count("<h1 ") == 1
+        for chapter in report["chapters"]:
+            assert f'id="chapter-{chapter["id"]}"' in main
+            assert f'href="#chapter-{chapter["id"]}"' in html_doc
+        # Detail charts precede the longer editorial notes, including on narrow screens.
+        sleep_chapter = main.split('id="chapter-sleep"', 1)[1].split("</section>", 1)[0]
+        sleep_notes = next(c for c in report["chapters"] if c["id"] == "sleep")["prose"]
+        assert sleep_chapter.index('class="sleep-bento"') < sleep_chapter.index('class="chapter-notes"')
+        assert all(escape(p) in sleep_chapter for p in sleep_notes)
+        # Matching clock readings don't define a duration. Keep the recorded stats, not a made-up arc.
+        same_clock = {**report["sleep"], "avg_wake_time": report["sleep"]["avg_bedtime"]}
+        no_arc = render_annual_html({**report, "sleep": same_clock})
+        assert 'class="dial-svg"' not in no_arc and 'class="rhythm bedtime"' in no_arc
+        assert 'id="hm-index" type="range"' in html_doc
+        assert 'id="motion-toggle"' in html_doc and "prefers-reduced-motion" in html_doc
+        assert 'class="dock-indicator" aria-hidden="true"' in html_doc
         # Repeated call hits AnalyticsService cache and returns identical structured payload.
         assert build_annual_report(svc, year=2025, source="demo")["persona"] == report["persona"]
         terminal = format_annual_terminal(report)
