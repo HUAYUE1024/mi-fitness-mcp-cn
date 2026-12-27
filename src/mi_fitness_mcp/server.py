@@ -953,7 +953,7 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
         return None
     if name == "get_annual_report":
         yr = arguments.get("year")
-        return f"{yr}-12-31" if isinstance(yr, int) else local_today_str()
+        return f"{yr}-12-31" if type(yr) is int else local_today_str()
     if name == "get_health_overview":
         return arguments.get("date") or local_today_str()
     if name == "get_health_context":
@@ -1030,6 +1030,30 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
             and query_service is not None
             and not (name == "get_annual_report" and args.get("save_html"))
         )
+
+        async def _run_and_encode() -> tuple[dict[str, Any], str]:
+            if iscoroutinefunction(spec.handler):
+                res = await spec.handler(args)
+                return res, _serialize(res)
+
+            def read() -> tuple[dict[str, Any], str]:
+                qs_db = getattr(query_service, "db", None)
+                deadline_ctx = (
+                    qs_db.query_deadline(timeout)
+                    if qs_db is not None and hasattr(qs_db, "query_deadline")
+                    else nullcontext()
+                )
+                with deadline_ctx:
+                    res = spec.handler(args)
+                    return res, _serialize(res)
+
+            if _query_pool is None:
+                return read()
+            fut = asyncio.get_running_loop().run_in_executor(_query_pool, copy_context().run, read)
+            if timeout is not None:
+                return await asyncio.wait_for(fut, timeout=timeout)
+            return await fut
+
         if use_cache:
             qs_ver = query_service._cache_version() if hasattr(query_service, "_cache_version") else "0"
             clear_epoch = getattr(query_service, "_clear_epoch", 0)
@@ -1049,30 +1073,6 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 cache_params,
             )
             ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
-
-            async def _run_and_encode() -> tuple[dict[str, Any], str]:
-                if iscoroutinefunction(spec.handler):
-                    res = await spec.handler(args)
-                    return res, _serialize(res)
-
-                def read() -> tuple[dict[str, Any], str]:
-                    qs_db = getattr(query_service, "db", None)
-                    deadline_ctx = (
-                        qs_db.query_deadline(timeout)
-                        if qs_db is not None and hasattr(qs_db, "query_deadline")
-                        else nullcontext()
-                    )
-                    with deadline_ctx:
-                        res = spec.handler(args)
-                        return res, _serialize(res)
-
-                if _query_pool is None:
-                    return read()
-                fut = asyncio.get_running_loop().run_in_executor(_query_pool, copy_context().run, read)
-                if timeout is not None:
-                    return await asyncio.wait_for(fut, timeout=timeout)
-                return await fut
-
             payload, text = await _mcp_response_cache.get_or_set_async(
                 cache_key,
                 _run_and_encode,
@@ -1080,6 +1080,12 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 force_refresh=force_refresh,
                 coalesce_refresh=True,
             )
+            is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
+            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+            return payload, text
+
+        if name in _CACHEABLE_TOOLS and not iscoroutinefunction(spec.handler):
+            payload, text = await _run_and_encode()
             is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
             _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
             return payload, text
@@ -1666,23 +1672,32 @@ async def _handle_sync_recent(arguments: dict) -> dict:
     }
 
 
+def _annual_reports_dir():
+    from pathlib import Path
+
+    from platformdirs import user_data_dir
+
+    return Path(user_data_dir("mi-fitness-mcp")) / "reports"
+
+
 @tool(
     "get_annual_report",
     "Generate a year-end health review with real activity, cross-midnight sleep, workout, vitals, milestones, "
     "and a data-derived annual persona. Returns compact structured JSON; set save_html=true to export a standalone "
-    "offline HTML report locally and return its file path without embedding raw HTML in tool output.",
+    "offline HTML report inside the local reports directory without embedding raw HTML in tool output.",
     {
         "year": {"type": "integer", "minimum": 1970, "maximum": 2100, "description": "Calendar year YYYY; defaults to current year or latest year with records"},
-        "step_goal": {"type": "integer", "minimum": 1, "default": 8000, "description": "Daily step goal for streak statistics"},
+        "step_goal": {"type": "integer", "minimum": 1, "maximum": 1_000_000, "default": 8000, "description": "Daily step goal for streak statistics"},
         "theme": {"type": "string", "enum": ["moonlight", "paper"], "default": "moonlight", "description": "Visual theme for optional HTML export"},
         "detail": {"type": "string", "enum": ["summary", "full"], "default": "summary", "description": "summary omits monthly arrays and includes chapter excerpts; full includes monthly breakdowns and full prose"},
-        "save_html": {"type": "boolean", "default": False, "description": "Only on explicit request: write a standalone HTML report, replacing the target if it exists"},
-        "output_path": {"type": "string", "description": "Optional .html output path when save_html is true"},
+        "save_html": {"type": "boolean", "default": False, "description": "Only on explicit request: write a standalone HTML report inside the local reports directory, replacing the target if it exists"},
+        "output_path": {"type": "string", "description": "Optional .html filename inside the local reports directory when save_html is true"},
         **FORCE_REFRESH,
     },
 )
 def _handle_get_annual_report(arguments: dict) -> dict:
     from mi_fitness_mcp.annual import (
+        MAX_STEP_GOAL,
         build_annual_report,
         compact_report_for_mcp,
         export_annual_html,
@@ -1693,7 +1708,7 @@ def _handle_get_annual_report(arguments: dict) -> dict:
     qs = _need_query()
     raw_year = arguments.get("year")
     year = validate_year(_strict_int(raw_year, "year", minimum=1970, maximum=2100)) if raw_year is not None else None
-    step_goal = _strict_int(arguments.get("step_goal"), "step_goal", default=8000, minimum=1)
+    step_goal = _strict_int(arguments.get("step_goal"), "step_goal", default=8000, minimum=1, maximum=MAX_STEP_GOAL)
     raw_theme = arguments.get("theme")
     theme = "moonlight" if raw_theme is None else _strict_str(raw_theme, "theme")
     if theme not in list_themes():
@@ -1720,10 +1735,11 @@ def _handle_get_annual_report(arguments: dict) -> dict:
     )
     payload = compact_report_for_mcp(full_report, detail=detail)
     if save_html:
-        written = export_annual_html(full_report, output_path, theme=theme)
+        reports_root = _annual_reports_dir()
+        written = export_annual_html(full_report, output_path, theme=theme, allowed_root=reports_root)
         payload["html_export"] = {
+            "filename": written.name,
             "path": str(written),
-            "uri": written.as_uri(),
             "theme": theme,
             "bytes": written.stat().st_size,
         }

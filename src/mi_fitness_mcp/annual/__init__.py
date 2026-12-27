@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import os
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -11,8 +13,15 @@ from platformdirs import user_data_dir
 
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.reporting import timezone_name
+from mi_fitness_mcp.security import _replace_with_retry
 
-from .metrics import extract_annual_metrics, resolve_target_year, validate_year
+from .metrics import (
+    MAX_STEP_GOAL,
+    extract_annual_metrics,
+    resolve_target_year,
+    validate_step_goal,
+    validate_year,
+)
 from .models import ANNUAL_REPORT_SCHEMA, compact_report_for_mcp
 from .narrative import compose_chapters, format_annual_terminal
 from .persona import PERSONA_ARCHETYPES, derive_annual_persona
@@ -34,8 +43,7 @@ def build_annual_report(
     """Build the complete structured annual health report (with AnalyticsService TTL/singleflight cache)."""
     spec = resolve_theme(theme)
     validate_year(year)
-    if isinstance(step_goal, bool) or not isinstance(step_goal, int) or step_goal < 1:
-        raise ValueError("step_goal must be a positive integer >= 1")
+    step_goal = validate_step_goal(step_goal)
 
     tz = timezone_name()
     end_hint = f"{year}-12-31" if year is not None else None
@@ -81,21 +89,86 @@ def build_annual_report(
     return {**report, "theme": spec.id}
 
 
+def _default_reports_dir(data_dir: Path | None = None) -> Path:
+    base = Path(data_dir) if data_dir is not None else Path(user_data_dir("mi-fitness-mcp"))
+    return base / "reports"
+
+
 def default_annual_html_path(
     year: int, *, source: str = "local", data_dir: Path | None = None
 ) -> Path:
-    base = Path(data_dir) if data_dir is not None else Path(user_data_dir("mi-fitness-mcp"))
     suffix = "-demo" if source == "demo" else ""
-    return (base / "reports" / f"mi-fitness-annual-{year}{suffix}.html").resolve()
+    reports_dir = _default_reports_dir(data_dir)
+    raw = reports_dir / f"mi-fitness-annual-{year}{suffix}.html"
+    return _validate_html_output_path(raw, allowed_root=reports_dir)
 
 
-def _validate_html_output_path(output_path: Path | str) -> Path:
+def _reject_unc_or_device_path(raw_str: str, raw: Path) -> None:
+    if not raw_str or not raw_str.strip() or "\x00" in raw_str:
+        raise ValueError("output_path must be a valid .html file path")
+    if raw_str.startswith(("\\\\", "//")):
+        raise ValueError("Refusing network or device path for output_path")
+    if raw.drive.startswith(("\\\\", "//")):
+        raise ValueError("Refusing network or device path for output_path")
+
+
+def _validate_html_output_path(
+    output_path: Path | str, *, allowed_root: Path | None = None
+) -> Path:
+    raw_str = str(output_path)
     raw = Path(output_path)
+    _reject_unc_or_device_path(raw_str, raw)
     if raw.suffix.lower() != ".html":
         raise ValueError("output_path must end with .html")
-    if raw.exists() and raw.is_symlink():
-        raise ValueError("Refusing to overwrite a symlink target")
-    resolved = raw.resolve()
+
+    if allowed_root is not None:
+        root_raw = Path(allowed_root)
+        _reject_unc_or_device_path(str(root_raw), root_raw)
+        if root_raw.is_symlink():
+            raise ValueError("Refusing to write through a symlinked reports directory")
+        root_resolved = root_raw.resolve()
+        if ".." in raw.parts:
+            raise ValueError("output_path must stay inside the local reports directory")
+        if raw.is_absolute():
+            rel: Path | None = None
+            for base_candidate in (root_raw, root_resolved):
+                try:
+                    rel = raw.relative_to(base_candidate)
+                    break
+                except ValueError:
+                    continue
+            if rel is None or not rel.parts:
+                raise ValueError("output_path must stay inside the local reports directory")
+        else:
+            if raw.drive or raw.root or not raw.parts:
+                raise ValueError("output_path must stay inside the local reports directory")
+            rel = raw
+        cur = root_resolved
+        for part in rel.parts:
+            cur = cur / part
+            if cur.is_symlink():
+                raise ValueError("Refusing to overwrite or traverse a symlink target")
+        resolved = cur.resolve()
+        if not resolved.is_relative_to(root_resolved):
+            raise ValueError("output_path must stay inside the local reports directory")
+    else:
+        if raw.is_symlink():
+            raise ValueError("Refusing to overwrite a symlink target")
+        if not raw.is_absolute():
+            cur = Path.cwd()
+            for part in raw.parts:
+                if part == "..":
+                    cur = cur.parent
+                    continue
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError("Refusing to overwrite or traverse a symlink target")
+        elif raw.parent.is_symlink():
+            raise ValueError("Refusing to write through a symlinked directory")
+        resolved = raw.resolve()
+
+    if resolved.suffix.lower() != ".html":
+        raise ValueError("output_path must end with .html")
     if resolved.exists() and resolved.is_dir():
         raise ValueError("output_path must be a file path, not a directory")
     return resolved
@@ -107,16 +180,22 @@ def export_annual_html(
     *,
     theme: str | None = None,
     data_dir: Path | None = None,
+    allowed_root: Path | None = None,
 ) -> Path:
     """Atomically write a standalone single-file HTML annual report to disk."""
-    target = (
-        _validate_html_output_path(output_path)
-        if output_path is not None
-        else default_annual_html_path(
-            int(report["year"]), source=str(report.get("source") or "local"), data_dir=data_dir
-        )
-    )
+    reports_dir = Path(allowed_root) if allowed_root is not None else _default_reports_dir(data_dir)
+    if output_path is not None:
+        target = _validate_html_output_path(output_path, allowed_root=allowed_root)
+    else:
+        suffix = "-demo" if str(report.get("source") or "local") == "demo" else ""
+        raw_default = reports_dir / f"mi-fitness-annual-{int(report['year'])}{suffix}.html"
+        target = _validate_html_output_path(raw_default, allowed_root=reports_dir)
+
     target.parent.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt" and target.parent == reports_dir.resolve():
+        with contextlib.suppress(OSError):
+            os.chmod(target.parent, 0o700)
+
     document = render_annual_html(report, theme=theme)
     temporary: Path | None = None
     try:
@@ -131,7 +210,9 @@ def export_annual_html(
         ) as stream:
             temporary = Path(stream.name)
             stream.write(document)
-        temporary.replace(target)
+            stream.flush()
+            os.fsync(stream.fileno())
+        _replace_with_retry(temporary, target)
         temporary = None
     finally:
         if temporary is not None:
@@ -142,6 +223,7 @@ def export_annual_html(
 __all__ = [
     "ANNUAL_REPORT_SCHEMA",
     "DEFAULT_THEME",
+    "MAX_STEP_GOAL",
     "PERSONA_ARCHETYPES",
     "THEMES",
     "build_annual_report",
@@ -153,5 +235,6 @@ __all__ = [
     "render_annual_html",
     "resolve_target_year",
     "resolve_theme",
+    "validate_step_goal",
     "validate_year",
 ]

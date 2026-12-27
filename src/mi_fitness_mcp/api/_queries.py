@@ -4,7 +4,7 @@ import asyncio
 import json
 import secrets
 from collections.abc import AsyncIterator, Callable, Generator
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 from operator import itemgetter
 from typing import Annotated, Any
 
@@ -404,18 +404,18 @@ async def get_heart_rate_summary(request: Request, start_date: Date, end_date: D
 async def get_annual_report_api(
     request: Request,
     year: int | None = Query(None, ge=1970, le=2100),
-    step_goal: int = Query(8000, ge=1),
+    step_goal: int = Query(8000, ge=1, le=1_000_000),
     theme: str = "moonlight",
     detail: str = "full",
 ) -> Response:
     """年度健康报告 JSON（基于真实本地记录，数据缺失自然降级）。"""
     from mi_fitness_mcp.annual import build_annual_report, compact_report_for_mcp, list_themes
 
+    contexts.require_key_scopes(request, "read")
     if theme not in list_themes():
         raise HTTPException(status_code=400, detail=f"theme 必须是 {list(list_themes())} 之一")
     if detail not in ("summary", "full"):
         raise HTTPException(status_code=400, detail="detail 必须是 summary 或 full")
-    contexts.require_key_scopes(request, "read")
     is_demo = bool(getattr(request.app.state, "demo", False))
     end_date = f"{year}-12-31" if year is not None else local_today_str()
     cache_params = {
@@ -444,16 +444,16 @@ async def get_annual_report_api(
 async def get_annual_report_html(
     request: Request,
     year: int | None = Query(None, ge=1970, le=2100),
-    step_goal: int = Query(8000, ge=1),
+    step_goal: int = Query(8000, ge=1, le=1_000_000),
     theme: str = "moonlight",
     download: bool = False,
 ) -> Response:
     """单文件沉浸式年度健康报告 HTML（零外链、离线可用、内置海报导出）。"""
     from mi_fitness_mcp.annual import build_annual_report, list_themes, render_annual_html
 
+    contexts.require_key_scopes(request, "read")
     if theme not in list_themes():
         raise HTTPException(status_code=400, detail=f"theme 必须是 {list(list_themes())} 之一")
-    contexts.require_key_scopes(request, "read")
     ctx = await contexts._resolve_context_async(request)
     qs = ctx.query_service
     if qs is None:
@@ -461,17 +461,48 @@ async def get_annual_report_html(
     is_demo = bool(getattr(request.app.state, "demo", False))
     nonce = secrets.token_urlsafe(16)
 
-    def _build() -> tuple[int, str]:
-        report = build_annual_report(
-            qs,
-            year=year,
-            step_goal=step_goal,
-            theme=theme,
-            source="demo" if is_demo else "local",
-        )
-        return int(report["year"]), render_annual_html(report, theme=theme, csp_nonce=nonce)
+    # Coalesce concurrent full-year report builds via async Singleflight; render fresh nonce HTML per request.
+    qs_ver = qs._cache_version() if hasattr(qs, "_cache_version") else "0"
+    clear_epoch = getattr(qs, "_clear_epoch", 0)
+    end_date = f"{year}-12-31" if year is not None else local_today_str()
+    cache_params = {
+        "year": year,
+        "step_goal": step_goal,
+        "demo": is_demo,
+        **({"_today": local_today_str()} if year is None else {}),
+    }
+    cache_key = make_cache_key(
+        "api_annual_report_raw",
+        f"{getattr(qs, '_instance_id', id(qs))}:{qs.user_id}",
+        f"{qs_ver}.{clear_epoch}",
+        "annual_report_raw",
+        cache_params,
+    )
+    ttl = ttl_for_date_range(end_date)
+    cache_obj = _response_cache(request)
 
-    resolved_year, document = await anyio.to_thread.run_sync(_build)
+    def _compute_report() -> dict[str, Any]:
+        qs_db = getattr(qs, "db", None)
+        deadline_ctx = (
+            qs_db.query_deadline(30.0)
+            if qs_db is not None and hasattr(qs_db, "query_deadline")
+            else nullcontext()
+        )
+        with deadline_ctx:
+            return build_annual_report(
+                qs,
+                year=year,
+                step_goal=step_goal,
+                theme="moonlight",
+                source="demo" if is_demo else "local",
+            )
+
+    async def _produce_report() -> dict[str, Any]:
+        return await anyio.to_thread.run_sync(_compute_report)
+
+    report = await cache_obj.get_or_set_async(cache_key, _produce_report, ttl)
+    resolved_year = int(report["year"])
+    document = render_annual_html(report, theme=theme, csp_nonce=nonce)
     headers = {
         "Content-Security-Policy": (
             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
@@ -486,7 +517,7 @@ async def get_annual_report_html(
 
 
 @router.get("/api/records")
-async def get_records(request: Request, step_goal: int = Query(8000, ge=1)) -> Response:
+async def get_records(request: Request, step_goal: int = Query(8000, ge=1, le=1_000_000)) -> Response:
     """历史个人纪录与步数目标连续达成天数。"""
     contexts.require_key_scopes(request, "read")
     return await _cached_json(

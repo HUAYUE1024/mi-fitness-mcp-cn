@@ -91,7 +91,9 @@ def _static_version_and_sig() -> str:
     static_dir = WEB_ASSETS_DIR / "static"
     commit = build_commit() or __version__
     if not static_dir.is_dir():
-        return hashlib.sha256(f"{__version__}:{commit}".encode()).hexdigest()[:12]
+        from mi_fitness_mcp.annual.renderer import ANNUAL_SCRIPT_HASH
+
+        return hashlib.sha256(f"{__version__}:{commit}:{ANNUAL_SCRIPT_HASH}".encode()).hexdigest()[:12]
     with _STATIC_VERSION_LOCK:
         for _attempt in range(3):
             entries = []
@@ -119,8 +121,10 @@ def _static_version_and_sig() -> str:
                 if _INSTALLED_PACKAGE_REVISION and WEB_ASSETS_DIR == _DEFAULT_WEB_ASSETS_DIR:
                     _INSTALLED_STATIC_VERSION = cached[2]
                 return cached[2]
+            from mi_fitness_mcp.annual.renderer import ANNUAL_SCRIPT_HASH
+
             h = hashlib.sha256()
-            h.update(f"{__version__}:{commit}\n".encode())
+            h.update(f"{__version__}:{commit}:{ANNUAL_SCRIPT_HASH}\n".encode())
             changed = False
             try:
                 for rel, ino, ctime_ns, mtime_ns, size in sig:
@@ -148,7 +152,9 @@ def _static_version_and_sig() -> str:
         cached = _STATIC_VERSION_CACHE
         if cached is not None and cached[1] == commit:
             return cached[2]
-        return hashlib.sha256(f"{__version__}:{commit}".encode()).hexdigest()[:12]
+        from mi_fitness_mcp.annual.renderer import ANNUAL_SCRIPT_HASH
+
+        return hashlib.sha256(f"{__version__}:{commit}:{ANNUAL_SCRIPT_HASH}".encode()).hexdigest()[:12]
 
 
 def _dashboard_html_template() -> bytes:

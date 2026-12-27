@@ -821,62 +821,81 @@ def cmd_annual(args):
         compact_report_for_mcp,
         export_annual_html,
         format_annual_terminal,
+        validate_step_goal,
         validate_year,
     )
+    from mi_fitness_mcp.security import WEB_CREDENTIALS, clear_vault_cache
     from mi_fitness_mcp.services.analytics import AnalyticsService
     from mi_fitness_mcp.storage import Database, DatabaseNotReadyError
 
     target_year = validate_year(args.year)
-    if args.step_goal < 1:
-        raise ValueError("step_goal 必须为正整数")
+    step_goal = validate_step_goal(args.step_goal)
     db = None
+    marker = WEB_CREDENTIALS.set(WEB_CREDENTIALS.get() or not _interactive_terminal())
     try:
-        if args.demo:
-            from mi_fitness_mcp.demo import DEMO_USER_ID, annual_demo_database
+        try:
+            if args.demo:
+                from mi_fitness_mcp.demo import DEMO_USER_ID, annual_demo_database
 
-            db = annual_demo_database(year=target_year)
-            service = AnalyticsService(db, DEMO_USER_ID)
-            source = "demo"
-        else:
-            from mi_fitness_mcp.auth import load_default_account
+                db = annual_demo_database(year=target_year)
+                service = AnalyticsService(db, DEMO_USER_ID)
+                source = "demo"
+            else:
+                from mi_fitness_mcp.auth import load_default_account
 
-            config, user_id, _ = load_default_account(local_only=True)
-            if not user_id:
-                _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 预览演示年度报告")
-            bind_reporting_time(config.timezone)
-            try:
+                config, user_id, _ = load_default_account(local_only=True)
+                clear_vault_cache()
+                if not user_id:
+                    _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 预览演示年度报告")
+                bind_reporting_time(config.timezone)
                 db = Database(config.database_path, read_only=True)
-            except DatabaseNotReadyError as exc:
-                _fail(str(exc), f"请先运行 `{PROGRAM_NAME} doctor --offline` 检查本地数据库")
-            service = AnalyticsService(db, user_id)
-            source = "local"
+                service = AnalyticsService(db, user_id)
+                source = "local"
 
-        report = build_annual_report(
-            service,
-            year=target_year,
-            step_goal=args.step_goal,
-            theme=args.theme,
-            source=source,
-        )
+            report = build_annual_report(
+                service,
+                year=target_year,
+                step_goal=step_goal,
+                theme=args.theme,
+                source=source,
+            )
+        except DatabaseNotReadyError as exc:
+            _fail(str(exc), f"请先运行 `{PROGRAM_NAME} doctor --offline` 检查本地数据库")
     finally:
+        WEB_CREDENTIALS.reset(marker)
+        clear_vault_cache()
         if db is not None:
             db.close()
 
     written = None
+    opened = False
     if args.output or args.open:
-        written = export_annual_html(report, args.output, theme=args.theme)
+        try:
+            written = export_annual_html(report, args.output, theme=args.theme)
+        except OSError as exc:
+            _fail(f"无法写入年度报告文件：{exc}")
         if args.open:
-            webbrowser.open_new_tab(written.as_uri())
+            try:
+                opened = bool(webbrowser.open_new_tab(written.as_uri()))
+            except (OSError, webbrowser.Error):
+                opened = False
 
     if args.json:
         out = compact_report_for_mcp(report, detail="full")
         if written is not None:
-            out["html_export"] = {"path": str(written), "uri": written.as_uri(), "theme": args.theme}
+            out["html_export"] = {
+                "filename": written.name,
+                "path": str(written),
+                "theme": args.theme,
+                "bytes": written.stat().st_size,
+            }
         return _print_json(out)
 
     print(format_annual_terminal(report))
     if written is not None:
-        print(f"\n✨ 离线单文件年度报告已保存 → {written}")
+        print(f"\n离线单文件年度报告已保存 → {written}")
+        if args.open and not opened:
+            print("提示：当前环境无法自动拉起浏览器，请手动打开上述 HTML 文件。")
 
 
 def cmd_records(args):
@@ -1212,7 +1231,7 @@ def build_parser() -> argparse.ArgumentParser:
     annual = sub.add_parser("annual", help="生成年度健康报告与专属人格（支持终端摘要与单文件离线 HTML）")
     annual.add_argument("--year", type=int, default=None, help="目标年份 YYYY（默认当年或最近有数据的年份）")
     annual.add_argument("--step-goal", type=int, default=8000, help="每日步数目标（默认 8000）")
-    annual.add_argument("--theme", choices=["moonlight", "paper"], default="moonlight", help="网页版主题：moonlight（月色暮蓝）或 paper（素笺晨雾）")
+    annual.add_argument("--theme", choices=["moonlight", "paper"], default="moonlight", help="网页版主题：moonlight（月色液态玻璃）或 paper（晨雾素笺玻璃）")
     annual.add_argument("-o", "--output", help="导出单文件离线 HTML 路径（必须以 .html 结尾）")
     annual.add_argument("--open", action="store_true", help="生成单文件 HTML 并在默认浏览器中打开")
     _common(annual, dates=False)
@@ -1273,10 +1292,10 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     if args.command is None:
         args = parser.parse_args(["serve"])  # 兼容旧行为：不带子命令 = 启动 MCP Server
-    # Windows 控制台默认 GBK，输出 emoji/中文前先切到 UTF-8，避免 UnicodeEncodeError
+    # Windows 控制台默认 GBK，输出 emoji/中文前先切到 UTF-8 并启用 replace 防崩溃
     for stream in (sys.stdout, sys.stderr):
         with contextlib.suppress(AttributeError, ValueError):
-            stream.reconfigure(encoding="utf-8")
+            stream.reconfigure(encoding="utf-8", errors="replace")
     try:
         if args.func in (cmd_status, cmd_overview, cmd_brief, cmd_report, cmd_annual, cmd_records, cmd_gaps, cmd_export):
             with reporting_time():
