@@ -1,8 +1,8 @@
 # Changelog
 
-## 1.0.24（源码预览：年度健康报告与液态玻璃）
+## 1.0.24（年度健康报告与液态玻璃，2026-12-27）
 
-**状态与兼容**：当前为源码预览，发布状态以 GitHub Releases / PyPI 为准。仍为 **SQLite v12**，无表结构迁移、无新增依赖。请在包含本轮变更的源码目录运行 `uv run --locked mi-fitness-mcp annual --demo --year 2025 --open` 体验。
+**从 1.0.11 升级**：沿用 **SQLite v12**，无表结构迁移、无新增依赖，无需重新同步。执行 `uv tool install --force "mi-fitness-mcp[all]==1.0.24"`，重启 MCP 和仪表盘。运行 `mi-fitness-mcp annual --demo --year 2025 --open` 体验合成数据年报。真实报告及海报包含健康信息，请在分享前检查内容。
 
 - **全新独立模块 `mi_fitness_mcp.annual`**：将年度健康数据挖掘（`metrics.py`）、专属人格推理（`persona.py`）、细腻中文叙事（`narrative.py`）与双主题离线渲染器（`renderer.py`）清晰解耦，预留主题注册表与章节扩展位。
 - **真实数据挖掘与更丰沛的内容维度**：
@@ -19,7 +19,7 @@
 - **交互与读数**：点按或用方向键选择月柱，查看累计步数和记录天数；日期游标跟随选择，区分真实零、无记录和未来日期。作息钟只在起止时刻能确定弧线时绘制，中心显示实际平均主睡眠，不用入睡到醒来的跨度替代。
 - **全端入口与演示模式**：
   - **CLI**：新增 `mi-fitness-mcp annual`（支持 `--demo` 全年 365 天合成演示、`--year`、`--theme moonlight|paper`、`--open`、`-o report.html`、`--json`）；本地模式严格只读打开数据库。
-  - **MCP**：完整模式新增 `get_annual_report` 工具与 `annual_review` 提示词；默认返回精简结构化 JSON（不塞入大段 HTML 撑爆上下文），传 `save_html=true` 时原子落盘导出单文件 HTML 并仅返回路径。只读 `--agent` 仍保持既有 6 工具契约不变。
+  - **MCP**：完整模式新增 `get_annual_report` 工具与 `annual_review` 提示词；默认返回精简结构化 JSON（不塞入大段 HTML 撑爆上下文），传 `save_html=true` 时将单文件 HTML 原子写入本机，并在结果中附加 `html_export` 元数据。只读 `--agent` 仍保持既有 6 工具契约不变。
   - **REST & Web**：新增 `GET /api/annual-report` 与 `GET /api/annual-report/html`（带每请求随机 `nonce` 严格 CSP）；仪表盘「洞察」页新增年度报告沉浸预览与离线导出入口。
 - **文档与实景图焕新**：重构中文 [README.md](README.md)，刷新全部 3 张仪表盘实景图并新增 3 张液态玻璃年度报告画廊图，同步更新 [README.en.md](README.en.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 

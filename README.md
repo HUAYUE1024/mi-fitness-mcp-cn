@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="#v1024--源码预览"><img src="https://img.shields.io/badge/source-preview%201.0.24-d4a664.svg" alt="Source preview 1.0.24"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24"><img src="https://img.shields.io/badge/release-v1.0.24-d4a664.svg" alt="v1.0.24"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -41,19 +41,19 @@
 
 ---
 
-## v1.0.24 · 源码预览
+## v1.0.24 · 年度健康报告
 
-当前源码在 `v1.0.11` 基础上加入年度报告（SQLite v12）。**本节是源码预览，不代表 PyPI / Docker 已发布 1.0.24**；已发布版本与安装方式见 [Releases](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases) 和 [PyPI](https://pypi.org/project/mi-fitness-mcp/)。
+把本地健康记录生成一份可离线阅读的年度报告。查看 [发布说明](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · [PyPI](https://pypi.org/project/mi-fitness-mcp/1.0.24/) · [Docker 镜像](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn)。
 
-- **数据库兼容**：沿用 **SQLite v12**，无表结构迁移、无新增依赖。源码预览只读取本地数据生成报告，不要求重新同步。
+- **数据库兼容**：沿用 **SQLite v12**，无表结构迁移、无新增依赖。从 1.0.11 升级后重启 MCP 和仪表盘即可，不要求重新同步。
 - **离线轻量**：复用 SQLite 聚合与 TTL 单飞缓存；2025 合成演示的交互、矢量图表和本地海报渲染包含在约 79 KB 的单文件 HTML 中，无外链。
 - **30 秒免账号体验**：
   ```bash
-  # 在含 1.0.24 代码的源码目录中，用合成数据打开年度报告
-  uv run --locked mi-fitness-mcp annual --demo --year 2025 --open
+  # 用合成数据打开报告；首次安装依赖需要联网
+  uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2025 --open
 
   # 或启动本地 Web 仪表盘体验完整交互
-  uv run --locked --extra all mi-fitness-mcp dashboard --demo
+  uvx --from "mi-fitness-mcp[all]==1.0.24" mi-fitness-mcp dashboard --demo
   ```
 
 ---
@@ -102,23 +102,23 @@
 mi-fitness-mcp annual --demo --open                         # 零配置预览一整年合成示例
 mi-fitness-mcp annual --year 2026 --open                    # 打开你自己的 2026 年度报告
 mi-fitness-mcp annual --year 2026 --theme paper -o 2026.html # 导出晨雾素笺玻璃单文件，断网可看
-mi-fitness-mcp annual --year 2026 --json                    # 输出紧凑结构化 JSON
+mi-fitness-mcp annual --year 2026 --json                    # 输出结构化 JSON
 ```
 
-- **MCP 对话**：完整模式新增 `get_annual_report` 工具与 `annual_review` 提示词。默认仅返回紧凑结构化 JSON 供 AI 润色总结，绝不把整份 HTML 源码塞进上下文撑爆 Token；需要浏览器沉浸版时传 `save_html=true`，报告直接落盘到本机并仅返回文件路径。
+- **MCP 对话**：在完整模式使用 `get_annual_report` 或 `annual_review` 提示词。默认返回精简结构化摘要；传 `save_html=true` 可在本机导出 HTML，并在结果中附加 `html_export` 路径等元数据，不把整份 HTML 发给模型。只读 `--agent` 模式的工具集保持不变。
 - **Web 仪表盘**：打开「洞察」页顶部卡片，选择年份与「月色液态玻璃 / 晨雾素笺玻璃」主题，点击 **「沉浸预览」** 或 **「保存离线版」**；对应只读 REST 接口为 `GET /api/annual-report` 与 `GET /api/annual-report/html`。
 
 ---
 
 ## 零配置体验（不需要小米账号）
 
-只需一条命令，用本地合成数据立刻走进全部界面与分析体验，不联网、不触碰真实数据库：
+首次安装软件或拉取镜像需要联网。以下演示只使用合成数据，不登录小米账号，不读取真实数据库：
 
 ```bash
 # 方式 1：体验已发布包的本地仪表盘
 uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
-# 年度报告源码预览：在含 1.0.24 代码的仓库目录运行
-uv run --locked mi-fitness-mcp annual --demo --year 2025 --open
+# 用合成数据打开年度报告
+uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2025 --open
 
 # 方式 2：一行 Docker（Self-hosted 首选；先设置 MI_FITNESS_API_KEY，再于接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -161,7 +161,7 @@ docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=
 
 ```bash
 # 方式 A：uv tool 全局安装（推荐）
-uv tool install --force "mi-fitness-mcp[all]==1.0.11"
+uv tool install --force "mi-fitness-mcp[all]==1.0.24"
 
 # 方式 B：pip 安装
 pip install -U "mi-fitness-mcp[all]"

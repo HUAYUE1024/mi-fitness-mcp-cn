@@ -26,7 +26,7 @@
 
 ---
 
-**1.0.24 source preview · SQLite v12** — The working source adds an **Annual Health Report** with two Liquid Glass themes, a record-coverage cover, chart-first chapters, a 24h sleep dial, seasonal comparisons and a local 1080×1920 PNG keepsake. Available through CLI, full MCP mode and the dashboard. This is a source preview, not a claim that PyPI or Docker has released 1.0.24; check [Releases](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases) and [PyPI](https://pypi.org/project/mi-fitness-mcp/) for published versions.
+**[v1.0.24](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · SQLite v12** — The **Annual Health Report** turns local records into one offline HTML file with two themes, interactive monthly charts, a 24-hour sleep dial, seasonal comparisons and a 1080×1920 PNG keepsake. Use the CLI, full MCP mode or dashboard. Upgrading from 1.0.11 requires no schema migration, new dependencies or re-sync. Restart MCP and the dashboard after upgrading.
 
 <p align="center">
   <img src="docs/images/annual-moonlight.jpg" alt="Annual Health Report — Moonlight Liquid Glass" width="265">
@@ -34,7 +34,7 @@
   <img src="docs/images/annual-persona.jpg" alt="Annual Health Report — Dawn Paper Glass Persona" width="265">
 </p>
 
-From a checkout containing the preview, run `uv run --locked mi-fitness-mcp annual --demo --year 2025 --open`. First-time dependency installation may need network access; the report uses synthetic data and is self-contained. The cover shows days with **any** recorded health dimension, not a health score or complete coverage of every metric. The chapter dock sits at the top on wide screens and near your thumb on phones. Tap a monthly bar or focus the chart and use the arrow keys to see steps and recorded days. A recorded zero is distinct from a gap or a future date. Charts animate as they enter view, without counting through invented values. Use the date slider to explore individual days. Compact mobile layouts and system reduced-motion preferences are supported. Print to PDF or save a PNG at the end. Review exported files before sharing.
+Try `uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2025 --open`. First-time dependency installation may need network access; the report uses synthetic data and is self-contained. The cover shows days with **any** recorded health dimension, not a health score or complete coverage of every metric. The chapter dock sits at the top on wide screens and near your thumb on phones. Tap a monthly bar or focus the chart and use the arrow keys to see steps and recorded days. A recorded zero is distinct from a gap or a future date. Charts animate as they enter view, without counting through invented values. Use the date slider to explore individual days. Compact mobile layouts and system reduced-motion preferences are supported. Print to PDF or save a PNG at the end. Review exported files before sharing.
 
 ---
 
@@ -42,7 +42,7 @@ From a checkout containing the preview, run `uv run --locked mi-fitness-mcp annu
 
 Upgrading from 1.0.10 requires no database migration or re-sync. Pillow is installed automatically and loaded for terminal QR login. Restart MCP and the dashboard, then reload the page. For `403 Origin not allowed`, check the public scheme, hostname and port as described under Quick Setup. Updating the app does not reconfigure your proxy.
 
-**Current auth & policy (1.0.11):** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Phone confirmation and the Mi Fitness connection were tested in Windows Terminal. Long-term token rotation, other regions and other OS keyrings still require separate verification.
+**Current auth & policy:** Without an unlocked local session, QR/password logins mint only `["read"]` unless `grant_sync=true` is explicitly checked; unlocked local dashboard sessions use `issue_key=false`. Headless mode requires both an access key (`MI_FITNESS_API_KEY` or issued `X-API-Key`) and `MI_FITNESS_ADMIN_KEY` (setting only the admin key never opens admin/QR routes). Library objects retain `region="ru"` for compatibility while CLI/Web QR flows default to `"cn"`. Phone confirmation and the Mi Fitness connection were tested in Windows Terminal. Long-term token rotation, other regions and other OS keyrings still require separate verification.
 
 > **Upgrading from 1.0.4.5 or earlier: breaking API key change introduced in 1.0.5 (SQLite v12):**
 > - Upgrading from `v11` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`**. Any existing integration calling `POST /api/sync` or `GET /api/sync/{id}` will immediately receive HTTP `403` until revoked and re-issued with `["read", "sync"]` (QR login also mints `["read"]` only).
@@ -58,7 +58,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.11)
+## 30-second demo (v1.0.24)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -128,7 +128,7 @@ Use a private interactive UTF-8/ANSI terminal (SSH: request a TTY). Scan from Se
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.11"
+uv tool install --force "mi-fitness-mcp[all]==1.0.24"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
