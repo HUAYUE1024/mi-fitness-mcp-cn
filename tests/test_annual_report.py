@@ -6,6 +6,7 @@ import base64
 import hashlib
 import json
 import re
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from html import escape
 from types import SimpleNamespace
@@ -18,16 +19,21 @@ from mi_fitness_mcp import api as api_module
 from mi_fitness_mcp import server
 from mi_fitness_mcp.annual import (
     ANNUAL_REPORT_SCHEMA,
+    MAX_STEP_GOAL,
+    _validate_html_output_path,
     build_annual_report,
     compact_report_for_mcp,
     export_annual_html,
     format_annual_terminal,
     list_themes,
     render_annual_html,
+    resolve_target_year,
 )
-from mi_fitness_mcp.demo import DEMO_USER_ID, annual_demo_database
+from mi_fitness_mcp.annual.renderer import _safe_json_for_script
+from mi_fitness_mcp.demo import DEMO_USER_ID, annual_demo_database, generate_annual_demo_data
 from mi_fitness_mcp.main import main as cli_main
 from mi_fitness_mcp.models import (
+    AbnormalHeartBeatEvent,
     BodyMeasurement,
     DailyActivity,
     HeartRateSample,
@@ -99,7 +105,7 @@ def _activity(day: str, steps: int, *, steps_recorded: bool = True) -> DailyActi
 
 
 def test_special_edition_version_and_themes():
-    assert mi_fitness_mcp.__version__ == "1.0.25"
+    assert mi_fitness_mcp.__version__ == "1.0.26"
     assert set(list_themes()) >= {"moonlight", "paper"}
 
 
@@ -599,21 +605,51 @@ async def test_mcp_get_annual_report_and_prompt(tmp_path, monkeypatch):
         assert "heatmap" not in payload["data"]["activity"]
         assert len(raw_text.encode("utf-8")) < 16_000
 
-        # save_html=True writes standalone file and returns path only.
-        out_html = tmp_path / "mcp-2025.html"
+        # save_html=True writes standalone file inside the confined local reports dir and returns metadata only.
+        reports_dir = tmp_path / "reports"
+        monkeypatch.setattr(server, "_annual_reports_dir", lambda: reports_dir)
         res_save = await server._on_call_tool(
             None,
             SimpleNamespace(
                 name="get_annual_report",
-                arguments={"year": 2025, "save_html": True, "output_path": str(out_html), "theme": "paper"},
+                arguments={"year": 2025, "save_html": True, "output_path": "mcp-2025.html", "theme": "paper"},
             ),
         )
         assert not res_save.is_error
+        out_html = reports_dir / "mcp-2025.html"
         assert out_html.is_file()
         export_meta = res_save.structured_content["data"]["html_export"]
+        assert export_meta["filename"] == "mcp-2025.html"
         assert export_meta["path"] == str(out_html.resolve())
         assert export_meta["theme"] == "paper"
         assert "<!doctype html>" not in res_save.content[0].text.lower()
+
+        # P0-1: MCP must reject traversal, outside absolute paths, and Windows UNC/network paths.
+        outside_path = tmp_path / "outside.html"
+        for bad_path in (
+            str(outside_path),
+            "../outside.html",
+            r"\\attacker.invalid\share\report.html",
+            "//attacker.invalid/share/report.html",
+        ):
+            bad_res = await server._on_call_tool(
+                None,
+                SimpleNamespace(
+                    name="get_annual_report",
+                    arguments={"year": 2025, "save_html": True, "output_path": bad_path},
+                ),
+            )
+            assert bad_res.is_error
+            assert bad_res.structured_content["error_code"] == "invalid_argument"
+        assert not outside_path.exists()
+
+        # P1-3: Unbounded step_goal must fail cleanly as invalid_argument rather than OverflowError.
+        huge_goal = await server._on_call_tool(
+            None,
+            SimpleNamespace(name="get_annual_report", arguments={"year": 2025, "step_goal": 10**400}),
+        )
+        assert huge_goal.is_error
+        assert huge_goal.structured_content["error_code"] == "invalid_argument"
 
         # annual_review prompt validates year and returns instructions.
         prompt = await server._on_get_prompt(None, SimpleNamespace(name="annual_review", arguments={"year": "2025"}))
@@ -621,8 +657,11 @@ async def test_mcp_get_annual_report_and_prompt(tmp_path, monkeypatch):
         with pytest.raises(ValueError):
             await server._on_get_prompt(None, SimpleNamespace(name="annual_review", arguments={"year": "20"}))
 
-        # Compact helper keeps payload tight.
-        assert "monthly" not in compact_report_for_mcp(build_annual_report(AnalyticsService(db, DEMO_USER_ID), year=2025), detail="summary")["activity"]
+        # Compact helper keeps payload tight and omits duplicated activity.seasons in summary mode.
+        compact_summary = compact_report_for_mcp(build_annual_report(AnalyticsService(db, DEMO_USER_ID), year=2025), detail="summary")
+        assert "monthly" not in compact_summary["activity"]
+        assert "seasons" not in compact_summary["activity"]
+        assert len(compact_summary["seasons"]) == 4
     finally:
         server.clear_caches()
         db.close()
@@ -674,3 +713,248 @@ def test_rest_annual_report_json_and_nonce_csp_html(monkeypatch):
 
         bad = client.get("/api/annual-report", params={"theme": "unknown"})
         assert bad.status_code == 400
+        # P1-3: huge step_goal returns 422 rather than OverflowError HTTP 500.
+        for endpoint in ("/api/annual-report", "/api/annual-report/html", "/api/records"):
+            ov = client.get(endpoint, params={"step_goal": str(10**400)})
+            assert ov.status_code == 422
+
+
+def test_export_html_blocks_dangling_and_default_symlinks_and_unc(tmp_path):
+    db = Database(tmp_path / "empty.db")
+    try:
+        report = build_annual_report(AnalyticsService(db, "u1"), year=2025)
+    finally:
+        db.close()
+
+    for unc in (r"\\nonexistent.invalid\share\report.html", "//nonexistent.invalid/share/report.html"):
+        with pytest.raises(ValueError, match="network or device"):
+            _validate_html_output_path(unc)
+
+    dangling_target = tmp_path / "escaped.txt"
+    dangling_link = tmp_path / "dangling.html"
+    try:
+        dangling_link.symlink_to(dangling_target)
+    except OSError:
+        pytest.skip("OS does not permit creating symlinks in this environment")
+
+    with pytest.raises(ValueError, match="symlink"):
+        export_annual_html(report, dangling_link)
+    assert not dangling_target.exists()
+
+    # Default output path inside data_dir/reports must also refuse a dangling symlink.
+    data_dir = tmp_path / "data"
+    reports_dir = data_dir / "reports"
+    reports_dir.mkdir(parents=True)
+    default_link = reports_dir / "mi-fitness-annual-2025.html"
+    default_target = tmp_path / "default_escaped.txt"
+    default_link.symlink_to(default_target)
+    with pytest.raises(ValueError, match="symlink"):
+        export_annual_html(report, None, data_dir=data_dir)
+    assert not default_target.exists()
+
+
+def test_cli_annual_handles_missing_or_outdated_db_cleanly(tmp_path, monkeypatch, capsys):
+    old_db = tmp_path / "v5.db"
+    conn = sqlite3.connect(old_db)
+    conn.execute("PRAGMA user_version = 5")
+    conn.commit()
+    conn.close()
+    cfg = SimpleNamespace(database_path=old_db, timezone="Asia/Shanghai")
+    monkeypatch.setattr("mi_fitness_mcp.auth.load_default_account", lambda local_only=True: (cfg, "u1", None))
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["annual", "--year", "2025"])
+    assert exc.value.code == 1
+    assert "doctor --offline" in capsys.readouterr().out
+
+    with pytest.raises(SystemExit) as exc2:
+        cli_main(["annual", "--demo", "--year", "2025", "--step-goal", str(MAX_STEP_GOAL + 1)])
+    assert exc2.value.code == 1
+
+
+def test_resolve_target_year_ignores_future_records_and_malformed_legacy_dates(tmp_path, monkeypatch):
+    db = Database(tmp_path / "years.db")
+    try:
+        db.upsert("daily_activity", [
+            DailyActivity(id="a24", date="2024-06-01", steps=6000, distance_m=4000, active_kcal=200, **BASE),
+            DailyActivity(id="a26", date="2026-06-01", steps=7000, distance_m=4800, active_kcal=230, **BASE),
+            DailyActivity(id="a27", date="2027-01-01", steps=8000, distance_m=5400, active_kcal=260, **BASE),
+        ])
+        # Inject malformed calendar dates directly into SQLite to simulate legacy corruption.
+        with db._write_connection() as conn:
+            conn.execute(
+                "INSERT INTO daily_activity (id, user_id, provider, source_type, date, steps, distance_m, active_kcal, steps_recorded) "
+                "VALUES ('bad_act', 'u1', 'mi_fitness', 'cloud_session', '2026-02-30', 5000, 3200, 180, 1)"
+            )
+            conn.execute(
+                "INSERT INTO workouts (id, user_id, provider, source_type, workout_id, activity_type, start_at, end_at, duration_minutes) "
+                "VALUES ('bad_wk', 'u1', 'mi_fitness', 'cloud_session', 'bad_wk', 'running', '2026-02-30T08:00:00+08:00', '2026-02-30T08:30:00+08:00', 30)"
+            )
+            conn.execute(
+                "INSERT INTO body_measurements (id, user_id, provider, source_type, timestamp, weight_kg) "
+                "VALUES ('bad_bm', 'u1', 'mi_fitness', 'cloud_session', '2026-02-30T07:00:00+08:00', 70.0)"
+            )
+            conn.commit()
+        svc = AnalyticsService(db, "u1")
+        monkeypatch.setattr("mi_fitness_mcp.annual.metrics.local_today_str", lambda: "2026-12-27")
+        year, resolution = resolve_target_year(svc, None)
+        assert year == 2026 and resolution == "current_year"
+        report = build_annual_report(svc, year=2026)
+        assert report["activity"]["recorded_days"] == 1
+        assert report["activity"]["total_steps"] == 7000
+        assert report["workouts"]["has_data"] is False
+        assert report["vitals"]["body"]["has_data"] is False
+    finally:
+        db.close()
+
+
+def test_annual_demo_data_dst_safe_under_america_los_angeles(tmp_path):
+    db = Database(tmp_path / "dst.db")
+    try:
+        with reporting_time("America/Los_Angeles"):
+            generate_annual_demo_data(db, year=2025, seed=1024)
+            svc = AnalyticsService(db, DEMO_USER_ID)
+            report = build_annual_report(svc, year=2025, source="demo")
+            assert report["sleep"]["overlap_uncertain_days"] == 0
+            assert report["sleep"]["total_sleep_days"] >= 300
+    finally:
+        db.close()
+
+
+def test_persona_thresholds_terminal_bed_date_and_zero_step_consistency(tmp_path):
+    # 1. Short regular sleeper (4h/night) must NOT win deep_tide_sleeper; late riser (22:00->10:30) must NOT win dawn_walker.
+    db1 = Database(tmp_path / "short_sleep.db")
+    try:
+        sessions = []
+        for i in range(1, 21):
+            bed = datetime(2025, 3, i, 23, 30, tzinfo=TZ_SH)
+            wake = bed + timedelta(minutes=260)
+            sessions.append(_sleep(f"s{i}", bed, wake, asleep=240, awake=20, score=88))
+        db1.upsert("sleep", sessions)
+        with reporting_time("Asia/Shanghai"):
+            rep = build_annual_report(AnalyticsService(db1, "u1"), year=2025)
+            assert rep["persona"]["id"] != "deep_tide_sleeper"
+            # Format terminal uses bed_date (2025-03-20), not wake_date (2025-03-21).
+            term = format_annual_terminal(rep)
+            assert "最晚合眼 2025-03-20 · 23:30" in term
+            # Single-season data should not advertise "1 季流年".
+            ms_ch = next((c for c in rep["chapters"] if c["id"] == "milestones"), None)
+            if ms_ch is not None:
+                assert ms_ch["hero_unit"] != "季流年"
+    finally:
+        db1.close()
+
+    db2 = Database(tmp_path / "late_wake.db")
+    try:
+        sessions = []
+        for i in range(1, 21):
+            bed = datetime(2025, 4, i, 22, 0, tzinfo=TZ_SH)
+            wake = bed + timedelta(hours=12, minutes=30)
+            sessions.append(_sleep(f"w{i}", bed, wake, asleep=400, awake=350, score=75, with_stages=False))
+        db2.upsert("sleep", sessions)
+        with reporting_time("Asia/Shanghai"):
+            rep = build_annual_report(AnalyticsService(db2, "u1"), year=2025)
+            assert rep["persona"]["id"] != "dawn_walker"
+    finally:
+        db2.close()
+
+    # 2. Recorded 0-step days must not produce peak_steps=0 milestone or "共 0 步" persona reason;
+    # abnormal-HR-only data must not produce companion_days > 0 with 0 available_dimensions.
+    db3 = Database(tmp_path / "zeros.db")
+    try:
+        db3.upsert("daily_activity", [
+            DailyActivity(id=f"z{i}", date=f"2025-05-{i:02d}", steps=0, distance_m=0, active_kcal=0, **BASE) for i in range(1, 16)
+        ])
+        rep = build_annual_report(AnalyticsService(db3, "u1"), year=2025)
+        assert all(m["id"] != "peak_steps" for m in rep["milestones"])
+        assert not any("共 0 步" in r for r in rep["persona"]["evidence_reasons"])
+    finally:
+        db3.close()
+
+    db4 = Database(tmp_path / "abn_only.db")
+    try:
+        ts = datetime(2025, 6, 1, 12, 0, tzinfo=TZ_SH)
+        db4.upsert("abnormal_heart_beat", [
+            AbnormalHeartBeatEvent(id="ab1", event_id="ab1", start_at=ts, end_at=ts + timedelta(seconds=30), duration_seconds=30, **BASE)
+        ])
+        rep = build_annual_report(AnalyticsService(db4, "u1"), year=2025)
+        assert rep["overview"]["companion_days"] == 0 and rep["overview"]["available_dimensions"] == []
+    finally:
+        db4.close()
+
+
+def test_renderer_light_contrast_all_emblems_and_nan_rejection(tmp_path):
+    with pytest.raises(ValueError):
+        _safe_json_for_script({"bad": float("nan")})
+
+    db = annual_demo_database(year=2025, path=tmp_path / "r_demo.db")
+    try:
+        rep = build_annual_report(AnalyticsService(db, DEMO_USER_ID), year=2025, source="demo")
+        html_doc = render_annual_html(rep, theme="paper")
+        assert 'html[data-theme="paper"] .persona-shell' in html_doc
+        for kind in ("crescent", "sunrise", "wind", "compass", "tide", "ripple"):
+            assert f"kind==='{kind}'" in html_doc or f"kind === '{kind}'" in html_doc
+        assert "540,692,860" in html_doc or "540, 692, 860" in html_doc
+    finally:
+        db.close()
+
+
+def test_rest_annual_report_scope_enforcement_and_account_isolation(tmp_path, monkeypatch):
+    from mi_fitness_mcp import config as config_module
+    from mi_fitness_mcp.api import _context as ctx_mod
+    from mi_fitness_mcp.security import api_key_id
+
+    db_path = tmp_path / "multi.db"
+    cfg_path = tmp_path / "config.json"
+    alice_narrow = "mif_sk_" + "a1" * 20
+    alice_read = "mif_sk_" + "a2" * 20
+    bob_read = "mif_sk_" + "b1" * 20
+    db = Database(db_path)
+    try:
+        db.upsert("daily_activity", [
+            DailyActivity(id="a1", date="2025-07-01", steps=11111, distance_m=7800, active_kcal=360, provider="mi_fitness", source_type="cloud_session", user_id="alice"),
+            DailyActivity(id="b1", date="2025-07-01", steps=22222, distance_m=15000, active_kcal=680, provider="mi_fitness", source_type="cloud_session", user_id="bob"),
+        ])
+        with db._write_connection() as conn:
+            for key_val, uid, scopes in (
+                (alice_narrow, "alice", '["read:daily_activity"]'),
+                (alice_read, "alice", '["read"]'),
+                (bob_read, "bob", '["read"]'),
+            ):
+                conn.execute(
+                    "INSERT INTO api_keys (key, label, user_id, pass_token, region, created_at, scopes) "
+                    "VALUES (?, 'test', ?, '', 'cn', '2025-01-01T00:00:00+00:00', ?)",
+                    (api_key_id(key_val), uid, scopes),
+                )
+            conn.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setenv("MI_FITNESS_DEMO", "0")
+    monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "0")
+    monkeypatch.setenv("MI_FITNESS_API_KEY", "static-master-key-123456")
+    monkeypatch.delenv("MI_FITNESS_ADMIN_KEY", raising=False)
+    monkeypatch.setattr(config_module, "get_config_path", lambda: cfg_path)
+    config_module.save_config(config_module.Config(database_path=db_path))
+    secrets_map = {
+        api_key_id(alice_narrow): "tok_a",
+        api_key_id(alice_read): "tok_a",
+        api_key_id(bob_read): "tok_b",
+    }
+    monkeypatch.setattr(ctx_mod, "load_api_key_secret", lambda k: secrets_map.get(k))
+
+    with TestClient(api_module.app, base_url="http://127.0.0.1", client=("127.0.0.1", 50000)) as client:
+        # Narrow read:daily_activity key must receive 403 even with invalid theme param.
+        assert client.get("/api/annual-report", params={"year": 2025, "theme": "bad"}, headers={"X-API-Key": alice_narrow}).status_code == 403
+        assert client.get("/api/annual-report/html", params={"year": 2025}, headers={"X-API-Key": alice_narrow}).status_code == 403
+
+        ra = client.get("/api/annual-report", params={"year": 2025}, headers={"X-API-Key": alice_read})
+        rb = client.get("/api/annual-report", params={"year": 2025}, headers={"X-API-Key": bob_read})
+        assert ra.status_code == 200 and rb.status_code == 200
+        assert ra.json()["data"]["activity"]["total_steps"] == 11111
+        assert rb.json()["data"]["activity"]["total_steps"] == 22222
+
+        ha = client.get("/api/annual-report/html", params={"year": 2025}, headers={"X-API-Key": alice_read})
+        hb = client.get("/api/annual-report/html", params={"year": 2025}, headers={"X-API-Key": bob_read})
+        assert ha.status_code == 200 and hb.status_code == 200
+        assert "11,111" in ha.text and "22,222" not in ha.text
+        assert "22,222" in hb.text and "11,111" not in hb.text

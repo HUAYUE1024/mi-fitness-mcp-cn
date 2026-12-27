@@ -17,7 +17,9 @@ def test_pyproject_modern_packaging_and_sdist_exclusions():
     project = data["project"]
 
     assert "version" in project.get("dynamic", [])
+    assert "readme" in project.get("dynamic", [])
     assert "version" not in project
+    assert "readme" not in project
     assert project["license"] == "MIT"
     assert "LICENSE" in project["license-files"]
     assert "src/mi_fitness_mcp/web_assets/static/vendor/CHARTJS-LICENSE.md" in project["license-files"]
@@ -30,6 +32,7 @@ def test_pyproject_modern_packaging_and_sdist_exclusions():
 
     hatch = data["tool"]["hatch"]
     assert hatch["version"]["path"] == "src/mi_fitness_mcp/__init__.py"
+    assert hatch["metadata"]["hooks"]["custom"]["path"] == "hatch_build.py"
     assert hatch["build"]["targets"]["wheel"]["core-metadata-version"] == "2.4"
     assert hatch["build"]["targets"]["sdist"]["core-metadata-version"] == "2.4"
     sdist_exclude = set(hatch["build"]["targets"]["sdist"]["exclude"])
@@ -101,3 +104,37 @@ def test_github_workflows_and_dependabot_modernization():
     assert "sbom: true" in pub
     assert "provenance: mode=max" in pub
     assert "github-actions" in dep and "docker" in dep and "pip" in dep
+
+
+def test_pypi_readme_hook_absolutizes_relative_assets_and_links(monkeypatch):
+    import runpy
+    from types import ModuleType
+
+    for mod_name, attr in (
+        ("hatchling", None),
+        ("hatchling.builders", None),
+        ("hatchling.builders.hooks", None),
+        ("hatchling.builders.hooks.plugin", None),
+        ("hatchling.builders.hooks.plugin.interface", "BuildHookInterface"),
+        ("hatchling.metadata", None),
+        ("hatchling.metadata.plugin", None),
+        ("hatchling.metadata.plugin.interface", "MetadataHookInterface"),
+    ):
+        if mod_name not in sys.modules:
+            stub = ModuleType(mod_name)
+            if attr:
+                setattr(stub, attr, object)
+            monkeypatch.setitem(sys.modules, mod_name, stub)
+
+    hook_ns = runpy.run_path(str(ROOT / "hatch_build.py"))
+    rewritten = hook_ns["_rewrite_readme_for_pypi"](
+        (ROOT / "README.md").read_text(encoding="utf-8"), ref="v1.0.26"
+    )
+    assert 'src="https://raw.githubusercontent.com/HUAYUE1024/mi-fitness-mcp-cn/v1.0.26/docs/images/logo.svg"' in rewritten
+    assert 'src="https://raw.githubusercontent.com/HUAYUE1024/mi-fitness-mcp-cn/v1.0.26/docs/images/demo.gif"' in rewritten
+    assert 'src="docs/images/' not in rewritten
+    assert 'href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/blob/v1.0.26/README.en.md"' in rewritten
+    assert "(https://github.com/HUAYUE1024/mi-fitness-mcp-cn/blob/v1.0.26/CHANGELOG.md)" in rewritten
+    assert "(https://github.com/HUAYUE1024/mi-fitness-mcp-cn/blob/v1.0.26/docs/PRIVACY.md)" in rewritten
+    # Internal heading anchors remain relative.
+    assert 'href="#30-秒零配置体验"' in rewritten

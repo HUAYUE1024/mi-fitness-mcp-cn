@@ -1921,3 +1921,47 @@ def test_saved_date_range_rejects_broken_or_obsolete_presets(tmp_path):
         assert.deepEqual(await restore(leap), {...leap, preset:'custom'});
         assert.deepEqual(await restore({preset:'7'}), {start:addDays(end, -6), end, preset:'7'});
     """)
+
+
+def test_annual_preview_asset_version_check_cleanup_and_access_counts(tmp_path):
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("需要 node 来执行前端模块")
+    versioned = tmp_path / "static" / "v" / "aaaaaaaaaaaa" / "js"
+    shutil.copytree(STATIC / "js", versioned)
+    (tmp_path / "package.json").write_text('{"type":"module"}', encoding="utf-8")
+    script = r"""
+        import assert from 'node:assert/strict';
+        globalThis.localStorage = { getItem: () => '', setItem() {}, removeItem() {} };
+        globalThis.sessionStorage = { getItem: () => null, setItem() {}, removeItem() {} };
+        let reloaded = false;
+        globalThis.location = { hash: '#insights', reload() { reloaded = true; } };
+        globalThis.document = { dispatchEvent() {} };
+        const api = await import('./static/v/aaaaaaaaaaaa/js/lib/api.js');
+        assert.equal(api.LOADED_ASSET_VERSION, 'aaaaaaaaaaaa');
+        globalThis.fetch = async () => ({
+          ok: true,
+          status: 200,
+          headers: { get: (k) => (k === 'X-Asset-Version' ? 'bbbbbbbbbbbb' : 'text/html') },
+          blob: async () => new Blob(['<html></html>'], { type: 'text/html' }),
+        });
+        await assert.rejects(api.blob('/api/annual-report/html', { year: 2025 }), /后端资源已更新/);
+        assert.equal(reloaded, true);
+
+        const insights = (await import('./static/v/aaaaaaaaaaaa/js/views/insights.js')).default;
+        assert.equal(typeof insights.cleanup, 'function');
+    """
+    done = subprocess.run(
+        [node, "--input-type=module", "-e", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        timeout=10,
+    )
+    assert done.returncode == 0, done.stderr
+    access_js = (STATIC / "js" / "views" / "access.js").read_text(encoding="utf-8")
+    assert "完整 25 工具模式" in access_js
+    assert "内置 5 个 Prompt" in access_js
+    assert "/api/annual-report" in access_js
+    assert "24 工具" not in access_js and "4 个 Prompt" not in access_js
