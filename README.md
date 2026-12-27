@@ -46,11 +46,11 @@
 把本地健康记录生成一份可离线阅读的年度报告。查看 [发布说明](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · [PyPI](https://pypi.org/project/mi-fitness-mcp/1.0.24/) · [Docker 镜像](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn)。
 
 - **数据库兼容**：沿用 **SQLite v12**，无表结构迁移、无新增依赖。从 1.0.11 升级后重启 MCP 和仪表盘即可，不要求重新同步。
-- **离线轻量**：复用 SQLite 聚合与 TTL 单飞缓存；2025 合成演示的交互、矢量图表和本地海报渲染包含在约 79 KB 的单文件 HTML 中，无外链。
+- **离线轻量**：复用 SQLite 聚合与 TTL 单飞缓存；2026 年合成演示的交互、矢量图表和本地海报渲染包含在约 79 KB 的单文件 HTML 中，无外链。
 - **30 秒免账号体验**：
   ```bash
-  # 用合成数据打开报告；首次安装依赖需要联网
-  uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2025 --open
+  # 示例指定 2026 年；去掉 --year 2026 则演示当年。首次安装依赖需要联网
+  uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2026 --open
 
   # 或启动本地 Web 仪表盘体验完整交互
   uvx --from "mi-fitness-mcp[all]==1.0.24" mi-fitness-mcp dashboard --demo
@@ -99,7 +99,7 @@
 
 ```bash
 # 1. 命令行：终端诗意摘要 / 沉浸式液态玻璃单文件网页（内置「月色液态玻璃」与「晨雾素笺玻璃」双主题切换）
-mi-fitness-mcp annual --demo --open                         # 零配置预览一整年合成示例
+mi-fitness-mcp annual --demo --open                         # 预览当年截至报告日的合成示例
 mi-fitness-mcp annual --year 2026 --open                    # 打开你自己的 2026 年度报告
 mi-fitness-mcp annual --year 2026 --theme paper -o 2026.html # 导出晨雾素笺玻璃单文件，断网可看
 mi-fitness-mcp annual --year 2026 --json                    # 输出结构化 JSON
@@ -118,7 +118,7 @@ mi-fitness-mcp annual --year 2026 --json                    # 输出结构化 JS
 # 方式 1：体验已发布包的本地仪表盘
 uvx --from "mi-fitness-mcp[all]" mi-fitness-mcp dashboard --demo
 # 用合成数据打开年度报告
-uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2025 --open
+uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 方式 2：一行 Docker（Self-hosted 首选；先设置 MI_FITNESS_API_KEY，再于接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
