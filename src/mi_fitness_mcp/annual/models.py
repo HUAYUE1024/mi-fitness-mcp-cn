@@ -119,7 +119,7 @@ def compact_report_for_mcp(report: dict[str, Any], *, detail: str = "summary") -
         "activity": {
             k: v
             for k, v in report["activity"].items()
-            if k not in ("heatmap", "monthly", "weekday_profile")
+            if k not in ("heatmap", "monthly", "weekday_profile", "seasons")
         },
         "sleep": {
             k: v

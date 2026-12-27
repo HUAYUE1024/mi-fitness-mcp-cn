@@ -346,10 +346,13 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
 
     # --- 5. Seasons & Milestones Chapter (when >= 2 seasons or >= 2 real date memories exist) ---
     active_seasons = [s for s in metrics.get("seasons") or [] if s.get("has_data")]
-    if len(metrics["milestones"]) >= 2 or len(active_seasons) >= 2:
+    show_seasons = len(active_seasons) >= 2
+    if len(metrics["milestones"]) >= 2 or show_seasons:
         season_lead = (
             f"走过 {len(active_seasons)} 季流转 · 拾起 {len(metrics['milestones'])} 枚真实时间书签"
-            if active_seasons and metrics["milestones"]
+            if show_seasons and metrics["milestones"]
+            else f"走过 {len(active_seasons)} 季真实流转"
+            if show_seasons
             else f"从 {companion} 个日夜里拾起的 {len(metrics['milestones'])} 枚时间书签"
         )
         chapters.append(
@@ -358,8 +361,8 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
                 "kicker": "第五章 · 四季与拾遗",
                 "title": "被时光悄悄画下着重号的日子",
                 "lead": season_lead,
-                "hero_value": f"{len(active_seasons) if active_seasons else len(metrics['milestones'])}",
-                "hero_unit": "季流年" if active_seasons else "个难忘时刻",
+                "hero_value": f"{len(active_seasons) if show_seasons else len(metrics['milestones'])}",
+                "hero_unit": "季流年" if show_seasons else "个难忘时刻",
                 "prose": [
                     "春夏秋冬各有脾性，步履与梦境也跟着风物轻轻起伏。许多日常在记忆里渐渐淡去，唯有这些真实落笔的瞬间，替你记得当时的风声、灯火与心境。"
                 ],
@@ -412,7 +415,8 @@ def format_annual_terminal(report: dict[str, Any]) -> str:
         lines.append(f"  夜色安眠：累计 {slp['total_sleep_hours']:,.1f} 小时（{slp['total_sleep_days']} 个醒来日{bed_wake}）")
         if slp["latest_bedtime_night"]:
             ln = slp["latest_bedtime_night"]
-            lines.append(f"            最晚合眼 {ln['wake_date']} · {ln['bed_clock']}")
+            bed_date = ln.get("bed_date") or ln["wake_date"]
+            lines.append(f"            最晚合眼 {bed_date} · {ln['bed_clock']}")
     wk = report["workouts"]
     if wk["has_data"]:
         fav = f" · 偏爱{wk['favorite_sport']['label']}" if wk.get("favorite_sport") else ""

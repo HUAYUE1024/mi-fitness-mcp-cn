@@ -168,29 +168,33 @@ def derive_annual_persona(metrics: dict[str, Any]) -> dict[str, Any]:
             ln = sleep["latest_bedtime_night"]
             reasons_by_id["midnight_stargazer"].append(f"最晚一夜合眼于 {ln['bed_date']} {ln['bed_clock']}")
 
-        if avg_wake_min is not None and 4 * 60 <= avg_wake_min <= 7 * 60 + 20:
+        early_riser = avg_wake_min is not None and 4 * 60 <= avg_wake_min <= 7 * 60 + 20
+        if early_riser:
             scores["dawn_walker"] += 32.0
             reasons_by_id["dawn_walker"].append(f"平均在 {sleep['avg_wake_time']} 醒来")
-        if avg_bed_min is not None and 20 * 60 <= avg_bed_min <= 23 * 60 + 20:
-            scores["dawn_walker"] += 18.0
-            reasons_by_id["dawn_walker"].append(f"平均入睡时刻维持在 {sleep['avg_bedtime']}")
-        if bed_var is not None and bed_var <= 45:
-            scores["dawn_walker"] += 12.0
-            scores["deep_tide_sleeper"] += 16.0
-            reasons_by_id["dawn_walker"].append(f"入睡节律波动仅 ±{bed_var} 分钟")
-            reasons_by_id["deep_tide_sleeper"].append(f"作息规律，入睡波动仅 ±{bed_var} 分钟")
+            if avg_bed_min is not None and 20 * 60 <= avg_bed_min <= 23 * 60 + 20:
+                scores["dawn_walker"] += 18.0
+                reasons_by_id["dawn_walker"].append(f"平均入睡时刻维持在 {sleep['avg_bedtime']}")
+            if bed_var is not None and bed_var <= 45:
+                scores["dawn_walker"] += 12.0
+                reasons_by_id["dawn_walker"].append(f"入睡节律波动仅 ±{bed_var} 分钟")
 
-        if avg_main_sleep is not None and avg_main_sleep >= 445:
-            scores["deep_tide_sleeper"] += 34.0 + min(20.0, (avg_main_sleep - 445) * 0.4)
-            reasons_by_id["deep_tide_sleeper"].append(
-                f"平均每晚净睡 {avg_main_sleep // 60} 小时 {avg_main_sleep % 60} 分钟"
-            )
-        if avg_sleep_score is not None and avg_sleep_score >= 82:
-            scores["deep_tide_sleeper"] += 18.0
-            reasons_by_id["deep_tide_sleeper"].append(f"年度平均睡眠评分达 {avg_sleep_score} 分")
-        if deep_pct is not None and deep_pct >= 20.0:
-            scores["deep_tide_sleeper"] += 10.0
-            reasons_by_id["deep_tide_sleeper"].append(f"深睡占比达 {deep_pct}%")
+        adequate_sleep = avg_main_sleep is not None and avg_main_sleep >= 420
+        if adequate_sleep:
+            if bed_var is not None and bed_var <= 45:
+                scores["deep_tide_sleeper"] += 16.0
+                reasons_by_id["deep_tide_sleeper"].append(f"作息规律，入睡波动仅 ±{bed_var} 分钟")
+            if avg_main_sleep >= 445:
+                scores["deep_tide_sleeper"] += 34.0 + min(20.0, (avg_main_sleep - 445) * 0.4)
+                reasons_by_id["deep_tide_sleeper"].append(
+                    f"平均每晚净睡 {avg_main_sleep // 60} 小时 {avg_main_sleep % 60} 分钟"
+                )
+            if avg_sleep_score is not None and avg_sleep_score >= 82:
+                scores["deep_tide_sleeper"] += 18.0
+                reasons_by_id["deep_tide_sleeper"].append(f"年度平均睡眠评分达 {avg_sleep_score} 分")
+            if deep_pct is not None and deep_pct >= 20.0:
+                scores["deep_tide_sleeper"] += 10.0
+                reasons_by_id["deep_tide_sleeper"].append(f"深睡占比达 {deep_pct}%")
 
     # --- Activity signals ---
     avg_steps = activity.get("avg_daily_steps")
@@ -249,7 +253,7 @@ def derive_annual_persona(metrics: dict[str, Any]) -> dict[str, Any]:
             scores["season_traveler"] += 12.0
             more_label = "周末" if we_avg > wk_avg else "工作日"
             reasons_by_id["season_traveler"].append(f"{more_label}步履更活跃，工作与休憩界限分明")
-    if activity.get("peak_month"):
+    if activity.get("peak_month") and (activity["peak_month"].get("total_steps") or 0) > 0:
         pm = activity["peak_month"]
         reasons_by_id["season_traveler"].append(f"{pm['label']}走得最热烈，共 {pm['total_steps']:,} 步")
 
@@ -328,9 +332,10 @@ def _compose_persona_reflection(persona_id: str, metrics: dict[str, Any]) -> str
             "愿新的一年里，深夜依旧有属于你的静谧，也能多几个不必熬到天明的安稳好梦。"
         )
     if persona_id == "dawn_walker":
+        rhythm_obj = "把作息与步履都安放得清朗有序" if act.get("has_data") else "把昼夜作息安放得清朗有序"
         return (
             f"在 {year} 年被记录的 {days} 天里，你总在 {slp.get('avg_wake_time') or '清晨'} 迎见第一缕天光，"
-            "把作息与步履都安放得清朗有序。真正动人的自律，从不是紧绷的坚持，而是早已融进呼吸里的日常。"
+            f"{rhythm_obj}。真正动人的自律，从不是紧绷的坚持，而是早已融进呼吸里的日常。"
         )
     if persona_id == "wind_chaser":
         fav = wk.get("favorite_sport", {}).get("label", "运动")

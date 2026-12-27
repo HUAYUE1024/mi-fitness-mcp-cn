@@ -32,6 +32,7 @@ if TYPE_CHECKING:
 
 _MIN_YEAR = 1970
 _MAX_YEAR = 2100
+MAX_STEP_GOAL = 1_000_000
 
 _SEASONS = (
     ("spring", "春", "春风拂径", (3, 4, 5)),
@@ -67,12 +68,20 @@ def validate_year(year: int | None) -> int | None:
     return year
 
 
-def resolve_target_year(service: AnalyticsService, year: int | None) -> tuple[int, str]:
+def validate_step_goal(step_goal: int) -> int:
+    if isinstance(step_goal, bool) or not isinstance(step_goal, int) or not (1 <= step_goal <= MAX_STEP_GOAL):
+        raise ValueError(f"step_goal must be an integer between 1 and {MAX_STEP_GOAL}")
+    return step_goal
+
+
+def resolve_target_year(
+    service: AnalyticsService, year: int | None, *, force_refresh: bool = False
+) -> tuple[int, str]:
     """Resolve the reporting year.
 
     - Explicit year is always respected verbatim (never silently substituted).
     - Omitted year defaults to current local year; if current year has no local records at all
-      while an earlier year does, falls back to the latest year with data.
+      while an earlier year does, falls back to the latest year with data <= today.
     """
     explicit = validate_year(year)
     today_date = date.fromisoformat(local_today_str())
@@ -80,7 +89,11 @@ def resolve_target_year(service: AnalyticsService, year: int | None) -> tuple[in
     if explicit is not None:
         return explicit, "explicit"
 
-    coverage = service.get_data_coverage()
+    coverage = service.get_data_coverage(
+        start_date=f"{_MIN_YEAR}-01-01",
+        end_date=today_date.isoformat(),
+        force_refresh=force_refresh,
+    )
     latest_years: list[int] = []
     has_current_year = False
     for item in coverage:
@@ -88,15 +101,14 @@ def resolve_target_year(service: AnalyticsService, year: int | None) -> tuple[in
             raw = item.get(bound_key)
             if isinstance(raw, str) and len(raw) >= 4 and raw[:4].isdigit():
                 y = int(raw[:4])
-                if _MIN_YEAR <= y <= _MAX_YEAR:
+                if _MIN_YEAR <= y <= current_year:
                     if y == current_year:
                         has_current_year = True
                     latest_years.append(y)
     if has_current_year:
         return current_year, "current_year"
-    past_years = [y for y in latest_years if y <= current_year]
-    if past_years:
-        return max(past_years), "latest_available"
+    if latest_years:
+        return max(latest_years), "latest_available"
     return current_year, "current_year"
 
 
@@ -156,9 +168,10 @@ def _extract_activity(
     is_future: bool,
     force_refresh: bool,
 ) -> tuple[dict[str, Any], set[str], dict[str, Any]]:
-    rows = [] if is_future else service.get_daily_summaries(start_date, end_date, force_refresh=force_refresh)
+    raw_rows = [] if is_future else service.get_daily_summaries(start_date, end_date, force_refresh=force_refresh)
+    rows = [r for r in raw_rows if _valid_iso_day(r.get("date"), start_date, end_date) is not None]
     step_rows = [r for r in rows if r.get("steps") is not None]
-    activity_days = {r["date"] for r in rows if isinstance(r.get("date"), str)}
+    activity_days = {r["date"] for r in rows}
     step_by_day = {r["date"]: int(r["steps"]) for r in step_rows}
 
     total_steps = sum(step_by_day.values()) if step_rows else None
@@ -326,7 +339,7 @@ def _extract_activity(
         "monthly": monthly,
         "heatmap": heatmap,
     }
-    return data, activity_days, ev
+    return data, set(step_by_day), ev
 
 
 def _extract_sleep(
@@ -558,8 +571,12 @@ def _extract_workouts(
     is_future: bool,
     force_refresh: bool,
 ) -> tuple[dict[str, Any], set[str], dict[str, Any]]:
-    rows = [] if is_future else service.get_workouts(start_date, end_date, force_refresh=force_refresh)
-    workout_days = {str(r["start_at"])[:10] for r in rows if isinstance(r.get("start_at"), str) and len(r["start_at"]) >= 10}
+    raw_rows = [] if is_future else service.get_workouts(start_date, end_date, force_refresh=force_refresh)
+    rows = [
+        r for r in raw_rows
+        if _valid_iso_day(str(r.get("start_at") or "")[:10], start_date, end_date) is not None
+    ]
+    workout_days = {str(r["start_at"])[:10] for r in rows}
     summary = service.summarize_workouts(start_date, end_date, rows, filtered=False, count_only=False)
     fields = summary["evidence"]
     ev = fields["count"]
@@ -962,18 +979,22 @@ def _extract_vitals(
     }
 
     # Assemble Body measurements
+    raw_body_rows = service.get_body_measurements(start_date, end_date, force_refresh=force_refresh)
     body_rows = sorted(
-        service.get_body_measurements(start_date, end_date, force_refresh=force_refresh),
+        (
+            r for r in raw_body_rows
+            if _valid_iso_day(str(r.get("timestamp") or "")[:10], start_date, end_date) is not None
+        ),
         key=lambda r: timestamp_key(r["timestamp"]),
     )
-    body_days = {str(r["timestamp"])[:10] for r in body_rows if isinstance(r.get("timestamp"), str) and len(r["timestamp"]) >= 10}
-    observed_days |= body_days
     weights = [float(r["weight_kg"]) for r in body_rows if r.get("weight_kg") is not None]
+    weight_days = {str(r["timestamp"])[:10] for r in body_rows if r.get("weight_kg") is not None}
+    observed_days |= weight_days
     latest_body = body_rows[-1] if body_rows else None
     body_block = {
         "has_data": bool(weights),
         "measurement_count": len(body_rows),
-        "observed_days": len(body_days),
+        "observed_days": len(weight_days),
         "start_weight_kg": weights[0] if weights else None,
         "end_weight_kg": weights[-1] if weights else None,
         "weight_delta_kg": round(weights[-1] - weights[0], 2) if len(weights) >= 2 else None,
@@ -986,18 +1007,23 @@ def _extract_vitals(
             else None
         ),
     }
-    body_ev = metric_evidence(start_date, end_date, "kg", len(body_days), max(body_days) if body_days else None)
+    body_ev = metric_evidence(start_date, end_date, "kg", len(weight_days), max(weight_days) if weight_days else None)
 
-    # Abnormal heart beat count
+    # Abnormal heart beat count (tracked in vitals, without fabricating a standalone dimension)
     abn_count = 0
+    abn_days: set[str] = set()
     for row in abn_rows:
         d = _valid_iso_day(row["day"], start_date, end_date)
         if d is not None:
             abn_count += int(row["cnt"] or 0)
-            observed_days.add(d)
+            abn_days.add(d)
+
+    vitals_has_data = any(b["has_data"] for b in (heart_rate_block, stress_block, spo2_block, body_block))
+    if vitals_has_data:
+        observed_days |= abn_days
 
     vitals = {
-        "has_data": any(b["has_data"] for b in (heart_rate_block, stress_block, spo2_block, body_block)),
+        "has_data": vitals_has_data,
         "heart_rate": heart_rate_block,
         "stress": stress_block,
         "spo2": spo2_block,
@@ -1079,10 +1105,9 @@ def extract_annual_metrics(
     force_refresh: bool = False,
 ) -> dict[str, Any]:
     """Mine all real health dimensions for a calendar year with honest coverage & degradation."""
-    if isinstance(step_goal, bool) or not isinstance(step_goal, int) or step_goal < 1:
-        raise ValueError("step_goal must be a positive integer >= 1")
+    step_goal = validate_step_goal(step_goal)
 
-    resolved_year, resolution = resolve_target_year(service, year)
+    resolved_year, resolution = resolve_target_year(service, year, force_refresh=force_refresh)
     today_str = local_today_str()
     today_date = date.fromisoformat(today_str)
     year_start_date = date(resolved_year, 1, 1)
@@ -1134,7 +1159,7 @@ def extract_annual_metrics(
     missing_dimensions = [k for k, v in dim_flags.items() if not v]
 
     milestones: list[dict[str, Any]] = []
-    if activity["peak_day"]:
+    if activity["peak_day"] and activity["peak_day"]["steps"] > 0:
         pd = activity["peak_day"]
         milestones.append(
             {

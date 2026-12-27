@@ -78,7 +78,7 @@ def _e(value: Any) -> str:
 
 
 def _safe_json_for_script(payload: Any) -> str:
-    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+    raw = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
     return (
         raw.replace("&", "\\u0026")
         .replace("<", "\\u003c")
@@ -692,6 +692,16 @@ def _build_embedded_payload(report: dict[str, Any]) -> dict[str, Any]:
         metrics.append({"label": "静息心率", "value": f"{vt['heart_rate']['avg_resting_bpm']} bpm"})
     elif slp.get("latest_bedtime_night"):
         metrics.append({"label": "最晚合眼", "value": slp["latest_bedtime_night"]["bed_clock"]})
+    if len(metrics) < 4 and vt["heart_rate"].get("avg_resting_bpm") is not None and not any(m["label"] == "静息心率" for m in metrics):
+        metrics.append({"label": "静息心率", "value": f"{vt['heart_rate']['avg_resting_bpm']} bpm"})
+    if len(metrics) < 4 and vt["heart_rate"].get("avg_all_bpm") is not None and not any(m["label"] in ("静息心率", "平均心率") for m in metrics):
+        metrics.append({"label": "平均心率", "value": f"{vt['heart_rate']['avg_all_bpm']} bpm"})
+    if len(metrics) < 4 and vt["stress"].get("avg_stress") is not None:
+        metrics.append({"label": "日均压力", "value": f"{vt['stress']['avg_stress']} 分"})
+    if len(metrics) < 4 and vt["spo2"].get("avg_spo2") is not None:
+        metrics.append({"label": "平均血氧", "value": f"{vt['spo2']['avg_spo2']}%"})
+    if len(metrics) < 4 and vt["body"].get("end_weight_kg") is not None:
+        metrics.append({"label": "最近体重", "value": f"{vt['body']['end_weight_kg']} kg"})
 
     hm_rows = act.get("heatmap") or []
     hm_compact = None
@@ -1268,6 +1278,16 @@ main { width: 100%; position: relative; z-index: 2; }
   padding: clamp(30px, 5vw, 52px);
   text-align: center;
 }
+html[data-theme="paper"] .persona-shell {
+  --accent: color-mix(in srgb, var(--p-accent, #b64d36) 54%, #1b202b);
+  --accent-2: color-mix(in srgb, var(--p-accent-2, #3264a8) 54%, #1b202b);
+}
+@media print {
+  .persona-shell {
+    --accent: #3d352e;
+    --accent-2: #2d4c7c;
+  }
+}
 .persona-shell::before {
   content: "";
   position: absolute;
@@ -1276,7 +1296,7 @@ main { width: 100%; position: relative; z-index: 2; }
   border-radius: 22px;
   pointer-events: none;
 }
-.persona-emblem-wrap { display: inline-flex; align-items: center; justify-content: center; color: var(--p-accent); margin-bottom: 8px; }
+.persona-emblem-wrap { display: inline-flex; align-items: center; justify-content: center; color: var(--accent); margin-bottom: 8px; }
 .persona-en { margin: 0; font-size: 12px; letter-spacing: 0.24em; text-transform: uppercase; color: var(--ink-3); }
 .persona-title { font-family: var(--font-serif); font-size: clamp(36px, 6.2vw, 56px); font-weight: 500; letter-spacing: 0.08em; margin: 10px 0 8px; color: var(--ink); }
 .persona-sub { margin: 0 auto 22px; max-width: 480px; font-size: 15px; color: var(--ink-2); line-height: 1.75; }
@@ -1643,8 +1663,9 @@ _JS = r"""
     ctx.save();
     ctx.strokeStyle = accent;
     ctx.fillStyle = accent;
-    ctx.lineWidth = 2.4;
-    ctx.globalAlpha = 0.28;
+    ctx.lineWidth = 2.6;
+    ctx.lineCap = 'round';
+    ctx.globalAlpha = 0.26;
     ctx.beginPath();
     ctx.arc(cx, cy, r, 0, Math.PI * 2);
     ctx.stroke();
@@ -1661,16 +1682,54 @@ _JS = r"""
       ctx.fill();
     } else if (kind === 'sunrise') {
       ctx.beginPath();
-      ctx.arc(cx, cy + r * 0.14, r * 0.42, Math.PI, 0);
+      ctx.arc(cx, cy + r * 0.16, r * 0.42, Math.PI, 0);
       ctx.fill();
       ctx.beginPath();
-      ctx.moveTo(cx - r * 0.72, cy + r * 0.14);
-      ctx.lineTo(cx + r * 0.72, cy + r * 0.14);
+      ctx.moveTo(cx - r * 0.72, cy + r * 0.16);
+      ctx.lineTo(cx + r * 0.72, cy + r * 0.16);
       ctx.stroke();
+      ctx.strokeStyle = accent2;
+      [[0, -0.74, 0, -0.52], [-0.52, -0.52, -0.36, -0.36], [0.52, -0.52, 0.36, -0.36]].forEach(([x1, y1, x2, y2]) => {
+        ctx.beginPath();
+        ctx.moveTo(cx + r * x1, cy + r * y1);
+        ctx.lineTo(cx + r * x2, cy + r * y2);
+        ctx.stroke();
+      });
+    } else if (kind === 'wind') {
+      [-0.24, 0.04, 0.32].forEach((dy, idx) => {
+        ctx.strokeStyle = idx === 1 ? accent2 : accent;
+        ctx.lineWidth = idx === 1 ? 3.2 : 2.6;
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.62, cy + r * dy);
+        ctx.bezierCurveTo(cx - r * 0.2, cy + r * (dy - 0.24), cx + r * 0.2, cy + r * (dy + 0.24), cx + r * 0.62, cy + r * (dy - 0.04));
+        ctx.stroke();
+      });
+    } else if (kind === 'compass') {
+      ctx.beginPath();
+      ctx.moveTo(cx, cy - r * 0.66);
+      ctx.lineTo(cx + r * 0.22, cy);
+      ctx.lineTo(cx, cy + r * 0.66);
+      ctx.lineTo(cx - r * 0.22, cy);
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = accent2;
+      ctx.beginPath();
+      ctx.arc(cx, cy, r * 0.12, 0, Math.PI * 2);
+      ctx.fill();
+    } else if (kind === 'tide') {
+      [-0.18, 0.16].forEach((dy, idx) => {
+        ctx.strokeStyle = idx ? accent2 : accent;
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        ctx.moveTo(cx - r * 0.68, cy + r * dy);
+        ctx.quadraticCurveTo(cx - r * 0.34, cy + r * (dy - 0.26), cx, cy + r * dy);
+        ctx.quadraticCurveTo(cx + r * 0.34, cy + r * (dy + 0.26), cx + r * 0.68, cy + r * dy);
+        ctx.stroke();
+      });
     } else if (kind === 'ripple') {
       [0.72, 0.46].forEach((k, idx) => {
         ctx.strokeStyle = idx ? accent2 : accent;
-        ctx.globalAlpha = idx ? 0.7 : 0.4;
+        ctx.globalAlpha = idx ? 0.72 : 0.42;
         ctx.beginPath();
         ctx.arc(cx, cy, r * k, 0, Math.PI * 2);
         ctx.stroke();
@@ -1679,16 +1738,24 @@ _JS = r"""
       ctx.beginPath();
       ctx.arc(cx, cy, r * 0.18, 0, Math.PI * 2);
       ctx.fill();
+    } else if (kind === 'seasons') {
+      [[0, -0.34], [0.34, 0], [0, 0.34], [-0.34, 0]].forEach(([dx, dy], idx) => {
+        ctx.strokeStyle = idx % 2 ? accent2 : accent;
+        ctx.beginPath();
+        ctx.arc(cx + r * dx, cy + r * dy, r * 0.24, 0, Math.PI * 2);
+        ctx.stroke();
+      });
     } else {
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.62, -Math.PI * 0.5, Math.PI * 0.45);
-      ctx.stroke();
-      ctx.strokeStyle = accent2;
-      ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.62, Math.PI * 0.55, Math.PI * 1.45);
+      ctx.moveTo(cx, cy + r * 0.56);
+      ctx.lineTo(cx, cy - r * 0.1);
       ctx.stroke();
       ctx.beginPath();
-      ctx.arc(cx, cy, r * 0.14, 0, Math.PI * 2);
+      ctx.ellipse(cx - r * 0.22, cy - r * 0.16, r * 0.24, r * 0.12, -0.5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = accent2;
+      ctx.beginPath();
+      ctx.ellipse(cx + r * 0.22, cy - r * 0.26, r * 0.22, r * 0.11, 0.5, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
@@ -1703,6 +1770,8 @@ _JS = r"""
         ink: '#f7f5ef', muted: '#aeb7ce', line: 'rgba(255,255,255,0.22)'
       };
       const p = payload.persona || {};
+      const emblemMain = themeId === 'paper' ? pal.accent : (p.accent_hex || pal.accent);
+      const emblemSub = themeId === 'paper' ? pal.muted : (p.secondary_hex || pal.accent);
       const canvas = document.createElement('canvas');
       canvas.width = 1080;
       canvas.height = 1920;
@@ -1730,7 +1799,7 @@ _JS = r"""
 
       // Frosted Liquid Glass outer shell
       roundRect(ctx, 64, 64, 952, 1792, 48);
-      ctx.fillStyle = themeId === 'paper' ? 'rgba(255,253,249,0.68)' : 'rgba(255,255,255,0.06)';
+      ctx.fillStyle = themeId === 'paper' ? 'rgba(255,253,249,0.74)' : 'rgba(255,255,255,0.06)';
       ctx.fill();
       ctx.strokeStyle = pal.line;
       ctx.lineWidth = 2;
@@ -1742,21 +1811,21 @@ _JS = r"""
       ctx.textAlign = 'center';
       ctx.fillStyle = pal.muted;
       ctx.font = '500 25px ' + sans;
-      ctx.fillText('MI FITNESS · ' + (payload.year || '') + ' 年度健康报告', 540, 166);
+      ctx.fillText('MI FITNESS · ' + (payload.year || '') + ' 年度健康报告', 540, 166, 860);
 
-      drawEmblem(ctx, p.emblem || 'crescent', 540, 386, 118, p.accent_hex || pal.accent, p.secondary_hex || pal.accent);
+      drawEmblem(ctx, p.emblem || 'crescent', 540, 386, 118, emblemMain, emblemSub);
 
       ctx.fillStyle = pal.muted;
       ctx.font = '500 23px ' + sans;
-      ctx.fillText((p.english_title || '').toUpperCase(), 540, 582);
+      ctx.fillText((p.english_title || '').toUpperCase(), 540, 582, 860);
 
       ctx.fillStyle = pal.ink;
       ctx.font = '600 84px ' + serif;
-      ctx.fillText(p.title || '年度旅人', 540, 692);
+      ctx.fillText(p.title || '年度旅人', 540, 692, 860);
 
       ctx.fillStyle = pal.muted;
       ctx.font = '400 31px ' + sans;
-      ctx.fillText(p.subtitle || '', 540, 762);
+      ctx.fillText(p.subtitle || '', 540, 762, 860);
 
       ctx.strokeStyle = pal.line;
       ctx.beginPath();
@@ -1769,22 +1838,24 @@ _JS = r"""
       ctx.fillStyle = pal.ink;
       ctx.font = '400 36px ' + serif;
       const poem = Array.isArray(p.poem) ? p.poem : [];
-      if (poem[0]) ctx.fillText(poem[0], 540, 908);
-      if (poem[1]) ctx.fillText(poem[1], 540, 968);
+      if (poem[0]) ctx.fillText(poem[0], 540, 908, 860);
+      if (poem[1]) ctx.fillText(poem[1], 540, 968, 860);
 
       const traits = Array.isArray(p.traits) ? p.traits.join('  ·  ') : '';
       ctx.fillStyle = pal.accent;
       ctx.font = '500 28px ' + sans;
-      ctx.fillText(traits, 540, 1098);
+      ctx.fillText(traits, 540, 1098, 860);
 
       const metrics = Array.isArray(payload.metrics) ? payload.metrics : [];
       metrics.forEach((m, idx) => {
+        const isLoneLast = idx === metrics.length - 1 && metrics.length % 2 === 1;
         const col = idx % 2;
         const row = Math.floor(idx / 2);
-        const x = 136 + col * 424;
+        const w = isLoneLast ? 808 : 384;
+        const x = isLoneLast ? 136 : 136 + col * 424;
         const y = 1172 + row * 190;
-        roundRect(ctx, x, y, 384, 158, 26);
-        ctx.fillStyle = themeId === 'paper' ? 'rgba(255,255,255,0.72)' : 'rgba(255,255,255,0.065)';
+        roundRect(ctx, x, y, w, 158, 26);
+        ctx.fillStyle = themeId === 'paper' ? 'rgba(255,255,255,0.78)' : 'rgba(255,255,255,0.065)';
         ctx.fill();
         ctx.strokeStyle = pal.line;
         ctx.lineWidth = 1.5;
@@ -1792,23 +1863,23 @@ _JS = r"""
         ctx.textAlign = 'left';
         ctx.fillStyle = pal.muted;
         ctx.font = '400 24px ' + sans;
-        ctx.fillText(m.label || '', x + 32, y + 54);
+        ctx.fillText(m.label || '', x + 32, y + 54, w - 64);
         ctx.fillStyle = pal.ink;
         ctx.font = '600 44px ' + serif;
-        ctx.fillText(m.value || '—', x + 32, y + 118);
+        ctx.fillText(m.value || '—', x + 32, y + 118, w - 64);
       });
 
       ctx.textAlign = 'center';
       const reasons = Array.isArray(p.evidence_reasons) ? p.evidence_reasons : [];
       ctx.fillStyle = pal.muted;
       ctx.font = '400 24px ' + sans;
-      if (reasons[0]) ctx.fillText(reasons[0], 540, 1624);
-      if (reasons[1]) ctx.fillText(reasons[1], 540, 1664);
+      if (reasons[0]) ctx.fillText(reasons[0], 540, 1624, 860);
+      if (reasons[1]) ctx.fillText(reasons[1], 540, 1664, 860);
 
       ctx.fillStyle = pal.muted;
       ctx.font = '400 22px ' + sans;
-      ctx.fillText((payload.span || '') + '  ·  ' + (payload.source || ''), 540, 1756);
-      ctx.fillText('mi-fitness-mcp v' + (payload.version || '') + '  ·  数据留于本机，仅供个人回顾', 540, 1798);
+      ctx.fillText((payload.span || '') + '  ·  ' + (payload.source || ''), 540, 1756, 860);
+      ctx.fillText('mi-fitness-mcp v' + (payload.version || '') + '  ·  数据留于本机，仅供个人回顾', 540, 1798, 860);
 
       const link = document.createElement('a');
       link.download = 'mi-fitness-annual-' + (payload.year || 'report') + '-' + (p.id || 'card') + '.png';
@@ -1849,7 +1920,7 @@ def render_annual_html(
 ) -> str:
     """Render a self-contained Apple Liquid Glass offline single-file HTML annual report."""
     spec = resolve_theme(theme or report.get("theme"))
-    year = report["year"]
+    year = int(report["year"])
     chapters = report["chapters"]
     nonce_attr = f' nonce="{_e(csp_nonce)}"' if csp_nonce else ""
     embedded_json = _safe_json_for_script(_build_embedded_payload(report))

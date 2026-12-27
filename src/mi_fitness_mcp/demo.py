@@ -4,7 +4,7 @@ Lets anyone try the dashboard / MCP tools without a Xiaomi account. Deterministi
 """
 
 import random
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 from platformdirs import user_data_dir
@@ -24,6 +24,11 @@ SPORTS = (
 
 def _stress_level(score: int) -> str:
     return "low" if score < 30 else "medium" if score < 60 else "high"
+
+
+def _add_elapsed(moment: datetime, delta: timedelta) -> datetime:
+    """Advance an aware timestamp by true elapsed UTC duration (DST-safe under PEP 495)."""
+    return (moment.astimezone(UTC) + delta).astimezone(moment.tzinfo)
 
 
 def generate_demo_data(
@@ -75,7 +80,7 @@ def generate_demo_data(
         bed = midnight + timedelta(hours=23 + (1 if weekend else 0), minutes=rng.randint(-40, 50))
         asleep = max(120, int(rng.gauss(465 if weekend else 420, 40)))
         awake = rng.randint(12, 38)
-        wake = bed + timedelta(minutes=asleep + awake)
+        wake = _add_elapsed(bed, timedelta(minutes=asleep + awake))
         deep, rem = int(asleep * rng.uniform(0.15, 0.22)), int(asleep * rng.uniform(0.18, 0.25))
         if worn and (explicit_end or wake <= now_local):
             batches["sleep"].append(
@@ -132,7 +137,7 @@ def generate_demo_data(
             batches["workouts"].append(
                 Workout(
                     id=f"demo_workout_{key}", timezone=zone, collected_at=start, workout_id=f"demo_w_{key}",
-                    activity_type=sport, start_at=start, end_at=start + timedelta(minutes=duration),
+                    activity_type=sport, start_at=start, end_at=_add_elapsed(start, timedelta(minutes=duration)),
                     duration_minutes=duration, distance_m=distance,
                     calories_kcal=round(duration * bpm * rng.uniform(0.9, 1.1), 1),
                     avg_heart_rate_bpm=avg_hr, max_heart_rate_bpm=max_hr,
@@ -159,7 +164,7 @@ def generate_demo_data(
             ts = midnight + timedelta(hours=rng.randint(10, 20), minutes=rng.randint(0, 59))
             batches["abnormal_heart_beat"].append(
                 AbnormalHeartBeatEvent(id=f"demo_abn_{key}", timezone=zone, collected_at=ts, event_id=f"demo_a_{key}",
-                                       start_at=ts, end_at=ts + timedelta(seconds=45), duration_seconds=45, **_COMMON)
+                                       start_at=ts, end_at=_add_elapsed(ts, timedelta(seconds=45)), duration_seconds=45, **_COMMON)
             )
 
     window_start = (end - timedelta(days=max(1, days) - 1)).isoformat()
@@ -253,9 +258,10 @@ def generate_annual_demo_data(
                 )
             )
 
-        # 睡眠：前夜入睡 -> 次日（day）醒来，确保跨零点与醒来日归属自然真实
+        # 睡眠：前夜入睡 -> 次日（day）醒来，确保跨零点与醒来日归属自然真实（按 UTC 真实耗时推进以兼容夏令时）
         if worn:
-            prev_mid = midnight - timedelta(days=1)
+            prev_day = day - timedelta(days=1)
+            prev_mid = datetime(prev_day.year, prev_day.month, prev_day.day, tzinfo=now_local.tzinfo)
             late_night = rng.random() < (0.34 if weekend else 0.24)
             if day.month == 8 and day.day == 19:
                 bed = midnight + timedelta(hours=2, minutes=47)
@@ -265,8 +271,8 @@ def generate_annual_demo_data(
                 bed = prev_mid + timedelta(hours=23, minutes=rng.randint(-35, 55))
             asleep = max(210, int(rng.gauss(455 if weekend else 418, 42)))
             awake = rng.randint(10, 34)
-            wake = bed + timedelta(minutes=asleep + awake)
-            if wake.date() == day and (year is not None or wake <= now_local):
+            wake = _add_elapsed(bed, timedelta(minutes=asleep + awake))
+            if wake.date() == day and (day < now_local.date() or wake <= now_local):
                 deep = int(asleep * rng.uniform(0.16, 0.23))
                 rem = int(asleep * rng.uniform(0.18, 0.25))
                 batches["sleep"].append(
@@ -293,21 +299,23 @@ def generate_annual_demo_data(
             if rng.random() < 0.09:
                 nap_start = midnight + timedelta(hours=13, minutes=rng.randint(0, 45))
                 nap_len = rng.randint(20, 45)
-                batches["sleep"].append(
-                    SleepSession(
-                        id=f"demo_ann_nap_{key}",
-                        timezone=zone,
-                        collected_at=nap_start + timedelta(minutes=nap_len),
-                        sleep_id=f"demo_ann_nap_{key}",
-                        start_at=nap_start,
-                        end_at=nap_start + timedelta(minutes=nap_len),
-                        duration_minutes=nap_len,
-                        time_asleep_minutes=nap_len,
-                        time_awake_minutes=0,
-                        is_nap=True,
-                        **_COMMON,
+                nap_end = _add_elapsed(nap_start, timedelta(minutes=nap_len))
+                if day < now_local.date() or nap_end <= now_local:
+                    batches["sleep"].append(
+                        SleepSession(
+                            id=f"demo_ann_nap_{key}",
+                            timezone=zone,
+                            collected_at=nap_end,
+                            sleep_id=f"demo_ann_nap_{key}",
+                            start_at=nap_start,
+                            end_at=nap_end,
+                            duration_minutes=nap_len,
+                            time_asleep_minutes=nap_len,
+                            time_awake_minutes=0,
+                            is_nap=True,
+                            **_COMMON,
+                        )
                     )
-                )
 
         if worn:
             rhr_bpm = max(44, int(rng.gauss(58 - season_wave * 1.2, 2.2)))
@@ -378,7 +386,7 @@ def generate_annual_demo_data(
                     workout_id=f"demo_ann_w_{key}",
                     activity_type=sport,
                     start_at=start_ts,
-                    end_at=start_ts + timedelta(minutes=duration),
+                    end_at=_add_elapsed(start_ts, timedelta(minutes=duration)),
                     duration_minutes=duration,
                     distance_m=distance,
                     calories_kcal=round(duration * kcal_rate * rng.uniform(0.9, 1.12), 1),
@@ -418,7 +426,7 @@ def generate_annual_demo_data(
                     collected_at=ts,
                     event_id=f"demo_ann_a_{key}",
                     start_at=ts,
-                    end_at=ts + timedelta(seconds=38),
+                    end_at=_add_elapsed(ts, timedelta(seconds=38)),
                     duration_seconds=38,
                     **_COMMON,
                 )
@@ -447,7 +455,7 @@ def annual_demo_database(year: int | None = None, path: Path | str | None = None
         return db
     # A row-count threshold can reuse a stale snapshot for months. Check the generated window instead.
     state = db.get_sync_state(DEMO_USER_ID, "daily_activity")
-    if state and state.get("completed_through") == end_str:
+    if state and (state.get("completed_through") or "") >= end_str:
         return db
     generate_annual_demo_data(db, year=target_year)
     return db
