@@ -141,6 +141,7 @@ async function paintStatus() {
   }));
   if (seq !== statusSeq) return;
   const previousMode = state.status?.mode;
+  const previousUserId = state.status?.user_id;
   state.status = res.data;
   const s = res.data || {};
   if (s.timezone) {
@@ -182,7 +183,10 @@ async function paintStatus() {
   box.querySelector('.dot').dataset.state = dotState;
   box.querySelector('b').textContent = label;
   box.querySelector('span').textContent = detail;
-  if (demo && previousMode !== 'demo' && STATUS_DEPENDENT.has(current?.id)) void route();
+  const identityChanged = (previousMode !== undefined && s.mode !== previousMode)
+    || (previousUserId !== undefined && s.user_id !== previousUserId)
+    || (demo && previousMode !== 'demo');
+  if (res.ok && identityChanged && STATUS_DEPENDENT.has(current?.id)) void route();
 }
 
 async function show(id) {

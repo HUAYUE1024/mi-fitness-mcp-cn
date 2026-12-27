@@ -497,6 +497,7 @@
 }
 .toast b { display: block; font-weight: 620; margin-bottom: 1px; }
 .toast[data-kind="error"] { border-color: color-mix(in srgb, var(--bad) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--bad), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
+.toast[data-kind="warn"] { border-color: color-mix(in srgb, var(--warn, #d9822b) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--warn, #d9822b), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
 .toast[data-kind="ok"]:not(:last-child) { display: none; }
 .toast[data-kind="ok"] { pointer-events: none; border-color: color-mix(in srgb, var(--good) 55%, var(--edge)); box-shadow: inset 3px 0 0 var(--good), var(--bevel), 0 18px 42px -16px rgba(0, 0, 0, .55); }
 @media (max-width: 980px) { .toasts { left: 14px; right: 14px; bottom: calc(86px + env(safe-area-inset-bottom)); align-items: stretch; } .toast { max-width: none; } }

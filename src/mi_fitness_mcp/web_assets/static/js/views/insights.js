@@ -9,8 +9,22 @@ import { mountReport, reportBoard } from './report.js';
 
 const ZONES = [['rest', '低心率段', '低于 60', 'var(--c-oxygen)'], ['light', '轻度', '60 至 99', 'var(--c-body)'], ['moderate', '中等', '100 至 139', 'var(--c-stress)'], ['vigorous', '高强度', '140 以上', 'var(--c-heart)']];
 const GAP_NAMES = { daily_activity: '每日活动', heart_rate: '心率', sleep: '睡眠', spo2: '血氧', stress: '压力' };
-const ui = { goal: 8000, seq: 0, window: 30, annualTheme: 'moonlight' };
+const MAX_STEP_GOAL = 1_000_000;
+const ui = { goal: 8000, seq: 0, window: 30, annualTheme: 'moonlight', annualAbort: null, pendingWin: null };
 const MEASURES = { steps: ['步数', '步'], sleep_minutes: ['睡眠', '分钟'], stress: ['压力', '分'], workout_minutes: ['运动', '分钟'] };
+
+function annualIdentity() {
+  return `${getKey()}|${state.status?.mode || ''}|${state.status?.user_id || ''}`;
+}
+
+function abortAnnualPending() {
+  ui.annualAbort?.abort();
+  ui.annualAbort = null;
+  if (ui.pendingWin && !ui.pendingWin.closed) {
+    try { ui.pendingWin.close(); } catch { /* ignore */ }
+  }
+  ui.pendingWin = null;
+}
 
 function comparisons(res) {
   const d = res.data;
@@ -59,10 +73,15 @@ export default {
   subtitle: () => '与上一周期对比、个人纪录、心率区间、数据缺口',
   range: true,
 
+  cleanup() {
+    abortAnnualPending();
+  },
+
   init(root) {
     root.addEventListener('change', async (e) => {
       if (e.target.id !== 'goal') return;
-      const goal = ui.goal = Math.max(1, Math.round(Number(e.target.value)) || 8000);
+      const rawGoal = Math.round(Number(e.target.value));
+      const goal = ui.goal = Number.isFinite(rawGoal) && rawGoal >= 1 ? Math.min(MAX_STEP_GOAL, rawGoal) : 8000;
       e.target.value = String(goal);
       const seq = ui.seq;
       const res = await get('/api/records', { step_goal: goal }, { cache: false });
@@ -84,10 +103,20 @@ export default {
       const year = input.valueAsNumber;
       const theme = ui.annualTheme = root.querySelector('#annual-theme').value;
       const path = '/api/annual-report/html', params = { year, theme, step_goal: ui.goal };
+      const identity = annualIdentity(), seq = ui.seq;
+      abortAnnualPending();
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      ui.annualAbort = ctrl;
       let win;
       try {
         if (b.hasAttribute('data-annual-save')) {
-          const saved = await downloadFile(path, { ...params, download: 'true' }, `mi-fitness-annual-${year}.html`);
+          const saved = await downloadFile(
+            path,
+            { ...params, download: 'true' },
+            `mi-fitness-annual-${year}.html`,
+            { signal: ctrl?.signal, expectedType: /^text\/html(?:;|$)/i },
+          );
+          if (!root.isConnected || identity !== annualIdentity() || seq !== ui.seq) return;
           if (saved) toast(`已导出 ${year} 年度健康报告离线版`, 'ok', '年度报告');
           return;
         }
@@ -97,19 +126,24 @@ export default {
           toast('请允许打开新标签页，或选择「保存离线版」。', 'warn', '浏览器拦截了预览');
           return;
         }
+        ui.pendingWin = win;
         win.opener = null;
         win.document.title = win.document.body.textContent = `正在生成 ${year} 年度报告…`;
-        const key = getKey(), seq = ui.seq;
-        const file = await blob(path, params);
+        const file = await blob(path, params, { signal: ctrl?.signal });
         if (win.closed) return;
-        if (!root.isConnected || key !== getKey() || seq !== ui.seq) return win.close();
+        if (!root.isConnected || identity !== annualIdentity() || seq !== ui.seq) return win.close();
         if (!/^text\/html(?:;|$)/i.test(file.type)) throw new Error('未收到年度报告页面');
         const url = URL.createObjectURL(file);
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        ui.pendingWin = null;
+        setTimeout(() => URL.revokeObjectURL(url), 600000);
         win.location.replace(url);
       } catch (err) {
         win?.close();
+        if (err?.name === 'AbortError') return;
         toast(err?.message || '生成年度报告失败', 'error', '年度报告');
+      } finally {
+        if (ui.annualAbort === ctrl) ui.annualAbort = null;
+        if (ui.pendingWin === win) ui.pendingWin = null;
       }
     }));
     on(root, 'click', '[data-fill-gap]', (e, b) => busy(b, async () => {
@@ -126,6 +160,7 @@ export default {
   },
 
   async load(root) {
+    abortAnnualPending();
     const seq = ++ui.seq;
     const { start, end } = state.range;
     const [rep, rec, gaps, hr, personal] = await Promise.all([
@@ -146,7 +181,8 @@ export default {
     );
     const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;
 
-    const annualYear = Number(String(end || '').slice(0, 4)) || new Date().getFullYear();
+    const parsedYear = Number(String(end || '').slice(0, 4)) || new Date().getFullYear();
+    const annualYear = Math.min(2100, Math.max(1970, parsedYear));
     root.innerHTML = String(html`
       <section class="card" aria-label="年度健康报告">
         <div class="card-head">
@@ -168,7 +204,7 @@ export default {
       <div class="grid g-2">
         <section class="card" id="records">
           <div class="card-head"><div><h2>个人纪录</h2><p>全部历史数据</p></div>
-            <div class="field" style="width:130px"><label for="goal">步数目标</label><input id="goal" class="input" type="number" min="1" step="500" value="${ui.goal}"></div></div>
+            <div class="field" style="width:130px"><label for="goal">步数目标</label><input id="goal" class="input" type="number" min="1" max="${MAX_STEP_GOAL}" step="500" value="${ui.goal}"></div></div>
           <div id="records-body">${recordsBody(rec)}</div>
         </section>
 

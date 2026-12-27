@@ -261,6 +261,11 @@ async function fetchFile(path, params, { signal } = {}) {
   const init = { headers: keyHeaders(path) };
   if (signal) init.signal = signal;
   const res = await fetch(path + qs(params), init);
+  const serverAssetVer = res.headers?.get?.('X-Asset-Version');
+  if (LOADED_ASSET_VERSION && serverAssetVer && serverAssetVer !== LOADED_ASSET_VERSION) {
+    handleAssetVersionMismatch(serverAssetVer);
+    throw new Error('后端资源已更新，请刷新页面后重试');
+  }
   if (res.status === 401 || (res.status === 403 && !path.startsWith('/api/auth/'))) emitAuth('auth-required');
   if (!res.ok) {
     let detail = '';
@@ -277,7 +282,7 @@ export async function blob(path, params, opts) {
   return (await fetchFile(path, params, opts)).blob();
 }
 
-export async function downloadFile(path, params, filename) {
+export async function downloadFile(path, params, filename, opts = {}) {
   let file;
   if (typeof window.showSaveFilePicker === 'function') {
     try {
@@ -289,7 +294,12 @@ export async function downloadFile(path, params, filename) {
     }
   }
 
-  const res = await fetchFile(path, params);
+  const res = await fetchFile(path, params, opts);
+  const expectedType = opts?.expectedType;
+  const contentType = res.headers?.get?.('Content-Type') || '';
+  if (expectedType && contentType && !expectedType.test(contentType)) {
+    throw new Error('响应文件类型与预期不符');
+  }
   if (file) {
     if (!res.body) throw new Error('导出响应没有可读内容');
     let writable;
