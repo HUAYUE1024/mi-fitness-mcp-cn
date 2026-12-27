@@ -26,7 +26,7 @@
 
 ---
 
-**[v1.0.24](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.24) · SQLite v12** — The **Annual Health Report** turns local records into one offline HTML file with two themes, interactive monthly charts, a 24-hour sleep dial, seasonal comparisons and a 1080×1920 PNG keepsake. Use the CLI, full MCP mode or dashboard. Upgrading from 1.0.11 requires no schema migration, new dependencies or re-sync. Restart MCP and the dashboard after upgrading.
+**[v1.0.25](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.25) · SQLite v12** — This patch corrects annual sleep, workout, heart-rate and SpO2 statistics, fixes authenticated mobile previews and improves read-only Agent prompts. The **Annual Health Report** turns local records into one offline HTML file with two themes, interactive monthly charts, a 24-hour sleep dial, seasonal comparisons and a 1080×1920 PNG keepsake. Use the CLI, full MCP mode or dashboard. Upgrading from 1.0.11 requires no schema migration, new dependencies or re-sync. Restart MCP and the dashboard after upgrading.
 
 <p align="center">
   <img src="docs/images/annual-moonlight.jpg" alt="Annual Health Report — Moonlight Liquid Glass" width="265">
@@ -34,7 +34,7 @@
   <img src="docs/images/annual-persona.jpg" alt="Annual Health Report — Dawn Paper Glass Persona" width="265">
 </p>
 
-Try `uvx --from "mi-fitness-mcp==1.0.24" mi-fitness-mcp annual --demo --year 2026 --open`. Omit `--year 2026` for the current demo year. The current year only covers elapsed days. Initial installation may need network access; the report uses synthetic data and is self-contained. The cover shows days with **any** recorded health dimension, not a health score or complete coverage of every metric. The chapter dock sits at the top on wide screens and near your thumb on phones. Tap a monthly bar or focus the chart and use the arrow keys to see steps and recorded days. A recorded zero is distinct from a gap or a future date. Charts animate as they enter view, without counting through invented values. Use the date slider to explore individual days. Compact mobile layouts and system reduced-motion preferences are supported. Print to PDF or save a PNG at the end. Review exported files before sharing.
+Try `uvx --from "mi-fitness-mcp==1.0.25" mi-fitness-mcp annual --demo --year 2026 --open`. Omit `--year 2026` for the current demo year. The current year only covers elapsed days. Initial installation may need network access; the report uses synthetic data and is self-contained. The cover shows days with **any** recorded health dimension, not a health score or complete coverage of every metric. The chapter dock sits at the top on wide screens and near your thumb on phones. Tap a monthly bar or focus the chart and use the arrow keys to see steps and recorded days. A recorded zero is distinct from a gap or a future date. Charts animate as they enter view, without counting through invented values. Use the date slider to explore individual days. Compact mobile layouts and system reduced-motion preferences are supported. Print to PDF or save a PNG at the end. Review exported files before sharing.
 
 ---
 
@@ -58,7 +58,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14 --json
 
 (Add `--offline` to inspect only the local database without touching the credential store.)
 
-## 30-second demo (v1.0.24)
+## 30-second demo (v1.0.25)
 
 Run `uv run --locked --extra all mi-fitness-mcp dashboard --demo` in this directory. For a morning brief, run `uv run --locked mi-fitness-mcp brief --demo --morning`. First-time dependency installation needs network access, but demo queries use only synthetic data.
 
@@ -128,7 +128,7 @@ Use a private interactive UTF-8/ANSI terminal (SSH: request a TTY). Scan from Se
 Stop earlier processes, back up the database, configuration and vault, then install the package. Follow the key or loopback unlock instructions below. Opening the database for writing upgrades it to schema v12 offline.
 
 ```bash
-uv tool install --force "mi-fitness-mcp[all]==1.0.24"
+uv tool install --force "mi-fitness-mcp[all]==1.0.25"
 mi-fitness-mcp dashboard                # Open http://127.0.0.1:8321 -> Access -> QR Login
 ```
 
