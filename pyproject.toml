@@ -4,9 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mi-fitness-mcp"
-dynamic = ["version"]
+dynamic = ["version", "readme"]
 description = "Local-first Mi Fitness (Xiaomi Band / Watch) MCP server, REST API, CLI & web dashboard"
-readme = "README.md"
 license = "MIT"
 license-files = [
     "LICENSE",
@@ -77,6 +76,9 @@ mi-fitness-mcp = "mi_fitness_mcp.main:main"
 
 [tool.hatch.version]
 path = "src/mi_fitness_mcp/__init__.py"
+
+[tool.hatch.metadata.hooks.custom]
+path = "hatch_build.py"
 
 [tool.hatch.build.hooks.custom]
 path = "hatch_build.py"
