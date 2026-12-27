@@ -41,7 +41,7 @@
 
 **不存在**：遥测(telemetry)、统计(analytics)、Sentry/PostHog/Mixpanel 等上报 SDK、GitHub star 上报、版本检查回传、任何第三方域名。
 
-**浏览器端同样零外链**：Web 仪表盘不引用任何外部 CDN（图表库 `Chart.js` 已完整打包在本地 `web_assets/static/vendor/` 目录内，字体全部使用系统字体栈）——打开页面不会向任何第三方发出请求，断网也能完整渲染。
+**浏览器端与年度报告同样零外链**：Web 仪表盘不引用任何外部 CDN（图表库 `Chart.js` 已完整打包在本地 `web_assets/static/vendor/` 目录内，字体全部使用系统字体栈）；离线单文件年度健康报告与 `1080 × 1920` 纪念海报 PNG 也全部在本地完成渲染与 Canvas 绘制——打开页面与导出海报不会向任何第三方发出请求，断网也能完整使用。
 
 密码和扫码登录复用配置中的随机设备标识。每张二维码票据独享内存 Cookie 和轮询状态，不写入本地库。
 
@@ -54,7 +54,7 @@
 **最小化出站请求头**：发往小米的请求不携带脚本指纹（覆盖默认 `python-httpx/*` User-Agent 为浏览器 UA，与 Cookie 登录来源一致），请求体只含协议必需字段。可用以下命令自行复核：
 
 ```bash
-grep -rnE 'https?://' --include='*.py' src/ | grep -vE '127\.0\.0\.1|\{browse_host\}'  # 应只见 *.xiaomi.com / *.io.mi.com
+grep -rnE 'https?://' --include='*.py' src/ | grep -vE '127\.0\.0\.1|\{browse_host\}|fitness\.example\.org|MI_FITNESS_PUBLIC_ORIGIN'  # 应只见 *.xiaomi.com / *.io.mi.com（security.py 中含 3 行反代配置校验正则与示例提示）
 grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sdk|posthog|mixpanel)([.,[:space:]]|$)' --include='*.py' src/  # 应无结果
 ```
 
@@ -88,13 +88,13 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 ### Personal Agent 的授权范围
 
 - `serve --agent` 默认 6 个只读工具，不载入云端令牌。1.0.3 发现工具时不打开健康库；查询连接和变更观察连接均以只读模式打开，不创建或升级数据库，不清理 WAL。全局注册会让其他项目也能调用这些查询。偏离提醒根据本地有效日及前 30 天基线计算，无推送。摘要包含时间、覆盖、最近记录日及过期标记；短文本仍含统计值。网页只在用户点击后把选中指标及可选的上期数据复制到剪贴板。发给第三方即分享这些信息。
-- `--agent --allow-recent-sync` 额外授权本地宿主调用 `sync_recent`。调用时才读取默认账号凭据并复核账号、数据库与区域，访问上列小米云接口，写入本地同步数据。含当天最多 7 天，SQLite 分开记录账号成功和失败时间，跨进程成功间隔一小时，失败冷却 60 秒。超限时遵守 `retry_after_seconds`。上游长时间限流还会在当前进程暂存该账号的冷却截止时间（最多 300 秒），不含口令。工具不返回令牌、账号或云端错误正文，不修改登录设置。该选项并非每次弹窗确认；只向可信客户端开放。
+- `--agent --allow-recent-sync` 额外授权本地宿主调用 `sync_recent`。调用时才读取默认账号凭据并复核账号、数据库与区域，访问上列小米云接口，写入本地同步数据。含当天最多 7 天，SQLite 分开记录账号成功和失败时间，跨进程成功间隔一小时，失败冷却 60 秒。超限时遵守 `retry_after_seconds`；单次调用最多阻塞等待 300 秒，更长的上游 `Retry-After` 冷却截止时间会在当前进程内保持并由 `sync_recent` 持久化写入 SQLite 跨重启生效（上限 30 天并标注 `retry_after_truncated=true`），不含口令。工具不返回令牌、账号或云端错误正文，不修改登录设置。该选项并非每次弹窗确认；只向可信客户端开放。
 
 ## 5. 如何自行验证
 
 1. **断网测试**：拔网线后所有查询端点、`/api/export`、Web 仪表盘图表照常工作（同步/扫码会失败，属预期）——证明查询链路纯本地。
 2. **抓包**：`netstat`/Wireshark 观察进程外联，目标应只有 `*.xiaomi.com` / `*.io.mi.com`。
-3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py`、`auth/password_login.py` 与 `api/_auth.py`（扫码）。
+3. **代码审计**：第 2 节的两条 grep 命令；全部网络代码集中在 `adapters/mi_fitness_cloud.py`、`auth/password_login.py`、`auth/qr_login.py`、`auth/terminal_qr.py` 与 `api/_auth.py`（扫码）。
 4. **仓库审计**：`git ls-files | grep -iE "\.db|\.sqlite|config\.json|\.env$"` 应无结果。
 
 ## 6. 明确不做的事

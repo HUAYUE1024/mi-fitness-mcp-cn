@@ -47,13 +47,13 @@ src/mi_fitness_mcp/
     ├── templates/       # CSP-strict HTML shell
     └── static/
         ├── vendor/      # Locally vendored Chart.js 4.x (MIT, zero CDN)
-        ├── js/          # ES Modules: lib/ (api, charts, dom, format, ui) + views/ (7 pages)
+        ├── js/          # ES Modules: lib/ (api, charts, dom, format, ui) + views/ (7 nav pages, 8 modules incl. report.js)
         └── css/         # Design tokens, responsive layout, component & chart styles
 ```
 
-## MCP Tools Reference (25 Full Tools + Optional `sync_recent`)
+## MCP Tools & Prompts Reference (25 Full Tools + Optional `sync_recent`, 5 Prompts)
 
-Full mode exposes **25 tools** (including `get_annual_report`; `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool, 26 registered in total; 14 tools return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
+Full mode exposes **25 tools** (**13** return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`, including `get_annual_report`); `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool (**26** registered / **14** structured in total). Both full mode and `--agent` expose **5 built-in MCP Prompts**: `morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, and `annual_review` (in `--agent` mode, `annual_review` adapts to `get_period_report` + monthly `query_metric_series` without writing files). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
 
 | Category | Tool Name | Purpose |
 |---|---|---|
@@ -95,11 +95,11 @@ See [.env.example](../.env.example) for the full list:
 - `MI_FITNESS_QUERY_TIMEOUT_SECONDS` (default `30`, `0` = disabled): Per-call MCP query timeout guard.
 - `MI_FITNESS_SECRET_KEY` / `MI_FITNESS_SECRET_KEY_FILE`: Master passphrase for the AES-256-GCM encrypted vault on headless Linux/Docker.
 
-`api_keys.key` is a revocable local API credential, stored in SQLite (mode `0600` for new databases on Unix-like systems). It does not contain the Xiaomi `passToken`.
+`api_keys.key` stores only a **16-character display prefix plus SHA-256 digest** of each revocable local API credential in SQLite (mode `0600` for new databases on Unix-like systems); raw bearer keys and Xiaomi `passToken` secrets are never stored in plaintext in SQLite.
 
 ### Custom storage and sync cursors
 
-Implement `upsert_with_cursor(data_type, records, user_id, last_record_ts)` to commit the whole chunk and its cursor in one transaction, as the built-in SQLite store does. Without it, the compatibility path writes records and then updates the cursor in a separate operation. An interruption between them can leave stored rows ahead of the checkpoint and cause the next sync to replay that chunk; atomic rollback of both writes is not available on that path. Implement idempotent upserts even when transactions are supported.
+Implement `upsert_with_cursor(data_type, records, user_id, last_record_ts, *, completed=..., clear_failures=...)` to commit the whole chunk and its cursor in one transaction, as the built-in SQLite store does. Without it, the compatibility path writes records and then updates the cursor in a separate operation. An interruption between them can leave stored rows ahead of the checkpoint and cause the next sync to replay that chunk; atomic rollback of both writes is not available on that path. Implement idempotent upserts even when transactions are supported.
 
 For an outbound dependency audit, use the commands in [PRIVACY.md](PRIVACY.md). They check network URLs and telemetry imports without counting the loopback dashboard URL or the local analytics service.
 

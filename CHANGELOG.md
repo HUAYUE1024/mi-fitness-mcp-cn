@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.0.26（安全加固、年报边界修复与双语文档焕新，2026-12-27）
+
+- **导出路径安全与防穿透（P0/P1）**：MCP `get_annual_report(save_html=true)` 导出目录严格限定在本机 `<data_dir>/reports/` 内，拒绝目录穿越（`..`）、越界绝对路径及 Windows UNC/网络设备路径（防止 SMB 外联）；`export_annual_html` 与默认导出路径统一拦截活软链、悬空软链与软链父目录，写入后 `fsync` 并复用 Windows 原子替换重试，POSIX 下 `reports/` 权限收紧为 `0700`。
+- **年报数据边界与非 UTC 夏令时修复**：
+  - `resolve_target_year()` 截断至本机今天并透传 `force_refresh`，避免跨时区或时钟超前记录导致跳过当年与去年。
+  - `demo.py` 改用 UTC 真实耗时推进睡眠、运动与异常事件起止时刻，修复非 UTC 时区夏令时切换日睡眠跨度偏差、当日未来醒来过滤及向西切时区重复重建演示库。
+  - 活动、运动与体重查询补齐 `_valid_iso_day()` 校验，避免旧库非法日期行触发 `ValueError`；`step_goal` 全端统一上限 `1,000,000` 防止超大整数溢出 `OverflowError`。
+  - 统一 `companion_days` 与有效维度集合，零步数据不再生成「步数最多 · 0 步」里程碑或错误人格依据；修复 `format_annual_terminal()` 最晚合眼仍显示醒来日的问题；收紧「深海好眠家」与「逐晨行者」人格评分门槛，杜绝短睡/晚起矛盾标签。
+- **前端、API 与 CLI 稳定性**：
+  - MCP `get_annual_report(save_html=true)` 与其他非缓存同步查询统一卸载至 `_query_pool` 并受查询超时保护；`GET /api/annual-report/html` 接入异步 Singleflight 合并与查询超时；窄权限 API Key 优先在参数校验前返回 `403`。
+  - `_static_version_and_sig()` 纳入年报内联脚本摘要，`api.js` `fetchFile()` 补齐 `X-Asset-Version` 校验，避免服务端升级后已开仪表盘页打开年报预览触发静默 CSP 拦截；`insights.js` 补齐 `AbortController`、`cleanup()` 与会话 Cookie 身份切换拦截，`app.js` 任意模式或账号切换均刷新相关视图；`access.js` 更新为 25 工具 / 5 Prompt 并补列 `/api/annual-report`。
+  - 年报浅色主题（`paper`）与打印模式自动加深人格强调色提升对比度；Canvas 海报实现全部 8 枚几何徽章、全文本 `maxWidth` 裁切防溢出、奇数指标卡居中与稀疏维兜底指标；MCP `summary` 去除重复的 `activity.seasons`。
+  - CLI `annual` 捕获延迟打开时的 `DatabaseNotReadyError` 与导出 `OSError`、无头环境安全降级 `webbrowser.open_new_tab`、非交互模式启用 `WEB_CREDENTIALS` 并清理凭据缓存。
+- **双语 README 焕新与 PyPI 相对链接改写**：重构中英文 [README.md](README.md) 与 [README.en.md](README.en.md)，同步修正 [SECURITY.md](SECURITY.md)、[docs/PRIVACY.md](docs/PRIVACY.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，刷新 `v1.0.25+` 实景图与 `demo.gif`；在 `hatch_build.py` 中新增元数据钩子，打包 PyPI 分发元数据自动将相对图片与文档路径转为绝对 GitHub URL。
+- 无新增依赖或 SQLite 迁移（沿用 SQLite v12），无需重新同步。
+
 ## 1.0.25（年报可信统计与移动端修复，2026-12-27）
 
 - 修正年报：保留真实零步；按醒来日去重主睡眠，不把小睡计为最长一夜；分期显示实际时长覆盖，季度均值不再对月均值二次取整。心率和实测静息心率分别给出证据，修复只有普通心率时错误的体重卡片。统一年报与区间报告的血氧样本权重、心率舍入、活动距离和体重精度，跨时区称重按实际时刻排序。
