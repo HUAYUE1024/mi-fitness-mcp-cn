@@ -19,6 +19,7 @@ from mi_fitness_mcp.services._async import _finish_worker_on_cancel
 from mi_fitness_mcp.services.analytics import AnalyticsService
 from mi_fitness_mcp.services.export import EXPORT_SOURCES, SAMPLE_BATCH, _to_csv
 from mi_fitness_mcp.services.query_service import (
+    ACTIVITY_SAMPLE_GRANULARITIES,
     AGGREGATIONS,
     GRANULARITIES,
     RAW_SAMPLE_COLUMNS,
@@ -115,6 +116,58 @@ async def get_summary(request: Request, start_date: Date, end_date: Date) -> Res
         {"start_date": start_date, "end_date": end_date},
         end_date,
         lambda qs: _listing(qs.get_daily_summaries(start_date, end_date)),
+    )
+
+
+@router.get("/api/activity-samples")
+async def get_activity_samples(
+    request: Request,
+    start_date: Date,
+    end_date: Date,
+    granularity: str = "30m",
+    limit: int | None = None,
+    cursor: str | None = None,
+) -> Response:
+    """日内步数、距离与活动热量明细（支持 30m、hour、minute 三种粒度；minute 支持游标分页）。"""
+    if granularity not in ACTIVITY_SAMPLE_GRANULARITIES:
+        raise HTTPException(
+            status_code=400, detail=f"granularity 必须是 {list(ACTIVITY_SAMPLE_GRANULARITIES)} 之一"
+        )
+    contexts.require_key_scopes(request, "read:daily_activity", allow_read_all=True)
+    checked_limit = _check_limit(limit)
+
+    def compute(qs: AnalyticsService) -> dict[str, Any]:
+        page = qs.get_activity_samples(
+            start_date, end_date, granularity=granularity, limit=checked_limit, cursor=cursor
+        )
+        return {
+            "status": "ok",
+            "granularity": page["granularity"],
+            "unit": page["unit"],
+            "count": page["count"],
+            "has_more": page["has_more"],
+            "truncated": page["truncated"],
+            "next_cursor": page["next_cursor"],
+            **(
+                {"total_available": page["total_available"]}
+                if "total_available" in page
+                else {}
+            ),
+            "data": page["items"],
+        }
+
+    return await _cached_json(
+        request,
+        "activity_samples",
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "granularity": granularity,
+            "limit": checked_limit,
+            "cursor": cursor,
+        },
+        end_date,
+        compute,
     )
 
 
@@ -379,12 +432,13 @@ async def get_sleep_summary(
     include_timeline: bool = False,
 ) -> Response:
     contexts.require_key_scopes(request, "read:sleep", allow_read_all=True)
+    effective_daily = include_daily or include_timeline
     return await _cached_json(
         request,
         "sleep_summary",
-        {"start_date": start_date, "end_date": end_date, "include_daily": include_daily, "include_timeline": include_timeline},
+        {"start_date": start_date, "end_date": end_date, "include_daily": effective_daily, "include_timeline": include_timeline},
         end_date,
-        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date, include_daily=include_daily, include_timeline=include_timeline)},
+        lambda qs: {"status": "ok", "data": qs.get_sleep_summary(start_date, end_date, include_daily=effective_daily, include_timeline=include_timeline)},
     )
 
 
@@ -628,7 +682,7 @@ async def export_data(
         raise HTTPException(status_code=400, detail=f"data_type 必须是 {sorted(EXPORT_SOURCES)} 之一")
     if format not in ("json", "csv"):
         raise HTTPException(status_code=400, detail="format 必须是 json 或 csv")
-    contexts.require_key_scopes(request, f"read:{data_type}", allow_read_all=True)
+    contexts.require_key_scopes(request, contexts.scope_for_data_type(data_type), allow_read_all=True)
     ctx = await contexts._resolve_context_async(request)
     qs = ctx.query_service
     if qs is None:

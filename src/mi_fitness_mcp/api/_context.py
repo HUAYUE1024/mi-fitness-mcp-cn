@@ -319,6 +319,13 @@ def require_report_scopes(
         raise HTTPException(status_code=403, detail="API Key 权限不足，缺少请求指标对应的只读权限")
 
 
+_SCOPE_DATA_TYPE_ALIAS: dict[str, str] = {"activity_samples": "daily_activity"}
+
+
+def scope_for_data_type(data_type: str) -> str:
+    return f"read:{_SCOPE_DATA_TYPE_ALIAS.get(data_type, data_type)}"
+
+
 def require_data_types_scopes(request: Request, data_types: list[str] | None, fallback_types: tuple[str, ...]) -> None:
     row = getattr(request.state, "_api_key_row", None)
     if row is None:
@@ -327,7 +334,7 @@ def require_data_types_scopes(request: Request, data_types: list[str] | None, fa
     if "read" in scopes:
         return
     wanted = list(fallback_types) if data_types is None else data_types
-    needed = [f"read:{dt}" for dt in wanted]
+    needed = list(dict.fromkeys(scope_for_data_type(dt) for dt in wanted))
     missing = [s for s in needed if s not in scopes]
     if missing:
         raise HTTPException(status_code=403, detail=f"API Key 权限不足，缺少 scope: {', '.join(missing)}")
@@ -879,11 +886,7 @@ def _resolve_context(request: Request) -> UserContext:
             if should_touch:
                 touched[identifier] = now_mono
         if should_touch:
-            with state.db._write_connection() as conn:
-                conn.execute(
-                    "UPDATE api_keys SET last_used_at = ? WHERE key = ? AND revoked = 0",
-                    (datetime.now(UTC).isoformat(), identifier),
-                )
+            state.db.touch_api_key_last_used(identifier, datetime.now(UTC).isoformat())
     if ctx is None or ctx.query_service is None:
         raise HTTPException(status_code=503, detail="Server not configured")
     return ctx

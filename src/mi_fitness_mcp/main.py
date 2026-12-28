@@ -1254,7 +1254,7 @@ def build_parser() -> argparse.ArgumentParser:
     database.set_defaults(func=cmd_database)
 
     export = sub.add_parser("export", help="导出本地数据为 CSV / JSON")
-    export.add_argument("--type", required=True, choices=list(DATA_TYPES), help="数据类型")
+    export.add_argument("--type", required=True, choices=[*DATA_TYPES, "activity_samples"], help="数据类型")
     export.add_argument("--format", choices=["csv", "json"], default="csv")
     export.add_argument("-o", "--output", help="输出文件，省略则打印到标准输出")
     export.add_argument("--start-date", help="开始日期，默认 30 天前")

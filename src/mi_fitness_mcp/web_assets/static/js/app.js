@@ -119,9 +119,9 @@ function renderTools(view) {
 
 let calendarRefreshing = false;
 
-function refreshCalendar() {
+function refreshCalendar(force = false) {
   const { preset, end } = state.range;
-  if (document.hidden || preset === 'custom' || end === todayStr()) return;
+  if ((!force && document.hidden) || preset === 'custom' || end === todayStr()) return;
   clearCache();
   // Login and sync own their in-flight forms; only date-driven views need to reload.
   calendarRefreshing = true;
@@ -136,6 +136,7 @@ let booted = false;
 
 async function paintStatus() {
   const seq = ++statusSeq;
+  const reqKey = getKey();
   const res = await get('/api/status', { deep: false }).catch(() => ({
     ok: false, status: 0, data: null, error: '无法读取连接状态',
   }));
@@ -143,10 +144,15 @@ async function paintStatus() {
   const previousMode = state.status?.mode;
   const previousUserId = state.status?.user_id;
   state.status = res.data;
+  state.statusOk = Boolean(res.ok);
+  state.statusStatus = res.status;
+  state.statusError = res.error;
+  state.statusKey = reqKey;
+  state.statusAt = Date.now();
   const s = res.data || {};
   if (s.timezone) {
     setReportingZone(s.timezone);
-    refreshCalendar();
+    refreshCalendar(true);
   }
   const box = $('#source');
   if (!box) return;
@@ -306,5 +312,6 @@ function bind() {
 
 renderShell();
 bind();
-// Resolve the server calendar before issuing the first relative-range request.
+// Preload the active view chunk in parallel while resolving the server calendar.
+void loadViewModule(routeId()).catch(() => {});
 void unlockFromFragment().then(paintStatus).then(() => { booted = true; return route(); });

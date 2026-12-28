@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import statistics
 from collections.abc import Callable, Iterable
-from datetime import date
+from datetime import date, timedelta
 from typing import TYPE_CHECKING, Any
 
 from mi_fitness_mcp import __version__, build_commit
@@ -22,6 +22,7 @@ from mi_fitness_mcp.constants import (
 )
 from mi_fitness_mcp.reporting import local_today_str
 from mi_fitness_mcp.services.query_service import (
+    ACTIVITY_SAMPLE_GRANULARITIES,
     BODY_MEASUREMENT_FIELDS,
     HEART_RATE_SAMPLE_TYPES,
     RAW_SAMPLE_COLUMNS,
@@ -68,6 +69,9 @@ FORCE_REFRESH = {
     }
 }
 _DETAIL_LEVELS = ("summary", "compact", "full")
+_ACTIVITY_SAMPLE_FIELDS = (
+    "date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal", "sample_minutes",
+)
 _DAILY_SUMMARY_FIELDS = ("date", "steps", "distance_m", "active_kcal", "total_kcal", "floors", "active_minutes")
 _SLEEP_FIELDS = (
     "sleep_id", "start_at", "end_at", "duration_minutes", "time_asleep_minutes",
@@ -370,6 +374,82 @@ def register_query_tools(
         return _ok({**result, "series": series})
 
     @tool(
+        "query_activity_samples",
+        "Intraday steps, distance, and active calories at 30-minute, hourly, or 1-minute resolution "
+        "(deduplicated across phone and band sources). Prefer granularity='30m' or 'hour' for compact "
+        "intraday profiles; use granularity='minute' with cursor pagination for raw minute samples.",
+        {
+            **RANGE,
+            "granularity": {
+                "type": "string",
+                "enum": list(ACTIVITY_SAMPLE_GRANULARITIES),
+                "default": "30m",
+                "description": "Bucket resolution: 30m (default), hour, or minute",
+            },
+            **LIMIT,
+            **CURSOR,
+            "fields": {
+                "type": "array",
+                "items": {"type": "string", "enum": list(_ACTIVITY_SAMPLE_FIELDS)},
+                "description": "Optional field subset",
+            },
+            **FORCE_REFRESH,
+        },
+        ("start_date", "end_date"),
+    )
+    def _handle_query_activity_samples(arguments: dict) -> dict:
+        qs = _need_query()
+        granularity = _strict_enum(
+            arguments.get("granularity"), "granularity", ACTIVITY_SAMPLE_GRANULARITIES, default="30m"
+        )
+        fields = _parse_fields(arguments.get("fields"), _ACTIVITY_SAMPLE_FIELDS)
+        force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
+        start, end = arguments["start_date"], arguments["end_date"]
+        if granularity == "minute":
+            body = _pack_sample_page(
+                qs,
+                "activity_samples",
+                "samples",
+                start,
+                end,
+                where=None,
+                raw_limit=arguments.get("limit"),
+                cursor=arguments.get("cursor"),
+                fields=fields,
+                force_refresh=force,
+                default_sample_limit=default_sample_limit,
+                hint="More minute samples exist. Pass next_cursor to continue paging or use granularity='30m' or 'hour'.",
+            )
+            return _ok({
+                "granularity": "minute",
+                "start_date": start,
+                "end_date": end,
+                "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
+                **body,
+            })
+        if arguments.get("cursor") is not None:
+            raise ValueError("cursor pagination is only supported when granularity='minute'")
+        limit = _strict_int(arguments.get("limit"), "limit", minimum=0, maximum=MAX_SQLITE_LIMIT)
+        page = qs.get_activity_samples(
+            start, end, granularity=granularity, limit=limit, force_refresh=force
+        )
+        items = _project_rows(page["items"], fields)
+        out: dict[str, Any] = {
+            "granularity": granularity,
+            "start_date": start,
+            "end_date": end,
+            "unit": page["unit"],
+            "buckets": items,
+            "count": page["count"],
+            "has_more": page["has_more"],
+        }
+        if page["has_more"]:
+            out["truncated"] = True
+            out["limit_applied"] = limit
+            out["total_available"] = page["total_available"]
+        return _ok(out)
+
+    @tool(
         "query_heart_rate",
         "Raw heart rate samples with cursor pagination (prefer get_heart_rate_summary for stats).",
         {
@@ -507,7 +587,7 @@ def register_query_tools(
                     "unknown_count": summary.get("unknown_count", 0),
                     "overlap_excluded": summary.get("total_overlap_excluded", 0),
                     "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
-                    "count": int(summary.get("session_count", 0)),
+                    "count": int(summary.get("total_session_count", 0)),
                 })
             if start <= end:
                 pad_start, pad_end = qs._sleep_padded_bounds(start, end)
@@ -962,31 +1042,39 @@ def register_query_tools(
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         include_daily = _strict_bool(arguments.get("include_daily"), "include_daily", default=False)
         include_timeline = _strict_bool(arguments.get("include_timeline"), "include_timeline", default=False)
+        effective_daily = include_daily or include_timeline
         start, end = arguments["start_date"], arguments["end_date"]
-        summary = dict(qs.get_sleep_summary(start, end, force_refresh=force, include_daily=True, include_timeline=include_timeline))
-        daily = summary.get("daily") or []
-        daily_total = summary.get("daily_total") or []
-        if not include_daily:
-            summary.pop("daily", None)
-            summary.pop("daily_total", None)
-            summary.pop("daily_breakdown", None)
-        days = [
-            p["date"]
-            for p in daily
-            if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
-        ]
-        total_days = [
-            p["date"]
-            for p in daily_total
-            if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
-        ]
+        summary = dict(
+            qs.get_sleep_summary(
+                start, end, force_refresh=force, include_daily=effective_daily, include_timeline=include_timeline
+            )
+        )
         span_days = max(1, (date.fromisoformat(end) - date.fromisoformat(start)).days + 1)
-        observed = len(days) if days else min(int(summary.get("nights") or 0), span_days)
-        ev = metric_evidence(start, end, "min/night", observed, days[-1] if days else None)
+        observed = min(int(summary.get("nights") or 0), span_days)
+        main_through = summary.get("main_data_through")
+        if main_through is None and effective_daily:
+            daily = summary.get("daily") or []
+            days = [
+                p["date"]
+                for p in daily
+                if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
+            ]
+            main_through = days[-1] if days else None
+        ev = metric_evidence(start, end, "min/night", observed, main_through)
         for k in ("stage_nights", "overlap_excluded", "aggregation", "wake_date_basis", "total_overlap_excluded", "overlap_uncertain_days", "stage_coverage_ratio", "nap_count", "unknown_count"):
             if k in summary:
                 ev[k] = summary[k]
-        ev_total = metric_evidence(start, end, "min/day", len(total_days), total_days[-1] if total_days else None)
+        total_observed = min(int(summary.get("total_sleep_days") or 0), span_days)
+        total_through = summary.get("total_data_through")
+        if total_through is None and effective_daily:
+            daily_total = summary.get("daily_total") or []
+            total_days = [
+                p["date"]
+                for p in daily_total
+                if isinstance(p, dict) and isinstance(p.get("date"), str) and start <= p["date"] <= end
+            ]
+            total_through = total_days[-1] if total_days else None
+        ev_total = metric_evidence(start, end, "min/day", total_observed, total_through)
         ev_total.update(
             aggregation="sum_all_sleep_net_by_wake_date",
             sleep_scope="total",
@@ -1109,6 +1197,13 @@ def register_query_tools(
         evidence: dict[str, Any] = {}
         for g in gaps:
             dt = g["data_type"]
-            days = qs._valid_days_in_range(dt, start, end) if hasattr(qs, "_valid_days_in_range") and g["days_with_data"] else []
-            evidence[dt] = metric_evidence(start, end, "days", g["days_with_data"], days[-1] if days else None)
+            if g["days_with_data"]:
+                last_gap = g["gaps"][-1] if g["gaps"] else None
+                if last_gap and last_gap["end_date"] == end:
+                    data_through = (date.fromisoformat(last_gap["start_date"]) - timedelta(days=1)).isoformat()
+                else:
+                    data_through = end
+            else:
+                data_through = None
+            evidence[dt] = metric_evidence(start, end, "days", g["days_with_data"], data_through)
         return _ok({"gaps": gaps, "evidence": evidence})

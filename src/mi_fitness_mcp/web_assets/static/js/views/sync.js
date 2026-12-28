@@ -125,6 +125,7 @@ export default {
         const hadWrites = succeeded || completed.records_added > 0 || completed.records_updated > 0;
         if (hadWrites) {
           clearCache();
+          state.statusAt = 0;
           if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
             document.dispatchEvent?.(new CustomEvent('sync-completed'));
           }
@@ -220,7 +221,12 @@ export default {
     ui.key = key;
     const remembered = readJobId();
     if (!ui.job && remembered) ui.job = { id: remembered, status: 'queued' };
-    const [st, cov] = await Promise.all([get('/api/status', { deep: false }), get('/api/coverage')]);
+    const freshStatus = state.status && state.statusOk && state.statusKey === key
+      && typeof state.statusAt === 'number' && (Date.now() - state.statusAt) < 5000;
+    const statusPromise = freshStatus
+      ? Promise.resolve({ ok: true, status: state.statusStatus || 200, data: state.status, error: null })
+      : get('/api/status', { deep: false });
+    const [st, cov] = await Promise.all([statusPromise, get('/api/coverage')]);
     if (!root.isConnected || seq !== ui.seq || key !== getKey()) return;
     const s = st.data || {}, c = cov.ok ? cov.data : [];
     if (s.timezone) setReportingZone(s.timezone);

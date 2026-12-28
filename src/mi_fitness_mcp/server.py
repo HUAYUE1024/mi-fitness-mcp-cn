@@ -699,6 +699,7 @@ _CACHEABLE_TOOLS = frozenset(
     {
         "get_daily_summary",
         "query_metric_series",
+        "query_activity_samples",
         "query_heart_rate",
         "query_body_measurements",
         "query_sleep",
@@ -1203,7 +1204,11 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
                 if when.tzinfo is None:
                     when = when.replace(tzinfo=UTC)
                 last_sync = when if last_sync is None or when > last_sync else last_sync
-        if hasattr(db, "get_data_coverage"):
+        if hasattr(db, "latest_dates"):
+            with suppress(Exception):
+                dates = [d for d in db.latest_dates(local_uid).values() if d]
+                local_data_through = max(dates) if dates else None
+        elif hasattr(db, "get_data_coverage"):
             with suppress(Exception):
                 cov = db.get_data_coverage(local_uid)
                 dates = [c["last_date"] for c in cov if c.get("last_date")]

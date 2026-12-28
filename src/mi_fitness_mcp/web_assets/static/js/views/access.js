@@ -7,9 +7,10 @@ import { state } from '../state.js';
 
 const ENDPOINTS = [
   ['GET', '/api/overview', '某天的健康快照'], ['GET', '/api/report', '区间报告，对比上一周期'], ['GET', '/api/annual-report', '年度健康报告与专属人格'],
-  ['GET', '/api/metric-series', '16 个指标的时间序列'], ['GET', '/api/sleep-summary', '睡眠规律与分期占比'], ['GET', '/api/heart-rate-summary', '逐日心率与区间分布'],
-  ['GET', '/api/records', '个人纪录与连续达标'], ['GET', '/api/gaps', '缺数据的日期'], ['GET', '/api/export', '导出 CSV / JSON'],
-  ['POST', '/api/sync', '同步（可后台运行）'], ['POST', '/api/auth/token-login', 'userId + passToken 验证并直接登录'], ['POST', '/api/auth/login', '小米账号密码登录'],
+  ['GET', '/api/metric-series', '16 个指标的时间序列'], ['GET', '/api/activity-samples', '分钟 / 30 分钟 / 小时步数与热量明细'], ['GET', '/api/sleep-summary', '睡眠规律与分期占比'],
+  ['GET', '/api/heart-rate-summary', '逐日心率与区间分布'], ['GET', '/api/records', '个人纪录与连续达标'], ['GET', '/api/gaps', '缺数据的日期'],
+  ['GET', '/api/export', '导出 CSV / JSON'], ['POST', '/api/sync', '同步（可后台运行）'], ['POST', '/api/auth/token-login', 'userId + passToken 验证并直接登录'],
+  ['POST', '/api/auth/login', '小米账号密码登录'],
 ];
 const ui = {
   loginRun: 0, tokenLoginRun: 0, qr: null, timer: null, tick: null, qrUrl: null, qrToken: null, qrAbort: null, qrRun: 0, seq: 0,
@@ -87,7 +88,7 @@ function mcpWorkbenchMarkup() {
     : brief ? '本地只读，不联网。请先在本机完成同步。'
     : ui.mcpAgent
       ? (ui.mcpSync ? '只读个人 Agent + 显式授权的近期 1-7 天同步（每小时最多 1 次）。' : '推荐：6 个只读本地工具，不加载云端凭据，直接只读打开本地 SQLite。')
-      : '完整 25 工具模式：包含全部查询、分析、年度报告导出与云端同步工具。';
+      : '完整 26 工具模式：包含全部查询（含日内活动明细）、分析、年度报告导出与云端同步工具。';
   return html`<section class="card" id="mcp-workbench">
     <div class="card-head">
       <div><h2>一键接入 AI 客户端</h2><p>能启动本地进程用 MCP；只能运行命令用 CLI 简报。</p></div>

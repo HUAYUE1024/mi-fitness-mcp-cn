@@ -80,7 +80,7 @@ function baseline(personal, o) {
   </section>`;
 }
 
-function primeTrendCache(start, end, series, evidence, totalSleepSeries) {
+function primeTrendCache(start, end, series, evidence, totalSleepSeries, totalSleepEvidence) {
   if (!series || !evidence) return;
   for (const key of Object.keys(METRICS)) {
     const pts = series[key];
@@ -91,8 +91,9 @@ function primeTrendCache(start, end, series, evidence, totalSleepSeries) {
       ok: true, status: 200, error: null, method: 'GET', path: '/api/metric-series', ms: 0, raw, data: pts,
     });
   }
-  if (Array.isArray(totalSleepSeries) && evidence.total_sleep_minutes) {
-    const raw = { status: 'ok', count: totalSleepSeries.length, data: totalSleepSeries, evidence: { total_sleep_minutes: evidence.total_sleep_minutes } };
+  const totalEv = totalSleepEvidence || evidence.total_sleep_minutes;
+  if (Array.isArray(totalSleepSeries) && totalEv) {
+    const raw = { status: 'ok', count: totalSleepSeries.length, data: totalSleepSeries, evidence: { total_sleep_minutes: totalEv } };
     seedCache('/api/metric-series', { metric: 'total_sleep_minutes', granularity: 'day', aggregation: null, start_date: start, end_date: end }, {
       ok: true, status: 200, error: null, method: 'GET', path: '/api/metric-series', ms: 0, raw, data: totalSleepSeries,
     });
@@ -127,13 +128,22 @@ export default {
       root.innerHTML = String(html`<section class="card">${empty('无法读取数据', res.error, 'alert')}</section>`);
       return;
     }
-    const { overview: o, report, series, evidence, personal, total_sleep_series: totalSleepSeries } = res.data;
-    primeTrendCache(start, end, series, evidence, totalSleepSeries);
+    const {
+      overview: o,
+      report,
+      series,
+      evidence,
+      personal,
+      total_sleep_series: totalSleepSeries,
+      total_sleep_evidence: totalSleepEvidence,
+    } = res.data;
+    primeTrendCache(start, end, series, evidence, totalSleepSeries, totalSleepEvidence);
     const t = o.today, night = o.sleep_last_night, sleepDay = o.sleep_summary;
     const sleepTotalMin = sleepDay?.has_sleep ? sleepDay.total_sleep_minutes : night?.time_asleep_minutes;
     const sleepDetailParts = [];
     if (sleepDay?.has_sleep) {
-      if (night) sleepDetailParts.push(`主睡眠 ${duration(night.time_asleep_minutes)}`);
+      if (sleepDay.main_sleep_minutes != null) sleepDetailParts.push(`主睡眠 ${duration(sleepDay.main_sleep_minutes)}`);
+      else if (night) sleepDetailParts.push(`主睡眠 ${duration(night.time_asleep_minutes)}`);
       else sleepDetailParts.push('无主睡眠');
       if (sleepDay.nap_sleep_minutes) sleepDetailParts.push(`小睡 ${duration(sleepDay.nap_sleep_minutes)}`);
       if (sleepDay.unknown_sleep_minutes) sleepDetailParts.push(`未知 ${duration(sleepDay.unknown_sleep_minutes)}`);
