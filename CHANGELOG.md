@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.1（日内活动稳定性、全粒度有界分页与复审边界修复，2026-12-28）
+
+**从 1.1.0 升级**：沿用 **SQLite v13**，无表结构迁移、无新增依赖；如为既往日期曾遇到步数/热量单流混算、夏令时回拨日或无步数纯距离记录，按需对相应日期重同步 `daily_activity` 即可自动修正。
+
+- **日内活动数据守恒与边界修复**：
+  - **日汇与日内热量严格守恒**：当某日已存在独立卡路里流（`calories_source='calories'`）而后续仅同步步数流时，新写入步数分钟不再混入步数内嵌热量，并在同一事务内对齐 `daily_activity.active_kcal` 与 `SUM(activity_samples.active_kcal)`。
+  - **纯距离记录保护**：区分活动流存在与步数存在，修复仅有 `distance`（无 `steps`）的步数流 payload 未落盘日内样本的问题；后续纯热量流补传时保护已有距离观测（同时保留 `daily_activity.distance_m` 与 `activity_samples` 中的距离行）。
+  - **夏令时回拨与跨偏移一致性**：30 分钟多设备去重改用物理 UTC 桶起始时刻，防止回拨重叠半小时内不同设备被误合并；同一物理秒在单批响应中携带冲突本地偏移（如 `UTC` 与 `+08:00`）时，先确定性归属至单一本地日期再写入，杜绝跨日双算与 `(user_id, id)` 主键冲突。
+  - **无抖动差量 Upsert**：`upsert_activity_bundle` 改为按日差量清理失效 ID 并执行带 `IS NOT` 守卫的 `ON CONFLICT DO UPDATE`，相同数据重同步不再批量 `DELETE + INSERT`，保持 `rowid` 稳定与零写放大。
+- **全粒度 DST 时序、有界分页与 1,469 天内存治理**：
+  - **按日索引推进 + 全粒度游标**：`Database.activity_samples_page()` 对 `minute`、`30m`、`hour` 三种粒度统一按物理 UTC 顺序排序并使用 `rowid` 无关游标分页；`hour` 聚合保留时区偏移后缀，夏令时回拨的两个同名本地小时不再被误合并；`limit` 生效时仅扫描所需最少天数，大库（1,469 天 / 70,512 行）`30m/hour limit=10` 峰值 Python 内存从 `33.35 MiB` 降至 `0.01–0.02 MiB`。
+  - **MCP / REST 默认有界返回**：`query_activity_samples` 与 `GET /api/activity-samples` 对 `30m` 与 `hour` 同样默认每页上限 `500` 并返回 `truncated`、`total_available` 与 `next_cursor`（不再单次返回 10+ MB 无界响应），且跳过缓存 `limit=None` 或超大结果集，避免内存常驻。
+- **缓存竞态、覆盖率接口、Schema 完整性与历史遗留修复**：
+  - **无竞态的 API Key 活跃时间更新**：`Database.touch_api_key_last_used()` 直接在观测器连接上提交元数据更新，利用 SQLite 同连接提交不递增 `PRAGMA data_version` 的特性，在保持热缓存命中的同时彻底消除并发外部提交被吞掉的竞态。
+  - 修复 `GET /api/coverage?data_types=activity_samples&include_fields=true` 引用不存在的 `steps_recorded` 列导致 HTTP 500 的问题。
+  - 打开 v13 数据库及运行诊断时校验全部健康表必需列（包括 `activity_samples`），缺列时明确报错 `DatabaseError` / `missing_columns`，绝不静默重建。
+  - 修复三项 v1.0.8 遗留边界：诊断不再漏计扩展查询边界日上的非法 `end_at` 睡眠记录；跨时区疑似重复睡眠标记（`suspected_mixed_tz_duplicate`）改为双遍无副作用判定实现严格输入顺序无关；已过期的 `Retry-After` 冷却时间不再在后续无关失败中被误复用。
+
 ## 1.1.0（日内步数/热量明细、全栈深度审查修复与性能优化，2026-12-28）
 
 **从 1.0.5–1.0.26 升级**：无新增依赖；首次启动会自动将本地 SQLite 从 **v12 原子升级至 v13**（新增 `activity_samples` 日内明细表与睡眠 `start_at` 索引，不改动已有记录、游标或 API Key 权限）。旧版（≤v12）程序会拒绝打开 v13，升级前请先停服并备份 SQLite 文件（含 `-wal`/`-shm`）。如需为既往日期补齐分钟级日内活动明细，可执行 `mi-fitness-mcp sync --type daily_activity --start-date YYYY-MM-DD --end-date YYYY-MM-DD --force`。

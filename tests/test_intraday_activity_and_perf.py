@@ -251,7 +251,7 @@ def test_intraday_cursor_pagination_mcp_rest_scopes_and_cli_export(tmp_path, mon
         assert sum(r["steps"] or 0 for r in day_samples) == daily[-2]["steps"]
         assert round(sum(r["active_kcal"] or 0.0 for r in day_samples), 1) == pytest.approx(daily[-2]["active_kcal"], abs=0.2)
 
-        # Minute cursor pagination recovers all rows cleanly; cursor rejected on 30m/hour.
+        # Cursor pagination recovers all rows cleanly across minute, 30m, and hour; invalid cursors are rejected.
         collected = []
         cursor = None
         while True:
@@ -261,7 +261,18 @@ def test_intraday_cursor_pagination_mcp_rest_scopes_and_cli_export(tmp_path, mon
                 break
             cursor = page["next_cursor"]
         assert len(collected) == len(day_samples)
-        with pytest.raises(ValueError, match="granularity='minute'"):
+
+        collected_30m = []
+        cursor = None
+        while True:
+            page = qs.get_activity_samples(sample_day, sample_day, granularity="30m", limit=2, cursor=cursor)
+            collected_30m.extend(page["items"])
+            if not page["has_more"]:
+                break
+            cursor = page["next_cursor"]
+        assert len(collected_30m) == qs.get_activity_samples(sample_day, sample_day, granularity="30m")["count"]
+
+        with pytest.raises(ValueError, match="Invalid pagination cursor"):
             qs.get_activity_samples(sample_day, sample_day, granularity="30m", cursor="abc")
 
         # MCP full mode exposes query_activity_samples; agent mode blocks it and keeps 6 tools.
