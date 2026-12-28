@@ -361,6 +361,44 @@ def decode_cursor(
     return obj["t"], obj["r"]
 
 
+def encode_activity_cursor(
+    granularity: str, day: str, epoch: int, tie: str, *, scope: str
+) -> str:
+    """Rowid-independent keyset cursor for activity_samples across minute/30m/hour granularities."""
+    body = {"v": 2, "dt": "activity_samples", "g": granularity, "d": day, "e": int(epoch), "k": tie, "s": scope}
+    payload = json.dumps(body, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+    return base64.urlsafe_b64encode(payload).decode("ascii").rstrip("=")
+
+
+def decode_activity_cursor(
+    token: Any, expected_granularity: str, *, expected_scope: str
+) -> tuple[str, int, str]:
+    if not isinstance(token, str) or not token or len(token) > 512:
+        raise ValueError("Invalid pagination cursor")
+    padded = token + "=" * (-len(token) % 4)
+    try:
+        raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception as exc:
+        raise ValueError("Invalid pagination cursor") from exc
+    if (
+        not isinstance(obj, dict)
+        or type(obj.get("v")) is not int
+        or obj["v"] != 2
+        or obj.get("dt") != "activity_samples"
+        or obj.get("g") != expected_granularity
+        or not isinstance(obj.get("d"), str)
+        or len(obj["d"]) != 10
+        or type(obj.get("e")) is not int
+        or not isinstance(obj.get("k"), str)
+        or not obj["k"]
+    ):
+        raise ValueError("Invalid pagination cursor")
+    if not isinstance(obj.get("s"), str) or obj["s"] != expected_scope:
+        raise ValueError("Pagination cursor does not match the current query range or granularity")
+    return obj["d"], obj["e"], obj["k"]
+
+
 def _bucket(day: str, granularity: str) -> str:
     if granularity == "week":
         dt = date.fromisoformat(day)
@@ -537,19 +575,18 @@ class QueryService:
         *,
         force_refresh: bool = False,
     ) -> list[dict[str, Any]]:
-        """Minute-level deduplicated intraday step & calorie samples for export or raw reads."""
+        """Minute-level deduplicated intraday step & calorie samples in chronological UTC order."""
         _validate_range(start_date, end_date)
         _validate_limit(limit)
 
         def _compute() -> list[dict[str, Any]]:
-            return self.db.query(
-                "activity_samples",
+            return self.db.activity_samples_page(
                 self.user_id,
                 start_date,
                 end_date,
+                granularity="minute",
                 limit=limit,
-                columns=RAW_SAMPLE_COLUMNS["activity_samples"],
-            )
+            )["items"]
 
         if limit is None or limit > 2000:
             return _compute()
@@ -571,61 +608,67 @@ class QueryService:
         cursor: str | None = None,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        """Intraday steps, distance and active calories at 30m, hour, or minute granularity."""
+        """Intraday steps, distance and active calories at 30m, hour, or minute granularity.
+
+        All granularities support DST-chronological ordering and rowid-independent cursor pagination.
+        """
         _validate_range(start_date, end_date)
         if granularity not in ACTIVITY_SAMPLE_GRANULARITIES:
             raise ValueError(f"granularity must be one of {ACTIVITY_SAMPLE_GRANULARITIES}")
         _validate_limit(limit)
 
-        if granularity == "minute":
-            effective_limit = 500 if limit is None else limit
-            page = self.get_sample_page(
-                "activity_samples",
+        effective_limit = (500 if limit is None else limit) if granularity == "minute" else limit
+        scope = _cursor_scope(start_date, end_date, {"granularity": granularity})
+        after = (
+            decode_activity_cursor(cursor, granularity, expected_scope=scope)
+            if cursor is not None
+            else None
+        )
+        include_total = granularity in ("30m", "hour")
+
+        def _compute() -> dict[str, Any]:
+            page = self.db.activity_samples_page(
+                self.user_id,
                 start_date,
                 end_date,
+                granularity=granularity,
                 limit=effective_limit,
-                cursor=cursor,
-                force_refresh=force_refresh,
+                after=after,
+                include_total=include_total,
             )
-            return {
-                "granularity": "minute",
+            next_key = page["next_key"]
+            next_cursor = (
+                encode_activity_cursor(granularity, next_key[0], next_key[1], next_key[2], scope=scope)
+                if next_key is not None
+                else None
+            )
+            items = page["items"]
+            has_more = bool(page["has_more"])
+            result: dict[str, Any] = {
+                "granularity": granularity,
                 "start_date": start_date,
                 "end_date": end_date,
                 "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
-                "items": page["items"],
-                "count": page["count"],
-                "has_more": page["has_more"],
-                "truncated": page["has_more"],
-                "next_cursor": page["next_cursor"],
+                "items": items,
+                "count": len(items),
+                "has_more": has_more,
+                "truncated": has_more,
+                "next_cursor": next_cursor,
             }
+            if include_total and "total_available" in page:
+                result["total_available"] = page["total_available"]
+            return result
 
-        if cursor is not None:
-            raise ValueError("cursor pagination is only supported when granularity='minute'")
-
-        buckets = self._cached(
+        # Never pin unbounded or large multi-year responses into QueryService._cache.
+        if effective_limit is None or effective_limit > 2000:
+            return _compute()
+        return self._cached(
             "activity_intraday",
-            {"s": start_date, "e": end_date, "g": granularity},
+            {"s": start_date, "e": end_date, "g": granularity, "l": effective_limit, "c": cursor},
             end_date,
-            lambda: self.db.intraday_activity_buckets(
-                self.user_id, start_date, end_date, granularity=granularity
-            ),
+            _compute,
             force_refresh=force_refresh,
         )
-        total_available = len(buckets)
-        truncated = limit is not None and total_available > limit
-        items = buckets[:limit] if truncated else buckets
-        return {
-            "granularity": granularity,
-            "start_date": start_date,
-            "end_date": end_date,
-            "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
-            "items": items,
-            "count": len(items),
-            "total_available": total_available,
-            "has_more": truncated,
-            "truncated": truncated,
-            "next_cursor": None,
-        }
 
     def get_sleep_sessions(
         self,

@@ -376,8 +376,8 @@ def register_query_tools(
     @tool(
         "query_activity_samples",
         "Intraday steps, distance, and active calories at 30-minute, hourly, or 1-minute resolution "
-        "(deduplicated across phone and band sources). Prefer granularity='30m' or 'hour' for compact "
-        "intraday profiles; use granularity='minute' with cursor pagination for raw minute samples.",
+        "(deduplicated across phone and band sources) with cursor pagination for all granularities. "
+        "Prefer granularity='30m' or 'hour' for compact intraday profiles; use get_daily_summary for daily totals.",
         {
             **RANGE,
             "granularity": {
@@ -405,48 +405,46 @@ def register_query_tools(
         fields = _parse_fields(arguments.get("fields"), _ACTIVITY_SAMPLE_FIELDS)
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         start, end = arguments["start_date"], arguments["end_date"]
-        if granularity == "minute":
-            body = _pack_sample_page(
-                qs,
-                "activity_samples",
-                "samples",
-                start,
-                end,
-                where=None,
-                raw_limit=arguments.get("limit"),
-                cursor=arguments.get("cursor"),
-                fields=fields,
-                force_refresh=force,
-                default_sample_limit=default_sample_limit,
-                hint="More minute samples exist. Pass next_cursor to continue paging or use granularity='30m' or 'hour'.",
-            )
-            return _ok({
-                "granularity": "minute",
-                "start_date": start,
-                "end_date": end,
-                "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
-                **body,
-            })
-        if arguments.get("cursor") is not None:
-            raise ValueError("cursor pagination is only supported when granularity='minute'")
-        limit = _strict_int(arguments.get("limit"), "limit", minimum=0, maximum=MAX_SQLITE_LIMIT)
+        eff_limit, _ = _resolve_sample_limit(arguments.get("limit"), default_sample_limit)
+        cursor = arguments.get("cursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise ValueError("cursor must be a string")
         page = qs.get_activity_samples(
-            start, end, granularity=granularity, limit=limit, force_refresh=force
+            start,
+            end,
+            granularity=granularity,
+            limit=eff_limit,
+            cursor=cursor,
+            force_refresh=force,
         )
         items = _project_rows(page["items"], fields)
+        items_key = "samples" if granularity == "minute" else "buckets"
         out: dict[str, Any] = {
             "granularity": granularity,
             "start_date": start,
             "end_date": end,
             "unit": page["unit"],
-            "buckets": items,
+            items_key: items,
             "count": page["count"],
             "has_more": page["has_more"],
         }
         if page["has_more"]:
             out["truncated"] = True
-            out["limit_applied"] = limit
-            out["total_available"] = page["total_available"]
+            out["limit_applied"] = eff_limit
+            out["total_available"] = (
+                page["total_available"]
+                if "total_available" in page
+                else qs.db.count("activity_samples", qs.user_id, start, end)
+            )
+            if page["next_cursor"] is not None:
+                out["next_cursor"] = page["next_cursor"]
+                out["hint"] = (
+                    "More minute samples exist. Pass next_cursor to continue paging or use granularity='30m' or 'hour'."
+                    if granularity == "minute"
+                    else "More activity buckets exist. Pass next_cursor to continue paging, use a narrower date range, or use get_daily_summary for daily totals."
+                )
+            else:
+                out["hint"] = "More records exist. Pass limit >= 1 to fetch records."
         return _ok(out)
 
     @tool(

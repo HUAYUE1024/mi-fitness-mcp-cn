@@ -128,17 +128,18 @@ async def get_activity_samples(
     limit: int | None = None,
     cursor: str | None = None,
 ) -> Response:
-    """日内步数、距离与活动热量明细（支持 30m、hour、minute 三种粒度；minute 支持游标分页）。"""
+    """日内步数、距离与活动热量明细（支持 30m、hour、minute 三种粒度，均支持游标分页，默认每页 500 条）。"""
     if granularity not in ACTIVITY_SAMPLE_GRANULARITIES:
         raise HTTPException(
             status_code=400, detail=f"granularity 必须是 {list(ACTIVITY_SAMPLE_GRANULARITIES)} 之一"
         )
     contexts.require_key_scopes(request, "read:daily_activity", allow_read_all=True)
     checked_limit = _check_limit(limit)
+    effective_limit = 500 if checked_limit is None else checked_limit
 
     def compute(qs: AnalyticsService) -> dict[str, Any]:
         page = qs.get_activity_samples(
-            start_date, end_date, granularity=granularity, limit=checked_limit, cursor=cursor
+            start_date, end_date, granularity=granularity, limit=effective_limit, cursor=cursor
         )
         return {
             "status": "ok",
@@ -163,7 +164,7 @@ async def get_activity_samples(
             "start_date": start_date,
             "end_date": end_date,
             "granularity": granularity,
-            "limit": checked_limit,
+            "limit": effective_limit,
             "cursor": cursor,
         },
         end_date,
