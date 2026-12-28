@@ -35,7 +35,9 @@ class Config(BaseModel):
     logs_path: Path = Field(default_factory=_default_logs_path)
     auto_sync_on_start: bool = True
     stale_after_minutes: int = 60
-    store_raw_payloads: bool = True
+    # Deprecated compatibility key: raw upstream payloads are never persisted to SQLite
+    # (structured intraday samples are stored in deduplicated activity_samples instead).
+    store_raw_payloads: bool = Field(default=False, exclude=True)
     default_lookback_days: int = Field(default=30, ge=1, le=3650)
     sync_chunk_days: int = Field(default=7, ge=1, le=90)
     http_timeout_seconds: float = Field(default=20.0, gt=0, le=120)

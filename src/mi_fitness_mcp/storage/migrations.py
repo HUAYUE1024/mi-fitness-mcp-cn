@@ -17,7 +17,7 @@ from .schema import TABLES, Table
 logger = logging.getLogger(__name__)
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 12  # Persistent API key scopes/expiry/rate limits for fail-closed policy enforcement.
+SCHEMA_VERSION = 13  # Intraday minute-level activity_samples table + sleep start_at index.
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
@@ -25,6 +25,19 @@ _API_KEY_POLICY_COLUMNS: tuple[tuple[str, str], ...] = (
     ("scopes", 'TEXT NOT NULL DEFAULT \'["read"]\''),
     ("expires_at", "TEXT"),
     ("rate_limit_rpm", "INTEGER"),
+)
+# Freeze the 8 legacy health data tables so adding v13+ tables never breaks pre-upgrade validation.
+_LEGACY_V9_DATA_TABLES: frozenset[str] = frozenset(
+    {
+        "daily_activity",
+        "sleep_sessions",
+        "workouts",
+        "body_measurements",
+        "heart_rate_samples",
+        "spo2_samples",
+        "stress_samples",
+        "abnormal_heart_beat_events",
+    }
 )
 REQUIRED_TABLES: frozenset[str] = frozenset(
     {
@@ -39,15 +52,16 @@ REQUIRED_TABLES: frozenset[str] = frozenset(
 )
 
 
-_V9_REQUIRED_TABLES: frozenset[str] = frozenset(
-    {*(t.name for t in TABLES.values()), "sync_cursor", "api_keys", "sync_days"}
-)
+_V9_REQUIRED_TABLES: frozenset[str] = _LEGACY_V9_DATA_TABLES | {"sync_cursor", "api_keys", "sync_days"}
 _V10_REQUIRED_TABLES: frozenset[str] = _V9_REQUIRED_TABLES | {"agent_sync_limits"}
 _V11_REQUIRED_TABLES: frozenset[str] = _V10_REQUIRED_TABLES | {"sync_failures"}
+_V12_REQUIRED_TABLES: frozenset[str] = _V11_REQUIRED_TABLES
 
 
 def _required_tables_for_version(version: int) -> frozenset[str]:
-    if version >= 11:
+    if version >= 12:
+        return _V12_REQUIRED_TABLES
+    if version == 11:
         return _V11_REQUIRED_TABLES
     if version == 10:
         return _V10_REQUIRED_TABLES

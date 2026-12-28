@@ -129,16 +129,24 @@ class MeasurementRecords:
         if diag is not None:
             diag.record_upstream_fallback(len(records))
         for item in records:
-            payload = self._parse_value(item)
+            item_day = self._item_day_if_known(item)
+            try:
+                measured_at = self._record_datetime(item)
+                if pad and not (start_date <= measured_at.date().isoformat() <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                payload = self._parse_value(item)
+            except InvalidRecordError:
+                if pad and item_day is not None and not (start_date <= item_day <= end_date):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                raise
             weight_kg = self._optional_float(payload.get("weight"), field="weight")
             if weight_kg is None or weight_kg <= 0:
                 if diag is not None:
                     diag.record_skip("sentinel_value" if payload else "empty_value", fatal=False)
-                continue
-            measured_at = self._record_datetime(item)
-            if pad and not (start_date <= measured_at.date().isoformat() <= end_date):
-                if diag is not None:
-                    diag.record_skip("out_of_range", fatal=False)
                 continue
             bmi = self._optional_float(payload.get("bmi"), field="bmi")
             if diag is not None:

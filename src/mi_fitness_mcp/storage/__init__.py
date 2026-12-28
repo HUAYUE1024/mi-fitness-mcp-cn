@@ -305,6 +305,32 @@ class Database(StorageMigrations, StorageQueries):
             self._last_data_version = version
             return self._write_seq, self._external_version
 
+    def touch_api_key_last_used(self, key_id: str, timestamp: str) -> None:
+        """Best-effort update of api_keys.last_used_at without invalidating health caches or blocking syncs."""
+        if self._read_only or not self._write_lock.acquire(blocking=False):
+            return
+        try:
+            with self._observer_lock:
+                self._check_open()
+                before_dv = (
+                    int(self._observer.execute("PRAGMA data_version").fetchone()[0])
+                    if self._observer is not None
+                    else None
+                )
+                with self._get_connection() as conn:
+                    begin_write(conn)
+                    try:
+                        conn.execute("UPDATE api_keys SET last_used_at = ? WHERE key = ?", (timestamp, key_id))
+                        conn.commit()
+                    except BaseException:
+                        conn.rollback()
+                        raise
+                if self._observer is not None and before_dv is not None and self._last_data_version == before_dv:
+                    # Only suppress invalidation for our own metadata commit; never mask external writes.
+                    self._last_data_version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
+        finally:
+            self._write_lock.release()
+
     # ------------------------------------------------------------------ writes
 
     def upsert(self, data_type: str, records: Iterable[BaseModel]) -> dict[str, int]:
@@ -411,6 +437,13 @@ class Database(StorageMigrations, StorageQueries):
                             table.multi_insert_sql(len(sub)),
                             [val for row in sub for val in row],
                         )
+                elif multi_batch > 1:
+                    for j in range(0, len(encoded), multi_batch):
+                        sub = encoded[j : j + multi_batch]
+                        conn.execute(
+                            table.multi_upsert_sql(len(sub)),
+                            [val for row in sub for val in row],
+                        )
                 else:
                     conn.executemany(sql, encoded)
                 changed = conn.total_changes - before
@@ -432,6 +465,155 @@ class Database(StorageMigrations, StorageQueries):
                 failed_written = self._write_sync_failure(conn, uid, data_type, start_d, end_d, reason)
             conn.commit()
             if stats["added"] or stats["updated"] or sync_cursor is not None or cleared or failed_written:
+                self._write_seq += 1
+        return stats
+
+    def upsert_activity_bundle(
+        self,
+        daily_records: Iterable[BaseModel],
+        sample_records: Iterable[BaseModel],
+        user_id: str,
+        day_streams: dict[str, tuple[bool, bool]],
+        last_record_ts: datetime | str | None = None,
+        *,
+        completed: tuple[str, str] | None = None,
+        clear_failures: tuple[str, str] | None = None,
+        sync_failure: tuple[str, str, str] | None = None,
+    ) -> dict[str, int]:
+        """Atomically persist daily_activity + deduplicated minute activity_samples + cursor/failures."""
+        daily_list = list(daily_records)
+        sample_list = list(sample_records)
+        for rec in daily_list:
+            if rec.user_id != user_id:
+                raise ValueError("Synchronized daily_activity rows must belong to the cursor's account")
+        for rec in sample_list:
+            if rec.user_id != user_id:
+                raise ValueError("Synchronized activity_samples rows must belong to the cursor's account")
+
+        daily_table = TABLES["daily_activity"]
+        sample_table = TABLES["activity_samples"]
+        daily_unique: dict[tuple[str, str], BaseModel] = {(r.user_id, r.id): r for r in daily_list}
+        stats = {"added": 0, "updated": 0, "skipped": len(daily_list) - len(daily_unique)}
+        if (
+            not daily_unique
+            and not sample_list
+            and last_record_ts is None
+            and completed is None
+            and clear_failures is None
+            and sync_failure is None
+        ):
+            return stats
+
+        samples_by_day: dict[str, dict[tuple[str, str], BaseModel]] = {}
+        for rec in sample_list:
+            samples_by_day.setdefault(rec.date, {})[(rec.user_id, rec.id)] = rec  # type: ignore[attr-defined]
+
+        with self._write_connection() as conn:
+            variable_limit = conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER)
+            total_before = conn.total_changes
+            # 1. Upsert daily_activity rows with accurate added/updated/skipped counts.
+            if daily_unique:
+                batch = list(daily_unique.items())
+                probe_batch = max(1, min(UPSERT_CHUNK, variable_limit - 1))
+                multi_batch = min(daily_table.multi_insert_batch, variable_limit // len(daily_table.insert_columns))
+                encode_daily = daily_table._encode_fn
+                for i in range(0, len(batch), probe_batch):
+                    chunk = batch[i : i + probe_batch]
+                    existing = self._count_existing(conn, daily_table.name, chunk, variable_limit, True)
+                    encoded = [encode_daily(rec) for _, rec in chunk]
+                    before = conn.total_changes
+                    if existing == 0 and multi_batch > 1:
+                        for j in range(0, len(encoded), multi_batch):
+                            sub = encoded[j : j + multi_batch]
+                            conn.execute(daily_table.multi_insert_sql(len(sub)), [v for row in sub for v in row])
+                    elif multi_batch > 1:
+                        for j in range(0, len(encoded), multi_batch):
+                            sub = encoded[j : j + multi_batch]
+                            conn.execute(daily_table.multi_upsert_sql(len(sub)), [v for row in sub for v in row])
+                    else:
+                        conn.executemany(daily_table.upsert_sql, encoded)
+                    changed = conn.total_changes - before
+                    added = len(chunk) - existing
+                    updated = max(0, changed - added)
+                    stats["added"] += added
+                    stats["updated"] += updated
+                    stats["skipped"] += existing - updated
+
+            # 2. Reconcile intraday activity_samples per day without wiping steps on calorie-only fetches.
+            sample_multi_batch = min(sample_table.multi_insert_batch, variable_limit // len(sample_table.insert_columns))
+            encode_sample = sample_table._encode_fn
+            cal_merge_sql = (
+                f"INSERT INTO {sample_table.name} ({', '.join(sample_table.insert_columns)}) "
+                f"VALUES ({', '.join('?' * len(sample_table.insert_columns))}) "
+                "ON CONFLICT(user_id, id) DO UPDATE SET "
+                "active_kcal = excluded.active_kcal, calories_source = excluded.calories_source, "
+                "collected_at = CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP"
+            )
+            step_preserve_cal_sql = (
+                f"INSERT INTO {sample_table.name} ({', '.join(sample_table.insert_columns)}) "
+                f"VALUES ({', '.join('?' * len(sample_table.insert_columns))}) "
+                "ON CONFLICT(user_id, id) DO UPDATE SET "
+                "steps = excluded.steps, distance_m = excluded.distance_m, sid = excluded.sid, "
+                "bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
+                "collected_at = CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP"
+            )
+
+            for day_str, (has_steps, has_calories) in sorted(day_streams.items()):
+                day_rows = list(samples_by_day.get(day_str, {}).values())
+                if has_steps and has_calories:
+                    conn.execute("DELETE FROM activity_samples WHERE user_id = ? AND date = ?", (user_id, day_str))
+                    if day_rows:
+                        encoded = [encode_sample(r) for r in day_rows]
+                        for j in range(0, len(encoded), sample_multi_batch):
+                            sub = encoded[j : j + sample_multi_batch]
+                            conn.execute(sample_table.multi_insert_sql(len(sub)), [v for row in sub for v in row])
+                elif has_steps:
+                    has_standalone_cal = conn.execute(
+                        "SELECT 1 FROM activity_samples WHERE user_id = ? AND date = ? AND calories_source = 'calories' LIMIT 1",
+                        (user_id, day_str),
+                    ).fetchone() is not None
+                    if not has_standalone_cal:
+                        conn.execute("DELETE FROM activity_samples WHERE user_id = ? AND date = ?", (user_id, day_str))
+                        if day_rows:
+                            encoded = [encode_sample(r) for r in day_rows]
+                            for j in range(0, len(encoded), sample_multi_batch):
+                                sub = encoded[j : j + sample_multi_batch]
+                                conn.execute(sample_table.multi_insert_sql(len(sub)), [v for row in sub for v in row])
+                    else:
+                        conn.execute(
+                            "DELETE FROM activity_samples WHERE user_id = ? AND date = ? AND calories_source != 'calories'",
+                            (user_id, day_str),
+                        )
+                        conn.execute(
+                            "UPDATE activity_samples SET steps = NULL, distance_m = 0.0 "
+                            "WHERE user_id = ? AND date = ? AND calories_source = 'calories'",
+                            (user_id, day_str),
+                        )
+                        if day_rows:
+                            conn.executemany(step_preserve_cal_sql, [encode_sample(r) for r in day_rows])
+                elif has_calories:
+                    conn.execute(
+                        "DELETE FROM activity_samples WHERE user_id = ? AND date = ? AND steps IS NULL",
+                        (user_id, day_str),
+                    )
+                    conn.execute(
+                        "UPDATE activity_samples SET active_kcal = 0.0, calories_source = 'none' "
+                        "WHERE user_id = ? AND date = ? AND steps IS NOT NULL",
+                        (user_id, day_str),
+                    )
+                    if day_rows:
+                        conn.executemany(cal_merge_sql, [encode_sample(r) for r in day_rows])
+
+            if last_record_ts is not None or completed is not None:
+                self._write_sync_cursor(conn, user_id, "daily_activity", last_record_ts, completed)
+            if clear_failures is not None:
+                self._delete_sync_failures(conn, user_id, "daily_activity", clear_failures[0], clear_failures[1])
+            if sync_failure is not None:
+                self._write_sync_failure(conn, user_id, "daily_activity", sync_failure[0], sync_failure[1], sync_failure[2])
+            conn.commit()
+            if conn.total_changes != total_before or last_record_ts is not None or completed is not None:
                 self._write_seq += 1
         return stats
 
@@ -492,19 +674,37 @@ class Database(StorageMigrations, StorageQueries):
         return existing
 
     def recent_sync_wait(self, user_id: str) -> int:
-        """Call under the per-account recent lock. Pre-1.0.3 attempts expire as before."""
-        with self._write_connection() as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_failures "
-                         "(user_id TEXT PRIMARY KEY, failed_at INTEGER NOT NULL)")
-            conn.execute("CREATE TABLE IF NOT EXISTS agent_sync_cooldowns "
-                         "(user_id TEXT PRIMARY KEY, retry_until INTEGER NOT NULL)")
+        """Call under the per-account recent lock. Read-only check without write-lock DDL contention."""
+        with self._get_connection() as conn:
+            version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+            if version > SCHEMA_VERSION:
+                raise ValueError(
+                    f"数据库版本 v{version} 高于当前支持的 v{SCHEMA_VERSION}，已拒绝读取。"
+                    "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
+                )
+            present = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' "
+                    "AND name IN ('agent_sync_limits', 'agent_sync_failures', 'agent_sync_cooldowns')"
+                )
+            }
+            parts: list[str] = []
+            params: list[str] = []
+            if "agent_sync_limits" in present:
+                parts.append("SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits WHERE user_id=?")
+                params.append(user_id)
+            if "agent_sync_failures" in present:
+                parts.append("SELECT failed_at + 60 AS deadline FROM agent_sync_failures WHERE user_id=?")
+                params.append(user_id)
+            if "agent_sync_cooldowns" in present:
+                parts.append("SELECT retry_until AS deadline FROM agent_sync_cooldowns WHERE user_id=?")
+                params.append(user_id)
+            if not parts:
+                return 0
             deadline = conn.execute(
-                "SELECT MAX(deadline) FROM ("
-                "SELECT attempted_at + 3600 AS deadline FROM agent_sync_limits WHERE user_id=? "
-                "UNION ALL SELECT failed_at + 60 FROM agent_sync_failures WHERE user_id=? "
-                "UNION ALL SELECT retry_until FROM agent_sync_cooldowns WHERE user_id=?"
-                ")",
-                (user_id, user_id, user_id),
+                f"SELECT MAX(deadline) FROM ({' UNION ALL '.join(parts)})",
+                params,
             ).fetchone()[0]
             return max(0, (deadline or 0) - int(time.time()))
 

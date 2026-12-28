@@ -19,7 +19,7 @@ _COLUMNS["sync_failures"] = ["data_type", "day", "failed_at", "reason", "user_id
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
     version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
-    if version not in (7, 8, 9, 10, 11, SCHEMA_VERSION):
+    if version not in (7, 8, 9, 10, 11, 12, SCHEMA_VERSION):
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")
@@ -32,6 +32,9 @@ def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
             f"SELECT type FROM {schema}.sqlite_schema WHERE name = ?", (table,)
         ).fetchone()
         if version < 11 and table == "sync_failures" and kind is None:
+            counts[table] = 0
+            continue
+        if version < 13 and table == "activity_samples" and kind is None:
             counts[table] = 0
             continue
         columns = conn.execute(f"PRAGMA {schema}.table_xinfo({table})")

@@ -31,12 +31,69 @@ def _add_elapsed(moment: datetime, delta: timedelta) -> datetime:
     return (moment.astimezone(UTC) + delta).astimezone(moment.tzinfo)
 
 
+def _build_demo_intraday_samples(
+    activity_sample_cls,
+    *,
+    key: str,
+    zone: str,
+    midnight: datetime,
+    steps: int,
+    distance_m: float,
+    active_kcal: float,
+) -> list:
+    """Split a demo day's totals across realistic intraday minutes whose sum matches DailyActivity."""
+    if steps <= 0 and distance_m <= 0 and active_kcal <= 0:
+        return []
+    # 8 representative active minutes across morning, midday, afternoon, and evening.
+    slots = (
+        (8, 12, 0.14), (8, 35, 0.12),
+        (12, 18, 0.14), (12, 42, 0.08),
+        (15, 20, 0.10),
+        (18, 15, 0.18), (18, 40, 0.14),
+        (20, 10, 0.10),
+    )
+    out = []
+    rem_steps = steps
+    rem_dist = distance_m
+    rem_kcal = active_kcal
+    for idx, (hr, mn, weight) in enumerate(slots):
+        last = idx == len(slots) - 1
+        s_val = rem_steps if last else int(round(steps * weight))
+        d_val = round(rem_dist, 1) if last else round(distance_m * weight, 1)
+        k_val = round(rem_kcal, 1) if last else round(active_kcal * weight, 1)
+        rem_steps -= s_val
+        rem_dist = max(0.0, rem_dist - d_val)
+        rem_kcal = max(0.0, rem_kcal - k_val)
+        ts = _add_elapsed(midnight, timedelta(hours=hr, minutes=mn))
+        b_min = 0 if ts.minute < 30 else 30
+        b_start = ts.replace(minute=b_min, second=0, microsecond=0).isoformat()
+        raw_epoch = int(ts.timestamp())
+        out.append(
+            activity_sample_cls(
+                id=f"demo_act_min_{raw_epoch}",
+                timezone=zone,
+                collected_at=ts,
+                date=key,
+                timestamp=ts,
+                bucket_start=b_start,
+                sid="demo_band",
+                steps=max(0, s_val),
+                distance_m=max(0.0, d_val),
+                active_kcal=max(0.0, k_val),
+                calories_source="calories",
+                **_COMMON,
+            )
+        )
+    return out
+
+
 def generate_demo_data(
     db: Database, days: int = 90, seed: int = 42, end: date | None = None
 ) -> dict[str, dict[str, int]]:
     """写入 `days` 天的演示数据，返回每类数据的写入统计。"""
     from mi_fitness_mcp.models import (
         AbnormalHeartBeatEvent,
+        ActivitySample,
         BodyMeasurement,
         DailyActivity,
         HeartRateSample,
@@ -53,7 +110,7 @@ def generate_demo_data(
     zone = str(now_local.tzinfo)
     end = end or now_local.date()
     batches: dict[str, list] = {t: [] for t in (
-        "daily_activity", "heart_rate", "body_measurements", "sleep",
+        "daily_activity", "activity_samples", "heart_rate", "body_measurements", "sleep",
         "workouts", "spo2", "stress", "abnormal_heart_beat",
     )}
     weight = 74.0 + rng.uniform(-2, 2)
@@ -69,11 +126,24 @@ def generate_demo_data(
         steps = int(rng.gauss(6200 if weekend else 8300, 2100)) if worn else 0
         steps = max(0, steps)
         if worn:
+            dist_val = round(steps * 0.68, 1)
+            kcal_val = max(0.0, round(steps * 0.042 + rng.uniform(-20, 20), 1))
             batches["daily_activity"].append(
                 DailyActivity(
                     id=f"demo_activity_{key}", timezone=zone, collected_at=midnight + timedelta(hours=23),
-                    date=key, steps=steps, distance_m=round(steps * 0.68, 1),
-                    active_kcal=max(0.0, round(steps * 0.042 + rng.uniform(-20, 20), 1)), **_COMMON,
+                    date=key, steps=steps, distance_m=dist_val,
+                    active_kcal=kcal_val, **_COMMON,
+                )
+            )
+            batches["activity_samples"].extend(
+                _build_demo_intraday_samples(
+                    ActivitySample,
+                    key=key,
+                    zone=zone,
+                    midnight=midnight,
+                    steps=steps,
+                    distance_m=dist_val,
+                    active_kcal=kcal_val,
                 )
             )
 
@@ -187,6 +257,7 @@ def generate_annual_demo_data(
 
     from mi_fitness_mcp.models import (
         AbnormalHeartBeatEvent,
+        ActivitySample,
         BodyMeasurement,
         DailyActivity,
         HeartRateSample,
@@ -211,6 +282,7 @@ def generate_annual_demo_data(
         t: []
         for t in (
             "daily_activity",
+            "activity_samples",
             "heart_rate",
             "body_measurements",
             "sleep",
@@ -245,6 +317,8 @@ def generate_annual_demo_data(
                 steps = rng.randint(18500, 22400)
             else:
                 steps = max(900, int(rng.gauss(base_steps, 2200)))
+            dist_val = round(steps * 0.71, 1)
+            kcal_val = max(0.0, round(steps * 0.043 + rng.uniform(-18, 18), 1))
             batches["daily_activity"].append(
                 DailyActivity(
                     id=f"demo_ann_act_{key}",
@@ -252,9 +326,20 @@ def generate_annual_demo_data(
                     collected_at=midnight + timedelta(hours=23),
                     date=key,
                     steps=steps,
-                    distance_m=round(steps * 0.71, 1),
-                    active_kcal=max(0.0, round(steps * 0.043 + rng.uniform(-18, 18), 1)),
+                    distance_m=dist_val,
+                    active_kcal=kcal_val,
                     **_COMMON,
+                )
+            )
+            batches["activity_samples"].extend(
+                _build_demo_intraday_samples(
+                    ActivitySample,
+                    key=key,
+                    zone=zone,
+                    midnight=midnight,
+                    steps=steps,
+                    distance_m=dist_val,
+                    active_kcal=kcal_val,
                 )
             )
 

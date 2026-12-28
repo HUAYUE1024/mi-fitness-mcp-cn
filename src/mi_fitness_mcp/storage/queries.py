@@ -8,13 +8,15 @@ import threading
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from datetime import date, datetime, timedelta
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
+from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.security import api_key_id
 
 from .schema import STEP_OBSERVED, TABLES, Table
 
-_DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2"})
+_DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2", "activity_samples"})
 
 
 def csv_cell(value: Any) -> Any:
@@ -286,6 +288,7 @@ class StorageQueries:
                 conn.execute("PRAGMA query_only=ON")
                 conn.execute("PRAGMA temp_store=MEMORY")
                 conn.execute("PRAGMA cache_size=-16000")
+                conn.execute("PRAGMA mmap_size=134217728")
                 conn.execute("PRAGMA busy_timeout=30000")
             except BaseException:
                 conn.close()
@@ -641,12 +644,13 @@ class StorageQueries:
             "max": max((r["max"] for r in populated), default=None),
         }
 
-    def sample_mean(self, total: float, count: int) -> float | None:
-        """Match SQLite ROUND(AVG(column), 1), including halfway cases like 60.25."""
-        if not count:
+    @staticmethod
+    def sample_mean(total: float | None, count: int) -> float | None:
+        """Match SQLite ROUND(AVG(column), 1) half-away-from-zero in pure Python."""
+        if not count or total is None:
             return None
-        with self._get_connection() as conn:
-            return conn.execute("SELECT ROUND(? * 1.0 / ?, 1)", (total, count)).fetchone()[0]
+        val = float(total) / float(count)
+        return float(Decimal(str(val)).quantize(Decimal("0.1"), rounding=ROUND_HALF_UP))
 
     def period_heart_rate_stats(
         self, user_id: str, start_date: str, end_date: str
@@ -726,29 +730,91 @@ class StorageQueries:
             ).fetchall()
         return [(r["date"], int(r["steps"])) for r in rows]
 
+    def latest_dates(self, user_id: str, data_types: Sequence[str] | None = None) -> dict[str, str]:
+        """O(log N) per-table latest local date lookup using covering time indexes (no full table scans)."""
+        wanted = tuple(data_types) if data_types else DATA_TYPES
+        out: dict[str, str] = {}
+        with self._read_snapshot() as conn:
+            for data_type in wanted:
+                table = TABLES.get(data_type)
+                if table is None:
+                    continue
+                row = conn.execute(
+                    f"SELECT substr(MAX({table.time_col}), 1, 10) FROM {table.name} WHERE user_id = ?",
+                    (user_id,),
+                ).fetchone()
+                if row and row[0]:
+                    out[data_type] = row[0]
+        return out
+
+    def intraday_activity_buckets(
+        self,
+        user_id: str,
+        start_date: str,
+        end_date: str,
+        *,
+        granularity: str = "30m",
+    ) -> list[dict[str, Any]]:
+        """Roll up minute-level activity_samples into 30-minute buckets or hourly totals via covering index."""
+        if start_date > end_date:
+            raise ValueError("start_date must not be after end_date")
+        if granularity == "30m":
+            sql = (
+                "SELECT bucket_start, date, "
+                "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
+                "ROUND(SUM(distance_m), 2) AS distance_m, "
+                "ROUND(SUM(active_kcal), 2) AS active_kcal, "
+                "COUNT(*) AS sample_minutes, "
+                "MAX(sid) AS sid "
+                "FROM activity_samples "
+                "WHERE user_id = ? AND date >= ? AND date <= ? "
+                "GROUP BY bucket_start, date ORDER BY bucket_start ASC"
+            )
+        elif granularity == "hour":
+            sql = (
+                "SELECT substr(timestamp, 1, 13) || ':00:00' || substr(timestamp, 20) AS bucket_start, date, "
+                "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
+                "ROUND(SUM(distance_m), 2) AS distance_m, "
+                "ROUND(SUM(active_kcal), 2) AS active_kcal, "
+                "COUNT(*) AS sample_minutes "
+                "FROM activity_samples "
+                "WHERE user_id = ? AND date >= ? AND date <= ? "
+                "GROUP BY substr(timestamp, 1, 13), date ORDER BY substr(timestamp, 1, 13) ASC"
+            )
+        else:
+            raise ValueError("granularity must be '30m' or 'hour'")
+        with self._get_connection() as conn:
+            return [dict(row) for row in conn.execute(sql, (user_id, start_date, end_date))]
+
     def get_data_coverage(
         self, user_id: str, data_types: Sequence[str] | None = None, *, include_fields: bool = False,
         window: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
         """All-time keeps its sparse shape. Explicit windows include empty types and sync evidence."""
         results = []
-        wanted = set(data_types) if data_types else None
+        wanted = set(data_types) if data_types else set(DATA_TYPES)
         with self._read_snapshot() as conn:
             for data_type, table in TABLES.items():
-                if wanted is not None and data_type not in wanted:
+                if data_type not in wanted:
                     continue
                 where, params = ("user_id = ?", [user_id])
                 if window:
                     where, params = self._range_filter(table, user_id, *window, None)
                 source = f"FROM {table.name} WHERE {where}"
                 days = None
+                count: int | None = None
                 if data_type in _DENSE_SKIP_TABLES:
                     count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
-                    if not count and not window:
-                        continue
-                    if count >= 4096:
+                    if not count:
+                        if not window:
+                            continue
+                        item = {"data_type": data_type, "first_date": None, "last_date": None,
+                                "days_with_data": 0, "record_count": 0}
+                    elif count >= 4096:
                         days = self._indexed_days(conn, table, user_id, *params[1:])
-                if days:
+                if count == 0 and window:
+                    pass
+                elif days:
                     item = {"data_type": data_type, "first_date": days[0], "last_date": days[-1],
                             "days_with_data": len(days), "record_count": count}
                 else:

@@ -89,6 +89,22 @@ def _build_encoder(
 
         return _encode_stress
 
+    if insert_columns == (
+        *COMMON_COLUMNS, "date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal", "calories_source"
+    ):
+        def _encode_activity_sample(r: BaseModel) -> tuple[Any, ...]:
+            c7 = r.collected_at  # type: ignore[attr-defined]
+            c9 = r.timestamp  # type: ignore[attr-defined]
+            s7 = c7.isoformat() if type(c7) is datetime else c7
+            s9 = s7 if c9 is c7 else (c9.isoformat() if type(c9) is datetime else c9)
+            return (
+                r.id, r.provider, r.source_type, r.source_record_id,  # type: ignore[attr-defined]
+                r.user_id, r.device_id, r.timezone, s7,  # type: ignore[attr-defined]
+                r.date, s9, r.bucket_start, r.sid, r.steps, r.distance_m, r.active_kcal, r.calories_source,  # type: ignore[attr-defined]
+            )
+
+        return _encode_activity_sample
+
     getter = operator.attrgetter(*insert_columns)
     if not list_indices and dt_indices == (7, 8):
         def _encode_sample(record: BaseModel) -> tuple[Any, ...]:
@@ -132,10 +148,12 @@ class Table:
     _all_columns: frozenset[str] = field(init=False, repr=False, compare=False)
     _insert_columns: tuple[str, ...] = field(init=False, repr=False, compare=False)
     _upsert_sql: str = field(init=False, repr=False, compare=False)
+    _upsert_suffix: str = field(init=False, repr=False, compare=False)
     _insert_prefix: str = field(init=False, repr=False, compare=False)
     _row_placeholders: str = field(init=False, repr=False, compare=False)
     _multi_insert_batch: int = field(init=False, repr=False, compare=False)
     _full_multi_insert_sql: str = field(init=False, repr=False, compare=False)
+    _full_multi_upsert_sql: str = field(init=False, repr=False, compare=False)
     _encode_fn: Callable[[BaseModel], tuple[Any, ...]] = field(
         init=False, repr=False, compare=False
     )
@@ -147,20 +165,25 @@ class Table:
         mutable = [c for c in insert_cols if c not in ("id", "user_id")]
         updates = {c: f"excluded.{c}" for c in mutable}
         if self.data_type == "daily_activity":
-            # A calorie-only fetch must not erase previously observed steps or distance.
-            for c in ("steps", "steps_recorded", "distance_m"):
+            # A calorie-only fetch must not erase previously observed steps, distance, timezone or newer collected_at.
+            for c in ("steps", "steps_recorded", "distance_m", "timezone"):
                 updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
+            updates["collected_at"] = (
+                "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "THEN collected_at ELSE excluded.collected_at END"
+            )
         row_ph = "(" + ", ".join("?" * len(insert_cols)) + ")"
         insert_prefix = f"INSERT INTO {self.name} ({', '.join(insert_cols)}) VALUES "
-        upsert_sql = (
-            f"{insert_prefix}{row_ph} "
-            f"ON CONFLICT(user_id, id) DO UPDATE SET "
+        upsert_suffix = (
+            " ON CONFLICT(user_id, id) DO UPDATE SET "
             f"{', '.join(f'{c} = {value}' for c, value in updates.items())}, updated_at = CURRENT_TIMESTAMP "
             f"WHERE ({', '.join(mutable)}) IS NOT ({', '.join(updates.values())})"
         )
+        upsert_sql = f"{insert_prefix}{row_ph}{upsert_suffix}"
         # Keep multi-row INSERT parameter counts safely below SQLite's 32766 bound-variable limit.
         multi_batch = min(500, 30_000 // len(insert_cols))
         full_multi_sql = insert_prefix + ", ".join([row_ph] * multi_batch)
+        full_multi_upsert_sql = full_multi_sql + upsert_suffix
 
         field_types = dict(self.fields)
         dt_indices = tuple(
@@ -183,10 +206,12 @@ class Table:
         object.__setattr__(self, "_all_columns", all_cols)
         object.__setattr__(self, "_insert_columns", insert_cols)
         object.__setattr__(self, "_upsert_sql", upsert_sql)
+        object.__setattr__(self, "_upsert_suffix", upsert_suffix)
         object.__setattr__(self, "_insert_prefix", insert_prefix)
         object.__setattr__(self, "_row_placeholders", row_ph)
         object.__setattr__(self, "_multi_insert_batch", multi_batch)
         object.__setattr__(self, "_full_multi_insert_sql", full_multi_sql)
+        object.__setattr__(self, "_full_multi_upsert_sql", full_multi_upsert_sql)
         object.__setattr__(
             self, "_encode_fn", _build_encoder(insert_cols, dt_indices, list_indices)
         )
@@ -215,6 +240,11 @@ class Table:
         if row_count == self._multi_insert_batch:
             return self._full_multi_insert_sql
         return self._insert_prefix + ", ".join([self._row_placeholders] * row_count)
+
+    def multi_upsert_sql(self, row_count: int) -> str:
+        if row_count == self._multi_insert_batch:
+            return self._full_multi_upsert_sql
+        return self._insert_prefix + ", ".join([self._row_placeholders] * row_count) + self._upsert_suffix
 
     def ddl(self, name: str | None = None) -> str:
         cols = ", ".join(f"{n} {t}" for n, t in self.fields)
@@ -299,7 +329,10 @@ _TABLES = (
         "is_nap BOOLEAN DEFAULT FALSE, stages TEXT",
         "end_at",  # 睡眠归属起床当天：0:08 入睡和 23:21 入睡的两晚不会挤进同一天、也不会漏掉另一天
         "start_at",
-        extra_indexes=(("user_nap_end", "user_id, is_nap, end_at"),),
+        extra_indexes=(
+            ("user_nap_end", "user_id, is_nap, end_at"),
+            ("user_start_at", "user_id, start_at"),
+        ),
     ),
     _table(
         "workouts",
@@ -358,6 +391,18 @@ _TABLES = (
         "duration_seconds INTEGER NOT NULL",
         "start_at",
         "start_at",
+    ),
+    _table(
+        "activity_samples",
+        "activity_samples",
+        "date TEXT NOT NULL, timestamp TIMESTAMP NOT NULL, bucket_start TEXT NOT NULL, "
+        "sid TEXT NOT NULL DEFAULT '', steps INTEGER, "
+        "distance_m REAL NOT NULL DEFAULT 0, active_kcal REAL NOT NULL DEFAULT 0, "
+        "calories_source TEXT NOT NULL DEFAULT 'steps'",
+        "timestamp",
+        "timestamp",
+        extra_indexes=(("user_date_bucket", "user_id, date, bucket_start, steps, distance_m, active_kcal"),),
+        time_index_extra_cols=("steps", "distance_m", "active_kcal"),
     ),
 )
 TABLES: dict[str, Table] = {t.data_type: t for t in _TABLES}

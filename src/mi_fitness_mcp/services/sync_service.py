@@ -196,7 +196,13 @@ class SyncService:
                 start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
             if not force_full and hasattr(self.db, "earliest_failed_sync_day"):
                 earliest_failed = self.db.earliest_failed_sync_day(self.user_id, data_type)
-                if earliest_failed and earliest_failed <= end_dt.date().isoformat():
+                # Bound automatic failure rewind to default_lookback_days so one ancient corrupt
+                # upstream record cannot permanently starve recent incremental syncs (older gaps
+                # remain repairable via explicit date range or gaps_only sync).
+                rewind_floor = datetime.fromordinal(
+                    max(1, end_dt.toordinal() - max(0, self.default_lookback_days - 1))
+                ).date().isoformat()
+                if earliest_failed and rewind_floor <= earliest_failed <= end_dt.date().isoformat():
                     with contextlib.suppress(ValueError):
                         start_dt = min(start_dt, datetime.fromisoformat(earliest_failed))
         if start_dt > end_dt:
@@ -366,9 +372,32 @@ class SyncService:
         }
 
     def _persist_chunk(
-        self, data_type: str, records: list[Any], cursor_attr: str | None,
+        self,
+        data_type: str,
+        records: list[Any],
+        cursor_attr: str | None,
         completed: tuple[str, str] | None = None,
+        *,
+        activity_samples: list[Any] | None = None,
+        day_streams: dict[str, tuple[bool, bool]] | None = None,
     ) -> dict[str, int]:
+        if data_type == "daily_activity" and day_streams is not None and hasattr(self.db, "upsert_activity_bundle"):
+            latest = None
+            if cursor_attr is not None and records:
+                get_time = attrgetter(cursor_attr)
+                for rec in records:
+                    t = get_time(rec)
+                    if t is not None and (latest is None or t > latest):
+                        latest = t
+            return self.db.upsert_activity_bundle(
+                records,
+                activity_samples or [],
+                self.user_id,
+                day_streams,
+                None if cursor_attr is None else latest,
+                completed=None if cursor_attr is None else completed,
+                clear_failures=completed if cursor_attr is None else None,
+            )
         if cursor_attr is None:
             # A historical repair commits rows AND clears failure markers in one transaction,
             # without advancing incremental cursor/sync_days.
@@ -396,9 +425,28 @@ class SyncService:
         return stats
 
     def _persist_partial_failure(
-        self, data_type: str, records: list[Any], start_date: str, end_date: str, reason: str,
+        self,
+        data_type: str,
+        records: list[Any],
+        start_date: str,
+        end_date: str,
+        reason: str,
+        *,
+        activity_samples: list[Any] | None = None,
+        day_streams: dict[str, tuple[bool, bool]] | None = None,
     ) -> tuple[dict[str, int], bool]:
         """Atomically persist valid partial records and sync_failures in one transaction."""
+        if data_type == "daily_activity" and day_streams is not None and hasattr(self.db, "upsert_activity_bundle"):
+            return (
+                self.db.upsert_activity_bundle(
+                    records,
+                    activity_samples or [],
+                    self.user_id,
+                    day_streams,
+                    sync_failure=(start_date, end_date, reason),
+                ),
+                True,
+            )
         if hasattr(self.db, "upsert_with_failure"):
             return (
                 self.db.upsert_with_failure(data_type, records, self.user_id, start_date, end_date, reason),
@@ -419,6 +467,8 @@ class SyncService:
 
         # An earlier chunk or another type may have started a session refresh.
         await self._require_connection()
+        activity_samples: list[Any] | None = None
+        day_streams: dict[str, tuple[bool, bool]] | None = None
         if (
             data_type == "heart_rate"
             and isinstance(self.adapter, MiFitnessCloudAdapter)
@@ -426,6 +476,15 @@ class SyncService:
             and "iter_heart_rate" not in self.adapter.__dict__
         ):
             records = await self.adapter.fetch_heart_rate_batch(start_date, end_date)
+        elif (
+            data_type == "daily_activity"
+            and isinstance(self.adapter, MiFitnessCloudAdapter)
+            and type(self.adapter).iter_daily_activity is MiFitnessCloudAdapter.iter_daily_activity
+            and "iter_daily_activity" not in self.adapter.__dict__
+        ):
+            records, activity_samples, day_streams = await self.adapter.fetch_daily_activity_bundle(
+                start_date, end_date
+            )
         else:
             records_iter = iterator(start_date, end_date)
             if hasattr(records_iter, "__aiter__"):
@@ -436,23 +495,28 @@ class SyncService:
         diag = active_sync_diagnostics()
         if diag is not None and diag.skipped_records > 0:
             # Atomically persist valid partial records AND failure markers in ONE SQLite
-            # transaction (never advancing sync_cursor or sync_days).
+            # transaction (never advancing sync_cursor or sync_days), always offloaded off the event loop.
             async with self._db_write_lock:
                 expires_at = timeout.when()
                 if expires_at is not None:
                     if asyncio.get_running_loop().time() >= expires_at:
                         raise TimeoutError
                     timeout.reschedule(None)
-                if len(records) >= 50:
-                    write = asyncio.ensure_future(asyncio.to_thread(
-                        self._persist_partial_failure,
-                        data_type, records, start_date, end_date, "skipped_invalid_records",
-                    ))
-                    persisted, recorded = await _finish_worker_on_cancel(write)
-                else:
-                    persisted, recorded = self._persist_partial_failure(
-                        data_type, records, start_date, end_date, "skipped_invalid_records",
-                    )
+                partial_kwargs = (
+                    {"activity_samples": activity_samples, "day_streams": day_streams}
+                    if activity_samples is not None or day_streams is not None
+                    else {}
+                )
+                write = asyncio.ensure_future(asyncio.to_thread(
+                    self._persist_partial_failure,
+                    data_type,
+                    records,
+                    start_date,
+                    end_date,
+                    "skipped_invalid_records",
+                    **partial_kwargs,
+                ))
+                persisted, recorded = await _finish_worker_on_cancel(write)
             raise _SkippedInvalidRecordsError(diag, persisted, failure_recorded=recorded)
 
         async with self._db_write_lock:
@@ -463,14 +527,21 @@ class SyncService:
                 # A started SQLite write must finish; count it and check the
                 # original deadline again before starting the next chunk.
                 timeout.reschedule(None)
-            if len(records) >= 50:
-                # Propagate reporting_time ContextVar into the worker thread via asyncio.to_thread.
-                write = asyncio.ensure_future(asyncio.to_thread(
-                    self._persist_chunk, data_type, records, cursor_attr, (start_date, end_date)
-                ))
-                stats = await _finish_worker_on_cancel(write)
-            else:
-                stats = self._persist_chunk(data_type, records, cursor_attr, (start_date, end_date))
+            # Always offload SQLite BEGIN IMMEDIATE writes off the asyncio event loop to avoid busy_timeout stalls.
+            persist_kwargs = (
+                {"activity_samples": activity_samples, "day_streams": day_streams}
+                if activity_samples is not None or day_streams is not None
+                else {}
+            )
+            write = asyncio.ensure_future(asyncio.to_thread(
+                self._persist_chunk,
+                data_type,
+                records,
+                cursor_attr,
+                (start_date, end_date),
+                **persist_kwargs,
+            ))
+            stats = await _finish_worker_on_cancel(write)
 
         logger.info("Synced %s %s..%s: %s", data_type, start_date, end_date, stats)
         return {"data_type": data_type, **stats, "start_date": start_date, "end_date": end_date}

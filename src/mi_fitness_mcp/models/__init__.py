@@ -43,6 +43,29 @@ class DailyActivity(BaseEntity):
         return value
 
 
+class ActivitySample(BaseEntity):
+    """Deduplicated minute-level intraday activity sample (steps, distance, active calories)."""
+
+    date: str = Field(description="Device local measurement date in YYYY-MM-DD format")
+    timestamp: datetime = Field(description="Minute-level measurement timestamp with local offset")
+    bucket_start: str = Field(description="30-minute local bucket start ISO timestamp")
+    sid: str = Field(default="", description="Winning source stream identifier within the 30-minute bucket")
+    steps: int | None = Field(None, ge=0, description="Steps recorded in this minute (null when calorie-only)")
+    distance_m: float = Field(default=0.0, ge=0, description="Distance in meters for this minute")
+    active_kcal: float = Field(default=0.0, ge=0, description="Active calories burned in this minute")
+    calories_source: Literal["calories", "steps", "none"] = Field(
+        default="steps",
+        description="Origin of active_kcal: standalone calories stream, step payload fallback, or none",
+    )
+
+    @field_validator("date")
+    @classmethod
+    def _validate_iso_date(cls, value: str) -> str:
+        if len(value) != 10 or date.fromisoformat(value).isoformat() != value:
+            raise ValueError("date must be canonical YYYY-MM-DD")
+        return value
+
+
 class SleepStage(BaseModel):
     """Sleep stage information."""
 
