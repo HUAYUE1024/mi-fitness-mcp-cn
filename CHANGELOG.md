@@ -1,5 +1,23 @@
 # Changelog
 
+## 1.1.2（大规模历史回填加固、高并发锁安全与全链路对抗审查修复，2026-12-28）
+
+**从 1.1.0 / 1.1.1 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖。如准备为多年历史数据补拉日内活动明细（`mi-fitness-mcp sync --type daily_activity --start-date ... --force`），请先升级至 **`1.1.2`** 并提前备份 SQLite 文件。
+
+- **大规模历史回填与活动数据守恒加固（P0/P1）**：
+  - **跨分片跨偏移防偷行与双算**：`cloud_activity.py` 改为在整段扩展抓取窗口内先完成跨偏移确定性收敛（涵盖跨 7 天分片边界的跨日偏移与同日非整半小时偏移），再按请求区间裁剪，杜绝跨分片主键被后分片「偷走」导致前一日日汇总与日内明细失衡；独立同步若触发跨日迁移，同事务清理旧日占位并重算旧日汇总。
+  - **全零卡路里单流零破坏与防毒化**：`daily_activity` UPSERT 与 `upsert_activity_bundle` 保护已有正热量不被仅含 `0.0` 的独立卡路里流清零，且不再因 `0.0` 行毒化后续步数流补传；无步数纯距离步数流保留既有步数明细并保持步数、距离、热量三项严格一致；相同步数在已有独立热量日无变化重同步不再误报 `updated=1`。
+  - **分页去重与数值安全**：同一 `(sid, raw_ts)` 分页重复条目按最新/最完整条目去重而非累加，避免分页边界双算；扩展窗外异常大时间戳纳入 `out_of_range` 跳过；步数/距离/热量累加实施 `MAX_SQLITE_LIMIT` 与 `isfinite` 校验，阻止 `OverflowError` 或 `Infinity` 写入 SQLite；`steps_recorded` 仅由胜出 `sid` 决定；`collected_at` 改用 `julianday` 跨偏移比较。
+  - **同步稳定性**：远古未解决 `sync_failures` 不再拖垮后续增量同步（兼顾近期失败游标回退契约）；失败标记写入卸载至工作线程，不再阻塞 asyncio 事件循环。
+- **高并发观测器锁安全与云端鉴权加固（P0/P1）**：
+  - **消除 `touch_api_key_last_used` 死锁与事件循环阻塞**：将 `begin_write(obs)` 移入 `try/except` 保证任意异常（如外部升库）必定 `rollback()`；观测器连接启用 `PRAGMA synchronous=NORMAL` 并在更新 `last_used_at` 时使用 `busy_timeout=0` 非阻塞尝试，外部进程同步写库时立即跳过而非冻结事件循环与并发读 30 秒；API 鉴权路径捕获异常并修复容器开机前 60 秒跳过更新的问题。
+  - **小米云鉴权与冷却加固**：修复 `_login_with_token` Cookie 暂存直接复用原对象导致失败时未回滚的问题，改为独立 `httpx.Cookies()` 暂存；STS 跳转补齐 429/503 `Retry-After` 处理；`_LONG_COOLDOWNS` 合并取最大截止时间，短冷却不再覆盖长冷却；过期后清除残留 `retry_after_truncated`；`_recent_cloud_sync` 直接复用真实适配器剩余冷却时间，不再重复叠加已逝时间。
+- **日内查询、导出、覆盖率、睡眠去重与诊断全链路修复（P1/P2）**：
+  - **防 `OverflowError` 500**：`activity_samples_page` 保护 `limit=MAX_SQLITE_LIMIT` 不再 `target + 1` 溢出；`decode_activity_cursor` 严格校验日期合法性与 64 位有符号整数 epoch 范围。
+  - **导出 DST 时序与覆盖率修复**：`export_rows("activity_samples")` 按 `date` 与 UTC epoch 排序，修复夏令时回拨导出乱序；`get_data_coverage` 查询 `activity_samples` 同步状态复用同事务写入的 `daily_activity` 同步日记录，MCP schema 同步开放 `activity_samples`。
+  - **大库分页性能与口径优化**：`hour` 计数预聚 `(date, bucket_start)` 使 50 万行统计提速约 4×，末页跳过冗余计数；`minute` 总数纳入同快照事务；MCP `query_activity_samples` 按粒度校验 `fields` 并修复 `MI_FITNESS_DEFAULT_SAMPLE_LIMIT=0` 矛盾输出；REST `/api/activity-samples` 接入 `query_deadline(15s)`；规范化亚秒与空格时间戳的 `hour` 分桶；前端 `data.js` 改用服务端 `has_more`/`total_available` 并标注夏令时偏移。
+  - **睡眠去重与 Schema 诊断**：补全 `storage/sleep.py` 与 `sleep_metrics.py` 的完整决定性 tie-breaker，消除输入顺序依赖；未合并的疑似跨时区重复不再输出自相矛盾的「已合并去重」提示；`missing_table_columns` 覆盖全部健康表与元数据表（含 `created_at`/`updated_at`）并在升库后、`read_only` 打开及 `doctor --offline` 中统一校验，`diagnose_data_type` 新增 `missing_columns` 精确诊断与列名输出。
+
 ## 1.1.1（日内活动稳定性、全粒度有界分页与复审边界修复，2026-12-28）
 
 **从 1.1.0 升级**：沿用 **SQLite v13**，无表结构迁移、无新增依赖；如为既往日期曾遇到步数/热量单流混算、夏令时回拨日或无步数纯距离记录，按需对相应日期重同步 `daily_activity` 即可自动修正。
