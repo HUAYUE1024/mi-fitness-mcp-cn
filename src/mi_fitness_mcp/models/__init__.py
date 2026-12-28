@@ -6,6 +6,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, Field, field_validator
 
 from mi_fitness_mcp.constants import DATA_TYPES as DATA_TYPES
+from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
 
 
 class BaseEntity(BaseModel):
@@ -27,13 +28,13 @@ class DailyActivity(BaseEntity):
     """Daily activity summary (steps, calories, etc.)."""
 
     date: str = Field(description="Date in YYYY-MM-DD format")
-    steps: int = Field(ge=0, description="Number of steps")
+    steps: int = Field(ge=0, le=MAX_SQLITE_LIMIT, description="Number of steps")
     steps_recorded: bool = Field(True, description="Whether the source actually supplied a step count")
-    distance_m: float = Field(ge=0, description="Distance in meters")
-    active_kcal: float = Field(ge=0, description="Active calories burned")
-    total_kcal: float | None = Field(None, ge=0, description="Total calories")
-    floors: int | None = Field(None, ge=0, description="Floors climbed")
-    active_minutes: int | None = Field(None, ge=0, description="Active minutes")
+    distance_m: float = Field(ge=0, allow_inf_nan=False, description="Distance in meters")
+    active_kcal: float = Field(ge=0, allow_inf_nan=False, description="Active calories burned")
+    total_kcal: float | None = Field(None, ge=0, allow_inf_nan=False, description="Total calories")
+    floors: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Floors climbed")
+    active_minutes: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Active minutes")
 
     @field_validator("date")
     @classmethod
@@ -50,9 +51,9 @@ class ActivitySample(BaseEntity):
     timestamp: datetime = Field(description="Minute-level measurement timestamp with local offset")
     bucket_start: str = Field(description="30-minute local bucket start ISO timestamp")
     sid: str = Field(default="", description="Winning source stream identifier within the 30-minute bucket")
-    steps: int | None = Field(None, ge=0, description="Steps recorded in this minute (null when calorie-only)")
-    distance_m: float = Field(default=0.0, ge=0, description="Distance in meters for this minute")
-    active_kcal: float = Field(default=0.0, ge=0, description="Active calories burned in this minute")
+    steps: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Steps recorded in this minute (null when calorie-only)")
+    distance_m: float = Field(default=0.0, ge=0, allow_inf_nan=False, description="Distance in meters for this minute")
+    active_kcal: float = Field(default=0.0, ge=0, allow_inf_nan=False, description="Active calories burned in this minute")
     calories_source: Literal["calories", "steps", "none"] = Field(
         default="steps",
         description="Origin of active_kcal: standalone calories stream, step payload fallback, or none",

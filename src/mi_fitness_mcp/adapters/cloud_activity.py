@@ -1,11 +1,13 @@
 """Mi Fitness activity records (daily summaries + deduplicated minute-level intraday samples)."""
 
+import math
 from collections import defaultdict
 from collections.abc import AsyncIterator
 from datetime import datetime
 from typing import Any
 
 from mi_fitness_mcp.adapters.base import InvalidRecordError
+from mi_fitness_mcp.constants import MAX_SQLITE_LIMIT
 from mi_fitness_mcp.models import ActivitySample, DailyActivity
 
 from .cloud_records import _padded_date_window, _readonly_fetch, active_sync_diagnostics
@@ -50,9 +52,10 @@ class ActivityRecords:
         if diag is not None:
             diag.record_upstream_fallback(len(records) + len(calorie_records))
 
-        # First pass: parse and range-filter both streams before per-day bucketing so we can
-        # deterministically reconcile any physical epoch reported under conflicting local dates.
-        # parsed_steps entries: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, dist, kcal)
+        # First pass: parse ALL records across the padded window BEFORE range filtering so
+        # cross-chunk boundary epochs with conflicting offsets (e.g. UTC vs +08:00 across a
+        # 7-day chunk boundary) resolve to the exact same winning local date in every chunk.
+        # parsed_steps: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, dist, kcal)
         parsed_steps: list[tuple[int, int, str, datetime, datetime, str, str, int | None, float, float]] = []
         for item in records:
             item_day = self._item_day_if_known(item)
@@ -64,40 +67,44 @@ class ActivityRecords:
                     continue
                 collected_at = self._record_datetime(item)
                 raw_ts = self._optional_int(payload.get("time"), field="time") or int(collected_at.timestamp())
+                zone_offset = int(item.get("zone_offset", 0) or 0)
+                measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
+                date_str = measured_at.date().isoformat()
+                if not (fetch_start <= date_str <= fetch_end):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                steps = self._parse_non_negative_float(payload.get("steps"), field="steps")
+                distance = self._parse_non_negative_float(payload.get("distance"), field="distance")
+                calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
+                if steps is None and distance is None and calories is None:
+                    if diag is not None:
+                        diag.record_skip("sentinel_value", fatal=False)
+                    continue
+                steps_int: int | None = None
+                if steps is not None:
+                    if not steps.is_integer():
+                        raise InvalidRecordError(
+                            "invalid_step_count", field="steps", expected="integer", received=payload.get("steps")
+                        )
+                    steps_int = int(steps)
+                    if steps_int > MAX_SQLITE_LIMIT:
+                        raise InvalidRecordError(
+                            "invalid_step_count", field="steps", expected="<= MAX_SQLITE_LIMIT", received=payload.get("steps")
+                        )
             except InvalidRecordError:
                 if item_day is not None and not (start_date <= item_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
                 raise
-            zone_offset = int(item.get("zone_offset", 0) or 0)
-            measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
-            date_str = measured_at.date().isoformat()
-            if not start_date <= date_str <= end_date:
-                if diag is not None:
-                    diag.record_skip("out_of_range", fatal=False)
-                continue
-            steps = self._parse_non_negative_float(payload.get("steps"), field="steps")
-            distance = self._parse_non_negative_float(payload.get("distance"), field="distance")
-            calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
-            if steps is None and distance is None and calories is None:
-                if diag is not None:
-                    diag.record_skip("sentinel_value", fatal=False)
-                continue
-            steps_int: int | None = None
-            if steps is not None:
-                if not steps.is_integer():
-                    raise InvalidRecordError(
-                        "invalid_step_count", field="steps", expected="integer", received=payload.get("steps")
-                    )
-                steps_int = int(steps)
             sid = str(item.get("sid") or "")
             tz_name = str(item.get("zone_name") or "UTC")
             parsed_steps.append(
                 (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, distance or 0.0, calories or 0.0)
             )
 
-        # parsed_cals entries: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, kcal)
+        # parsed_cals: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, kcal)
         parsed_cals: list[tuple[int, int, str, datetime, datetime, str, str, float]] = []
         for item in calorie_records:
             item_day = self._item_day_if_known(item)
@@ -109,37 +116,37 @@ class ActivityRecords:
                     continue
                 collected_at = self._record_datetime(item)
                 raw_ts = self._optional_int(payload.get("time"), field="time") or int(collected_at.timestamp())
+                zone_offset = int(item.get("zone_offset", 0) or 0)
+                measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
+                date_str = measured_at.date().isoformat()
+                if not (fetch_start <= date_str <= fetch_end):
+                    if diag is not None:
+                        diag.record_skip("out_of_range", fatal=False)
+                    continue
+                calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
+                if calories is None:
+                    if diag is not None:
+                        diag.record_skip("sentinel_value", fatal=False)
+                    continue
             except InvalidRecordError:
                 if item_day is not None and not (start_date <= item_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
                 raise
-            zone_offset = int(item.get("zone_offset", 0) or 0)
-            measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
-            date_str = measured_at.date().isoformat()
-            if not start_date <= date_str <= end_date:
-                if diag is not None:
-                    diag.record_skip("out_of_range", fatal=False)
-                continue
-            calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
-            if calories is None:
-                if diag is not None:
-                    diag.record_skip("sentinel_value", fatal=False)
-                continue
             sid = str(item.get("sid") or "")
             tz_name = str(item.get("zone_name") or "UTC")
             parsed_cals.append((raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, calories))
 
-        # If the same UTC epoch appears under multiple local dates in one chunk (e.g., UTC vs +08:00),
-        # assign that physical instant to a single deterministic local date so it neither double-counts
-        # across two days nor collides on the (user_id, id) primary key.
-        ts_dates: dict[int, set[str]] = defaultdict(set)
+        # Reconcile ANY physical epoch reported under multiple zone_offsets (whether spanning
+        # two local dates across a chunk boundary or different sub-hour offsets on the same date)
+        # BEFORE filtering to [start_date, end_date].
+        ts_offsets: dict[int, set[int]] = defaultdict(set)
         for entry in parsed_steps:
-            ts_dates[entry[0]].add(entry[2])
+            ts_offsets[entry[0]].add(entry[1])
         for entry in parsed_cals:
-            ts_dates[entry[0]].add(entry[2])
-        conflicting_ts = {ts for ts, dates in ts_dates.items() if len(dates) > 1}
+            ts_offsets[entry[0]].add(entry[1])
+        conflicting_ts = {ts for ts, offsets in ts_offsets.items() if len(offsets) > 1}
         if conflicting_ts:
             # Winner preference: non-UTC offset/zone > latest upload > non-phone device > deterministic tie-break.
             winners: dict[int, tuple[tuple[Any, ...], tuple[int, str, str]]] = {}
@@ -159,7 +166,9 @@ class ActivityRecords:
                     winners[raw_ts] = (rank, (zoff, dstr, tzn))
 
             step_has_win = {
-                entry[0] for entry in parsed_steps if entry[0] in conflicting_ts and entry[2] == winners[entry[0]][1][1]
+                entry[0]
+                for entry in parsed_steps
+                if entry[0] in conflicting_ts and entry[1] == winners[entry[0]][1][0]
             }
             reconciled_steps = []
             for entry in parsed_steps:
@@ -168,7 +177,7 @@ class ActivityRecords:
                     reconciled_steps.append(entry)
                     continue
                 win_off, win_day, win_tz = winners[raw_ts][1]
-                if entry[2] == win_day:
+                if entry[1] == win_off:
                     reconciled_steps.append(entry)
                 elif raw_ts in step_has_win:
                     if diag is not None:
@@ -179,7 +188,9 @@ class ActivityRecords:
             parsed_steps = reconciled_steps
 
             cal_has_win = {
-                entry[0] for entry in parsed_cals if entry[0] in conflicting_ts and entry[2] == winners[entry[0]][1][1]
+                entry[0]
+                for entry in parsed_cals
+                if entry[0] in conflicting_ts and entry[1] == winners[entry[0]][1][0]
             }
             reconciled_cals = []
             for entry in parsed_cals:
@@ -188,7 +199,7 @@ class ActivityRecords:
                     reconciled_cals.append(entry)
                     continue
                 win_off, win_day, win_tz = winners[raw_ts][1]
-                if entry[2] == win_day:
+                if entry[1] == win_off:
                     reconciled_cals.append(entry)
                 elif raw_ts in cal_has_win:
                     if diag is not None:
@@ -198,13 +209,9 @@ class ActivityRecords:
                     reconciled_cals.append((raw_ts, win_off, win_day, new_mat, entry[4], win_tz, entry[6], entry[7]))
             parsed_cals = reconciled_cals
 
-        # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per physical
-        # 30-minute bucket to match Mi Fitness App's half-hour bar aggregation:
-        # - Records without `sid` share the "" bucket so single-source streams still sum normally.
-        # - `steps` and `calories` streams are deduplicated independently because workout/basal
-        #   calorie `sid`s do not always coincide 1:1 with step `sid`s.
-        # - Retaining per-minute slices for the winning `sid` per 30-minute bucket ensures
-        #   `SUM(activity_samples) == daily_activity` with zero multi-device double counting.
+        # Now apply the requested [start_date, end_date] filter and deduplicate exact pagination repeats
+        # (same sid, measurement epoch, upload timestamp, offset, and values) while still summing
+        # distinct late delta uploads that carry different upload timestamps.
         bucket_seconds = 1800
         daily_meta: dict[str, dict[str, Any]] = defaultdict(
             lambda: {
@@ -212,25 +219,22 @@ class ActivityRecords:
                 "collected_at": None,
             }
         )
-        step_buckets: dict[str, dict[int, dict[str, list[float]]]] = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(lambda: [0.0, 0.0, 0.0]))
-        )
         # step_minutes[date][bucket][sid][raw_ts] = [steps_int_or_None, dist, step_kcal, measured_at, collected_at, tz]
         step_minutes: dict[str, dict[int, dict[str, dict[int, list[Any]]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(dict))
         )
-        step_days: set[str] = set()
-
-        for raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, distance, calories in parsed_steps:
-            if steps_int is not None:
-                step_days.add(date_str)
+        seen_step_items: set[tuple[Any, ...]] = set()
+        for entry in parsed_steps:
+            raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, distance, calories = entry
+            if not (start_date <= date_str <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
+            dedup_key = (sid, raw_ts, int(collected_at.timestamp()), zone_offset, steps_int, distance, calories)
+            if dedup_key in seen_step_items:
+                continue
+            seen_step_items.add(dedup_key)
             bucket = _physical_bucket_utc(raw_ts, zone_offset, bucket_seconds)
-            acc = step_buckets[date_str][bucket][sid]
-            if steps_int is not None:
-                acc[0] += steps_int
-            acc[1] += distance
-            acc[2] += calories
-
             if tz_name != "UTC" or daily_meta[date_str]["timezone"] == "UTC":
                 daily_meta[date_str]["timezone"] = tz_name
             if (
@@ -238,9 +242,8 @@ class ActivityRecords:
                 or collected_at > daily_meta[date_str]["collected_at"]
             ):
                 daily_meta[date_str]["collected_at"] = collected_at
-
-            m_entry = step_minutes[date_str][bucket][sid].get(raw_ts)
-            if m_entry is None:
+            prev = step_minutes[date_str][bucket][sid].get(raw_ts)
+            if prev is None:
                 step_minutes[date_str][bucket][sid][raw_ts] = [
                     steps_int,
                     distance,
@@ -251,25 +254,30 @@ class ActivityRecords:
                 ]
             else:
                 if steps_int is not None:
-                    m_entry[0] = (m_entry[0] or 0) + steps_int
-                m_entry[1] += distance
-                m_entry[2] += calories
-                if collected_at > m_entry[4]:
-                    m_entry[4] = collected_at
+                    prev[0] = (prev[0] or 0) + steps_int
+                prev[1] += distance
+                prev[2] += calories
+                if collected_at > prev[4]:
+                    prev[4] = collected_at
                 if tz_name != "UTC":
-                    m_entry[5] = tz_name
+                    prev[5] = tz_name
 
-        calorie_buckets: dict[str, dict[int, dict[str, float]]] = defaultdict(
-            lambda: defaultdict(lambda: defaultdict(float))
-        )
         # cal_minutes[date][bucket][sid][raw_ts] = [kcal, measured_at, collected_at, tz]
         cal_minutes: dict[str, dict[int, dict[str, dict[int, list[Any]]]]] = defaultdict(
             lambda: defaultdict(lambda: defaultdict(dict))
         )
-        for raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, calories in parsed_cals:
+        seen_cal_items: set[tuple[Any, ...]] = set()
+        for entry in parsed_cals:
+            raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, calories = entry
+            if not (start_date <= date_str <= end_date):
+                if diag is not None:
+                    diag.record_skip("out_of_range", fatal=False)
+                continue
+            dedup_key = (sid, raw_ts, int(collected_at.timestamp()), zone_offset, calories)
+            if dedup_key in seen_cal_items:
+                continue
+            seen_cal_items.add(dedup_key)
             bucket = _physical_bucket_utc(raw_ts, zone_offset, bucket_seconds)
-            calorie_buckets[date_str][bucket][sid] += calories
-
             if tz_name != "UTC" or daily_meta[date_str]["timezone"] == "UTC":
                 daily_meta[date_str]["timezone"] = tz_name
             if (
@@ -277,16 +285,60 @@ class ActivityRecords:
                 or collected_at > daily_meta[date_str]["collected_at"]
             ):
                 daily_meta[date_str]["collected_at"] = collected_at
-
-            c_entry = cal_minutes[date_str][bucket][sid].get(raw_ts)
-            if c_entry is None:
+            prev = cal_minutes[date_str][bucket][sid].get(raw_ts)
+            if prev is None:
                 cal_minutes[date_str][bucket][sid][raw_ts] = [calories, measured_at, collected_at, tz_name]
             else:
-                c_entry[0] += calories
-                if collected_at > c_entry[2]:
-                    c_entry[2] = collected_at
+                prev[0] += calories
+                if collected_at > prev[2]:
+                    prev[2] = collected_at
                 if tz_name != "UTC":
-                    c_entry[3] = tz_name
+                    prev[3] = tz_name
+
+        # Deduplicate multi-source records (e.g., band + phone `hlth.gen_*`) per physical
+        # 30-minute bucket from the deduplicated minute slices.
+        step_buckets: dict[str, dict[int, dict[str, tuple[int, float, float]]]] = {}
+        for date_str, buckets in step_minutes.items():
+            bmap: dict[int, dict[str, tuple[int, float, float]]] = {}
+            for bucket, sids in buckets.items():
+                smap: dict[str, tuple[int, float, float]] = {}
+                for sid, ts_map in sids.items():
+                    s_sum = 0
+                    d_sum = 0.0
+                    k_sum = 0.0
+                    for m_entry in ts_map.values():
+                        if m_entry[0] is not None:
+                            s_sum += m_entry[0]
+                        d_sum += m_entry[1]
+                        k_sum += m_entry[2]
+                    if s_sum > MAX_SQLITE_LIMIT or not math.isfinite(d_sum) or not math.isfinite(k_sum):
+                        raise InvalidRecordError(
+                            "invalid_activity_total",
+                            field="steps/distance/calories",
+                            expected="finite bounded values",
+                            received=(s_sum, d_sum, k_sum),
+                        )
+                    smap[sid] = (s_sum, d_sum, k_sum)
+                bmap[bucket] = smap
+            step_buckets[date_str] = bmap
+
+        calorie_buckets: dict[str, dict[int, dict[str, float]]] = {}
+        for date_str, buckets in cal_minutes.items():
+            bmap_c: dict[int, dict[str, float]] = {}
+            for bucket, sids in buckets.items():
+                smap_c: dict[str, float] = {}
+                for sid, ts_map in sids.items():
+                    k_sum = sum(c_entry[0] for c_entry in ts_map.values())
+                    if not math.isfinite(k_sum):
+                        raise InvalidRecordError(
+                            "invalid_activity_total",
+                            field="calories",
+                            expected="finite non-negative float",
+                            received=k_sum,
+                        )
+                    smap_c[sid] = k_sum
+                bmap_c[bucket] = smap_c
+            calorie_buckets[date_str] = bmap_c
 
         uid = self.user_id or "unknown"
         daily_records: list[DailyActivity] = []
@@ -297,7 +349,7 @@ class ActivityRecords:
             steps_total = 0
             distance_total = 0.0
             step_kcal_total = 0.0
-            # winning_steps_by_ts[raw_ts] = (steps_int_or_None, dist, step_kcal, measured_at, collected_at, tz, sid)
+            # winning_steps_by_ts[raw_ts] = [steps_int_or_None, dist, step_kcal, measured_at, collected_at, tz, sid]
             winning_steps_by_ts: dict[int, list[Any]] = {}
 
             for bucket, sids in step_buckets.get(date_str, {}).items():
@@ -312,9 +364,9 @@ class ActivityRecords:
                     ),
                 )
                 winner = sids[win_sid]
-                steps_total += int(winner[0])
-                distance_total += float(winner[1])
-                step_kcal_total += float(winner[2])
+                steps_total += winner[0]
+                distance_total += winner[1]
+                step_kcal_total += winner[2]
                 for raw_ts, m_entry in step_minutes[date_str][bucket][win_sid].items():
                     prev = winning_steps_by_ts.get(raw_ts)
                     if prev is None:
@@ -336,7 +388,7 @@ class ActivityRecords:
                         sids.keys(),
                         key=lambda s: (sids[s], 0 if s.startswith("hlth.gen_") else 1, s),
                     )
-                    cal_stream_total += float(sids[win_cal_sid])
+                    cal_stream_total += sids[win_cal_sid]
                     for raw_ts, c_entry in cal_minutes[date_str][bucket][win_cal_sid].items():
                         prev = winning_cals_by_ts.get(raw_ts)
                         if prev is None:
@@ -346,13 +398,26 @@ class ActivityRecords:
                             if c_entry[2] > prev[2]:
                                 prev[2] = c_entry[2]
 
+            if (
+                steps_total > MAX_SQLITE_LIMIT
+                or not math.isfinite(distance_total)
+                or not math.isfinite(step_kcal_total)
+                or not math.isfinite(cal_stream_total)
+            ):
+                raise InvalidRecordError(
+                    "invalid_activity_total",
+                    field="steps/distance/calories",
+                    expected="finite bounded values",
+                    received=(steps_total, distance_total, step_kcal_total, cal_stream_total),
+                )
+
             # Never discard positive step-embedded calories when the standalone calorie stream only emitted 0.0.
             use_standalone_cal = bool(cal_date_buckets) and (cal_stream_total > 0.0 or step_kcal_total == 0.0)
             active_kcal_total = cal_stream_total if use_standalone_cal else step_kcal_total
 
             meta = daily_meta[date_str]
-            has_steps_observed = date_str in step_days
-            has_activity_stream = bool(step_buckets.get(date_str))
+            has_activity_stream = bool(winning_steps_by_ts)
+            has_steps_observed = any(s_row[0] is not None for s_row in winning_steps_by_ts.values())
             day_streams[date_str] = (has_activity_stream, use_standalone_cal)
 
             if diag is not None:

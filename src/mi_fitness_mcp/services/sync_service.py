@@ -180,31 +180,43 @@ class SyncService:
 
         if start_dt is None:
             state = None if force_full else self.db.get_sync_state(self.user_id, data_type)
+            lookback = max(0, self.default_lookback_days - 1)
+            rewind_floor_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
+            rewind_floor = rewind_floor_dt.date().isoformat()
+            earliest_failed = (
+                self.db.earliest_failed_sync_day(self.user_id, data_type)
+                if (not force_full and hasattr(self.db, "earliest_failed_sync_day"))
+                else None
+            )
             cursor = state and max(
                 state.get("completed_through") or "", (state.get("last_record_timestamp") or "")[:10],
             )
+            if (
+                not force_full
+                and earliest_failed
+                and earliest_failed < rewind_floor
+                and hasattr(self.db, "latest_synced_day")
+            ):
+                # An ancient unresolved failure clamps completed_through/last_record_timestamp
+                # so gaps are never silently skipped; consult sync_days so incremental syncs
+                # still advance cleanly instead of re-scanning years of history and timing out.
+                latest_day = self.db.latest_synced_day(self.user_id, data_type)
+                if latest_day and (not cursor or latest_day > cursor):
+                    cursor = latest_day
             if cursor:
                 try:
                     last = datetime.fromisoformat(cursor).toordinal()
                 except ValueError:
-                    lookback = max(0, self.default_lookback_days - 1)
-                    start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
+                    start_dt = rewind_floor_dt
                 else:
                     start_dt = datetime.fromordinal(max(1, min(last, end_dt.toordinal()) - SYNC_LOOKBACK_DAYS))
             else:
-                lookback = max(0, self.default_lookback_days - 1)
-                start_dt = datetime.fromordinal(max(1, end_dt.toordinal() - lookback))
-            if not force_full and hasattr(self.db, "earliest_failed_sync_day"):
-                earliest_failed = self.db.earliest_failed_sync_day(self.user_id, data_type)
-                # Bound automatic failure rewind to default_lookback_days so one ancient corrupt
-                # upstream record cannot permanently starve recent incremental syncs (older gaps
-                # remain repairable via explicit date range or gaps_only sync).
-                rewind_floor = datetime.fromordinal(
-                    max(1, end_dt.toordinal() - max(0, self.default_lookback_days - 1))
-                ).date().isoformat()
-                if earliest_failed and rewind_floor <= earliest_failed <= end_dt.date().isoformat():
-                    with contextlib.suppress(ValueError):
-                        start_dt = min(start_dt, datetime.fromisoformat(earliest_failed))
+                start_dt = rewind_floor_dt
+            if earliest_failed and earliest_failed < rewind_floor and start_dt < rewind_floor_dt:
+                start_dt = rewind_floor_dt
+            if earliest_failed and rewind_floor <= earliest_failed <= end_dt.date().isoformat():
+                with contextlib.suppress(ValueError):
+                    start_dt = min(start_dt, datetime.fromisoformat(earliest_failed))
         if start_dt > end_dt:
             raise ValueError("start_date must not be after end_date")
         return start_dt, end_dt
@@ -325,9 +337,19 @@ class SyncService:
                     and hasattr(self.db, "record_sync_failure")
                 ):
                     with contextlib.suppress(Exception):
-                        self.db.record_sync_failure(
-                            self.user_id, data_type, chunk["start_date"], chunk["end_date"], code
-                        )
+                        async with self._db_write_lock:
+                            await _finish_worker_on_cancel(
+                                asyncio.ensure_future(
+                                    asyncio.to_thread(
+                                        self.db.record_sync_failure,
+                                        self.user_id,
+                                        data_type,
+                                        chunk["start_date"],
+                                        chunk["end_date"],
+                                        code,
+                                    )
+                                )
+                            )
                 chunks.append(
                     {
                         **chunk,

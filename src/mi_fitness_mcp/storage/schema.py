@@ -165,7 +165,8 @@ class Table:
         mutable = [c for c in insert_cols if c not in ("id", "user_id")]
         updates = {c: f"excluded.{c}" for c in mutable}
         if self.data_type == "daily_activity":
-            # A calorie-only fetch must not erase previously observed steps, distance, timezone or newer collected_at.
+            # A partial/calorie-only fetch must not erase previously observed steps, distance, positive calories,
+            # timezone, or a chronologically newer collected_at.
             for c in ("steps", "steps_recorded"):
                 updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
             for c in ("distance_m", "timezone"):
@@ -173,8 +174,15 @@ class Table:
                     f"CASE WHEN excluded.steps_recorded = 0 AND excluded.distance_m = 0 "
                     f"AND ({STEP_OBSERVED} OR distance_m > 0) THEN {c} ELSE excluded.{c} END"
                 )
+            updates["active_kcal"] = (
+                "CASE WHEN excluded.steps_recorded = 0 AND excluded.distance_m = 0 "
+                "AND excluded.active_kcal = 0 AND active_kcal > 0 "
+                "THEN active_kcal ELSE excluded.active_kcal END"
+            )
             updates["collected_at"] = (
-                "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL "
+                "OR COALESCE(julianday(collected_at), 0) > COALESCE(julianday(excluded.collected_at), 0) "
+                "OR (julianday(collected_at) IS NULL AND julianday(excluded.collected_at) IS NULL AND collected_at > excluded.collected_at)) "
                 "THEN collected_at ELSE excluded.collected_at END"
             )
         row_ph = "(" + ", ".join("?" * len(insert_cols)) + ")"

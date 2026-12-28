@@ -87,6 +87,28 @@ SYNC_FAILURES_DDL = """CREATE TABLE IF NOT EXISTS sync_failures (
 ) WITHOUT ROWID"""
 
 
+_META_TABLE_COLUMNS: dict[str, tuple[str, ...]] = {
+    "sync_cursor": ("user_id", "data_type", "last_sync_at", "last_record_timestamp"),
+    "api_keys": (
+        "key",
+        "label",
+        "user_id",
+        "pass_token",
+        "region",
+        "created_at",
+        "last_used_at",
+        "revoked",
+        "scopes",
+        "expires_at",
+        "rate_limit_rpm",
+    ),
+    "sync_days": ("user_id", "data_type", "day", "closed"),
+    "agent_sync_limits": ("user_id", "attempted_at"),
+    "sync_failures": ("user_id", "data_type", "day", "reason", "failed_at"),
+    "secret_cleanup": ("id", "pending"),
+}
+
+
 def missing_api_key_columns(conn: sqlite3.Connection) -> list[str]:
     """Return missing v12 api_keys policy columns."""
     present = {row[1] for row in conn.execute("PRAGMA table_info(api_keys)")}
@@ -94,13 +116,19 @@ def missing_api_key_columns(conn: sqlite3.Connection) -> list[str]:
 
 
 def missing_table_columns(conn: sqlite3.Connection) -> dict[str, list[str]]:
-    """Return `{table_name: [missing_columns]}` for any health table missing required schema columns."""
+    """Return `{table_name: [missing_columns]}` across all required health and metadata tables."""
     missing: dict[str, list[str]] = {}
     for table in TABLES.values():
         present = {row[1] for row in conn.execute(f"PRAGMA table_info({table.name})")}
-        absent = [col for col in table.insert_columns if col not in present]
+        expected = (*table.insert_columns, "created_at", "updated_at")
+        absent = [col for col in expected if col not in present]
         if absent:
             missing[table.name] = absent
+    for table_name, expected in _META_TABLE_COLUMNS.items():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table_name})")}
+        absent = [col for col in expected if col not in present]
+        if absent:
+            missing[table_name] = absent
     return missing
 
 
@@ -332,6 +360,7 @@ class StorageMigrations:
                 mark_secret_cleanup(conn)
             migrate_key_ids(conn)
             self._migrate_legacy_cursor(conn)
+            _verify_current_schema_integrity(conn)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             conn.commit()
             self._finish_cleanup_if_allowed(conn)
