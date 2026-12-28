@@ -105,7 +105,7 @@ def _activity(day: str, steps: int, *, steps_recorded: bool = True) -> DailyActi
 
 
 def test_special_edition_version_and_themes():
-    assert mi_fitness_mcp.__version__ == "1.0.26"
+    assert mi_fitness_mcp.__version__ == "1.1.0"
     assert set(list_themes()) >= {"moonlight", "paper"}
 
 

@@ -97,7 +97,7 @@ def test_zero_byte_preexisting_file_initializes_v12(tmp_path):
     with closing(Database(p)):
         pass
     with closing(sqlite3.connect(p)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
 
 
 def test_api_missing_fastapi_has_install_hint(monkeypatch, capsys):
@@ -291,7 +291,7 @@ def test_v9_v10_v11_to_v12_upgrade_readonly_keys_and_wal_rollback(tmp_path):
             conn.execute("INSERT INTO agent_sync_limits (user_id, attempted_at) VALUES (?, 1700000000)", (UID,))
             conn.commit()
 
-    all_tables = [tb.name for tb in TABLES.values()] + ["sync_cursor", "sync_days"]
+    legacy_tables = [tb.name for dt, tb in TABLES.items() if dt != "activity_samples"] + ["sync_cursor", "sync_days"]
     plain_key = "mif_sk_v9_plaintext_key_1234567890abcd"
     ext_key = api_key_id("mif_sk_legacy_ext_key_1234567890abcdef")
 
@@ -300,6 +300,7 @@ def test_v9_v10_v11_to_v12_upgrade_readonly_keys_and_wal_rollback(tmp_path):
         with closing(Database(p)) as d:
             _seed(d)
         with closing(sqlite3.connect(p)) as conn:
+            conn.execute("DROP TABLE activity_samples")
             conn.execute("DROP TABLE api_keys")
             conn.execute(
                 "CREATE TABLE api_keys (key TEXT PRIMARY KEY, label TEXT, user_id TEXT NOT NULL, pass_token TEXT NOT NULL, "
@@ -331,10 +332,11 @@ def test_v9_v10_v11_to_v12_upgrade_readonly_keys_and_wal_rollback(tmp_path):
         assert maintain(p)["integrity"] == "ok"
 
         with closing(Database(p)) as upgraded, upgraded._get_connection() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
-            for tb in all_tables:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+            for tb in legacy_tables:
                 expected = 2 if (ver == 11 and tb == "daily_activity") else 1
                 assert conn.execute(f"SELECT COUNT(*) FROM {tb}").fetchone()[0] == expected
+            assert conn.execute("SELECT COUNT(*) FROM activity_samples").fetchone()[0] == 0
             krow = conn.execute("SELECT key, scopes FROM api_keys").fetchone()
             assert json.loads(krow["scopes"]) == ["read"]
             if ver == 9:

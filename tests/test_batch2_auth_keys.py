@@ -273,7 +273,7 @@ def test_v11_to_v12_migration_defaults_existing_keys_readonly_and_v11_rejects_v1
 
     with closing(Database(db_path)) as db:
         with db._get_connection() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 12
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
             row = conn.execute("SELECT scopes, expires_at, rate_limit_rpm FROM api_keys").fetchone()
         assert json.loads(row["scopes"]) == ["read"]
         assert row["expires_at"] is None and row["rate_limit_rpm"] is None

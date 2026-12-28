@@ -84,7 +84,7 @@ def client(db, vault, monkeypatch):
     monkeypatch.setattr(api.app.state, "login_verifications", {}, raising=False)
     monkeypatch.setattr(api.app.state, "dashboard_sessions", {}, raising=False)
     monkeypatch.setattr(api.app.state, "dashboard_unlock_attempts", [], raising=False)
-    monkeypatch.setattr(api.app.state, "schema_version", 12, raising=False)
+    monkeypatch.setattr(api.app.state, "schema_version", 13, raising=False)
     monkeypatch.setattr(api.app.state, "config", Config(mode="not_configured", region="cn"), raising=False)
     monkeypatch.setenv("MI_FITNESS_ADMIN_KEY", "synthetic-admin")
     monkeypatch.setenv("MI_FITNESS_TRUST_LOOPBACK", "0")

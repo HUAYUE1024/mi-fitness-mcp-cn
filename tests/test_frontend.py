@@ -1961,7 +1961,7 @@ def test_annual_preview_asset_version_check_cleanup_and_access_counts(tmp_path):
     )
     assert done.returncode == 0, done.stderr
     access_js = (STATIC / "js" / "views" / "access.js").read_text(encoding="utf-8")
-    assert "完整 25 工具模式" in access_js
+    assert "完整 26 工具模式" in access_js
     assert "内置 5 个 Prompt" in access_js
     assert "/api/annual-report" in access_js
     assert "24 工具" not in access_js and "4 个 Prompt" not in access_js
