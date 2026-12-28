@@ -166,8 +166,13 @@ class Table:
         updates = {c: f"excluded.{c}" for c in mutable}
         if self.data_type == "daily_activity":
             # A calorie-only fetch must not erase previously observed steps, distance, timezone or newer collected_at.
-            for c in ("steps", "steps_recorded", "distance_m", "timezone"):
+            for c in ("steps", "steps_recorded"):
                 updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
+            for c in ("distance_m", "timezone"):
+                updates[c] = (
+                    f"CASE WHEN excluded.steps_recorded = 0 AND excluded.distance_m = 0 "
+                    f"AND ({STEP_OBSERVED} OR distance_m > 0) THEN {c} ELSE excluded.{c} END"
+                )
             updates["collected_at"] = (
                 "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
                 "THEN collected_at ELSE excluded.collected_at END"

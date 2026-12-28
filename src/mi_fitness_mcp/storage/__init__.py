@@ -306,28 +306,34 @@ class Database(StorageMigrations, StorageQueries):
             return self._write_seq, self._external_version
 
     def touch_api_key_last_used(self, key_id: str, timestamp: str) -> None:
-        """Best-effort update of api_keys.last_used_at without invalidating health caches or blocking syncs."""
+        """Best-effort update of api_keys.last_used_at without invalidating health caches or blocking syncs.
+
+        Committing directly on `self._observer` is race-free in SQLite: a connection's own commits
+        never increment its `PRAGMA data_version`, while any concurrent or interleaved external commit
+        always does — so cache invalidation is neither spuriously triggered nor ever swallowed.
+        """
         if self._read_only or not self._write_lock.acquire(blocking=False):
             return
         try:
             with self._observer_lock:
                 self._check_open()
-                before_dv = (
-                    int(self._observer.execute("PRAGMA data_version").fetchone()[0])
-                    if self._observer is not None
-                    else None
-                )
-                with self._get_connection() as conn:
-                    begin_write(conn)
-                    try:
-                        conn.execute("UPDATE api_keys SET last_used_at = ? WHERE key = ?", (timestamp, key_id))
-                        conn.commit()
-                    except BaseException:
-                        conn.rollback()
-                        raise
-                if self._observer is not None and before_dv is not None and self._last_data_version == before_dv:
-                    # Only suppress invalidation for our own metadata commit; never mask external writes.
-                    self._last_data_version = int(self._observer.execute("PRAGMA data_version").fetchone()[0])
+                if self._observer is None:
+                    conn = self._connect()
+                    with self._conn_lock:
+                        if self._closed:
+                            conn.close()
+                            raise RuntimeError("Database is closed")
+                        self._observer = conn
+                        self._connections.add(conn)
+                obs = self._observer
+                begin_write(obs)
+                try:
+                    obs.execute("UPDATE api_keys SET last_used_at = ? WHERE key = ?", (timestamp, key_id))
+                    obs.commit()
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        obs.rollback()
+                    raise
         finally:
             self._write_lock.release()
 
@@ -539,70 +545,161 @@ class Database(StorageMigrations, StorageQueries):
                     stats["updated"] += updated
                     stats["skipped"] += existing - updated
 
-            # 2. Reconcile intraday activity_samples per day without wiping steps on calorie-only fetches.
+            # 2. Reconcile intraday activity_samples per day via differential upsert + obsolete-ID pruning.
+            # Never wholesale-DELETE identical rows (preserves rowids and avoids write amplification),
+            # never mix standalone and step-embedded calorie sources on the same day, and never erase
+            # existing steps or distance-only observations on a calorie-only fetch.
             sample_multi_batch = min(sample_table.multi_insert_batch, variable_limit // len(sample_table.insert_columns))
             encode_sample = sample_table._encode_fn
+            del_chunk_size = max(1, min(900, variable_limit - 2))
+            kcal_idx = sample_table.insert_columns.index("active_kcal")
+            csrc_idx = sample_table.insert_columns.index("calories_source")
+
+            def _delete_ids(ids: list[str]) -> None:
+                for k in range(0, len(ids), del_chunk_size):
+                    part = ids[k : k + del_chunk_size]
+                    ph = ",".join("?" * len(part))
+                    conn.execute(
+                        f"DELETE FROM activity_samples WHERE user_id = ? AND id IN ({ph})",
+                        [user_id, *part],
+                    )
+
+            def _upsert_samples_full(rows: list[BaseModel]) -> None:
+                if not rows:
+                    return
+                encoded = [encode_sample(r) for r in rows]
+                if sample_multi_batch > 1:
+                    for j in range(0, len(encoded), sample_multi_batch):
+                        sub = encoded[j : j + sample_multi_batch]
+                        conn.execute(sample_table.multi_upsert_sql(len(sub)), [v for row in sub for v in row])
+                else:
+                    conn.executemany(sample_table.upsert_sql, encoded)
+
             cal_merge_sql = (
                 f"INSERT INTO {sample_table.name} ({', '.join(sample_table.insert_columns)}) "
                 f"VALUES ({', '.join('?' * len(sample_table.insert_columns))}) "
                 "ON CONFLICT(user_id, id) DO UPDATE SET "
                 "active_kcal = excluded.active_kcal, calories_source = excluded.calories_source, "
                 "collected_at = CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
-                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP"
+                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP "
+                "WHERE (active_kcal, calories_source, collected_at) IS NOT "
+                "(excluded.active_kcal, excluded.calories_source, "
+                "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "THEN collected_at ELSE excluded.collected_at END)"
             )
             step_preserve_cal_sql = (
                 f"INSERT INTO {sample_table.name} ({', '.join(sample_table.insert_columns)}) "
                 f"VALUES ({', '.join('?' * len(sample_table.insert_columns))}) "
                 "ON CONFLICT(user_id, id) DO UPDATE SET "
+                "date = excluded.date, timestamp = excluded.timestamp, "
                 "steps = excluded.steps, distance_m = excluded.distance_m, sid = excluded.sid, "
                 "bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 "collected_at = CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
-                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP"
+                "THEN collected_at ELSE excluded.collected_at END, updated_at = CURRENT_TIMESTAMP "
+                "WHERE (date, timestamp, steps, distance_m, sid, bucket_start, timezone, collected_at) IS NOT "
+                "(excluded.date, excluded.timestamp, excluded.steps, excluded.distance_m, excluded.sid, "
+                "excluded.bucket_start, excluded.timezone, "
+                "CASE WHEN collected_at IS NOT NULL AND (excluded.collected_at IS NULL OR collected_at > excluded.collected_at) "
+                "THEN collected_at ELSE excluded.collected_at END)"
             )
 
-            for day_str, (has_steps, has_calories) in sorted(day_streams.items()):
+            for day_str, (has_activity, has_calories) in sorted(day_streams.items()):
                 day_rows = list(samples_by_day.get(day_str, {}).values())
-                if has_steps and has_calories:
-                    conn.execute("DELETE FROM activity_samples WHERE user_id = ? AND date = ?", (user_id, day_str))
-                    if day_rows:
-                        encoded = [encode_sample(r) for r in day_rows]
-                        for j in range(0, len(encoded), sample_multi_batch):
-                            sub = encoded[j : j + sample_multi_batch]
-                            conn.execute(sample_table.multi_insert_sql(len(sub)), [v for row in sub for v in row])
-                elif has_steps:
-                    has_standalone_cal = conn.execute(
-                        "SELECT 1 FROM activity_samples WHERE user_id = ? AND date = ? AND calories_source = 'calories' LIMIT 1",
+                new_id_set = {r.id for r in day_rows}
+                if has_activity and has_calories:
+                    existing_ids = [
+                        row[0]
+                        for row in conn.execute(
+                            "SELECT id FROM activity_samples WHERE user_id = ? AND date = ?",
+                            (user_id, day_str),
+                        ).fetchall()
+                    ]
+                    obsolete = [rid for rid in existing_ids if rid not in new_id_set]
+                    if obsolete:
+                        _delete_ids(obsolete)
+                    _upsert_samples_full(day_rows)
+                elif has_activity:
+                    existing_rows = conn.execute(
+                        "SELECT id, calories_source, steps, distance_m FROM activity_samples WHERE user_id = ? AND date = ?",
                         (user_id, day_str),
-                    ).fetchone() is not None
+                    ).fetchall()
+                    has_standalone_cal = any(row[1] == "calories" for row in existing_rows)
                     if not has_standalone_cal:
-                        conn.execute("DELETE FROM activity_samples WHERE user_id = ? AND date = ?", (user_id, day_str))
-                        if day_rows:
-                            encoded = [encode_sample(r) for r in day_rows]
-                            for j in range(0, len(encoded), sample_multi_batch):
-                                sub = encoded[j : j + sample_multi_batch]
-                                conn.execute(sample_table.multi_insert_sql(len(sub)), [v for row in sub for v in row])
+                        obsolete = [row[0] for row in existing_rows if row[0] not in new_id_set]
+                        if obsolete:
+                            _delete_ids(obsolete)
+                        _upsert_samples_full(day_rows)
                     else:
-                        conn.execute(
-                            "DELETE FROM activity_samples WHERE user_id = ? AND date = ? AND calories_source != 'calories'",
-                            (user_id, day_str),
-                        )
-                        conn.execute(
-                            "UPDATE activity_samples SET steps = NULL, distance_m = 0.0 "
-                            "WHERE user_id = ? AND date = ? AND calories_source = 'calories'",
-                            (user_id, day_str),
-                        )
+                        # Keep standalone calories as the single energy source for the day:
+                        # strip step-embedded calories from newly inserted step minutes and
+                        # reconcile daily_activity.active_kcal in the same transaction.
+                        obsolete_non_cal = [
+                            row[0] for row in existing_rows if row[1] != "calories" and row[0] not in new_id_set
+                        ]
+                        if obsolete_non_cal:
+                            _delete_ids(obsolete_non_cal)
+                        clear_step_ids = [
+                            row[0]
+                            for row in existing_rows
+                            if row[1] == "calories"
+                            and row[0] not in new_id_set
+                            and (row[2] is not None or float(row[3] or 0.0) != 0.0)
+                        ]
+                        for k in range(0, len(clear_step_ids), del_chunk_size):
+                            part = clear_step_ids[k : k + del_chunk_size]
+                            ph = ",".join("?" * len(part))
+                            conn.execute(
+                                f"UPDATE activity_samples SET steps = NULL, distance_m = 0.0, updated_at = CURRENT_TIMESTAMP "
+                                f"WHERE user_id = ? AND id IN ({ph})",
+                                [user_id, *part],
+                            )
                         if day_rows:
-                            conn.executemany(step_preserve_cal_sql, [encode_sample(r) for r in day_rows])
+                            stripped = []
+                            for r in day_rows:
+                                vals = list(encode_sample(r))
+                                vals[kcal_idx] = 0.0
+                                vals[csrc_idx] = "none"
+                                stripped.append(tuple(vals))
+                            conn.executemany(step_preserve_cal_sql, stripped)
+                        sum_kcal = conn.execute(
+                            "SELECT ROUND(COALESCE(SUM(active_kcal), 0.0), 2) FROM activity_samples "
+                            "WHERE user_id = ? AND date = ?",
+                            (user_id, day_str),
+                        ).fetchone()[0]
+                        conn.execute(
+                            "UPDATE daily_activity SET active_kcal = ?, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE user_id = ? AND date = ? AND active_kcal IS NOT ?",
+                            (sum_kcal, user_id, day_str, sum_kcal),
+                        )
                 elif has_calories:
-                    conn.execute(
-                        "DELETE FROM activity_samples WHERE user_id = ? AND date = ? AND steps IS NULL",
+                    existing_rows = conn.execute(
+                        "SELECT id, steps, distance_m, active_kcal, calories_source "
+                        "FROM activity_samples WHERE user_id = ? AND date = ?",
                         (user_id, day_str),
-                    )
-                    conn.execute(
-                        "UPDATE activity_samples SET active_kcal = 0.0, calories_source = 'none' "
-                        "WHERE user_id = ? AND date = ? AND steps IS NOT NULL",
-                        (user_id, day_str),
-                    )
+                    ).fetchall()
+                    # Only prune rows that carry neither steps nor positive distance observations.
+                    obsolete_cal_only = [
+                        row[0]
+                        for row in existing_rows
+                        if row[1] is None and float(row[2] or 0.0) == 0.0 and row[0] not in new_id_set
+                    ]
+                    if obsolete_cal_only:
+                        _delete_ids(obsolete_cal_only)
+                    clear_cal_ids = [
+                        row[0]
+                        for row in existing_rows
+                        if (row[1] is not None or float(row[2] or 0.0) > 0.0)
+                        and row[0] not in new_id_set
+                        and (float(row[3] or 0.0) != 0.0 or row[4] != "none")
+                    ]
+                    for k in range(0, len(clear_cal_ids), del_chunk_size):
+                        part = clear_cal_ids[k : k + del_chunk_size]
+                        ph = ",".join("?" * len(part))
+                        conn.execute(
+                            f"UPDATE activity_samples SET active_kcal = 0.0, calories_source = 'none', updated_at = CURRENT_TIMESTAMP "
+                            f"WHERE user_id = ? AND id IN ({ph})",
+                            [user_id, *part],
+                        )
                     if day_rows:
                         conn.executemany(cal_merge_sql, [encode_sample(r) for r in day_rows])
 

@@ -25,6 +25,7 @@ _ALLOWED_DIAGNOSTIC_REASONS = frozenset({
     "empty_value",
     "sentinel_value",
     "out_of_range",
+    "ambiguous_offset_duplicate",
     "missing_timestamp",
     "invalid_timestamp",
     "invalid_order",

@@ -93,6 +93,17 @@ def missing_api_key_columns(conn: sqlite3.Connection) -> list[str]:
     return [name for name, _ in _API_KEY_POLICY_COLUMNS if name not in present]
 
 
+def missing_table_columns(conn: sqlite3.Connection) -> dict[str, list[str]]:
+    """Return `{table_name: [missing_columns]}` for any health table missing required schema columns."""
+    missing: dict[str, list[str]] = {}
+    for table in TABLES.values():
+        present = {row[1] for row in conn.execute(f"PRAGMA table_info({table.name})")}
+        absent = [col for col in table.insert_columns if col not in present]
+        if absent:
+            missing[table.name] = absent
+    return missing
+
+
 def _verify_current_schema_integrity(conn: sqlite3.Connection) -> None:
     missing = missing_required_tables(conn)
     if missing:
@@ -104,6 +115,13 @@ def _verify_current_schema_integrity(conn: sqlite3.Connection) -> None:
     if missing_cols:
         raise sqlite3.DatabaseError(
             f"数据库版本标记为 v{SCHEMA_VERSION}，但 api_keys 缺少必要列：{', '.join(missing_cols)}。"
+            "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline 检查。"
+        )
+    missing_health_cols = missing_table_columns(conn)
+    if missing_health_cols:
+        details = "; ".join(f"{tbl}({', '.join(cols)})" for tbl, cols in sorted(missing_health_cols.items()))
+        raise sqlite3.DatabaseError(
+            f"数据库版本标记为 v{SCHEMA_VERSION}，但数据表缺少必要列：{details}。"
             "为保护历史数据，程序不会静默重建；请从备份恢复或运行 doctor --offline 检查。"
         )
 
