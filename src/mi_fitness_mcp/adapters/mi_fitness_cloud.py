@@ -595,7 +595,11 @@ class MiFitnessCloudAdapter(
     def cooldown_remaining_seconds(self) -> float:
         long_until = _LONG_COOLDOWNS.get(self.user_id or "")[1] or 0.0
         until = max(self._cooldown_until, self._retry_after_until, long_until)
-        return max(0.0, until - time.monotonic())
+        remaining = max(0.0, until - time.monotonic())
+        if remaining <= 0.0 and (self.last_retry_after is not None or self.retry_after_truncated):
+            self.last_retry_after = None
+            self.retry_after_truncated = False
+        return remaining
 
     async def _wait_for_request_session(self, epoch: int) -> bool:
         """Wait for cooldown and pending refresh before signing a new request."""

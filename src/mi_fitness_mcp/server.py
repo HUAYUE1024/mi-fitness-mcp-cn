@@ -1541,10 +1541,12 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
         result = await _run_sync_data({"data_types": types, "start_date": start, "end_date": end})
         ok = result.get("status") == "ok"
         if not ok and adapter is not None:
-            raw_wait = getattr(adapter, "last_retry_after", None)
             rem_fn = getattr(adapter, "cooldown_remaining_seconds", None)
-            rem = rem_fn() if callable(rem_fn) else 0.0
-            truncated = bool(getattr(adapter, "retry_after_truncated", False))
+            has_rem_fn = callable(rem_fn)
+            rem = rem_fn() if has_rem_fn else 0.0
+            active_cooldown = (not has_rem_fn) or (isinstance(rem, (int, float)) and rem > 0)
+            raw_wait = getattr(adapter, "last_retry_after", None) if active_cooldown else None
+            truncated = bool(getattr(adapter, "retry_after_truncated", False)) if active_cooldown else False
             candidates = [60.0]
             for val in (raw_wait, rem):
                 if isinstance(val, (int, float)) and val > 0:

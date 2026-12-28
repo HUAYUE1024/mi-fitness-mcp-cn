@@ -373,7 +373,9 @@ def _resolve_all_sessions(
             e["wake"],
         )
 
-    for group in _select_overlap_components(parsed):
+    for comp_id, group in enumerate(_select_overlap_components(parsed)):
+        for item in group:
+            item["comp_id"] = comp_id
         if len(group) > 1:
             mixed_tz = len({item["bed"][0] for item in group}) > 1
             order_indices = sorted(range(len(group)), key=lambda i: _priority(group[i]), reverse=True)
@@ -384,6 +386,7 @@ def _resolve_all_sessions(
 
     # Flag naive/aware pairs that overlap >= 50% yet did not meet safe merge rules
     # (eliminates the silent 60m -> 61m threshold cliff without blindly deleting independent sleeps).
+    # Collect suspected pairs in a read-only pass before mutating flags so results are strictly order-invariant.
     naive_entries = sorted(
         (e for e in parsed if not e["bed"][0]),
         key=lambda e: (e["wall_start"], e["wall_end"], e["sleep_id"]),
@@ -394,17 +397,20 @@ def _resolve_all_sessions(
 
         starts = [e["wall_start"] for e in naive_entries]
         longest = max(e["wall_end"] - e["wall_start"] for e in naive_entries)
+        suspected_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
         for aw in aware_entries:
             lo = bisect_left(starts, min(aw["bed"][1], aw["wall_start"]) - longest)
             hi = bisect_right(starts, max(aw["wake"][1], aw["wall_end"]))
             for nv in naive_entries[lo:hi]:
-                if nv["mixed_timezone_detected"] and aw["mixed_timezone_detected"]:
-                    # Already merged in the same mixed-tz group.
+                if nv["comp_id"] == aw["comp_id"]:
+                    # Already merged in the same overlap component.
                     continue
                 if _suspected_mixed_tz_overlap(nv, aw):
-                    nv["mixed_timezone_detected"] = aw["mixed_timezone_detected"] = True
-                    nv["overlap_uncertain"] = aw["overlap_uncertain"] = True
-                    nv["suspected_mixed_tz_duplicate"] = aw["suspected_mixed_tz_duplicate"] = True
+                    suspected_pairs.append((nv, aw))
+        for nv, aw in suspected_pairs:
+            nv["mixed_timezone_detected"] = aw["mixed_timezone_detected"] = True
+            nv["overlap_uncertain"] = aw["overlap_uncertain"] = True
+            nv["suspected_mixed_tz_duplicate"] = aw["suspected_mixed_tz_duplicate"] = True
 
     resolved: list[dict[str, Any]] = []
     for item in (*parsed, *invalid_entries):

@@ -14,9 +14,13 @@ from mi_fitness_mcp.adapters.cloud_records import SyncDiagnostics, collect_sync_
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.reporting import local_today_str, timezone_name
 from mi_fitness_mcp.services.analytics import AnalyticsService
-from mi_fitness_mcp.services.sleep_metrics import classify_sleep_session
+from mi_fitness_mcp.services.sleep_metrics import _extract_wake_date, classify_sleep_session
 from mi_fitness_mcp.storage import SCHEMA_VERSION, Database, DatabaseNotReadyError, validate_date
-from mi_fitness_mcp.storage.migrations import missing_api_key_columns, missing_required_tables
+from mi_fitness_mcp.storage.migrations import (
+    missing_api_key_columns,
+    missing_required_tables,
+    missing_table_columns,
+)
 from mi_fitness_mcp.storage.schema import TABLES
 
 if TYPE_CHECKING:
@@ -167,13 +171,15 @@ def _inspect_local_sqlite(
                 end_exclusive = (
                     (pad_end_dt + timedelta(days=1)).isoformat() if pad_end_dt < date.max else "9999-12-31"
                 )
-                scanned_ids = {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT id FROM sleep_sessions WHERE user_id = ? AND end_at >= ? AND end_at < ?",
-                        (user_id, pad_start, end_exclusive),
-                    ).fetchall()
-                }
+                for row_id, raw_end in conn.execute(
+                    "SELECT id, end_at FROM sleep_sessions WHERE user_id = ? AND end_at >= ? AND end_at < ?",
+                    (user_id, pad_start, end_exclusive),
+                ).fetchall():
+                    # Only mark rows as already accounted for by `summary` when `aggregate_sleep_days`
+                    # actually included them (either unbucketed invalid date or inside [start_date, through]).
+                    wake_day = _extract_wake_date({"end_at": raw_end})
+                    if not wake_day or (start_date <= wake_day <= through):
+                        scanned_ids.add(row_id)
             all_end_rows = conn.execute(
                 "SELECT id, end_at FROM sleep_sessions WHERE user_id = ?",
                 (user_id,),
@@ -468,7 +474,11 @@ async def diagnose_data_type(
                     actual_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                     if actual_version == SCHEMA_VERSION:
                         missing_tables = missing_required_tables(conn)
-                        missing_cols = missing_api_key_columns(conn) if not missing_tables else []
+                        missing_cols = (
+                            missing_api_key_columns(conn) + list(missing_table_columns(conn))
+                            if not missing_tables
+                            else []
+                        )
                     else:
                         missing_cols = []
             except sqlite3.Error:
