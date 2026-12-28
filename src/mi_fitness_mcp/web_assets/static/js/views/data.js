@@ -6,7 +6,15 @@ import { icon } from '../lib/icons.js';
 import { state } from '../state.js';
 
 const lvl = { low: '低', medium: '中', high: '高' };
-const T = (s) => (s ? String(s).slice(0, 16).replace('T', ' ') : '—');
+const T = (s, dupKeys) => {
+  if (!s) return '—';
+  const str = String(s);
+  const head = str.slice(0, 16).replace('T', ' ');
+  if (dupKeys?.has(head) && str.length > 19) {
+    return `${head} (${str.slice(19)})`;
+  }
+  return head;
+};
 
 const fmtUnit = (v, unit, digits = 0) => (v == null ? '—' : `${num(v, digits)}${unit}`);
 
@@ -58,6 +66,43 @@ export default {
     const shown = rows.slice(type === 'heart_rate' || type === 'spo2' || type === 'stress' ? -set.limit : 0);
     const previewCap = 500;
     const clippedByPreview = !set.limit && shown.length > previewCap;
+    const rawResp = res.raw && typeof res.raw === 'object' ? res.raw : null;
+    const hasMoreFlag = rawResp && typeof rawResp.has_more === 'boolean' ? rawResp.has_more : null;
+    const totalAvailable = rawResp && typeof rawResp.total_available === 'number' ? rawResp.total_available : null;
+    const isTruncated = hasMoreFlag !== null ? hasMoreFlag : Boolean(set.limit && rows.length >= set.limit);
+
+    // Detect DST fall-back duplicate local timestamps (same YYYY-MM-DD HH:MM with different offsets).
+    const seenOffsets = new Map();
+    const dupTimeHeads = new Set();
+    for (const row of shown.slice(0, previewCap)) {
+      const ts = row[set.cols[0][0]];
+      if (typeof ts === 'string' && ts.length > 19) {
+        const head = ts.slice(0, 16).replace('T', ' ');
+        const off = ts.slice(19);
+        const prev = seenOffsets.get(head);
+        if (prev && prev !== off) dupTimeHeads.add(head);
+        else seenOffsets.set(head, off);
+      }
+    }
+
+    const metaText = (() => {
+      if (!rows.length) return '';
+      if (type === 'activity_samples') {
+        if (isTruncated) {
+          const totalLabel = totalAvailable != null ? ` / 共 ${num(totalAvailable)} 个 30 分钟时段` : '';
+          return `已展示前 ${num(rows.length)} 条${totalLabel}；导出文件包含完整 1 分钟原始明细`;
+        }
+        return `共 ${num(rows.length)} 个 30 分钟时段（导出文件包含完整 1 分钟原始明细）`;
+      }
+      if (isTruncated) {
+        const totalLabel = totalAvailable != null ? `（共 ${num(totalAvailable)} 条）` : '';
+        return `已展示最早的 ${num(rows.length)} 条${totalLabel}，导出文件包含全部`;
+      }
+      if (clippedByPreview) {
+        return `共 ${num(rows.length)} 条，页面仅预览前 ${previewCap} 条，导出文件包含全部`;
+      }
+      return `共 ${num(rows.length)} 条`;
+    })();
 
     root.innerHTML = String(html`
       <section class="card">
@@ -66,12 +111,12 @@ export default {
           <div class="btn-row"><button class="btn btn-sm" data-export="csv">${raw(icon('download'))}导出 CSV</button><button class="btn btn-sm" data-export="json">${raw(icon('code'))}JSON</button></div>
         </div>
         <div class="data-meta-bar">
-          ${rows.length ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>共 ${num(rows.length)} 条${set.limit && rows.length >= set.limit ? html`，原始样本很多，这里只显示最早的 ${set.limit} 条，导出文件包含全部` : clippedByPreview ? html`，页面仅预览前 ${previewCap} 条，导出文件包含全部` : ''}</span></div>` : ''}
+          ${rows.length ? html`<div class="meta-strip" role="status"><i class="meta-dot" aria-hidden="true"></i><span>${metaText}</span></div>` : ''}
           <span class="data-hint">支持文件选择器的浏览器可边下载边写入；大范围导出也可使用命令行。</span>
         </div>
         ${rows.length ? html`
           <div class="table-wrap"><table class="table"><thead><tr>${set.cols.map((c) => html`<th class="${c[3] || ''}">${c[1]}</th>`)}</tr></thead>
-            <tbody>${shown.slice(0, previewCap).map((row) => html`<tr>${set.cols.map((c) => html`<td class="${c[3] || ''} ${c[3] === 'r' ? 'num' : ''}">${c[2] ? c[2](row[c[0]]) : row[c[0]] ?? '—'}</td>`)}</tr>`)}</tbody></table></div>`
+            <tbody>${shown.slice(0, previewCap).map((row) => html`<tr>${set.cols.map((c) => html`<td class="${c[3] || ''} ${c[3] === 'r' ? 'num' : ''}">${c[2] ? (c[2] === T ? T(row[c[0]], dupTimeHeads) : c[2](row[c[0]])) : row[c[0]] ?? '—'}</td>`)}</tr>`)}</tbody></table></div>`
           : empty(res.ok ? '这段时间没有记录' : '读取失败', res.ok ? '换一个日期范围，或先同步数据。' : res.error, res.ok ? 'empty' : 'alert')}
       </section>
       <details class="card maintenance">

@@ -390,10 +390,16 @@ def decode_activity_cursor(
         or not isinstance(obj.get("d"), str)
         or len(obj["d"]) != 10
         or type(obj.get("e")) is not int
+        or obj["e"] < -MAX_SQLITE_LIMIT - 1
+        or obj["e"] > MAX_SQLITE_LIMIT
         or not isinstance(obj.get("k"), str)
         or not obj["k"]
     ):
         raise ValueError("Invalid pagination cursor")
+    try:
+        validate_date(obj["d"], "cursor")
+    except ValueError as exc:
+        raise ValueError("Invalid pagination cursor") from exc
     if not isinstance(obj.get("s"), str) or obj["s"] != expected_scope:
         raise ValueError("Pagination cursor does not match the current query range or granularity")
     return obj["d"], obj["e"], obj["k"]
@@ -607,6 +613,7 @@ class QueryService:
         limit: int | None = None,
         cursor: str | None = None,
         force_refresh: bool = False,
+        default_minute_limit: bool = True,
     ) -> dict[str, Any]:
         """Intraday steps, distance and active calories at 30m, hour, or minute granularity.
 
@@ -617,14 +624,17 @@ class QueryService:
             raise ValueError(f"granularity must be one of {ACTIVITY_SAMPLE_GRANULARITIES}")
         _validate_limit(limit)
 
-        effective_limit = (500 if limit is None else limit) if granularity == "minute" else limit
+        effective_limit = (
+            (500 if (limit is None and default_minute_limit) else limit)
+            if granularity == "minute"
+            else limit
+        )
         scope = _cursor_scope(start_date, end_date, {"granularity": granularity})
         after = (
             decode_activity_cursor(cursor, granularity, expected_scope=scope)
             if cursor is not None
             else None
         )
-        include_total = granularity in ("30m", "hour")
 
         def _compute() -> dict[str, Any]:
             page = self.db.activity_samples_page(
@@ -634,7 +644,7 @@ class QueryService:
                 granularity=granularity,
                 limit=effective_limit,
                 after=after,
-                include_total=include_total,
+                include_total=True,
             )
             next_key = page["next_key"]
             next_cursor = (
@@ -655,7 +665,7 @@ class QueryService:
                 "truncated": has_more,
                 "next_cursor": next_cursor,
             }
-            if include_total and "total_available" in page:
+            if "total_available" in page:
                 result["total_available"] = page["total_available"]
             return result
 

@@ -29,6 +29,7 @@ from mi_fitness_mcp.services.query_service import (
     STRESS_LEVELS,
     metric_evidence,
 )
+from mi_fitness_mcp.storage.schema import TABLES
 
 if TYPE_CHECKING:
     from mi_fitness_mcp.services.analytics import AnalyticsService
@@ -402,7 +403,12 @@ def register_query_tools(
         granularity = _strict_enum(
             arguments.get("granularity"), "granularity", ACTIVITY_SAMPLE_GRANULARITIES, default="30m"
         )
-        fields = _parse_fields(arguments.get("fields"), _ACTIVITY_SAMPLE_FIELDS)
+        allowed_fields_by_granularity = {
+            "minute": ("date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal"),
+            "30m": ("date", "bucket_start", "sid", "steps", "distance_m", "active_kcal", "sample_minutes"),
+            "hour": ("date", "bucket_start", "steps", "distance_m", "active_kcal", "sample_minutes"),
+        }
+        fields = _parse_fields(arguments.get("fields"), allowed_fields_by_granularity[granularity])
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         start, end = arguments["start_date"], arguments["end_date"]
         eff_limit, _ = _resolve_sample_limit(arguments.get("limit"), default_sample_limit)
@@ -416,6 +422,7 @@ def register_query_tools(
             limit=eff_limit,
             cursor=cursor,
             force_refresh=force,
+            default_minute_limit=False,
         )
         items = _project_rows(page["items"], fields)
         items_key = "samples" if granularity == "minute" else "buckets"
@@ -431,11 +438,8 @@ def register_query_tools(
         if page["has_more"]:
             out["truncated"] = True
             out["limit_applied"] = eff_limit
-            out["total_available"] = (
-                page["total_available"]
-                if "total_available" in page
-                else qs.db.count("activity_samples", qs.user_id, start, end)
-            )
+            if "total_available" in page:
+                out["total_available"] = page["total_available"]
             if page["next_cursor"] is not None:
                 out["next_cursor"] = page["next_cursor"]
                 out["hint"] = (
@@ -823,7 +827,7 @@ def register_query_tools(
             "data_types": {
                 "type": "array",
                 "minItems": 1,
-                "items": {"type": "string", "enum": list(DATA_TYPES)},
+                "items": {"type": "string", "enum": list(TABLES.keys())},
                 "description": "Types to inspect (default: all)",
             },
             "include_fields": {

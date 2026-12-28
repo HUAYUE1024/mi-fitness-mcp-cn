@@ -6,6 +6,7 @@ import json
 import logging
 import os
 import secrets
+import sqlite3
 import threading
 import time
 from collections import OrderedDict, deque
@@ -882,11 +883,13 @@ def _resolve_context(request: Request) -> UserContext:
                 cutoff = now_mono - LAST_USED_TOUCH_INTERVAL_SECONDS * 2
                 for k in [key for key, ts in touched.items() if ts < cutoff]:
                     touched.pop(k, None)
-            should_touch = now_mono - touched.get(identifier, 0.0) >= LAST_USED_TOUCH_INTERVAL_SECONDS
+            last_touched = touched.get(identifier)
+            should_touch = last_touched is None or (now_mono - last_touched >= LAST_USED_TOUCH_INTERVAL_SECONDS)
             if should_touch:
                 touched[identifier] = now_mono
         if should_touch:
-            state.db.touch_api_key_last_used(identifier, datetime.now(UTC).isoformat())
+            with suppress(sqlite3.Error, RuntimeError, ValueError):
+                state.db.touch_api_key_last_used(identifier, datetime.now(UTC).isoformat())
     if ctx is None or ctx.query_service is None:
         raise HTTPException(status_code=503, detail="Server not configured")
     return ctx

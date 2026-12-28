@@ -138,9 +138,10 @@ async def get_activity_samples(
     effective_limit = 500 if checked_limit is None else checked_limit
 
     def compute(qs: AnalyticsService) -> dict[str, Any]:
-        page = qs.get_activity_samples(
-            start_date, end_date, granularity=granularity, limit=effective_limit, cursor=cursor
-        )
+        with qs.db.query_deadline(15.0):
+            page = qs.get_activity_samples(
+                start_date, end_date, granularity=granularity, limit=effective_limit, cursor=cursor
+            )
         return {
             "status": "ok",
             "granularity": page["granularity"],
