@@ -377,6 +377,17 @@ def _select_overlap_components(items: list[dict[str, Any]]) -> list[list[dict[st
     return list(comps.values())
 
 
+def _canonical_stages_tiebreak(stages: Any) -> str:
+    if not stages:
+        return ""
+    if isinstance(stages, str):
+        return stages
+    try:
+        return json.dumps(stages, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    except TypeError:
+        return str(stages)
+
+
 def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta, timedelta]]:
     """Return comparison intervals (start, end) for each index in a potentially mixed-tz group."""
     # If all share one awareness mode, keep exact intervals untouched.
@@ -385,13 +396,26 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
 
     def _seed_key(idx: int) -> tuple:
         it = group[idx]
+        row = it.get("row") or {}
+        score = it.get("score_val")
+        if score is None:
+            raw_sc = it.get("sleep_score")
+            score = raw_sc if isinstance(raw_sc, int) else -1
         return (
             it.get("detail", 0),
             it.get("asleep", 0),
             it.get("has_score", False),
+            score,
             it["sleep_id"],
             it["bed"][1],
             it["wake"][1],
+            it.get("wall_start", timedelta(0)),
+            it.get("wall_end", timedelta(0)),
+            it.get("duration", 0),
+            it.get("awake", 0),
+            str(row.get("start_at") or ""),
+            str(row.get("end_at") or ""),
+            _canonical_stages_tiebreak(row.get("stages")),
         )
 
     # Anchor from aware records in deterministic order so alignment never depends on input order.
@@ -485,16 +509,24 @@ def select_main_sleep(
         return [c["row"] for c in candidates]
 
     def priority(c: dict[str, Any]):
+        row = c["row"]
         return (
             c["detail"],
             c["asleep"],
             c["bed"][0],  # Prefer timezone-aware records over legacy naive duplicates on ties.
             c["has_score"],
             c["score_val"],
-            str(c["row"].get("end_at") or "")[:10],
+            str(row.get("end_at") or "")[:10],
             c["sleep_id"],
             c["bed"],
             c["wake"],
+            c["wall_start"],
+            c["wall_end"],
+            c["duration"],
+            c["awake"],
+            str(row.get("start_at") or ""),
+            str(row.get("end_at") or ""),
+            _canonical_stages_tiebreak(row.get("stages")),
         )
 
     for group in _select_overlap_components(candidates):

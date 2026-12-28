@@ -443,10 +443,21 @@ def cmd_doctor(args):
         print(f"\n数据库： {db_path}")
         if db_path.exists():
             # Inspect before opening Database: its constructor migrates the file.
+            from mi_fitness_mcp.storage.migrations import (
+                missing_required_tables,
+                missing_table_columns,
+            )
+
             uri = db_path.resolve().as_uri() + "?mode=ro"
+            missing_tbls: list[str] = []
+            missing_cols: dict[str, list[str]] = {}
             with contextlib.closing(sqlite3.connect(uri, uri=True)) as conn:
                 conn.execute("PRAGMA trusted_schema=OFF")
                 actual = conn.execute("PRAGMA user_version").fetchone()[0]
+                if actual == SCHEMA_VERSION:
+                    missing_tbls = missing_required_tables(conn)
+                    if not missing_tbls:
+                        missing_cols = missing_table_columns(conn)
                 if actual <= SCHEMA_VERSION:
                     if any(row[1] == "pass_token" for row in conn.execute("PRAGMA table_info(api_keys)")):
                         pending = pending_credential_migrations(conn)
@@ -457,6 +468,17 @@ def cmd_doctor(args):
                             and conn.execute("SELECT 1 FROM secret_cleanup LIMIT 1").fetchone()):
                         print("WAL 清理待重试：请关闭其他连接并重启，不要手动删除 WAL。")
             print(f"当前数据库版本：v{actual}")
+            if missing_tbls:
+                _fail(
+                    f"数据库 v{actual} 缺少必要表：{', '.join(missing_tbls)}",
+                    "为保护历史数据，程序不会静默重建；请先备份并从完整备份恢复。",
+                )
+            if missing_cols:
+                details = "; ".join(f"{t}({', '.join(c)})" for t, c in sorted(missing_cols.items()))
+                _fail(
+                    f"数据库 v{actual} 缺少必要列：{details}",
+                    "为保护历史数据，程序不会静默重建；请先备份并从完整备份恢复。",
+                )
             if actual < SCHEMA_VERSION:
                 print("请先停止旧进程并备份，正常打开时将离线升级；本次诊断不执行迁移。")
             elif actual > SCHEMA_VERSION:

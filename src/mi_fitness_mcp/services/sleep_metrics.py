@@ -360,6 +360,9 @@ def _resolve_all_sessions(
             parsed.append(entry)
 
     def _priority(e: dict[str, Any]):
+        from mi_fitness_mcp.storage.sleep import _canonical_stages_tiebreak
+
+        row = e["row"]
         return (
             e["detail"],
             e["asleep"],
@@ -371,6 +374,13 @@ def _resolve_all_sessions(
             e["sleep_id"],
             e["bed"],
             e["wake"],
+            e["wall_start"],
+            e["wall_end"],
+            e["duration"],
+            e["awake"],
+            str(row.get("start_at") or ""),
+            str(row.get("end_at") or ""),
+            _canonical_stages_tiebreak(row.get("stages")),
         )
 
     for comp_id, group in enumerate(_select_overlap_components(parsed)):
@@ -552,6 +562,10 @@ def _aggregate_sleep_days_bundle(
         overlap_excluded = sum(1 for it in items if it["excluded_as_duplicate"])
         overlap_adjusted_count = sum(1 for it in kept if it["overlap_adjusted"])
         mixed_tz = any(it["mixed_timezone_detected"] for it in items)
+        merged_mixed_tz = any(
+            it["mixed_timezone_detected"] and not it.get("suspected_mixed_tz_duplicate")
+            for it in items
+        )
         main_nap_conflict = bool(selected_mains) != bool(main_kept)
         overlap_uncertain = any(it["overlap_uncertain"] for it in items) or mixed_tz or main_nap_conflict
         conservation_warnings = sum(1 for it in items if it["conservation_mismatch"])
@@ -595,7 +609,7 @@ def _aggregate_sleep_days_bundle(
                 overlap_note = _append_note(overlap_note, _UNCERTAIN_NOTE)
             if unstaged_conflicts:
                 overlap_note = _append_note(overlap_note, _CONFLICT_UNSTAGED_NOTE)
-            if mixed_tz:
+            if merged_mixed_tz:
                 overlap_note = _append_note(overlap_note, _MIXED_TZ_NOTE)
             if any(it.get("suspected_mixed_tz_duplicate") for it in items):
                 overlap_note = _append_note(overlap_note, _SUSPECTED_MIXED_TZ_NOTE)

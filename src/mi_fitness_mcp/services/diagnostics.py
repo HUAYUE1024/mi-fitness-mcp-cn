@@ -84,6 +84,7 @@ def _inspect_local_sqlite(
     schema_version: int | None,
     local_error_code: str | None = None,
     missing_tables: list[str] | None = None,
+    missing_columns: list[str] | None = None,
 ) -> dict[str, Any]:
     local: dict[str, Any] = {
         "database_exists": db_exists,
@@ -91,6 +92,7 @@ def _inspect_local_sqlite(
         "readable": False,
         "error_code": local_error_code,
         "missing_tables": list(missing_tables) if missing_tables else [],
+        "missing_columns": list(missing_columns) if missing_columns else [],
         "db_mutated": False,
         "cache_used": False,
         "total_records_in_range": 0,
@@ -400,6 +402,10 @@ def _classify_diagnosis(
         missing = ", ".join(local.get("missing_tables") or [])
         hints.append(f"本地数据库缺少必要表（{missing}）；请勿静默重建，先备份并从完整备份恢复。")
         return "missing_tables", hints
+    if local.get("error_code") == "missing_columns":
+        missing_cols = ", ".join(local.get("missing_columns") or [])
+        hints.append(f"本地数据库缺少必要列（{missing_cols}）；请勿静默重建，先备份并从完整备份恢复。")
+        return "missing_columns", hints
     if local.get("error_code"):
         hints.append(f"本地数据库读取失败（{local['error_code']}）；请检查文件权限、磁盘空间及数据库状态。")
         return "local_read_error", hints
@@ -463,6 +469,7 @@ async def diagnose_data_type(
     actual_version: int | None = SCHEMA_VERSION if db is not None else None
     local_error_code: str | None = None
     missing_tables: list[str] = []
+    missing_cols: list[str] = []
     if db is None and db_path is not None:
         resolved_path = db_path.expanduser()
         db_exists = resolved_path.exists()
@@ -474,13 +481,17 @@ async def diagnose_data_type(
                     actual_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
                     if actual_version == SCHEMA_VERSION:
                         missing_tables = missing_required_tables(conn)
-                        missing_cols = (
-                            missing_api_key_columns(conn) + list(missing_table_columns(conn))
-                            if not missing_tables
-                            else []
-                        )
-                    else:
-                        missing_cols = []
+                        if not missing_tables:
+                            missing_map = missing_table_columns(conn)
+                            for col in missing_api_key_columns(conn):
+                                missing_map.setdefault("api_keys", [])
+                                if col not in missing_map["api_keys"]:
+                                    missing_map["api_keys"].append(col)
+                            missing_cols = [
+                                f"{tbl}.{col}"
+                                for tbl, cols in sorted(missing_map.items())
+                                for col in cols
+                            ]
             except sqlite3.Error:
                 local_error_code = "database_corrupted"
             else:
@@ -514,6 +525,7 @@ async def diagnose_data_type(
             schema_version=actual_version,
             local_error_code=local_error_code,
             missing_tables=missing_tables,
+            missing_columns=missing_cols,
         )
     finally:
         if owned_db and db is not None:

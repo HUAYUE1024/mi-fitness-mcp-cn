@@ -487,21 +487,13 @@ class MiFitnessCloudAdapter(
             # fresh jar and restore the prior session if either login step fails.
             previous = getattr(client, "cookies", None)
             if isinstance(previous, httpx.Cookies):
-                client.cookies = previous
+                client.cookies = httpx.Cookies()
             try:
                 response = await client.get(
                     "https://account.xiaomi.com/pass/serviceLogin?_json=true&sid=miothealth",
                     headers={"Cookie": f"userId={user_id}; passToken={pass_token}"},
                 )
-                if response.status_code == 429 or (
-                    response.status_code == 503 and "Retry-After" in response.headers
-                ):
-                    retry_after = _parse_retry_after(response.headers.get("Retry-After"))
-                    if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
-                        self._record_cooldown(retry_after)
-                        if retry_after > MAX_RETRY_AFTER_SECONDS and self.user_id:
-                            ttl = min(retry_after, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
-                            _LONG_COOLDOWNS.set(self.user_id, self._retry_after_until, ttl)
+                self._capture_http_cooldown(response)
                 response.raise_for_status()
                 payload = _read_login_payload(response.text)
                 uid = payload.get("userId")
@@ -510,6 +502,7 @@ class MiFitnessCloudAdapter(
                 new_token = payload["passToken"]
                 new_security = base64.b64decode(payload["ssecurity"])
                 redirect = await client.get(xiaomi_https_url(payload["location"]))
+                self._capture_http_cooldown(redirect)
                 redirect.raise_for_status()
                 cookie_parts = [
                     value.split(";", 1)[0]
@@ -580,14 +573,38 @@ class MiFitnessCloudAdapter(
                 )
             await asyncio.sleep(remaining)
 
+    def _capture_http_cooldown(self, response: httpx.Response) -> None:
+        if response.status_code == 429 or (
+            response.status_code == 503 and "Retry-After" in response.headers
+        ):
+            retry_after = _parse_retry_after(response.headers.get("Retry-After"))
+            if retry_after is not None and math.isfinite(retry_after) and retry_after >= 0:
+                self._record_cooldown(retry_after)
+                if retry_after > MAX_RETRY_AFTER_SECONDS:
+                    self._persist_long_cooldown()
+
+    def _persist_long_cooldown(self) -> None:
+        if not self.user_id:
+            return
+        now = time.monotonic()
+        existing_until = _LONG_COOLDOWNS.get(self.user_id)[1] or 0.0
+        merged_until = max(existing_until, self._retry_after_until)
+        remaining = merged_until - now
+        if remaining > 0:
+            ttl = min(remaining, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
+            _LONG_COOLDOWNS.set(self.user_id, merged_until, ttl)
+
     def _record_cooldown(self, seconds: float) -> None:
         if not math.isfinite(seconds) or seconds < 0:
             return
         now = time.monotonic()
-        if now >= self._retry_after_until or self.last_retry_after is None or seconds >= self.last_retry_after:
+        expired = now >= self._retry_after_until
+        if expired or self.last_retry_after is None or seconds >= self.last_retry_after:
             self.last_retry_after = seconds
         persisted = min(seconds, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
-        if seconds > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
+        if expired:
+            self.retry_after_truncated = seconds > _MAX_PERSISTED_RETRY_AFTER_SECONDS
+        elif seconds > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
             self.retry_after_truncated = True
         self._retry_after_until = max(self._retry_after_until, now + persisted)
         self._cooldown_until = max(self._cooldown_until, now + min(seconds, MAX_RETRY_AFTER_SECONDS))
@@ -699,9 +716,7 @@ class MiFitnessCloudAdapter(
                         retry_after = None
                     if retry_after is not None and retry_after > MAX_RETRY_AFTER_SECONDS:
                         self._record_cooldown(retry_after)
-                        if self.user_id:
-                            ttl = min(retry_after, _MAX_PERSISTED_RETRY_AFTER_SECONDS)
-                            _LONG_COOLDOWNS.set(self.user_id, self._retry_after_until, ttl)
+                        self._persist_long_cooldown()
                         try:
                             resume = (datetime.now(UTC) + timedelta(seconds=retry_after)).isoformat(timespec="seconds")
                         except OverflowError:

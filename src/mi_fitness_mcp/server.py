@@ -1541,6 +1541,8 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
         result = await _run_sync_data({"data_types": types, "start_date": start, "end_date": end})
         ok = result.get("status") == "ok"
         if not ok and adapter is not None:
+            from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
+
             rem_fn = getattr(adapter, "cooldown_remaining_seconds", None)
             has_rem_fn = callable(rem_fn)
             rem = rem_fn() if has_rem_fn else 0.0
@@ -1548,7 +1550,14 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
             raw_wait = getattr(adapter, "last_retry_after", None) if active_cooldown else None
             truncated = bool(getattr(adapter, "retry_after_truncated", False)) if active_cooldown else False
             candidates = [60.0]
-            for val in (raw_wait, rem):
+            if isinstance(adapter, MiFitnessCloudAdapter) and has_rem_fn:
+                # Real adapters already track remaining time up to 30 days; never re-add elapsed time.
+                if isinstance(raw_wait, (int, float)) and raw_wait > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
+                    truncated = True
+                wait_sources: tuple[Any, ...] = (rem,)
+            else:
+                wait_sources = (raw_wait, rem)
+            for val in wait_sources:
                 if isinstance(val, (int, float)) and val > 0:
                     if val > _MAX_PERSISTED_RETRY_AFTER_SECONDS:
                         truncated = True
