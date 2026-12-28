@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.26"><img src="https://img.shields.io/badge/release-v1.0.26-d4a664.svg" alt="Release v1.0.26"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-d4a664.svg" alt="Release v1.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,7 +29,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Latest release [`v1.0.26`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.26)** (SQLite v12): Confines MCP annual HTML exports to the local reports directory (blocking traversal, symlinks, and UNC paths), fixes non-UTC DST demo timestamps, cross-year selection, persona thresholds, light-theme contrast, and 8-emblem Canvas posters, and refreshes bilingual docs with PyPI-safe image links. Zero schema migration and zero new dependencies — upgrading from `1.0.5–1.0.25` only requires restarting MCP and the dashboard. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
+> **Latest release [`v1.1.0`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.0)** (SQLite v13): Implements [#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17) with **intraday 1-minute / 30-minute / hourly step & calorie details** (`activity_samples` table, piggybacked on existing `daily_activity` cloud fetches with zero extra requests; exposed via MCP `query_activity_samples`, REST `/api/activity-samples`, Web Data view, and streaming CSV/JSON export), alongside full-stack review fixes and major performance upgrades. Automatically migrates SQLite `v12 → v13` with zero new dependencies — stop services and back up before upgrading if rollback is needed; re-sync historical `daily_activity` dates on demand to backfill intraday rows. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 Annual Report & Local Web Dashboard Demo" width="820">
@@ -43,10 +43,10 @@ First-time package or image installation needs network access; every demo below 
 
 ```bash
 # 1. Open the 2026 synthetic Annual Health Report (~79 KB standalone zero-network HTML; omit --year for current year)
-uvx --from "mi-fitness-mcp==1.0.26" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.0" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. Launch the single-port local web dashboard (http://127.0.0.1:8321)
-uvx --from "mi-fitness-mcp[all]==1.0.26" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.0" mi-fitness-mcp dashboard --demo
 
 # 3. One-line Docker demo (set MI_FITNESS_API_KEY first and enter the same key on the Access page)
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -54,8 +54,8 @@ docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=
 
 | Workflow | Entrypoint | What You Get |
 | --- | --- | --- |
-| **Annual Retrospective · Dashboard · Backup** | `annual` · `dashboard` · `export` | Local SQLite archive across 8 data types, offline interactive charts & streaming CSV/JSON |
-| **Local AI Clients** (Claude / Cursor / Codex) | `serve --agent` or `serve` | 6 strict read-only tools (`mode=ro`) by default, or 25 full tools incl. annual HTML export & sync |
+| **Annual Retrospective · Dashboard · Backup** | `annual` · `dashboard` · `export` | Local SQLite archive across 8 data types + intraday activity samples, offline charts & streaming CSV/JSON |
+| **Local AI Clients** (Claude / Cursor / Codex) | `serve --agent` or `serve` | 6 strict read-only tools (`mode=ro`) by default, or 26 full tools incl. intraday activity, annual export & sync |
 | **Cloud Chat Agents** (Dot / Muse / Grok Bot) | `brief` · Web "给 Agent" | Reviewable short text or `mi-fitness.brief.v1` JSON summaries you paste manually |
 | **NAS / Headless Linux** | Docker Compose + TLS proxy | Built-in AES-256-GCM encrypted credential vault and guided HTTPS reverse-proxy setup |
 
@@ -125,22 +125,23 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 | Surface | URL |
 | --- | --- |
 | Web Dashboard (incl. Insights → Annual Report) | `http://127.0.0.1:8321/` |
-| REST API (direct SQLite reads) | `http://127.0.0.1:8321/api/overview`, `/api/annual-report`, `/api/report`, `/api/export`, `/api/sync` |
+| REST API (direct SQLite reads) | `http://127.0.0.1:8321/api/overview`, `/api/activity-samples`, `/api/annual-report`, `/api/report`, `/api/export`, `/api/sync` |
 | Interactive OpenAPI Docs | `http://127.0.0.1:8321/docs` |
 
 <details>
-<summary><strong>Expand: Metric semantics, smart gap-fill, SQLite v12 maintenance, and upgrading from v1.0.4.5 or earlier</strong></summary>
+<summary><strong>Expand: Metric semantics, intraday activity, smart gap-fill, SQLite v13 maintenance & upgrade notes</strong></summary>
 
 - **Display vs. comparable changes**: Charts retain today's live readings, while period-over-period `%` deltas compare aligned closed days only (workouts also exclude upload grace days). Gaps stay blank; recorded zeros remain `0`.
+- **Intraday steps & calories ([#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17))**: Syncing `daily_activity` deduplicates multi-device (`sid`) records per 30-minute bucket and stores minute-level rows in `activity_samples` (`SUM` matches `daily_activity`, zero extra cloud requests). Query via `GET /api/activity-samples?granularity=30m|hour|minute`, MCP `query_activity_samples`, or stream via `export --type activity_samples`.
 - **Dual sleep scope & weighting**: Main sleep anchors bedtime/wake analysis by wake date; all-day total sleep merges main sleep, naps, and unknown segments with cross-device deduplication. Weekly/monthly sleep trends default to equal-day averages (`aggregation="sum"` for totals). Resting HR uses measured resting samples only (equal-day weighted).
 - **Smart gap-fill (`gaps_only: true`)**: Preview missing days in Insights or call `POST /api/sync` with `gaps_only: true` (1–90 days across core 5 types) to backfill only whole missing days without moving incremental cursors.
-- **Offline database tools** (supports schema `v7–v12`; copies health rows and cursors without API keys or credentials):
+- **Offline database tools** (supports schema `v7–v13`; copies health rows and cursors without API keys or credentials):
   ```bash
   mi-fitness-mcp database check   --source health.db
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **Upgrading from `v1.0.4.5` or earlier (SQLite `v11 → v12`)**: Stop all readers/writers and take a full pre-upgrade snapshot (SQLite DB + uncheckpointed WAL + config + secret vault). Upgrading to `v12` adds `scopes`, `expires_at`, and `rate_limit_rpm` to `api_keys` and **migrates all existing keys to read-only `["read"]`** — revoke and re-issue `["read", "sync"]` keys for integrations that call `/api/sync`. Older `v11` binaries refuse to open `v12`; rollback requires restoring the pre-upgrade snapshot.
+- **Upgrading to SQLite `v13` (`v12 → v13` or `≤v11 → v13`)**: Stop all readers/writers and take a full pre-upgrade snapshot (SQLite DB + uncheckpointed WAL + config + secret vault). Upgrading to `v13` adds the `activity_samples` table and sleep/cooldown indexes without altering existing health rows or cursors (upgrading from `≤v11` also migrates legacy keys to read-only `["read"]`). Older `≤v12` binaries refuse to open `v13`; rollback requires restoring the pre-upgrade snapshot.
 
 </details>
 
@@ -152,7 +153,7 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 
 ```bash
 # Recommended: uv tool global install
-uv tool install --force "mi-fitness-mcp[all]==1.0.26"
+uv tool install --force "mi-fitness-mcp[all]==1.1.0"
 
 # Or pip
 pip install -U "mi-fitness-mcp[all]"
@@ -227,7 +228,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # Privacy-safe read-only sl
 | Profile / Client | Capabilities | Best For |
 | --- | --- | --- |
 | **Read-Only Agent** `serve --agent` *(Recommended)* | **6** read-only tools + **5** prompts; SQLite `mode=ro`, zero cloud credentials (opt-in `--allow-recent-sync` adds bounded 7th tool `sync_recent`) | Everyday queries in Claude Desktop, Cursor, Codex |
-| **Full MCP** `serve` | **25** tools (incl. `get_annual_report` HTML export, raw records, gaps & sync) + **5** prompts | Generating annual HTML via AI or authorizing full queries/sync (do not mount alongside `--agent`) |
+| **Full MCP** `serve` | **26** tools (incl. `query_activity_samples`, `get_annual_report` HTML export, raw records, gaps & sync) + **5** prompts | Querying intraday activity details, generating annual HTML via AI, or authorizing full queries/sync (do not mount alongside `--agent`) |
 | **Cloud Agents** (Dot / Muse / Grok Bot) | `mi-fitness-mcp brief` or Web **Insights → 给 Agent** | Reviewing and pasting curated summaries into cloud-hosted chats (`127.0.0.1:8321` is not a remote MCP endpoint) |
 
 ### MCP Configuration
@@ -245,7 +246,7 @@ Merge into your client's `mcpServers` (see [mcp-server-config.example.json](mcp-
 }
 ```
 
-For full mode (25 tools incl. `get_annual_report`), use `"args": ["serve"]`.
+For full mode (26 tools incl. `query_activity_samples` and `get_annual_report`), use `"args": ["serve"]`.
 
 - **Local Codex**: `codex mcp add mi-fitness -- <absolute Python path> -I -m mi_fitness_mcp serve --agent` (remove via `codex mcp remove mi-fitness`).
 - **CLI Briefs**:
@@ -268,7 +269,7 @@ For full mode (25 tools incl. `get_annual_report`), use `"args": ["serve"]`.
 | `get_anomalies` | 1–31 day deviations vs. prior 30-day baseline (non-clinical: steps −40%, main sleep ±20% & ≥45m, resting HR +8% or +5 bpm, SpO₂ −2pp, stress +10, weight ±2%) |
 
 - **5 built-in MCP Prompts** (exposed in both full and `--agent` modes): `morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, and `annual_review` (in `--agent`, `annual_review` uses `get_period_report` + monthly `query_metric_series`).
-- **Read-only guard & JSON compatibility**: `--agent` opens prepared `v12` databases with `mode=ro` and returns `not_configured` if missing or incompatible (never creates or migrates DBs). Set `MI_FITNESS_MCP_TEXT=json` for legacy hosts that parse only text JSON rather than `structuredContent`.
+- **Read-only guard & JSON compatibility**: `--agent` opens prepared `v13` databases with `mode=ro` and returns `not_configured` if missing or incompatible (never creates or migrates DBs). Set `MI_FITNESS_MCP_TEXT=json` for legacy hosts that parse only text JSON rather than `structuredContent`.
 - **Optional `sync_recent`**: `--allow-recent-sync` syncs 1–7 days including today with cross-process cooldowns persisted in SQLite (1h after success, 60s after failure, honoring upstream `Retry-After` up to a 30-day cap with `retry_after_truncated`).
 
 </details>
@@ -282,9 +283,10 @@ For full mode (25 tools incl. `get_annual_report`), use `"args": ["serve"]`.
 Xiaomi's cloud protocol is unofficial and can change at any time. Your history stays permanently on your machine:
 
 1. **Offline-first SQLite archive**: All 8 categories (activity, per-minute heart rate, sleep stages, workouts, body measurements, SpO₂, stress, abnormal heart beat) live in `mi_fitness.db`. Annual reports, MCP queries, dashboard charts, and exports keep working completely offline.
-2. **Constant-memory streaming export**: Export 500k+ heart-rate rows to UTF-8 BOM CSV (Excel-safe) or JSON anytime:
+2. **Constant-memory streaming export**: Export 500k+ heart-rate rows or minute-level intraday activity samples to UTF-8 BOM CSV (Excel-safe) or JSON anytime:
    ```bash
    mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 -o heart_rate.csv
+   mi-fitness-mcp export --type activity_samples --start-date 2026-12-01 -o steps_min.csv
    mi-fitness-mcp export --type sleep --format json -o sleep.json
    ```
 3. **API change reporting**: Report regional protocol changes safely via the [Xiaomi Cloud API Change template](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/new?template=api_change.yml).

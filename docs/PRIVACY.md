@@ -62,7 +62,7 @@ grep -rniE '^[[:space:]]*(from|import)[[:space:]]+(telemetry|analytics|sentry_sd
 
 | 数据 | 位置 | 保护 |
 |---|---|---|
-| 健康数据（8 类） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
+| 健康数据（8 类同步类型 + 日内活动明细表 `activity_samples`） | `<用户数据目录>/mi-fitness-mcp/mi_fitness.db`（SQLite v13） | 新建时权限收紧为 0600（类 Unix；Windows 依赖用户目录 ACL）；不上传。演示模式用独立的 `demo.db`，不接触真实数据 |
 | 小米 passToken（setup 凭据） | 桌面端存系统 keyring（Windows DPAPI / macOS Keychain / Linux Secret Service）；无 keyring 的 Linux/Docker 通过 `MI_FITNESS_SECRET_KEY(_FILE)` 存入本地 `secrets.enc` | OS 级加密或 AES-256-GCM（Scrypt 派生，`0600` 权限，永不明文落盘） |
 | API Key 对应的 passToken | 同上（桌面端系统 keyring，无头 Linux/Docker 走本地 AES-256-GCM 加密库；旧版 SQLite 明文在 Web 启动时尝试迁移，只有凭据库写入成功才清空原列；写入失败时仍需保护旧库并修复凭据库后重启） | OS 级加密或 AES-256-GCM |
 | `api_keys.key`（16 位展示前缀和 SHA-256 摘要）、user_id、region、发放/使用时间 | SQLite `api_keys` 表 | v10 离线升级清理旧 Key，提交后执行 `wal_checkpoint(TRUNCATE)`；请先关闭其他连接。旧备份及其 WAL 不会被改写，泄露后应吊销重发。 |

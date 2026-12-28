@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.0（日内步数/热量明细、全栈深度审查修复与性能优化，2026-12-28）
+
+**从 1.0.5–1.0.26 升级**：无新增依赖；首次启动会自动将本地 SQLite 从 **v12 原子升级至 v13**（新增 `activity_samples` 日内明细表与睡眠 `start_at` 索引，不改动已有记录、游标或 API Key 权限）。旧版（≤v12）程序会拒绝打开 v13，升级前请先停服并备份 SQLite 文件（含 `-wal`/`-shm`）。如需为既往日期补齐分钟级日内活动明细，可执行 `mi-fitness-mcp sync --type daily_activity --start-date YYYY-MM-DD --end-date YYYY-MM-DD --force`。
+
+- **日内步数与热量明细（[#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17)）**：
+  - **SQLite v13 `activity_samples` 表**：复用 `daily_activity` 同步时的单次云端拉取（零额外小米云请求），按 30 分钟桶对手机/手环多源 `sid` 确定性去重后，在同一事务内原子写入每日汇总与分钟级明细（`date`、`timestamp`、`bucket_start`、`sid`、`steps`、`distance_m`、`active_kcal`、`calories_source`），保证日内明细求和与 `daily_activity` 完全一致，重同步切换优先设备时自动清理旧来源残留且不误删单流数据；主键使用 UTC Epoch 避免夏令时回拨冲突。
+  - **全端查询与流式导出**：新增 REST `GET /api/activity-samples`（支持 `granularity=30m|hour|minute`、`minute` 游标分页，受 `read:daily_activity` 作用域保护）、MCP 完整模式第 26 个工具 `query_activity_samples`（只读 `--agent` 仍保持严格的 6 工具边界）、CLI `mi-fitness-mcp export --type activity_samples` 与 REST `/api/export?data_type=activity_samples` 恒定内存流式导出，以及 Web「数据」页「日内活动」标签与演示库日内明细数据。
+  - 清理 `config.py` 中误导性的 `store_raw_payloads` 默认值（兼容旧 `config.json` 读取，新写入配置不再输出该废弃项）。
+- **深度代码审查缺陷修复**：
+  - **API Key 活跃时间不再每 60 秒清空全站缓存（P0）**：新增 `Database.touch_api_key_last_used()` 非阻塞更新并在无并发外部写入时同步推进观测器基线，修复认证热路径频繁触发 `PRAGMA data_version` 递增导致 `QueryService` 与 `api_json` 缓存全部失效的问题。
+  - **同步与解析边界修复**：限制 `earliest_failed_sync_day` 自动回溯不超过 `default_lookback_days`，避免远古失败标记引发队头阻塞；`daily_activity` 卡路里单流全为 `0.0` 时不再抹除步数流附带的有效热量，且单流补传不再覆盖既有 `timezone` 与 `collected_at`；补齐压力、异常心跳与体成分解析器对扩展查询窗口外脏记录的防护，避免无辜日期同步失败；同步落盘统一卸载至工作线程并受取消保护。
+  - **MCP、诊断与前端修复**：修复 `query_sleep(detail="summary")` 读取不存在的 `session_count` 恒返回 `0` 的缺陷；修复 `find_data_gaps` MCP `data_through` 未剔除 `sync_failures` 且多发 5 次 SQL 的问题；`GET /api/sleep-summary` 传 `include_timeline=true` 自动补全 `daily_breakdown`；`diagnostics.py` 仅查询目标类型覆盖率；`TTLCache.stats()["enabled"]` 尊重 `ignore_env_disable=True`；修复总览页 `primeTrendCache` 遗漏 `total_sleep_evidence`、主睡眠展示口径与详情不一致、后台标签页首屏跳过时区日历刷新及同步页重复拉取 `/api/status` 的问题。
+- **全栈性能优化**：
+  - **年度健康报告与高频样本查询**：`_extract_vitals()` 对心率、压力与血氧改用 `_indexed_days` 覆盖索引逐日扫描（配合 SQLite `FILTER` 子句），消除大库全表 `TEMP B-TREE` 排序；`export_rows()` 启用 `PRAGMA mmap_size=128MiB`；`sample_mean()` 改用纯 Python `Decimal` 精确 `ROUND_HALF_UP` 省去 SQLite 往返；增量批量写入改为多行 `ON CONFLICT DO UPDATE`；新增 `sleep_sessions(user_id, start_at)` 复合索引。
+  - **分析与缓存热路径**：`QueryService` 在复合分析入口引入上下文级 `_pin_cache_version()`，大幅减少单次请求内重复 `PRAGMA data_version` 往返；统一 `get_sleep_sessions` 的 `include_naps` 缓存与 `_validate_sleep_row` 单次 ISO 解析，避免重复扫描与 3× 校验；`get_personal_insights(include_current=False)` 令 `get_health_context` / `get_anomalies` 直接命中上期缓存并消除运动重复查询；`get_connection_status` 改用 `O(log N)` 的 `latest_dates()`；`cache.py` 延迟导入 `asyncio` 缩短 CLI 冷启动，`_static_version_and_sig()` 改为直接摘要 `annual/renderer.py` 避免首个 API 请求导入整个年报模块；仪表盘启动时并行预加载当前视图模块。
+
 ## 1.0.26（安全加固、年报边界修复与双语文档焕新，2026-12-27）
 
 - **导出路径安全与防穿透（P0/P1）**：MCP `get_annual_report(save_html=true)` 导出目录严格限定在本机 `<data_dir>/reports/` 内，拒绝目录穿越（`..`）、越界绝对路径及 Windows UNC/网络设备路径（防止 SMB 外联）；`export_annual_html` 与默认导出路径统一拦截活软链、悬空软链与软链父目录，写入后 `fsync` 并复用 Windows 原子替换重试，POSIX 下 `reports/` 权限收紧为 `0700`。

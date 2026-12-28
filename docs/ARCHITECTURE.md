@@ -39,10 +39,10 @@ src/mi_fitness_mcp/
 │   ├── diagnostics.py   # Read-only, privacy-safe metric & Issue #9 sleep sync diagnostics
 │   └── export.py        # Shared streaming CSV/JSON serializers (CLI + REST)
 ├── storage/
-│   ├── schema.py        # Declarative 8-table specs, covering indexes, compiled row encoders
-│   ├── migrations.py    # Atomic schema creation and upgrades through v12 (sync_failures + scoped api_keys)
-│   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries
-│   └── __init__.py      # Thread-local WAL SQLite and atomic chunk writes
+│   ├── schema.py        # Declarative 9-table specs (incl. intraday activity_samples), covering indexes, compiled encoders
+│   ├── migrations.py    # Atomic schema creation and upgrades through v13 (activity_samples + sleep start_at index + scoped api_keys)
+│   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries, 30m/hour intraday bucketing
+│   └── __init__.py      # Thread-local WAL SQLite, multi-row upserts, atomic chunk & activity bundle writes
 └── web_assets/
     ├── templates/       # CSP-strict HTML shell
     └── static/
@@ -51,9 +51,9 @@ src/mi_fitness_mcp/
         └── css/         # Design tokens, responsive layout, component & chart styles
 ```
 
-## MCP Tools & Prompts Reference (25 Full Tools + Optional `sync_recent`, 5 Prompts)
+## MCP Tools & Prompts Reference (26 Full Tools + Optional `sync_recent`, 5 Prompts)
 
-Full mode exposes **25 tools** (**13** return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`, including `get_annual_report`); `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool (**26** registered / **14** structured in total). Both full mode and `--agent` expose **5 built-in MCP Prompts**: `morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, and `annual_review` (in `--agent` mode, `annual_review` adapts to `get_period_report` + monthly `query_metric_series` without writing files). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
+Full mode exposes **26 tools** (**13** return MCP `structuredContent` alongside compatible JSON text with per-metric `evidence`, including `get_annual_report`); `serve --agent --allow-recent-sync` adds `sync_recent` as a 7th bounded Agent tool (**27** registered / **14** structured in total). Both full mode and `--agent` expose **5 built-in MCP Prompts**: `morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, and `annual_review` (in `--agent` mode, `annual_review` adapts to `get_period_report` + monthly `query_metric_series` without writing files). Every tool maps invalid arguments, incomplete syncs, and errors to `isError=true` with structured `error_code`/`retryable` while valid empty datasets stay `isError=false`.
 
 | Category | Tool Name | Purpose |
 |---|---|---|
@@ -64,6 +64,7 @@ Full mode exposes **25 tools** (**13** return MCP `structuredContent` alongside 
 | | `cancel_sync` | Request cancellation of an active background sync job |
 | | `get_profile` | Account ID and configured timezone (local-readable without live cloud session) |
 | Raw Data | `get_daily_summary` | Daily steps, distance, active calories (supports `detail` / `fields`) |
+| | `query_activity_samples` | Intraday steps, distance & active calories at `30m`, `hour`, or keyset-paginated `minute` resolution |
 | | `query_metric_series` | Time series across 16 metrics (`day`/`week`/`month`, `detail`=`summary`/`compact`/`full`) |
 | | `query_heart_rate` | Keyset cursor-paginated raw heart rate samples (`cursor`, `truncated`/`has_more`/`total_available`) |
 | | `query_body_measurements` | Weight & body composition records (`latest_only` & `fields` supported) |

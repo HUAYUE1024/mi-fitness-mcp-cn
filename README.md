@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.26"><img src="https://img.shields.io/badge/release-v1.0.26-d4a664.svg" alt="Release v1.0.26"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.0"><img src="https://img.shields.io/badge/release-v1.1.0-d4a664.svg" alt="Release v1.1.0"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,7 +29,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-> **最新正式版 [`v1.0.26`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.0.26)**（SQLite v12）：加固 MCP 年度报告导出路径隔离与软链/UNC 防护，修复非 UTC 夏令时演示数据、跨年选年与人格边界，升级浅色主题与 8 枚海报徽章，并重构双语文档与 PyPI 元数据图片链接。沿用 SQLite v12，无表结构迁移、无新增依赖——从 `1.0.5–1.0.25` 升级后重启 MCP 与仪表盘即可，无需重新同步。支持中国大陆（`cn`）及海外全区域（`de` / `i2` / `ru` / `sg` / `us`）。
+> **最新正式版 [`v1.1.0`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.0)**（SQLite v13）：响应 [#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17) 新增**分钟 / 30 分钟 / 小时级日内步数与热量明细**（`activity_samples` 表，复用现有同步请求零额外云端调用，支持 MCP `query_activity_samples`、REST `/api/activity-samples`、Web 数据页与流式 CSV/JSON 导出），并完成全栈深度审查修复与大幅性能优化（API Key 使用时间不再每 60 秒清空全站缓存、年度报告心率聚合与多指标上下文显著提速）。从 `v1.0.5–1.0.26` 升级会自动原子迁移至 **SQLite v13**（不改动已有记录与 Key，建议升级前停服备份；如需为历史日期补齐分钟明细，按日期重同步 `daily_activity` 即可）。无新增依赖，支持中国大陆（`cn`）及海外全区域（`de` / `i2` / `ru` / `sg` / `us`）。
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 年度报告与本地 Web 仪表盘动态预览" width="820">
@@ -43,10 +43,10 @@
 
 ```bash
 # 1. 打开 2026 合成示例「年度健康报告」（零外链、约 79 KB 单文件网页；省略 --year 则演示当年）
-uvx --from "mi-fitness-mcp==1.0.26" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.0" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. 启动单端口本地 Web 仪表盘（http://127.0.0.1:8321）
-uvx --from "mi-fitness-mcp[all]==1.0.26" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.0" mi-fitness-mcp dashboard --demo
 
 # 3. Docker 一行体验（需先在当前终端设置 MI_FITNESS_API_KEY，并在接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -54,8 +54,8 @@ docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=
 
 | 你想怎么用 | 推荐入口 | 说明 |
 | --- | --- | --- |
-| **年度回顾 · 仪表盘 · 永久备份** | `annual` · `dashboard` · `export` | 本地 SQLite 落盘 8 类数据，断网照常看报告、查图表、导出 CSV/JSON |
-| **本地 AI 助手**（Claude / Cursor / Codex） | `serve --agent` 或 `serve` | 默认 6 工具严格只读（`mode=ro`）；完整模式 25 工具含年度报告导出与同步 |
+| **年度回顾 · 仪表盘 · 永久备份** | `annual` · `dashboard` · `export` | 本地 SQLite 落盘 8 类数据 + 日内活动明细，断网照常看报告、查图表、导出 CSV/JSON |
+| **本地 AI 助手**（Claude / Cursor / Codex） | `serve --agent` 或 `serve` | 默认 6 工具严格只读（`mode=ro`）；完整模式 26 工具含日内活动明细、年度报告导出与同步 |
 | **云端轻聊 Agent**（Dot / Muse / Grok Bot） | `brief` · 网页「给 Agent」 | 生成精简、可审阅的文字或 `mi-fitness.brief.v1` JSON 摘要后粘贴 |
 | **NAS / Linux 自托管** | Docker Compose + 可信反代 | 内置 AES-256-GCM 加密凭据库与 HTTPS 反向代理引导 |
 
@@ -137,7 +137,7 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 | 入口 | 地址 |
 | --- | --- |
 | Web 仪表盘（含「洞察 → 年度健康报告」） | `http://127.0.0.1:8321/` |
-| REST API（直连本地 SQLite，无代理跳转） | `http://127.0.0.1:8321/api/overview` · `/api/annual-report` 等 |
+| REST API（直连本地 SQLite，无代理跳转） | `http://127.0.0.1:8321/api/overview` · `/api/activity-samples` · `/api/annual-report` 等 |
 | 交互式 OpenAPI 文档 | `http://127.0.0.1:8321/docs` |
 
 ### 区间报告与 Personal Agent
@@ -145,19 +145,20 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 在「洞察」页顶部可直接预览或导出**年度健康报告**；下方区间报告支持步数、运动时长、心率与睡眠四图切换、上期虚线对照、触屏/键盘逐日滑动、一键打印 PDF，以及「给 Agent」精选摘要复制（支持对话摘要与 `mi-fitness.brief.v1` JSON 两种格式）。
 
 <details>
-<summary><strong>展开：统计口径、智能补缺、SQLite v12 离线维护与 v11 → v12 升级指南</strong></summary>
+<summary><strong>展开：统计口径、智能补缺、SQLite v13 离线维护与升级指南</strong></summary>
 
 - **展示与可比变化分离**：曲线保留今天实时读数，但同比/环比变化仅使用两期对齐的已结束日（运动另排除上传宽限期），缺测不补零，明确记录的 `0` 步与 `0` 千卡完整保留。
+- **日内步数与热量明细（[#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17)）**：同步 `daily_activity` 时自动按 30 分钟桶对手机/手环多源 `sid` 去重并持久化分钟级记录到 `activity_samples` 表（`SUM` 与 `daily_activity` 严格一致，零额外云端请求）；支持 `GET /api/activity-samples?granularity=30m|hour|minute`、MCP `query_activity_samples` 与 `export --type activity_samples`。
 - **睡眠双口径**：主睡眠按醒来日用于作息规律与夜间分析；全天总睡眠汇总主睡眠、小睡及未知分类片段并跨设备去重；周/月睡眠趋势默认按有效日等权均值（需合计请选「合计」或传 `aggregation="sum"`）。分期仅统计实际有分期的记录，不把缺失分期伪造成 0 分钟深睡。
 - **静息心率与运动热量**：静息心率只采用实测 `sample_type=resting` 且按有效日等权；运动热量附带 `field_coverage` 记录率，不把缺失热量当作 0 千卡。
 - **智能补缺**：在「洞察 → 数据缺口」或 `POST /api/sync` 传 `gaps_only: true`（限 1–90 天核心 5 类）仅拉取整日无记录区间，不移动常规增量游标。
-- **离线数据库维护**（支持 v7–v12，不复制凭据或 Key，不自动覆盖原库）：
+- **离线数据库维护**（支持 v7–v13，不复制凭据或 Key，不自动覆盖原库）：
   ```bash
   mi-fitness-mcp database check   --source health.db
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **从 `1.0.4.5` 及更早版本升级（SQLite v11 → v12）**：升级前请停服并保存包含未合并 WAL、配置与凭据库的完整快照。`v12` 为 `api_keys` 新增权限与限流列，**所有既有未吊销 Key 默认迁为只读 `["read"]`**，需触发同步请吊销后重新签发 `["read", "sync"]`。旧版（v11）程序会拒绝打开 v12，降级须恢复升级前完整快照。
+- **升级与回退（SQLite v12 → v13 / v11 → v13）**：升级前请停服并保存包含未合并 WAL、配置与凭据库的完整快照。`v13` 新增 `activity_samples` 表与睡眠/限流索引，不修改已有健康记录与游标；从 `1.0.4.5` 及更早（`≤v11`）跨级升级时，既有未吊销 Key 默认迁为只读 `["read"]`。旧版（`≤v12`）程序会拒绝打开 v13，降级须恢复升级前完整快照。
 
 </details>
 
@@ -169,7 +170,7 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 
 ```bash
 # 方式 A：uv tool 全局安装（推荐）
-uv tool install --force "mi-fitness-mcp[all]==1.0.26"
+uv tool install --force "mi-fitness-mcp[all]==1.1.0"
 
 # 方式 B：pip 安装
 pip install -U "mi-fitness-mcp[all]"
@@ -253,7 +254,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 | 运行模式 / 客户端 | 开放能力 | 适用场景 |
 | --- | --- | --- |
 | **只读 Agent 模式** `serve --agent`（默认推荐） | **6** 只读分析工具 + **5** 提示词；`mode=ro` 不碰云凭据（可选 `--allow-recent-sync` 加第 7 个受限同步工具 `sync_recent`） | Claude Desktop / Cursor / Codex 日常健康问答 |
-| **完整模式** `serve` | **25** 工具（含 `get_annual_report` 离线导出、原始明细、个人纪录与云同步）+ **5** 提示词 | 需要导出年度报告 HTML、查询完整明细或由 AI 触发同步（勿与 `--agent` 同时挂载） |
+| **完整模式** `serve` | **26** 工具（含 `query_activity_samples` 日内明细、`get_annual_report` 离线导出、原始明细、个人纪录与云同步）+ **5** 提示词 | 需要查询分钟/30分钟活动明细、导出年度报告 HTML 或由 AI 触发同步（勿与 `--agent` 同时挂载） |
 | **云端 Agent**（Dot / Muse / Grok Bot） | `mi-fitness-mcp brief` 或网页「洞察 → 给 Agent」 | 手机或网页端粘贴审阅后的精简文本 / JSON 摘要 |
 
 ### 快速配置本机 MCP
@@ -273,7 +274,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 ```
 
 ```json
-// 完整模式（25 工具 + 5 提示词，支持 get_annual_report 与完整同步）
+// 完整模式（26 工具 + 5 提示词，支持 query_activity_samples、get_annual_report 与完整同步）
 {
   "mcpServers": {
     "mi-fitness": {
@@ -305,7 +306,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 | `get_anomalies` | 1–31 天相对个人基线的显著偏离筛选（非临床标准：步数降 ≥40%、主睡眠 ±20% 且 ≥45m、静息心率升 ≥8% 或 ≥5 bpm、血氧降 ≥2 百分点、压力升 ≥10 分、体重 ±2%，需 2 天同向或 1.5 倍大幅偏离） |
 
 - **5 个内置提示词**（完整模式与 `--agent` 均可用）：`morning_brief`、`weekly_review`、`sleep_audit`、`training_load_check`、`annual_review`（`--agent` 下 `annual_review` 自动限定为只读 `get_period_report` + 按月 `query_metric_series`）。
-- **文本兼容与只读保护**：`--agent` 默认返回精简中文文本 + 完整 `structuredContent`（旧宿主仅解析 JSON 文本时可设 `"env": {"MI_FITNESS_MCP_TEXT": "json"}`）；首次查询以 SQLite `mode=ro` 打开已就绪的 v12，缺库或版本不符返回 `not_configured`，绝不建库或静默迁移。
+- **文本兼容与只读保护**：`--agent` 默认返回精简中文文本 + 完整 `structuredContent`（旧宿主仅解析 JSON 文本时可设 `"env": {"MI_FITNESS_MCP_TEXT": "json"}`）；首次查询以 SQLite `mode=ro` 打开已就绪的 v13，缺库或版本不符返回 `not_configured`，绝不建库或静默迁移。
 - **可选 `sync_recent`**：启用 `--allow-recent-sync` 后仅同步含今天 1–7 天，成功后跨进程冷却 1 小时，失败冷却 60 秒（遵守上游 `Retry-After`，持久化上限 30 天并标注 `retry_after_truncated`）。
 
 </details>
@@ -319,9 +320,10 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 小米云端协议属非官方私有接口，随时可能变动。本项目从第一行代码起坚持 **「本地留存 · 随时带走」**：
 
 1. **本地 SQLite 永久落盘，断网可用**：8 类健康数据（步数活动、逐分钟心率、睡眠分期、专项运动、体重体成分、血氧、压力、异常心跳）保存在你本机的 `mi_fitness.db`。即使云端接口暂时不可用，所有历史数据的年度报告、MCP 问答、仪表盘图表、命令行分析与 REST API 依然离线照常运行。
-2. **大文件恒定内存流式导出**：支持全年 50 万+ 逐分钟心率流式导出标准 CSV（UTF-8 BOM，Excel 直开无乱码）或 JSON：
+2. **大文件恒定内存流式导出**：支持全年 50 万+ 逐分钟心率及分钟级日内步数/热量明细流式导出标准 CSV（UTF-8 BOM，Excel 直开无乱码）或 JSON：
    ```bash
    mi-fitness-mcp export --type heart_rate --start-date 2026-01-01 -o heart_rate.csv
+   mi-fitness-mcp export --type activity_samples --start-date 2026-12-01 -o steps_min.csv
    mi-fitness-mcp export --type sleep --format json -o sleep.json
    ```
 3. **社区接口变更响应**：如遇区域登录或协议变动，可通过 [小米接口变更模板](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/new?template=api_change.yml) 反馈脱敏信息。
