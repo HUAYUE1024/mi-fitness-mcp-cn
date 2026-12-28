@@ -105,7 +105,7 @@ def _inspect_local_sqlite(
 
     try:
         total_in_range = db.count(data_type, user_id, start_date, end_date)
-        coverage = db.get_data_coverage(user_id)
+        coverage = db.get_data_coverage(user_id, [data_type])
         cov_entry = next((c for c in coverage if c["data_type"] == data_type), None)
         cursor_state = db.get_sync_state(user_id, data_type)
         synced_days = db.synced_days(user_id, data_type, start_date, end_date)

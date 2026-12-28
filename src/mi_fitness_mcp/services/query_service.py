@@ -5,7 +5,9 @@ import calendar
 import itertools
 import json
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
 from typing import Any, TypeVar
 
@@ -50,11 +52,13 @@ _SLEEP_BASE_COLS = (
 )
 _SLEEP_STAGE_ORDER = ("deep", "rem", "light", "awake")
 RAW_SAMPLE_COLUMNS = {
+    "activity_samples": ("date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal"),
     "heart_rate": ("timestamp", "bpm", "sample_type"),
     "spo2": ("timestamp", "spo2_pct"),
     "stress": ("timestamp", "stress_score", "level"),
     "abnormal_heart_beat": ("event_id", "start_at", "end_at", "duration_seconds"),
 }
+ACTIVITY_SAMPLE_GRANULARITIES = ("30m", "hour", "minute")
 HEART_RATE_SAMPLE_TYPES = ("resting", "active", "passive", "workout")
 STRESS_LEVELS = ("low", "medium", "high")
 BODY_MEASUREMENT_FIELDS = ("weight_kg", *OPTIONAL_BODY_FIELDS)
@@ -390,6 +394,9 @@ def _pct_change(current: float | None, previous: float | None) -> float | None:
 
 _QUERY_CACHE_BYTES = 32 * 1024 * 1024
 _QS_INSTANCE_SEQ = itertools.count(1)
+_PINNED_CACHE_VERSIONS: ContextVar[dict[int, str] | None] = ContextVar(
+    "mi_fitness_pinned_cache_versions", default=None
+)
 
 
 def _estimate_query_weight(value: Any) -> int:
@@ -433,12 +440,31 @@ class QueryService:
     def cache_stats(self) -> dict[str, Any]:
         return self._cache.stats()
 
-    def _cache_version(self) -> str:
+    def _cache_version(self, *, unpinned: bool = False) -> str:
+        if not unpinned:
+            pinned = _PINNED_CACHE_VERSIONS.get()
+            if pinned is not None and self._instance_id in pinned:
+                return pinned[self._instance_id]
         token_fn = getattr(self.db, "cache_token", None)
         if token_fn is None:
             return f"0.{timezone_name()}.{local_today_str()}"
         write_seq, data_ver = token_fn()
         return f"{write_seq}.{data_ver}.{timezone_name()}.{local_today_str()}"
+
+    @contextmanager
+    def _pin_cache_version(self) -> Iterator[None]:
+        """Pin cache_token() once across a compound read to avoid redundant PRAGMA round-trips."""
+        current = _PINNED_CACHE_VERSIONS.get()
+        if current is not None and self._instance_id in current:
+            yield
+            return
+        version = self._cache_version(unpinned=True)
+        updated = {**(current or {}), self._instance_id: version}
+        token = _PINNED_CACHE_VERSIONS.set(updated)
+        try:
+            yield
+        finally:
+            _PINNED_CACHE_VERSIONS.reset(token)
 
     def _cached(
         self,
@@ -483,7 +509,7 @@ class QueryService:
             first = stop + timedelta(days=1)
         # A writer may have committed between reads. Never return a mix of
         # versions or publish old blocks under the new version's key.
-        if self._cache_version() != version:
+        if self._cache_version(unpinned=True) != version:
             return [read(start, end)]
         return parts
 
@@ -502,6 +528,104 @@ class QueryService:
             lambda: self.db.daily_activity_days(self.user_id, start_date, end_date),
             force_refresh=force_refresh,
         )
+
+    def get_activity_sample_rows(
+        self,
+        start_date: str,
+        end_date: str,
+        limit: int | None = None,
+        *,
+        force_refresh: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Minute-level deduplicated intraday step & calorie samples for export or raw reads."""
+        _validate_range(start_date, end_date)
+        _validate_limit(limit)
+
+        def _compute() -> list[dict[str, Any]]:
+            return self.db.query(
+                "activity_samples",
+                self.user_id,
+                start_date,
+                end_date,
+                limit=limit,
+                columns=RAW_SAMPLE_COLUMNS["activity_samples"],
+            )
+
+        if limit is None or limit > 2000:
+            return _compute()
+        return self._cached(
+            "activity_sample_rows",
+            {"s": start_date, "e": end_date, "l": limit},
+            end_date,
+            _compute,
+            force_refresh=force_refresh,
+        )
+
+    def get_activity_samples(
+        self,
+        start_date: str,
+        end_date: str,
+        *,
+        granularity: str = "30m",
+        limit: int | None = None,
+        cursor: str | None = None,
+        force_refresh: bool = False,
+    ) -> dict[str, Any]:
+        """Intraday steps, distance and active calories at 30m, hour, or minute granularity."""
+        _validate_range(start_date, end_date)
+        if granularity not in ACTIVITY_SAMPLE_GRANULARITIES:
+            raise ValueError(f"granularity must be one of {ACTIVITY_SAMPLE_GRANULARITIES}")
+        _validate_limit(limit)
+
+        if granularity == "minute":
+            effective_limit = 500 if limit is None else limit
+            page = self.get_sample_page(
+                "activity_samples",
+                start_date,
+                end_date,
+                limit=effective_limit,
+                cursor=cursor,
+                force_refresh=force_refresh,
+            )
+            return {
+                "granularity": "minute",
+                "start_date": start_date,
+                "end_date": end_date,
+                "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
+                "items": page["items"],
+                "count": page["count"],
+                "has_more": page["has_more"],
+                "truncated": page["has_more"],
+                "next_cursor": page["next_cursor"],
+            }
+
+        if cursor is not None:
+            raise ValueError("cursor pagination is only supported when granularity='minute'")
+
+        buckets = self._cached(
+            "activity_intraday",
+            {"s": start_date, "e": end_date, "g": granularity},
+            end_date,
+            lambda: self.db.intraday_activity_buckets(
+                self.user_id, start_date, end_date, granularity=granularity
+            ),
+            force_refresh=force_refresh,
+        )
+        total_available = len(buckets)
+        truncated = limit is not None and total_available > limit
+        items = buckets[:limit] if truncated else buckets
+        return {
+            "granularity": granularity,
+            "start_date": start_date,
+            "end_date": end_date,
+            "unit": {"steps": "steps", "distance_m": "m", "active_kcal": "kcal"},
+            "items": items,
+            "count": len(items),
+            "total_available": total_available,
+            "has_more": truncated,
+            "truncated": truncated,
+            "next_cursor": None,
+        }
 
     def get_sleep_sessions(
         self,
@@ -522,8 +646,6 @@ class QueryService:
                 "sleep", self.user_id, start_date, end_date, columns=cols
             ):
                 is_nap = normalize_is_nap(record.get("is_nap"))
-                if not include_naps and is_nap is not False:
-                    continue
                 session: dict[str, Any] = {
                     "sleep_id": record.get("sleep_id"),
                     "start_at": record.get("start_at"),
@@ -547,12 +669,12 @@ class QueryService:
                 sessions.append(session)
             return sessions
 
-        return self._cached(
+        all_sessions = self._cached(
             "sleep_sessions",
             {
                 "s": start_date,
                 "e": end_date,
-                "n": include_naps,
+                "n": True,
                 "st": include_stages,
                 "c": compact_stages,
             },
@@ -560,6 +682,9 @@ class QueryService:
             _compute,
             force_refresh=force_refresh,
         )
+        if include_naps:
+            return all_sessions
+        return [s for s in all_sessions if s.get("is_nap") is False]
 
     def _workout_days(self, start: str, end: str, *, force_refresh: bool) -> tuple[dict, set[str]]:
         return self._cached(

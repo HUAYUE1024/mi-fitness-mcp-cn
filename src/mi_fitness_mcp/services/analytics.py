@@ -267,13 +267,14 @@ class AnalyticsService(QueryService):
                 main_summary_builder=self._summarize_sleep_sessions,
             )
 
-        return self._cached(
-            "sleep_summary",
-            {"s": start_date, "e": end_date, "daily": include_daily, "tl": include_timeline},
-            end_date,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "sleep_summary",
+                {"s": start_date, "e": end_date, "daily": include_daily, "tl": include_timeline},
+                end_date,
+                _compute,
+                force_refresh=force_refresh,
+            )
 
     def get_period_report(
         self, start_date: str, end_date: str, *, force_refresh: bool = False, for_dashboard: bool = False,
@@ -434,29 +435,30 @@ class AnalyticsService(QueryService):
                         )
             return result
 
-        report = self._cached(
-            "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
-                              "compare": compare, "prior_ev": chart_metric == "all", "ss": sleep_scope},
-            end_date, _compute, force_refresh=force_refresh,
-        )
-        if chart_metric is None:
-            return report
-        first = date.fromisoformat(prior["start_date"]) if prior else start
-        dates = [(first + timedelta(days=i)).isoformat() for i in range((end - first).days + 1)]
-        daily = {}
-        for metric, aggregation in REPORT_CHARTS.items():
-            if chart_metric not in ("all", metric) or _CHART_GROUP[metric] not in wanted:
-                continue
-            series_metric = "total_sleep_minutes" if (metric == "sleep_minutes" and sleep_scope == "total") else metric
-            points, _ = self.get_metric_series_with_evidence(series_metric, dates[0], end_date, force_refresh=force_refresh)
-            values = {p["date"]: p["value"] for p in points}
-            series = [values.get(day) for day in dates]
-            daily[metric] = {
-                "unit": METRIC_UNITS[series_metric],
-                "aggregation": "sum_all_sleep_net_by_wake_date" if series_metric == "total_sleep_minutes" else aggregation,
-                "previous": series[:-length], "current": series[-length:],
-            }
-        return {**report, "daily": daily}
+        with self._pin_cache_version():
+            report = self._cached(
+                "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
+                                  "compare": compare, "prior_ev": chart_metric == "all", "ss": sleep_scope},
+                end_date, _compute, force_refresh=force_refresh,
+            )
+            if chart_metric is None:
+                return report
+            first = date.fromisoformat(prior["start_date"]) if prior else start
+            dates = [(first + timedelta(days=i)).isoformat() for i in range((end - first).days + 1)]
+            daily = {}
+            for metric, aggregation in REPORT_CHARTS.items():
+                if chart_metric not in ("all", metric) or _CHART_GROUP[metric] not in wanted:
+                    continue
+                series_metric = "total_sleep_minutes" if (metric == "sleep_minutes" and sleep_scope == "total") else metric
+                points, _ = self.get_metric_series_with_evidence(series_metric, dates[0], end_date, force_refresh=force_refresh)
+                values = {p["date"]: p["value"] for p in points}
+                series = [values.get(day) for day in dates]
+                daily[metric] = {
+                    "unit": METRIC_UNITS[series_metric],
+                    "aggregation": "sum_all_sleep_net_by_wake_date" if series_metric == "total_sleep_minutes" else aggregation,
+                    "previous": series[:-length], "current": series[-length:],
+                }
+            return {**report, "daily": daily}
 
     def _sample_stats(
         self, metric: str, start: str, end: str, *, daily: bool = False, force_refresh: bool = False,
@@ -749,13 +751,14 @@ class AnalyticsService(QueryService):
                 },
             }
 
-        return self._cached(
-            "overview",
-            {"d": day},
-            day,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "overview",
+                {"d": day},
+                day,
+                _compute,
+                force_refresh=force_refresh,
+            )
 
     def get_anomalies(
         self, *, end_date: str | None = None, days: int = 7, metrics: list[str] | None = None,
@@ -773,72 +776,76 @@ class AnalyticsService(QueryService):
             raise ValueError("end_date must allow 30 baseline days and be no later than today")
         start = (end - timedelta(days=days - 1)).isoformat()
         last = end.isoformat()
-        baseline = self.get_personal_insights(
-            start, 30, selected=tuple(ANOMALY_SERIES[k] for k in wanted), force_refresh=force_refresh,
-        )
-        results, evidence, deviations = {}, {}, []
-        for name in wanted:
-            metric = ANOMALY_SERIES[name]
-            points, ev = self.get_metric_series_with_evidence(metric, start, last, force_refresh=force_refresh)
-            # A completed main sleep or weigh-in belongs to its recorded day; daily streams still accumulate.
-            ongoing = name not in ("sleep", "weight") and end == today
-            if ongoing and points and points[-1]["date"] == last:
-                points = points[:-1]
-                ev = metric_evidence(start, last, ev["unit"], len(points), points[-1]["date"] if points else None)
-            values = [p["value"] for p in points]
-            value = _round(statistics.fmean(values)) if values else None
-            prior = baseline["baseline"][metric]["mean"]
-            prior_std = baseline["baseline"][metric].get("std")
-            history = baseline["evidence"][metric]
-            reason = None
-            if ongoing and days == 1:
-                reason = "day_not_closed"
-            elif len(values) < (days + 1) // 2:
-                reason = "insufficient_observations"
-            elif prior is None:
-                reason = "insufficient_baseline"
-            elif prior == 0 and "percent" in DEVIATION_RULES[name]:
-                reason = "zero_baseline"
-            pct = _pct_change(value, prior) if reason is None else None
-            level, count = _deviation_level(name, values, prior) if reason is None else (None, 0)
-            if count == 1 and not level:
-                reason = "needs_repeated_deviation"
-            z_score = (
-                round((value - prior) / prior_std, 2)
-                if reason != "insufficient_observations"
-                and value is not None
-                and prior is not None
-                and prior_std is not None
-                and prior_std > 0
-                else None
+        with self._pin_cache_version():
+            baseline = self.get_personal_insights(
+                start,
+                30,
+                selected=tuple(ANOMALY_SERIES[k] for k in wanted),
+                force_refresh=force_refresh,
             )
-            item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
-                    "baseline_mean": prior, "baseline_std": prior_std, "z_score": z_score,
-                    "baseline_days": history["coverage"]["observed_days"],
-                    "baseline_delta": _round(value - prior) if value is not None and prior is not None and reason != "insufficient_observations" else None,
-                    "deviation_pct": pct, "reason": reason, "level": level, "supporting_days": count,
-                    "threshold": dict(DEVIATION_RULES[name])}
-            if level and z_score is not None and abs(z_score) < 1.5:
-                item["variance_note"] = "high_baseline_variability"
-            results[name] = item
-            if name == "heart_rate":
-                ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
-                      "source": "resting" if values else "none", "day_mean": value}
-            evidence[name] = {**ev, "weighting": "day", "baseline": history}
-            if level:
-                deviations.append(item)
-        return {
-            "period": {"start_date": start, "end_date": last, "days": days},
-            "baseline_period": _previous_period(start, 30), "metrics": results, "evidence": evidence,
-            "anomalies": deviations, "threshold_pct": DEVIATION_RULES["sleep"]["percent"],
-            "threshold_pct_scope": "legacy_sleep_only", "single_day_factor": SINGLE_DAY_FACTOR,
-            "minimum_baseline_days": 7,
-            "note": "仅描述偏离个人基线。以各项 threshold 为准；有效日等权，需两天同向或大幅偏离。缺测不补零。",
-        }
+            results, evidence, deviations = {}, {}, []
+            for name in wanted:
+                metric = ANOMALY_SERIES[name]
+                points, ev = self.get_metric_series_with_evidence(metric, start, last, force_refresh=force_refresh)
+                # A completed main sleep or weigh-in belongs to its recorded day; daily streams still accumulate.
+                ongoing = name not in ("sleep", "weight") and end == today
+                if ongoing and points and points[-1]["date"] == last:
+                    points = points[:-1]
+                    ev = metric_evidence(start, last, ev["unit"], len(points), points[-1]["date"] if points else None)
+                values = [p["value"] for p in points]
+                value = _round(statistics.fmean(values)) if values else None
+                prior = baseline["baseline"][metric]["mean"]
+                prior_std = baseline["baseline"][metric].get("std")
+                history = baseline["evidence"][metric]
+                reason = None
+                if ongoing and days == 1:
+                    reason = "day_not_closed"
+                elif len(values) < (days + 1) // 2:
+                    reason = "insufficient_observations"
+                elif prior is None:
+                    reason = "insufficient_baseline"
+                elif prior == 0 and "percent" in DEVIATION_RULES[name]:
+                    reason = "zero_baseline"
+                pct = _pct_change(value, prior) if reason is None else None
+                level, count = _deviation_level(name, values, prior) if reason is None else (None, 0)
+                if count == 1 and not level:
+                    reason = "needs_repeated_deviation"
+                z_score = (
+                    round((value - prior) / prior_std, 2)
+                    if reason != "insufficient_observations"
+                    and value is not None
+                    and prior is not None
+                    and prior_std is not None
+                    and prior_std > 0
+                    else None
+                )
+                item = {"metric": name, "unit": ev["unit"], "value": value, "observed_days": len(values),
+                        "baseline_mean": prior, "baseline_std": prior_std, "z_score": z_score,
+                        "baseline_days": history["coverage"]["observed_days"],
+                        "baseline_delta": _round(value - prior) if value is not None and prior is not None and reason != "insufficient_observations" else None,
+                        "deviation_pct": pct, "reason": reason, "level": level, "supporting_days": count,
+                        "threshold": dict(DEVIATION_RULES[name])}
+                if level and z_score is not None and abs(z_score) < 1.5:
+                    item["variance_note"] = "high_baseline_variability"
+                results[name] = item
+                if name == "heart_rate":
+                    ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
+                          "source": "resting" if values else "none", "day_mean": value}
+                evidence[name] = {**ev, "weighting": "day", "baseline": history}
+                if level:
+                    deviations.append(item)
+            return {
+                "period": {"start_date": start, "end_date": last, "days": days},
+                "baseline_period": _previous_period(start, 30), "metrics": results, "evidence": evidence,
+                "anomalies": deviations, "threshold_pct": DEVIATION_RULES["sleep"]["percent"],
+                "threshold_pct_scope": "legacy_sleep_only", "single_day_factor": SINGLE_DAY_FACTOR,
+                "minimum_baseline_days": 7,
+                "note": "仅描述偏离个人基线。以各项 threshold 为准；有效日等权，需两天同向或大幅偏离。缺测不补零。",
+            }
 
     def get_personal_insights(
         self, end_date: str | None = None, window: int = 30, *, force_refresh: bool = False, steps_only: bool = False,
-        selected: tuple[str, ...] | None = None,
+        selected: tuple[str, ...] | None = None, include_current: bool = True,
     ) -> dict[str, Any]:
         """Compare a day to observed days strictly before it. Pair by calendar date, never row index."""
         if type(window) is not int or window not in (30, 90):
@@ -857,18 +864,22 @@ class AnalyticsService(QueryService):
             baseline, evidence, history = {}, {}, {}
             minimum, min_pairs = 7, 14
             metrics = ("steps",) if steps_only else selected or ("steps", "sleep_minutes", "stress", "workout_minutes")
+            query_end = end_date if include_current else last
             for metric in metrics:
                 points, meta = self.get_metric_series_with_evidence(
-                    metric, first, end_date, force_refresh=force_refresh,
+                    metric, first, query_end, force_refresh=force_refresh,
                 )
                 values = {p["date"]: p["value"] for p in points}
-                current = values.pop(end_date, None)
+                current = values.pop(end_date, None) if include_current else None
                 history[metric] = values
                 if metric == "workout_minutes":
-                    _, hist_meta = self.get_metric_series_with_evidence(
-                        metric, first, last, force_refresh=force_refresh,
-                    )
-                    evidence[metric] = hist_meta
+                    if include_current:
+                        _, hist_meta = self.get_metric_series_with_evidence(
+                            metric, first, last, force_refresh=force_refresh,
+                        )
+                        evidence[metric] = hist_meta
+                    else:
+                        evidence[metric] = meta
                 else:
                     evidence[metric] = metric_evidence(first, last, meta["unit"], len(values), max(values, default=None))
                 if metric in ("sleep_minutes", "total_sleep_minutes"):
@@ -917,10 +928,14 @@ class AnalyticsService(QueryService):
                 "note": "相关系数仅描述历史样本，未经显著性检验，不代表因果。",
             }
 
-        return self._cached(
-            "personal_insights", {"d": end_date, "w": window, "steps": steps_only, "selected": selected}, end_date, compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "personal_insights",
+                {"d": end_date, "w": window, "steps": steps_only, "selected": selected, "ic": include_current},
+                end_date if include_current else last,
+                compute,
+                force_refresh=force_refresh,
+            )
 
     def _best_main_sleep_score(self, uid: str) -> dict[str, Any] | None:
         """Return highest valid main-sleep score (1..100), handling legacy text is_nap safely."""
@@ -1009,13 +1024,14 @@ class AnalyticsService(QueryService):
                 "current_goal_streak_days": run if ongoing else 0,
             }
 
-        return self._cached(
-            "personal_records",
-            {"g": step_goal, "today": today},
-            None,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "personal_records",
+                {"g": step_goal, "today": today},
+                None,
+                _compute,
+                force_refresh=force_refresh,
+            )
 
     def find_data_gaps(
         self,
@@ -1088,13 +1104,14 @@ class AnalyticsService(QueryService):
                 )
             return report
 
-        return self._cached(
-            "data_gaps",
-            {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only, "ss": sleep_scope},
-            end_date,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "data_gaps",
+                {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only, "ss": sleep_scope},
+                end_date,
+                _compute,
+                force_refresh=force_refresh,
+            )
 
     def get_health_context(
         self,
@@ -1176,7 +1193,11 @@ class AnalyticsService(QueryService):
                 series["sleep"] = "total_sleep_minutes"
             if include_baseline and series and date.fromisoformat(start).toordinal() > baseline_window:
                 insights = self.get_personal_insights(
-                    start, baseline_window, force_refresh=force_refresh, selected=tuple(series.values()),
+                    start,
+                    baseline_window,
+                    force_refresh=force_refresh,
+                    selected=tuple(series.values()),
+                    include_current=False,
                 )
             baseline = insights["baseline"] if insights else {}
 
@@ -1297,13 +1318,14 @@ class AnalyticsService(QueryService):
                         result["association_note"] = insights["note"]
             return result
 
-        return self._cached(
-            "health_context",
-            {
-                "e": anchor, "d": days, "m": list(wanted),
-                "c": compare, "dt": detail, "bw": baseline_window, "baseline": include_baseline, "ss": sleep_scope,
-            },
-            anchor,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            return self._cached(
+                "health_context",
+                {
+                    "e": anchor, "d": days, "m": list(wanted),
+                    "c": compare, "dt": detail, "bw": baseline_window, "baseline": include_baseline, "ss": sleep_scope,
+                },
+                anchor,
+                _compute,
+                force_refresh=force_refresh,
+            )

@@ -292,7 +292,10 @@ def empty_sleep_day(day: str) -> dict[str, Any]:
 
 
 def _resolve_all_sessions(
-    sessions: list[dict[str, Any]], *, include_stages: bool = False
+    sessions: list[dict[str, Any]],
+    *,
+    include_stages: bool = False,
+    validated_out: dict[int, dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Globally resolve duplicates and partial overlaps across all sessions (order-independent)."""
     parsed: list[dict[str, Any]] = []
@@ -300,6 +303,8 @@ def _resolve_all_sessions(
 
     for idx, row in enumerate(sessions):
         check = _validate_sleep_row(row)
+        if validated_out is not None:
+            validated_out[id(row)] = check
         sleep_type = classify_sleep_session(row)
         raw_stages = check["raw_stages"]
         detail = check["detail"]
@@ -454,7 +459,10 @@ def _aggregate_sleep_days_bundle(
     """Aggregate sleep days once, returning (days, selected_all_mains, unbucketed_invalid_reasons)."""
     if not sessions:
         return [], [], Counter()
-    resolved = _resolve_all_sessions(sessions, include_stages=include_stages)
+    validated_by_id: dict[int, dict[str, Any]] = {}
+    resolved = _resolve_all_sessions(
+        sessions, include_stages=include_stages, validated_out=validated_by_id
+    )
     by_day: dict[str, list[dict[str, Any]]] = {}
     unbucketed_invalid_reasons: Counter[str] = Counter()
     for item in resolved:
@@ -471,7 +479,10 @@ def _aggregate_sleep_days_bundle(
 
     # Deduplicate valid main sessions across the entire loaded window first so splitting
     # vs combining query windows yields identical main-sleep selection per wake date.
-    selected_all_mains = select_main_sleep([row for row in sessions if classify_sleep_session(row) == "main"])
+    selected_all_mains = select_main_sleep(
+        [row for row in sessions if classify_sleep_session(row) == "main"],
+        _prevalidated=validated_by_id,
+    )
     selected_main_by_day: dict[str, list[dict[str, Any]]] = {}
     for row in selected_all_mains:
         end_at = str(row.get("end_at") or "")
@@ -677,12 +688,12 @@ def summarize_sleep_days(
     )
 
     # Reuse the deduplicated main sessions from the single global pass above.
+    in_range_selected_main = [
+        s for s in selected_all_main
+        if (start_date is None or str(s.get("end_at") or "")[:10] >= start_date)
+        and (end_date is None or str(s.get("end_at") or "")[:10] <= end_date)
+    ]
     if main_summary_builder is not None:
-        in_range_selected_main = [
-            s for s in selected_all_main
-            if (start_date is None or str(s.get("end_at") or "")[:10] >= start_date)
-            and (end_date is None or str(s.get("end_at") or "")[:10] <= end_date)
-        ]
         overlap_excluded_main = sum(d["main_overlap_excluded"] for d in days)
         try:
             main_part = main_summary_builder(
@@ -692,6 +703,7 @@ def summarize_sleep_days(
             main_part = main_summary_builder(in_range_selected_main, include_daily=include_daily)
     else:
         main_part = {"nights": 0, **({"daily": []} if include_daily else {})}
+    main_data_through = max((d["date"] for d in days if d["main_sleep_present"]), default=None)
 
     # A record fully covered by a better one on a different wake date is not a zero-minute day.
     observed = [d for d in days if d["has_sleep"]]
@@ -732,6 +744,8 @@ def summarize_sleep_days(
         "aggregation": main_part.get("aggregation", REPORT_CHARTS["sleep_minutes"]),
         "wake_date_basis": SLEEP_WAKE_DATE_BASIS,
         "sleep_scope_note": SLEEP_SCOPE_NOTE,
+        "main_data_through": main_data_through,
+        "total_data_through": observed[-1]["date"] if observed else None,
         "total_sleep_days": total_days,
         "avg_total_sleep_minutes": round(statistics.fmean(total_vals)) if total_vals else None,
         "total_sleep_minutes_sum": sum(total_vals) if total_vals else None,

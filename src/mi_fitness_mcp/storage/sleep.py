@@ -42,31 +42,31 @@ def _safe_nonneg_int(value: Any) -> int | None:
     return None
 
 
-def _wall_key(value: datetime | str | None) -> timedelta | None:
-    """Display wall-clock instant ignoring tz offset (used only for conservative naive/aware matching)."""
+def _parse_time_keys(value: datetime | str | None) -> tuple[_TimeKey | None, timedelta | None]:
+    """Parse ISO/datetime once to yield both (aware, utc_timedelta) and display wall-clock timedelta."""
     if value is not None:
         with suppress(TypeError, ValueError, OverflowError):
             stamp = value if isinstance(value, datetime) else datetime.fromisoformat(value)
-            return timedelta(
+            offset = stamp.utcoffset()
+            # An exact offset-adjusted point, even at date.min/max or in a repeated DST hour.
+            wall = timedelta(
                 days=stamp.toordinal(),
                 hours=stamp.hour,
                 minutes=stamp.minute,
                 seconds=stamp.second,
                 microseconds=stamp.microsecond,
             )
-    return None
+            return (offset is not None, wall - (offset or timedelta())), wall
+    return None, None
+
+
+def _wall_key(value: datetime | str | None) -> timedelta | None:
+    """Display wall-clock instant ignoring tz offset (used only for conservative naive/aware matching)."""
+    return _parse_time_keys(value)[1]
 
 
 def _time_key(value: datetime | str | None) -> _TimeKey | None:
-    if value is not None:
-        with suppress(TypeError, ValueError, OverflowError):
-            stamp = value if isinstance(value, datetime) else datetime.fromisoformat(value)
-            offset = stamp.utcoffset()
-            # An exact offset-adjusted point, even at date.min/max or in a repeated DST hour.
-            wall = timedelta(days=stamp.toordinal(), hours=stamp.hour, minutes=stamp.minute,
-                             seconds=stamp.second, microseconds=stamp.microsecond)
-            return offset is not None, wall - (offset or timedelta())
-    return None
+    return _parse_time_keys(value)[0]
 
 
 def _bedtime_and_span(
@@ -126,10 +126,8 @@ def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
     """Validate datetime endpoints, numeric fields, duration bounds, and time conservation."""
     raw_start = row.get("start_at")
     raw_end = row.get("end_at")
-    bed = _time_key(raw_start)
-    wake = _time_key(raw_end)
-    wall_start = _wall_key(raw_start)
-    wall_end = _wall_key(raw_end)
+    bed, wall_start = _parse_time_keys(raw_start)
+    wake, wall_end = _parse_time_keys(raw_end)
 
     raw_asleep = row.get("time_asleep_minutes")
     raw_awake = row.get("time_awake_minutes")
@@ -160,8 +158,11 @@ def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
     elif numeric_invalid:
         invalid_reason = "invalid_numeric_field"
     else:
-        bed_span, span = _bedtime_and_span(raw_start, raw_end, duration)
-        if bed_span is None or span <= 0:
+        raw_span, remainder = divmod(wake[1] - bed[1], _MINUTE)
+        dur = _safe_nonneg_int(duration)
+        bed_span = bed
+        span = raw_span + 1 if remainder and dur == raw_span + 1 else raw_span
+        if span <= 0:
             invalid_reason = "end_before_or_equal_start"
         elif span > MAX_SLEEP_SESSION_MINUTES or duration > MAX_SLEEP_SESSION_MINUTES:
             invalid_reason = "excessive_duration"
@@ -449,14 +450,17 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
     }
 
 
-def select_main_sleep(sessions: list[dict]) -> list[dict]:
+def select_main_sleep(
+    sessions: list[dict], *, _prevalidated: dict[int, dict[str, Any]] | None = None
+) -> list[dict]:
     """Resolve competing views of a night for analytics, never delete detail rows."""
     if not sessions:
         return sessions
 
     candidates = []
     for row in sessions:
-        item = _validate_sleep_row(row)
+        cached_check = _prevalidated.get(id(row)) if _prevalidated is not None else None
+        item = dict(cached_check) if cached_check is not None else _validate_sleep_row(row)
         if item["invalid_reason"]:
             continue
         # Return corrected statistical inputs, never mutate the stored/raw session.

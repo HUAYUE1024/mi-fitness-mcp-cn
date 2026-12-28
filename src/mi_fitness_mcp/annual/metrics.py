@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import calendar
 import math
+import sqlite3
 import statistics
 from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
@@ -23,7 +24,8 @@ from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.services.analytics import _circular_mean_minutes, _clock
 from mi_fitness_mcp.services.query_service import _combine, metric_evidence
 from mi_fitness_mcp.services.sleep_metrics import SLEEP_WAKE_DATE_BASIS
-from mi_fitness_mcp.storage.queries import timestamp_key
+from mi_fitness_mcp.storage.queries import _after_day_prefix, timestamp_key
+from mi_fitness_mcp.storage.schema import TABLES
 
 from .models import DataRichness, sport_label_zh
 
@@ -752,6 +754,7 @@ def _extract_vitals(
     observed_days: set[str] = set()
 
     # Keep the daily series and the peak timestamp on the same SQLite snapshot.
+    use_filter = sqlite3.sqlite_version_info >= (3, 30, 0)
     with service.db._read_snapshot() as conn:
         # 1a) Resting HR per day via covering index (user_id, sample_type, timestamp, bpm)
         rhr_rows = conn.execute(
@@ -762,19 +765,46 @@ def _extract_vitals(
             (uid, start_date, next_day),
         ).fetchall()
 
-        # 1b) Single covering-index pass over heart_rate_samples for overall stats, zones, and daily presence
-        hr_daily = conn.execute(
-            "SELECT substr(timestamp, 1, 10) AS day, "
-            "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
-            "SUM(CASE WHEN bpm >= 1 AND bpm < 60 THEN 1 ELSE 0 END) AS z_rest, "
+        # 1b) Covering-index per-day seek over heart_rate_samples (eliminates TEMP B-TREE on dense DBs)
+        hr_zone_expr = (
+            "COUNT(*) FILTER (WHERE bpm >= 1 AND bpm < 60) AS z_rest, "
+            "COUNT(*) FILTER (WHERE bpm >= 60 AND bpm < 100) AS z_light, "
+            "COUNT(*) FILTER (WHERE bpm >= 100 AND bpm < 140) AS z_mod, "
+            "COUNT(*) FILTER (WHERE bpm >= 140 AND bpm < 1000) AS z_vig "
+            if use_filter
+            else "SUM(CASE WHEN bpm >= 1 AND bpm < 60 THEN 1 ELSE 0 END) AS z_rest, "
             "SUM(CASE WHEN bpm >= 60 AND bpm < 100 THEN 1 ELSE 0 END) AS z_light, "
             "SUM(CASE WHEN bpm >= 100 AND bpm < 140 THEN 1 ELSE 0 END) AS z_mod, "
             "SUM(CASE WHEN bpm >= 140 AND bpm < 1000 THEN 1 ELSE 0 END) AS z_vig "
-            "FROM heart_rate_samples "
-            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
-            "GROUP BY day ORDER BY day",
-            (uid, start_date, next_day),
-        ).fetchall()
+        )
+        hr_days_indexed = service.db._indexed_days(
+            conn, TABLES["heart_rate"], uid, start_date, next_day, dense_only=True
+        )
+        if hr_days_indexed is not None:
+            hr_day_sql = (
+                "SELECT ? AS day, "
+                "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+                f"{hr_zone_expr}"
+                "FROM heart_rate_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+            )
+            hr_daily = [
+                conn.execute(
+                    hr_day_sql,
+                    (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d))),
+                ).fetchone()
+                for d in hr_days_indexed
+            ]
+        else:
+            hr_daily = conn.execute(
+                "SELECT substr(timestamp, 1, 10) AS day, "
+                "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+                f"{hr_zone_expr}"
+                "FROM heart_rate_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                "GROUP BY day ORDER BY day",
+                (uid, start_date, next_day),
+            ).fetchall()
 
         hr_daily = [r for r in hr_daily if _valid_iso_day(r["day"], start_date, end_date)]
         # 1c) Only pinpoint timestamp of the peak BPM inside its single peak day (<= 1,440 rows -> < 0.2ms!)
@@ -803,27 +833,70 @@ def _extract_vitals(
                         "sample_type": str(top_row["sample_type"]),
                     }
 
-        # 2) Single-pass daily Stress aggregation (equal-day mean + low/medium/high counts)
-        stress_rows = conn.execute(
-            "SELECT substr(timestamp, 1, 10) AS day, ROUND(AVG(stress_score), 1) AS avg_score, "
-            "SUM(CASE WHEN level = 'low' THEN 1 ELSE 0 END) AS c_low, "
+        # 2) Daily Stress aggregation (indexed per-day seek when dense, avoiding TEMP B-TREE)
+        stress_level_expr = (
+            "COUNT(*) FILTER (WHERE level = 'low') AS c_low, "
+            "COUNT(*) FILTER (WHERE level = 'medium') AS c_med, "
+            "COUNT(*) FILTER (WHERE level = 'high') AS c_high "
+            if use_filter
+            else "SUM(CASE WHEN level = 'low' THEN 1 ELSE 0 END) AS c_low, "
             "SUM(CASE WHEN level = 'medium' THEN 1 ELSE 0 END) AS c_med, "
             "SUM(CASE WHEN level = 'high' THEN 1 ELSE 0 END) AS c_high "
-            "FROM stress_samples "
-            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
-            "GROUP BY day ORDER BY day",
-            (uid, start_date, next_day),
-        ).fetchall()
+        )
+        stress_days_indexed = service.db._indexed_days(
+            conn, TABLES["stress"], uid, start_date, next_day, dense_only=True
+        )
+        if stress_days_indexed is not None:
+            stress_day_sql = (
+                "SELECT ? AS day, ROUND(AVG(stress_score), 1) AS avg_score, "
+                f"{stress_level_expr}"
+                "FROM stress_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+            )
+            stress_rows = [
+                conn.execute(
+                    stress_day_sql,
+                    (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d))),
+                ).fetchone()
+                for d in stress_days_indexed
+            ]
+        else:
+            stress_rows = conn.execute(
+                "SELECT substr(timestamp, 1, 10) AS day, ROUND(AVG(stress_score), 1) AS avg_score, "
+                f"{stress_level_expr}"
+                "FROM stress_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                "GROUP BY day ORDER BY day",
+                (uid, start_date, next_day),
+            ).fetchall()
 
-        # 3) Single-pass daily SpO2 aggregation (sample-weighted mean + exact global min)
-        spo2_rows = conn.execute(
-            "SELECT substr(timestamp, 1, 10) AS day, SUM(spo2_pct) AS total, "
-            "COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
-            "FROM spo2_samples "
-            "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
-            "GROUP BY day ORDER BY day",
-            (uid, start_date, next_day),
-        ).fetchall()
+        # 3) Daily SpO2 aggregation (indexed per-day seek when dense, avoiding TEMP B-TREE)
+        spo2_days_indexed = service.db._indexed_days(
+            conn, TABLES["spo2"], uid, start_date, next_day, dense_only=True
+        )
+        if spo2_days_indexed is not None:
+            spo2_day_sql = (
+                "SELECT ? AS day, SUM(spo2_pct) AS total, "
+                "COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
+                "FROM spo2_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+            )
+            spo2_rows = [
+                conn.execute(
+                    spo2_day_sql,
+                    (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d))),
+                ).fetchone()
+                for d in spo2_days_indexed
+            ]
+        else:
+            spo2_rows = conn.execute(
+                "SELECT substr(timestamp, 1, 10) AS day, SUM(spo2_pct) AS total, "
+                "COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
+                "FROM spo2_samples "
+                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                "GROUP BY day ORDER BY day",
+                (uid, start_date, next_day),
+            ).fetchall()
 
         # 4) Abnormal heart beat single query
         abn_rows = conn.execute(
@@ -1107,35 +1180,36 @@ def extract_annual_metrics(
     """Mine all real health dimensions for a calendar year with honest coverage & degradation."""
     step_goal = validate_step_goal(step_goal)
 
-    resolved_year, resolution = resolve_target_year(service, year, force_refresh=force_refresh)
-    today_str = local_today_str()
-    today_date = date.fromisoformat(today_str)
-    year_start_date = date(resolved_year, 1, 1)
-    year_end_date = date(resolved_year, 12, 31)
-    is_future = year_start_date > today_date
-    effective_end_date = year_end_date if is_future else min(year_end_date, today_date)
-    start_str = year_start_date.isoformat()
-    end_str = effective_end_date.isoformat()
-    calendar_days_in_year = 366 if calendar.isleap(resolved_year) else 365
-    days_elapsed = 0 if is_future else (effective_end_date - year_start_date).days + 1
-    is_partial_year = (not is_future) and effective_end_date < year_end_date
+    with service._pin_cache_version():
+        resolved_year, resolution = resolve_target_year(service, year, force_refresh=force_refresh)
+        today_str = local_today_str()
+        today_date = date.fromisoformat(today_str)
+        year_start_date = date(resolved_year, 1, 1)
+        year_end_date = date(resolved_year, 12, 31)
+        is_future = year_start_date > today_date
+        effective_end_date = year_end_date if is_future else min(year_end_date, today_date)
+        start_str = year_start_date.isoformat()
+        end_str = effective_end_date.isoformat()
+        calendar_days_in_year = 366 if calendar.isleap(resolved_year) else 365
+        days_elapsed = 0 if is_future else (effective_end_date - year_start_date).days + 1
+        is_partial_year = (not is_future) and effective_end_date < year_end_date
 
-    activity, act_days, act_ev = _extract_activity(
-        service, resolved_year, start_str, end_str, step_goal,
-        is_future=is_future, force_refresh=force_refresh,
-    )
-    sleep, sleep_days, sleep_ev = _extract_sleep(
-        service, resolved_year, start_str, end_str,
-        is_future=is_future, force_refresh=force_refresh,
-    )
-    workouts, workout_days, workout_ev = _extract_workouts(
-        service, resolved_year, start_str, end_str,
-        is_future=is_future, force_refresh=force_refresh,
-    )
-    vitals, vital_days, vital_evs = _extract_vitals(
-        service, resolved_year, start_str, end_str,
-        is_future=is_future, force_refresh=force_refresh,
-    )
+        activity, act_days, act_ev = _extract_activity(
+            service, resolved_year, start_str, end_str, step_goal,
+            is_future=is_future, force_refresh=force_refresh,
+        )
+        sleep, sleep_days, sleep_ev = _extract_sleep(
+            service, resolved_year, start_str, end_str,
+            is_future=is_future, force_refresh=force_refresh,
+        )
+        workouts, workout_days, workout_ev = _extract_workouts(
+            service, resolved_year, start_str, end_str,
+            is_future=is_future, force_refresh=force_refresh,
+        )
+        vitals, vital_days, vital_evs = _extract_vitals(
+            service, resolved_year, start_str, end_str,
+            is_future=is_future, force_refresh=force_refresh,
+        )
 
     all_days = act_days | sleep_days | workout_days | vital_days
     companion_days = len(all_days)

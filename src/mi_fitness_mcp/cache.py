@@ -18,7 +18,6 @@ Runtime switches (env vars):
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import json
 import math
@@ -29,9 +28,12 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from mi_fitness_mcp.reporting import local_today_str as local_today_str
+
+if TYPE_CHECKING:
+    import asyncio
 
 T = TypeVar("T")
 
@@ -357,6 +359,8 @@ class TTLCache:
                 return cached
             registry = self._inflight
 
+        import asyncio
+
         loop = asyncio.get_running_loop()
         with self._lock:
             flight = registry.get(loop, {}).get(key)
@@ -459,7 +463,7 @@ class TTLCache:
                     else {}
                 ),
                 "namespace": self.namespace,
-                "enabled": cache_enabled(),
+                "enabled": self._is_enabled(),
                 "size": len(self._entries),
                 "max_entries": self.max_entries,
                 "hits": self.hits,

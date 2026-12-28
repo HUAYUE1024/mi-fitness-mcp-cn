@@ -13,6 +13,7 @@ from mi_fitness_mcp.storage.queries import csv_cell
 SAMPLE_BATCH = 1024
 EXPORT_SOURCES = {
     "daily_activity": AnalyticsService.get_daily_summaries,
+    "activity_samples": AnalyticsService.get_activity_sample_rows,
     "heart_rate": AnalyticsService.get_heart_rate_samples,
     "sleep": AnalyticsService.get_sleep_sessions,
     "workouts": AnalyticsService.get_workouts,
