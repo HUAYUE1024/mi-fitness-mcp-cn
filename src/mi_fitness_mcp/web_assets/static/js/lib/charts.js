@@ -241,7 +241,8 @@ export function chart(el, series, opt = {}) {
       return;
     }
     const pal = themePalette();
-    const stroke = cssVar(color, '#ff6b3d');
+    let currentStroke = cssVar(color, '#ff6b3d');
+    const stroke = currentStroke;
     const isBar = type === 'bar';
     const isArea = type === 'area';
 
@@ -257,25 +258,28 @@ export function chart(el, series, opt = {}) {
 
     let cachedGrad = null;
     let gradKey = '';
+    el._setChartStroke = (nextStroke) => {
+      currentStroke = nextStroke;
+      cachedGrad = null;
+      gradKey = '';
+    };
     const fillStyle = (context) => {
       const area = context.chart.chartArea;
-      if (!area) return withAlpha(stroke, 0.22);
-      const nextKey = `${area.top}:${area.bottom}:${stroke}`;
+      if (!area) return withAlpha(currentStroke, 0.22);
+      const nextKey = `${area.top}:${area.bottom}:${currentStroke}`;
       if (cachedGrad && gradKey === nextKey) return cachedGrad;
       const grad = context.chart.ctx.createLinearGradient(0, area.top, 0, area.bottom);
-      grad.addColorStop(0, withAlpha(stroke, 0.34));
-      grad.addColorStop(1, withAlpha(stroke, 0.0));
+      grad.addColorStop(0, withAlpha(currentStroke, 0.34));
+      grad.addColorStop(1, withAlpha(currentStroke, 0.0));
       cachedGrad = grad;
       gradKey = nextKey;
       return grad;
     };
 
     const dense = data.length > 120;
-    const pointRadii = dense
-      ? 0
-      : observed.length <= 35
-        ? 2.5
-        : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
+    const pointRadii = observed.length <= 35
+      ? 2.5
+      : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
 
     let bars = withAlpha(stroke, .9);
     if (isBar && typeof ctx?.createLinearGradient === 'function') {
@@ -420,6 +424,9 @@ export function chart(el, series, opt = {}) {
       ds.hoverBackgroundColor = stroke;
     } else {
       ds.borderColor = stroke;
+      if (type === 'area' && typeof el._setChartStroke === 'function') {
+        el._setChartStroke(stroke);
+      }
       ds.pointBackgroundColor = pal.surface;
       ds.pointBorderColor = stroke;
       ds.pointHoverBackgroundColor = stroke;

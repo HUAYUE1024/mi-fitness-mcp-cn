@@ -54,6 +54,10 @@ export function clearAssetReloadGuard() {
   try { globalThis.sessionStorage?.removeItem(RELOAD_STORAGE_KEY); } catch { /* ignore */ }
 }
 
+export function getCacheEpoch() {
+  return cacheEpoch;
+}
+
 export function clearCache() {
   cacheEpoch += 1;
   responseCache.clear();
@@ -88,8 +92,9 @@ function cachePut(key, entry) {
   responseCache.set(key, entry);
 }
 
-export function seedCache(path, params, out) {
+export function seedCache(path, params, out, expectedEpoch) {
   if (!out?.ok || !isCacheablePath(path)) return;
+  if (expectedEpoch !== undefined && expectedEpoch !== cacheEpoch) return;
   const key = cacheKey(path + qs(params));
   cachePut(key, { out, etag: out.etag || null, expiresAt: performance.now() + cacheTtlForParams(params) });
 }
