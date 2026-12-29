@@ -358,8 +358,11 @@ export function mountReport(root, r) {
       return `本期 ${at(r.period, current[i])}` + (compare ? `　上期 ${at(r.previous_period, previous[i])}` : '');
     };
     input.setAttribute('aria-valuetext', read(0));
+    let lastIdx = -1;
     function show() {
       const i = input.valueAsNumber;
+      if (i === lastIdx && !cursor.hidden) return;
+      lastIdx = i;
       cursor.style.left = `${position(i, current.length) * 100}%`;
       output.textContent = read(i);
       input.setAttribute('aria-valuetext', output.textContent);
@@ -367,6 +370,7 @@ export function mountReport(root, r) {
       peak.hidden = true;
     }
     function hide() {
+      lastIdx = -1;
       cursor.hidden = output.hidden = true;
       peak.hidden = false;
     }
@@ -388,8 +392,9 @@ export function mountReport(root, r) {
         scrubToClientX(event.clientX);
         return;
       }
-      if (event.pointerType !== 'mouse' || event.buttons) return;
-      input.value = Math.round(event.offsetX / input.clientWidth * (current.length - 1));
+      if (event.pointerType !== 'mouse' || event.buttons || !input.clientWidth) return;
+      const ratio = Math.min(1, Math.max(0, event.offsetX / input.clientWidth));
+      input.value = String(Math.round(ratio * (current.length - 1)));
       show();
     });
     input.addEventListener('pointerleave', (event) => {
@@ -408,7 +413,9 @@ export function mountReport(root, r) {
     if (btn.hasAttribute('data-agent')) return previewBrief(r, metric);
     if (btn.hasAttribute('data-prior')) compare = !compare;
     else {
-      metric = selected = btn.dataset.report;
+      const nextMetric = btn.dataset.report;
+      if (!nextMetric || !CHARTS[nextMetric]) return;
+      metric = selected = nextMetric;
       for (const card of board.querySelectorAll('[data-report]')) card.setAttribute('aria-pressed', card === btn);
     }
     panel.style.setProperty('--ink', CHARTS[metric][4]);

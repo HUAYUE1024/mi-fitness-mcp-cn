@@ -68,6 +68,7 @@ export async function copy(text, label = '已复制') {
 }
 
 let modalSeq = 0;
+let openModals = 0;
 
 export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   const scrim = document.createElement('div');
@@ -85,6 +86,8 @@ export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   const close = () => {
     if (closed) return;
     closed = true;
+    openModals = Math.max(0, openModals - 1);
+    if (openModals === 0) document.body?.classList?.remove('has-modal');
     scrim.remove();
     document.removeEventListener('keydown', onKey);
     globalThis.removeEventListener?.('hashchange', close);
@@ -123,6 +126,8 @@ export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   globalThis.addEventListener?.('hashchange', close);
   globalThis.addEventListener?.('pagehide', close);
   document.body.append(scrim);
+  openModals += 1;
+  document.body?.classList?.add('has-modal');
   if (dlg.querySelectorAll) focusables()[0]?.focus({ preventScroll: true });
   return { el: dlg, close };
 }

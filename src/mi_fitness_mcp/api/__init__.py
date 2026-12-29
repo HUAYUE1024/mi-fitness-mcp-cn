@@ -14,9 +14,11 @@
 POST /api/auth/qr/start 生成二维码 → 扫码确认 → GET /api/auth/qr/poll 轮询到 confirmed 并自动发放 Key。
 """
 
+import gzip
 import hashlib
 import logging
 import mimetypes
+import os
 import re
 import stat
 import threading
@@ -76,6 +78,51 @@ _INSTALLED_STATIC_VERSION: str | None = None
 _HTML_TEMPLATE_LOCK = threading.Lock()
 _HTML_TEMPLATE_CACHE: tuple[tuple[int, int, int] | None, bytes] | None = None
 _FILE_ETAG_CACHE: dict[tuple[str, int, int, int], str] = {}
+_STATIC_ASSET_CACHE: dict[tuple[str, int, int, int], tuple[bytes, bytes | None, str]] = {}
+_STATIC_COMPRESSIBLE_SUFFIXES = frozenset({".js", ".css", ".svg", ".json", ".html", ".txt"})
+_STATIC_ASSET_MAX_BYTES = 512 * 1024
+
+
+def _scan_static_entries(static_dir: Path) -> list[tuple[str, int, int, int, int]]:
+    """Fast os.scandir walk ignoring dangling symlinks and non-regular files."""
+    out: list[tuple[str, int, int, int, int]] = []
+    stack: list[tuple[str, str]] = [(str(static_dir), "")]
+    while stack:
+        cur_dir, prefix = stack.pop()
+        try:
+            with os.scandir(cur_dir) as it:
+                for entry in it:
+                    rel = f"{prefix}{entry.name}" if not prefix else f"{prefix}/{entry.name}"
+                    try:
+                        # Use os.stat (not entry.stat) so st_ino matches Path.stat() on Windows.
+                        st = os.stat(entry.path)
+                    except OSError:
+                        # Ignore dangling symlinks or transient vanished files instead of freezing the cache hash.
+                        continue
+                    if stat.S_ISDIR(st.st_mode):
+                        stack.append((entry.path, rel))
+                    elif stat.S_ISREG(st.st_mode):
+                        out.append((rel, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size))
+        except OSError:
+            continue
+    out.sort(key=lambda item: item[0])
+    return out
+
+
+def _extra_version_entries() -> list[tuple[str, int, int, int, int]]:
+    """Include renderer.py and templates/index.html in sig so edits always bust _STATIC_VERSION_CACHE."""
+    extras: list[tuple[str, int, int, int, int]] = []
+    for label, path in (
+        ("__annual_renderer__", PACKAGE_DIR / "annual" / "renderer.py"),
+        ("__index_template__", WEB_ASSETS_DIR / "templates" / "index.html"),
+    ):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            extras.append((label, st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size))
+    return extras
 
 
 def _annual_renderer_digest() -> str:
@@ -103,23 +150,9 @@ def _static_version_and_sig() -> str:
         return hashlib.sha256(f"{__version__}:{commit}:{_annual_renderer_digest()}".encode()).hexdigest()[:12]
     with _STATIC_VERSION_LOCK:
         for _attempt in range(3):
-            entries = []
-            try:
-                paths = sorted(static_dir.rglob("*"))
-            except OSError:
-                continue
-            for path in paths:
-                try:
-                    st = path.stat()
-                except OSError:
-                    # Ignore dangling symlinks or transient vanished files instead of freezing the cache hash.
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                entries.append(
-                    (path.relative_to(static_dir).as_posix(), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
-                )
-            sig = tuple(entries)
+            static_entries = _scan_static_entries(static_dir)
+            extra_entries = _extra_version_entries()
+            sig = (*static_entries, *extra_entries)
             # Guard against racy same-tick same-length edits without rehashing future mtimes forever.
             now_ns = time.time_ns()
             racy = any(0 <= now_ns - max(e[2], e[3]) < 1_000_000_000 for e in sig)
@@ -132,7 +165,7 @@ def _static_version_and_sig() -> str:
             h.update(f"{__version__}:{commit}:{_annual_renderer_digest()}\n".encode())
             changed = False
             try:
-                for rel, ino, ctime_ns, mtime_ns, size in sig:
+                for rel, ino, ctime_ns, mtime_ns, size in static_entries:
                     target = static_dir / rel
                     data = target.read_bytes()
                     st_after = target.stat()
@@ -145,6 +178,12 @@ def _static_version_and_sig() -> str:
                     h.update(b"\0")
                     h.update(data)
                     h.update(b"\0")
+                if not changed:
+                    tpl_path = WEB_ASSETS_DIR / "templates" / "index.html"
+                    if tpl_path.is_file():
+                        h.update(b"__index_template__\0")
+                        h.update(tpl_path.read_bytes())
+                        h.update(b"\0")
             except OSError:
                 continue
             if changed:
@@ -158,6 +197,9 @@ def _static_version_and_sig() -> str:
         if cached is not None and cached[1] == commit:
             return cached[2]
         return hashlib.sha256(f"{__version__}:{commit}:{_annual_renderer_digest()}".encode()).hexdigest()[:12]
+
+
+_DEFAULT_STATIC_VERSION_AND_SIG = _static_version_and_sig
 
 
 def _dashboard_html_template() -> bytes:
@@ -194,17 +236,39 @@ def _weak_etag_for_file(target: Path, asset_version: str) -> str:
     st = target.stat()
     cache_key = (str(target), st.st_ino, st.st_mtime_ns, st.st_size)
     with _STATIC_VERSION_LOCK:
-        etag = _FILE_ETAG_CACHE.get(cache_key)
-        if etag is not None:
-            return etag
-    digest = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
-    # Weak ETag stays valid across identity and middleware-applied gzip representations (RFC 9110).
-    etag = f'W/"{asset_version}-{digest}"'
+        digest = _FILE_ETAG_CACHE.get(cache_key)
+    if digest is None:
+        digest = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
+        with _STATIC_VERSION_LOCK:
+            if len(_FILE_ETAG_CACHE) > 256:
+                _FILE_ETAG_CACHE.clear()
+            _FILE_ETAG_CACHE[cache_key] = digest
+    # Weak ETag always reflects the caller's asset_version and stays valid across identity/gzip (RFC 9110).
+    return f'W/"{asset_version}-{digest}"'
+
+
+def _cached_static_asset(target: Path) -> tuple[bytes, bytes | None, str] | None:
+    """Return (raw_bytes, gz_bytes, digest12) for small compressible assets, cached in RAM."""
+    if target.suffix.lower() not in _STATIC_COMPRESSIBLE_SUFFIXES:
+        return None
+    st = target.stat()
+    if st.st_size > _STATIC_ASSET_MAX_BYTES:
+        return None
+    cache_key = (str(target), st.st_ino, st.st_mtime_ns, st.st_size)
     with _STATIC_VERSION_LOCK:
-        if len(_FILE_ETAG_CACHE) > 256:
-            _FILE_ETAG_CACHE.clear()
-        _FILE_ETAG_CACHE[cache_key] = etag
-    return etag
+        cached = _STATIC_ASSET_CACHE.get(cache_key)
+        if cached is not None:
+            return cached
+    raw = target.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()[:12]
+    gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 500 else None
+    entry = (raw, gz, digest)
+    with _STATIC_VERSION_LOCK:
+        if len(_STATIC_ASSET_CACHE) >= 64:
+            _STATIC_ASSET_CACHE.clear()
+        _STATIC_ASSET_CACHE[cache_key] = entry
+        _FILE_ETAG_CACHE[cache_key] = digest
+    return entry
 
 
 def _etag_matches(if_none_match: str | None, etag: str) -> bool:
@@ -375,7 +439,16 @@ class LocalSecurityMiddleware:
                 headers.append((b"content-security-policy", _DASHBOARD_CSP_BYTES))
             # HTML, service info and versioned assets already computed the version.
             if include_asset_ver and b"x-asset-version" not in present:
-                version = await anyio.to_thread.run_sync(_static_version_and_sig)
+                if (
+                    _static_version_and_sig is _DEFAULT_STATIC_VERSION_AND_SIG
+                    and _INSTALLED_PACKAGE_REVISION
+                    and WEB_ASSETS_DIR == _DEFAULT_WEB_ASSETS_DIR
+                    and _STATIC_VERSION_CACHE is not None
+                    and _INSTALLED_STATIC_VERSION is not None
+                ):
+                    version = _INSTALLED_STATIC_VERSION
+                else:
+                    version = await anyio.to_thread.run_sync(_static_version_and_sig)
                 headers.append((b"x-asset-version", version.encode("ascii")))
                 present.add(b"x-asset-version")
             if no_store:
@@ -397,16 +470,23 @@ HostAllowlistMiddleware = LocalSecurityMiddleware
 
 
 class _SelectiveGZipMiddleware:
-    """Compress responses with balanced level=5 while bypassing secret-bearing /api/auth/* routes."""
+    """Compress responses with balanced level=5 while bypassing /api/auth/* and explicit gzip;q=0."""
 
     def __init__(self, app, minimum_size: int = 500, compresslevel: int = 5):
         self.app = app
         self._gzip = GZipMiddleware(app, minimum_size=minimum_size, compresslevel=compresslevel)
 
     async def __call__(self, scope, receive, send):
-        if scope.get("type") == "http" and str(scope.get("path", "")).startswith("/api/auth/"):
-            await self.app(scope, receive, send)
-            return
+        if scope.get("type") == "http":
+            if str(scope.get("path", "")).startswith("/api/auth/"):
+                await self.app(scope, receive, send)
+                return
+            accept_enc = ",".join(
+                v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"accept-encoding"
+            )
+            if not _queries._accepts_gzip_header(accept_enc):
+                await self.app(scope, receive, send)
+                return
         await self._gzip(scope, receive, send)
 
 
@@ -442,7 +522,12 @@ def serve_versioned_static(asset_version: str, asset_path: str, request: Request
             status_code=404,
             headers={"Cache-Control": "no-store", "X-Asset-Version": current_version},
         )
-    etag = _weak_etag_for_file(target, current_version)
+    cached_asset = _cached_static_asset(target)
+    etag = (
+        f'W/"{current_version}-{cached_asset[2]}"'
+        if cached_asset is not None
+        else _weak_etag_for_file(target, current_version)
+    )
     resp_headers = {
         "Cache-Control": "public, max-age=31536000, immutable",
         "ETag": etag,
@@ -456,9 +541,27 @@ def serve_versioned_static(asset_version: str, asset_path: str, request: Request
         media_type = "text/javascript"
     elif target.suffix == ".svg":
         media_type = "image/svg+xml"
+    resolved_media = media_type or "application/octet-stream"
+    if cached_asset is not None:
+        raw_bytes, gz_bytes, _ = cached_asset
+        if gz_bytes is not None and _queries._accepts_gzip(request):
+            return Response(
+                content=b"" if request.method == "HEAD" else gz_bytes,
+                media_type=resolved_media,
+                headers={
+                    **resp_headers,
+                    "Content-Encoding": "gzip",
+                    "Content-Length": str(len(gz_bytes)),
+                },
+            )
+        return Response(
+            content=b"" if request.method == "HEAD" else raw_bytes,
+            media_type=resolved_media,
+            headers={**resp_headers, "Content-Length": str(len(raw_bytes))},
+        )
     return FileResponse(
         path=target,
-        media_type=media_type or "application/octet-stream",
+        media_type=resolved_media,
         headers=resp_headers,
     )
 

@@ -4,10 +4,12 @@ function emitAuth(type) {
   }
 }
 
-const CACHE_TTL_MS = 20000;
+const LIVE_CACHE_TTL_MS = 60000;
+const HISTORY_CACHE_TTL_MS = 300000;
 const CACHE_MAX = 64;
 const responseCache = new Map();
 const inflight = new Map();
+const statusInflight = new Map();
 let cacheEpoch = 0;
 
 const ASSET_VER_MATCH = /\/static\/v\/([a-f0-9]{12})\//.exec(import.meta.url || '');
@@ -56,24 +58,40 @@ export function clearCache() {
   cacheEpoch += 1;
   responseCache.clear();
   inflight.clear();
+  statusInflight.clear();
 }
 
 function isCacheablePath(path) {
   return path !== '/api/status' && !path.startsWith('/api/sync') && !path.startsWith('/api/auth/');
 }
 
+function cacheTtlForParams(params) {
+  const end = params?.end_date ?? params?.date;
+  if (typeof end === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(end)) {
+    // Compare against conservative UTC-12 floor so past ranges always get long TTL safely across zones.
+    const floorDay = new Date(Date.now() - 12 * 3600 * 1000).toISOString().slice(0, 10);
+    if (end < floorDay) return HISTORY_CACHE_TTL_MS;
+  }
+  return LIVE_CACHE_TTL_MS;
+}
+
 function cacheKey(url) {
   return `${getKey()}\0${getAdminKey()}\0${url}`;
+}
+
+function cachePut(key, entry) {
+  responseCache.delete(key);
+  if (responseCache.size >= CACHE_MAX) {
+    const oldest = responseCache.keys().next().value;
+    if (oldest !== undefined) responseCache.delete(oldest);
+  }
+  responseCache.set(key, entry);
 }
 
 export function seedCache(path, params, out) {
   if (!out?.ok || !isCacheablePath(path)) return;
   const key = cacheKey(path + qs(params));
-  if (responseCache.size >= CACHE_MAX) {
-    const oldest = responseCache.keys().next().value;
-    if (oldest !== undefined) responseCache.delete(oldest);
-  }
-  responseCache.set(key, { out, expiresAt: performance.now() + CACHE_TTL_MS });
+  cachePut(key, { out, etag: out.etag || null, expiresAt: performance.now() + cacheTtlForParams(params) });
 }
 
 function browserKey(name, openStorage) {
@@ -155,27 +173,41 @@ export async function request(method, path, { body, params, signal, cache } = {}
   const url = path + qs(params);
   const cacheable = method === 'GET' && !signal && isCacheablePath(path);
   const useCache = cacheable && cache !== false;
-  const key = cacheable ? cacheKey(url) : null;
+  const coalesceStatus = method === 'GET' && !signal && path === '/api/status';
+  const key = (cacheable || coalesceStatus) ? cacheKey(url) : null;
   if (method !== 'GET') clearCache();
+  let staleEntry = null;
   if (useCache) {
     const hit = responseCache.get(key);
     if (hit && hit.expiresAt > performance.now()) {
+      // Touch entry for true LRU eviction order.
+      responseCache.delete(key);
+      responseCache.set(key, hit);
       log.last = hit.out;
       return hit.out;
     }
-    if (hit) responseCache.delete(key);
+    if (hit) {
+      staleEntry = hit;
+      responseCache.delete(key);
+    }
     const pending = inflight.get(key);
+    if (pending) return pending;
+  } else if (coalesceStatus) {
+    const pending = statusInflight.get(key);
     if (pending) return pending;
   }
 
   const startEpoch = cacheEpoch;
+  const ttlMs = cacheTtlForParams(params);
   const run = async () => {
     const headers = keyHeaders(path);
     if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (useCache && staleEntry?.etag) headers['If-None-Match'] = staleEntry.etag;
     const t0 = performance.now();
     let status = 0;
     let text = '';
     let error = null;
+    let respEtag = null;
     try {
       const init = {
         method,
@@ -186,13 +218,23 @@ export async function request(method, path, { body, params, signal, cache } = {}
       if (path === '/api/auth/qr/cancel') init.keepalive = true;
       const res = await fetch(url, init);
       status = res.status;
+      respEtag = res.headers?.get?.('ETag') || null;
       const serverAssetVer = res.headers?.get?.('X-Asset-Version');
       if (LOADED_ASSET_VERSION && serverAssetVer && serverAssetVer !== LOADED_ASSET_VERSION) {
         handleAssetVersionMismatch(serverAssetVer);
       }
-      text = await res.text();
+      if (status !== 304) text = await res.text();
     } catch (err) {
       error = err?.name === 'AbortError' ? '请求已取消' : '无法连接到仪表盘服务，请确认它仍在运行';
+    }
+    if (status === 304 && staleEntry?.out) {
+      const refreshed = { ...staleEntry.out, ms: Math.round(performance.now() - t0) };
+      if (startEpoch === cacheEpoch) {
+        cachePut(key, { out: refreshed, etag: respEtag || staleEntry.etag, expiresAt: performance.now() + ttlMs });
+        log.last = refreshed;
+      }
+      listeners.forEach((fn) => fn(refreshed));
+      return refreshed;
     }
     let json = null;
     try {
@@ -213,11 +255,7 @@ export async function request(method, path, { body, params, signal, cache } = {}
       clearCache();
     } else if (cacheable && ok && startEpoch === cacheEpoch) {
       if (useCache) {
-        if (responseCache.size >= CACHE_MAX) {
-          const oldest = responseCache.keys().next().value;
-          if (oldest !== undefined) responseCache.delete(oldest);
-        }
-        responseCache.set(key, { out, expiresAt: performance.now() + CACHE_TTL_MS });
+        cachePut(key, { out, etag: respEtag, expiresAt: performance.now() + ttlMs });
       } else {
         responseCache.delete(key);
       }
@@ -235,12 +273,21 @@ export async function request(method, path, { body, params, signal, cache } = {}
     return out;
   };
 
-  if (!useCache) return run();
-  const promise = run().finally(() => {
-    if (inflight.get(key) === promise) inflight.delete(key);
-  });
-  inflight.set(key, promise);
-  return promise;
+  if (useCache) {
+    const promise = run().finally(() => {
+      if (inflight.get(key) === promise) inflight.delete(key);
+    });
+    inflight.set(key, promise);
+    return promise;
+  }
+  if (coalesceStatus) {
+    const promise = run().finally(() => {
+      if (statusInflight.get(key) === promise) statusInflight.delete(key);
+    });
+    statusInflight.set(key, promise);
+    return promise;
+  }
+  return run();
 }
 
 export const get = (path, params, opts) => request('GET', path, { params, ...opts });

@@ -272,7 +272,7 @@ export default {
       await this.load(root);
     }));
     on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
-    on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; state.status = null; setLoginNotice(root, null); setKey(''); toast('已清除 X-API-Key', 'info'); this.load(root); });
+    on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; setLoginNotice(root, null); setKey(''); toast('已清除 X-API-Key', 'info'); this.load(root); });
     on(root, 'click', '[data-clear-admin-key]', () => { setLoginNotice(root, null); setAdminKey(''); toast('已清除 X-Admin-Key', 'info'); this.load(root); });
     on(root, 'click', '[data-revoke]', async (e, b) => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
@@ -318,7 +318,6 @@ export default {
         if (e.target.id === 'browser-api-key') {
           if (value !== getKey()) {
             state.firstSync = null;
-            state.status = null;
             ui.refreshStatus = Boolean(value);
           }
           setKey(value);

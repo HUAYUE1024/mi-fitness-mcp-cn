@@ -139,8 +139,21 @@ def _verify_dashboard_unlock_token(request: Request, candidate: str) -> None:
         attempts.clear()
 
 
+@dataclass(slots=True, frozen=True)
+class _CachedPayload:
+    raw: bytes | None
+    gz: bytes | None
+    etag: str
+    weight: int
+
+
 def _api_entry_weight(payload: Any) -> int:
-    size = len(payload) if isinstance(payload, (bytes, bytearray)) else len(str(payload).encode("utf-8"))
+    if isinstance(payload, _CachedPayload):
+        size = payload.weight
+    elif isinstance(payload, (bytes, bytearray)):
+        size = len(payload)
+    else:
+        size = len(str(payload).encode("utf-8"))
     if size > _API_CACHE_MAX_ENTRY_BYTES:
         return _API_CACHE_MAX_BYTES + 1
     return max(1, size)
@@ -935,7 +948,8 @@ def _qs(request: Request) -> AnalyticsService:
 
 
 async def _resolve_context_async(request: Request) -> UserContext:
-    if request.headers.get("x-api-key"):
+    header = request.headers.get("x-api-key")
+    if header and not _secret_equals(header, os.environ.get("MI_FITNESS_API_KEY")):
         ctx = await anyio.to_thread.run_sync(_resolve_context, request)
     else:
         ctx = _resolve_context(request)

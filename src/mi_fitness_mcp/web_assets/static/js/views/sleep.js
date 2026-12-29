@@ -14,18 +14,50 @@ const nightDate = (s) => s.end_at.slice(0, 10);
 const sleepTypeOf = (s) => (s.sleep_type ? s.sleep_type : (s.is_nap === true ? 'nap' : s.is_nap === null ? 'unknown' : 'main'));
 const typeLabel = (s) => ({ main: '主睡眠', nap: '小睡', unknown: '分类未知' }[sleepTypeOf(s)] || '主睡眠');
 
+const STAGE_KEYS = ['deep', 'rem', 'light', 'awake'];
+
+function stageSums(stages) {
+  const sums = { deep: 0, rem: 0, light: 0, awake: 0 };
+  const present = { deep: false, rem: false, light: false, awake: false };
+  if (!Array.isArray(stages)) return { sums, present };
+  for (const seg of stages) {
+    const k = seg?.stage;
+    if (k in sums) {
+      present[k] = true;
+      sums[k] += Number(seg.minutes) || 0;
+    }
+  }
+  return { sums, present };
+}
+
 function nightDetailMarkup(sel) {
   const hasStages = Boolean(sel.stages?.length);
-  const stageList = ['deep', 'rem', 'light', 'awake'].filter((k) => sel.stages?.some((x) => x.stage === k));
+  const { sums, present } = stageSums(sel.stages);
+  const stageList = STAGE_KEYS.filter((k) => present[k]);
   const label = typeLabel(sel);
   const heading = sleepTypeOf(sel) === 'unknown' ? `${weekday(nightDate(sel))}醒来的睡眠（分类未知）` : `${weekday(nightDate(sel))}醒来的${label}`;
   return html`
     <div class="card-head"><div><h2>${heading}</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，总跨度 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score != null ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : html`<span class="chip">${label}</span>`}</div>
     <div id="c-hyp" class="chart">${hasStages ? '' : empty('这一晚没有分期数据', '仅计净睡与清醒时长，不推算深睡或浅睡。', 'moon')}</div>
-    ${stageList.length ? html`<ul class="legend" style="margin-top:16px">${stageList.map((k) => {
-      const m = sel.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0);
-      return html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(m)}</b></li>`;
-    })}</ul>` : html`<div class="meta-strip" style="margin-top:12px"><i class="meta-dot" style="--c:var(--c-sleep)" aria-hidden="true"></i><span>净睡 ${duration(sel.time_asleep_minutes)} · 清醒 ${duration(sel.time_awake_minutes)}</span></div>`}`;
+    ${stageList.length ? html`<ul class="legend" style="margin-top:16px">${stageList.map((k) =>
+      html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(sums[k])}</b></li>`
+    )}</ul>` : html`<div class="meta-strip" style="margin-top:12px"><i class="meta-dot" style="--c:var(--c-sleep)" aria-hidden="true"></i><span>净睡 ${duration(sel.time_asleep_minutes)} · 清醒 ${duration(sel.time_awake_minutes)}</span></div>`}`;
+}
+
+function renderNightRow(n) {
+  let stagesCell;
+  if (n.stages?.length) {
+    const { sums } = stageSums(n.stages);
+    stagesCell = raw(stack(STAGE_KEYS.map((k) => ({ label: NAMES[k], value: sums[k], color: COLORS[k] }))));
+  } else {
+    stagesCell = html`<span class="sleep-unclassified">仅时长 · 无分期</span>`;
+  }
+  return html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === ui.selected ? raw('aria-selected="true"') : ''}>
+    <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td>
+    <td><span class="chip">${typeLabel(n)}</span></td>
+    <td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
+    <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
+    <td>${stagesCell}</td></tr>`;
 }
 
 export default {
@@ -61,6 +93,10 @@ export default {
     }
   },
 
+  cleanup() {
+    ui.nights = [];
+  },
+
   init(root) {
     on(root, 'click', '[data-night]', (e, row) => { this.selectNight(root, row.dataset.night); });
     on(root, 'keydown', '[data-night]', (e, row) => {
@@ -70,25 +106,30 @@ export default {
       }
     });
     on(root, 'click', '[data-sleep-more]', () => {
+      const prevCount = ui.visibleCount;
       ui.visibleCount += PAGE_SIZE;
-      this.paintTimeline(root);
+      this.paintTimeline(root, prevCount);
     });
   },
 
-  paintTimeline(root) {
+  paintTimeline(root, fromIndex = 0) {
     const tbody = root.querySelector?.('#sleep-timeline-body');
     const foot = root.querySelector?.('#sleep-timeline-foot');
     if (!tbody) return;
-    const ordered = [...ui.nights].reverse();
-    const shown = ordered.slice(0, ui.visibleCount);
-    tbody.innerHTML = String(html`${shown.map((n) => html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === ui.selected ? raw('aria-selected="true"') : ''}>
-      <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td>
-      <td><span class="chip">${typeLabel(n)}</span></td>
-      <td class="num">${hm(n.start_at)}</td><td class="num">${hm(n.end_at)}</td>
-      <td class="r num">${duration(n.time_asleep_minutes)}</td><td class="r num">${num(n.sleep_score)}</td>
-      <td>${n.stages?.length ? raw(stack(['deep', 'rem', 'light', 'awake'].map((k) => ({ label: NAMES[k], value: n.stages.filter((x) => x.stage === k).reduce((a, x) => a + x.minutes, 0), color: COLORS[k] })))) : html`<span class="sleep-unclassified">仅时长 · 无分期</span>`}</td></tr>`)}`);
+    const total = ui.nights.length;
+    const endIdx = Math.min(total, ui.visibleCount);
+    const slice = [];
+    for (let i = fromIndex; i < endIdx; i++) {
+      slice.push(ui.nights[total - 1 - i]);
+    }
+    const markup = String(html`${slice.map(renderNightRow)}`);
+    if (fromIndex > 0 && typeof tbody.insertAdjacentHTML === 'function') {
+      tbody.insertAdjacentHTML('beforeend', markup);
+    } else {
+      tbody.innerHTML = fromIndex > 0 ? (tbody.innerHTML || '') + markup : markup;
+    }
     if (foot) {
-      const remaining = ordered.length - shown.length;
+      const remaining = total - endIdx;
       foot.innerHTML = remaining > 0
         ? String(html`<button type="button" class="btn btn-sm" data-sleep-more>显示更多（剩余 ${remaining} 条）</button>`)
         : '';

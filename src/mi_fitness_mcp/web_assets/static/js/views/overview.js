@@ -215,7 +215,7 @@ export default {
         ref: isSteps ? GOAL : undefined, refLabel: isSteps ? `目标 ${num(GOAL)}` : '', sunrise: isSteps,
         fmt: (v) => `${num(v, isSteps ? 0 : 1)}${unit ? ` ${unit}` : ''}`,
       });
-      if (!data.length) el.innerHTML = String(empty(`这段时间没有${label}记录`, '换一个日期范围，或先同步数据', METRICS[key][1]));
+      if (!data.some((d) => d.value != null)) el.innerHTML = String(empty(`这段时间没有${label}记录`, '换一个日期范围，或先同步数据', METRICS[key][1]));
     };
     root._overviewDraw = draw;
     draw('steps');

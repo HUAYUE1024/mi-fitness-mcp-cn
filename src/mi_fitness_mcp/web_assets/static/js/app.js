@@ -40,6 +40,7 @@ let current = null;
 let token = 0;
 let statusSeq = 0;
 let lastAuthToast = -Infinity;
+let lastIdentity = null;
 
 const $ = (s) => document.querySelector(s);
 
@@ -120,8 +121,9 @@ function renderTools(view) {
 let calendarRefreshing = false;
 
 function refreshCalendar(force = false) {
+  const forced = force === true;
   const { preset, end } = state.range;
-  if ((!force && document.hidden) || preset === 'custom' || end === todayStr()) return;
+  if ((!forced && document.hidden) || preset === 'custom' || end === todayStr()) return;
   clearCache();
   // Login and sync own their in-flight forms; only date-driven views need to reload.
   calendarRefreshing = true;
@@ -141,8 +143,8 @@ async function paintStatus() {
     ok: false, status: 0, data: null, error: '无法读取连接状态',
   }));
   if (seq !== statusSeq) return;
-  const previousMode = state.status?.mode;
-  const previousUserId = state.status?.user_id;
+  const previousMode = lastIdentity?.mode ?? state.status?.mode;
+  const previousUserId = lastIdentity?.userId ?? state.status?.user_id;
   state.status = res.data;
   state.statusOk = Boolean(res.ok);
   state.statusStatus = res.status;
@@ -150,6 +152,7 @@ async function paintStatus() {
   state.statusKey = reqKey;
   state.statusAt = Date.now();
   const s = res.data || {};
+  if (res.ok) lastIdentity = { mode: s.mode, userId: s.user_id };
   if (s.timezone) {
     setReportingZone(s.timezone);
     refreshCalendar(true);
@@ -259,9 +262,9 @@ function bind() {
       ? unlockFromFragment().then(paintStatus).then(route)
       : route()
   ));
-  window.addEventListener('pageshow', refreshCalendar);
-  document.addEventListener('visibilitychange', refreshCalendar);
-  window.setInterval(refreshCalendar, 60000);
+  window.addEventListener('pageshow', () => refreshCalendar());
+  document.addEventListener('visibilitychange', () => refreshCalendar());
+  window.setInterval(() => refreshCalendar(), 60000);
   on($('#app'), 'click', '[data-theme-toggle]', () => {
     const next = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
     document.documentElement.dataset.theme = next;

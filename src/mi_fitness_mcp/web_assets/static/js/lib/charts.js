@@ -17,10 +17,14 @@ const compact = (v) => {
 let colorProbe = null;
 let colorCacheTheme = null;
 const colorCache = new Map();
+let cachedPaletteTheme = null;
+let cachedPalette = null;
 
 function resetColorCache() {
   colorCache.clear();
   colorCacheTheme = null;
+  cachedPaletteTheme = null;
+  cachedPalette = null;
 }
 
 function cssVar(value, fallback = '#ff6b3d') {
@@ -159,7 +163,10 @@ if (typeof document !== 'undefined') {
 }
 
 function themePalette() {
-  return {
+  const theme = typeof document !== 'undefined' ? (document.documentElement?.dataset?.theme ?? '') : '';
+  if (cachedPalette && cachedPaletteTheme === theme) return cachedPalette;
+  cachedPaletteTheme = theme;
+  cachedPalette = {
     line: cssVar('var(--line)', 'rgba(255,255,255,0.08)'),
     line2: cssVar('var(--line-2)', 'rgba(255,255,255,0.18)'),
     text: cssVar('var(--text)', '#eef0f3'),
@@ -168,6 +175,7 @@ function themePalette() {
     surface3: cssVar('var(--surface-3)', '#1d222b'),
     font: getComputedStyle(document.documentElement).getPropertyValue('--font-sans').trim() || 'system-ui, sans-serif',
   };
+  return cachedPalette;
 }
 
 // Use UTC only for calendar arithmetic; local midnight can skip or repeat an hour.
@@ -262,9 +270,12 @@ export function chart(el, series, opt = {}) {
       return grad;
     };
 
-    const pointRadii = observed.length <= 35
-      ? 2.5
-      : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
+    const dense = data.length > 120;
+    const pointRadii = dense
+      ? 0
+      : observed.length <= 35
+        ? 2.5
+        : values.map((v, i) => (v != null && values[i - 1] == null && values[i + 1] == null ? 2.5 : 0));
 
     let bars = withAlpha(stroke, .9);
     if (isBar && typeof ctx?.createLinearGradient === 'function') {
@@ -283,7 +294,7 @@ export function chart(el, series, opt = {}) {
           data: values,
           backgroundColor: bars,
           hoverBackgroundColor: stroke,
-          borderRadius: { topLeft: 7, topRight: 7, bottomLeft: 2, bottomRight: 2 },
+          borderRadius: dense ? 0 : { topLeft: 7, topRight: 7, bottomLeft: 2, bottomRight: 2 },
           borderSkipped: false,
           maxBarThickness: 32,
           categoryPercentage: 0.72,
@@ -295,9 +306,9 @@ export function chart(el, series, opt = {}) {
           borderColor: stroke,
           backgroundColor: isArea ? fillStyle : 'transparent',
           fill: isArea ? 'origin' : false,
-          borderWidth: 2.2,
-          cubicInterpolationMode: 'monotone',
-          tension: 0.35,
+          borderWidth: dense ? 1.8 : 2.2,
+          cubicInterpolationMode: dense ? 'default' : 'monotone',
+          tension: dense ? 0 : 0.35,
           spanGaps: false,
           pointRadius: pointRadii,
           pointHoverRadius: 5,
@@ -383,8 +394,54 @@ export function chart(el, series, opt = {}) {
     });
   };
 
+  const updateTheme = () => {
+    const ch = el._chart;
+    if (!ch || typeof ch.update !== 'function' || !ch.options || !ch.data?.datasets?.[0]) {
+      render(false);
+      return;
+    }
+    const pal = themePalette();
+    const stroke = cssVar(color, '#ff6b3d');
+    const ds = ch.data.datasets[0];
+    if (type === 'bar') {
+      let bars = withAlpha(stroke, 0.9);
+      const canvasCtx = ch.ctx;
+      if (typeof canvasCtx?.createLinearGradient === 'function') {
+        bars = canvasCtx.createLinearGradient(0, 0, 0, height);
+        if (opt.sunrise) {
+          bars.addColorStop(0, '#ffa73f');
+          bars.addColorStop(1, stroke);
+        } else {
+          bars.addColorStop(0, stroke);
+          bars.addColorStop(1, withAlpha(stroke, 0.58));
+        }
+      }
+      ds.backgroundColor = bars;
+      ds.hoverBackgroundColor = stroke;
+    } else {
+      ds.borderColor = stroke;
+      ds.pointBackgroundColor = pal.surface;
+      ds.pointBorderColor = stroke;
+      ds.pointHoverBackgroundColor = stroke;
+      ds.pointHoverBorderColor = pal.surface;
+    }
+    const p = ch.options.plugins;
+    if (p?.tooltip) {
+      p.tooltip.backgroundColor = pal.surface3;
+      p.tooltip.titleColor = pal.text3;
+      p.tooltip.bodyColor = pal.text;
+      p.tooltip.borderColor = pal.line2;
+    }
+    if (p?.miRefLine && typeof p.miRefLine === 'object') p.miRefLine.color = pal.text3;
+    if (p?.miGuide && typeof p.miGuide === 'object') p.miGuide.color = pal.line2;
+    if (ch.options.scales?.x?.ticks) ch.options.scales.x.ticks.color = pal.text3;
+    if (ch.options.scales?.y?.ticks) ch.options.scales.y.ticks.color = pal.text3;
+    if (ch.options.scales?.y?.grid) ch.options.scales.y.grid.color = pal.line;
+    ch.update('none');
+  };
+
   render();
-  const handle = { el, fn: render };
+  const handle = { el, fn: updateTheme };
   el._themeHandler = handle;
   activeCharts.add(handle);
 }

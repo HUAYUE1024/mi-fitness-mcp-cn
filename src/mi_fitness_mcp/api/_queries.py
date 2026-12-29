@@ -1,6 +1,8 @@
 """Read-only health queries and streaming exports."""
 
 import asyncio
+import gzip
+import hashlib
 import json
 import secrets
 from collections.abc import AsyncIterator, Callable, Generator
@@ -12,7 +14,13 @@ import anyio
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import Response, StreamingResponse
 
-from mi_fitness_mcp.cache import TTLCache, local_today_str, make_cache_key, ttl_for_date_range
+from mi_fitness_mcp.cache import (
+    TTLCache,
+    local_today_str,
+    make_cache_key,
+    readonly_cache_reads,
+    ttl_for_date_range,
+)
 from mi_fitness_mcp.constants import DATA_TYPES, MAX_SQLITE_LIMIT
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.services._async import _finish_worker_on_cancel
@@ -58,6 +66,40 @@ def _json_bytes(payload: Any) -> bytes:
     ).encode("utf-8")
 
 
+_GZ_MIN_BYTES = 500
+_GZ_ONLY_MAX_BYTES = 256 * 1024
+
+
+def _accepts_gzip_header(raw: str) -> bool:
+    for part in raw.lower().split(","):
+        tok, *params = (p.strip() for p in part.split(";"))
+        if tok == "gzip":
+            for param in params:
+                if param.startswith("q="):
+                    try:
+                        if float(param[2:]) <= 0:
+                            return False
+                    except ValueError:
+                        pass
+            return True
+    return False
+
+
+def _accepts_gzip(request: Request) -> bool:
+    return _accepts_gzip_header(request.headers.get("accept-encoding", ""))
+
+
+def _etag_matches_header(if_none_match: str | None, etag: str) -> bool:
+    if not if_none_match:
+        return False
+    target = etag.removeprefix("W/").strip()
+    for candidate in if_none_match.split(","):
+        tok = candidate.strip()
+        if tok == "*" or tok.removeprefix("W/").strip() == target:
+            return True
+    return False
+
+
 async def _cached_json(
     request: Request,
     op: str,
@@ -65,12 +107,16 @@ async def _cached_json(
     end_date: str | None,
     compute: Callable[[AnalyticsService], dict[str, Any]],
 ) -> Response:
-    """Serve pre-serialized JSON bytes from TTL/Singleflight cache; offload misses to a worker."""
+    """Serve pre-serialized + pre-compressed JSON payloads from TTL/Singleflight cache with ETag 304."""
     ctx = await contexts._resolve_context_async(request)
     qs = ctx.query_service
     if qs is None:
         raise HTTPException(status_code=503, detail="Server not configured")
-    qs_ver = qs._cache_version() if hasattr(qs, "_cache_version") else "0"
+    qs_ver = (
+        await anyio.to_thread.run_sync(qs._cache_version)
+        if hasattr(qs, "_cache_version")
+        else "0"
+    )
     clear_epoch = getattr(qs, "_clear_epoch", 0)
     cache_key = make_cache_key(
         "api_json",
@@ -82,14 +128,51 @@ async def _cached_json(
     ttl = ttl_for_date_range(end_date)
     cache_obj = _response_cache(request)
 
-    def _build_bytes() -> bytes:
-        return _json_bytes({**compute(qs), "timezone": timezone_name()})
+    def _build_payload() -> contexts._CachedPayload:
+        pin_ctx = qs._pin_cache_version() if hasattr(qs, "_pin_cache_version") else nullcontext()
+        with pin_ctx, readonly_cache_reads():
+            raw = _json_bytes({**compute(qs), "timezone": timezone_name()})
+        etag = f'W/"{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'
+        gz = gzip.compress(raw, compresslevel=5) if len(raw) >= _GZ_MIN_BYTES else None
+        # Reject caching if a concurrent writer committed mid-compute (torn snapshot protection).
+        stale_write = (
+            hasattr(qs, "_cache_version")
+            and qs._cache_version(unpinned=True) != qs_ver
+        )
+        if stale_write:
+            return contexts._CachedPayload(
+                raw=raw, gz=gz, etag=etag, weight=contexts._API_CACHE_MAX_BYTES + 1
+            )
+        combined = len(raw) + (len(gz) if gz is not None else 0)
+        if combined <= contexts._API_CACHE_MAX_ENTRY_BYTES:
+            return contexts._CachedPayload(raw=raw, gz=gz, etag=etag, weight=combined)
+        if gz is not None and len(gz) <= _GZ_ONLY_MAX_BYTES:
+            # Keep compressed-only entry for large, highly compressible JSON (e.g. multi-year sleep).
+            return contexts._CachedPayload(raw=None, gz=gz, etag=etag, weight=len(gz))
+        return contexts._CachedPayload(raw=raw, gz=gz, etag=etag, weight=len(raw))
 
-    async def _produce() -> bytes:
-        return await anyio.to_thread.run_sync(_build_bytes)
+    async def _produce() -> contexts._CachedPayload:
+        return await anyio.to_thread.run_sync(_build_payload)
 
-    payload = await cache_obj.get_or_set_async(cache_key, _produce, ttl)
-    return Response(content=payload, media_type="application/json")
+    entry = await cache_obj.get_or_set_async(cache_key, _produce, ttl)
+    if _etag_matches_header(request.headers.get("if-none-match"), entry.etag):
+        return Response(status_code=304, headers={"ETag": entry.etag, "Vary": "Accept-Encoding"})
+    if entry.gz is not None and _accepts_gzip(request):
+        return Response(
+            content=entry.gz,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "ETag": entry.etag, "Vary": "Accept-Encoding"},
+        )
+    raw_bytes = (
+        entry.raw
+        if entry.raw is not None
+        else await anyio.to_thread.run_sync(gzip.decompress, entry.gz)
+    )
+    return Response(
+        content=raw_bytes,
+        media_type="application/json",
+        headers={"ETag": entry.etag, "Vary": "Accept-Encoding"},
+    )
 
 
 def _listing(data: list) -> dict:
@@ -361,27 +444,34 @@ async def get_dashboard(request: Request, start_date: Date, end_date: Date, comp
     """总览页一次读取。compact 仅保留首页展示的报告指标和步数基线。"""
     contexts.require_key_scopes(request, "read")
     def compute(qs: AnalyticsService) -> dict:
-        report = (
-            {"metrics": qs.get_dashboard_metrics(start_date, end_date)}
-            if compact else qs.get_period_report(start_date, end_date, for_dashboard=True)
+        qs_db = getattr(qs, "db", None)
+        snap_ctx = (
+            qs_db._read_snapshot()
+            if qs_db is not None and hasattr(qs_db, "_read_snapshot")
+            else nullcontext()
         )
-        series, evidence = {}, {}
-        for metric in ("steps", "resting_heart_rate", "sleep_minutes", "spo2", "stress"):
-            series[metric], evidence[metric] = qs.get_metric_series_with_evidence(
-                metric, start_date, end_date,
+        with snap_ctx:
+            report = (
+                {"metrics": qs.get_dashboard_metrics(start_date, end_date)}
+                if compact else qs.get_period_report(start_date, end_date, for_dashboard=True)
             )
-        total_sleep_series, total_sleep_evidence = qs.get_metric_series_with_evidence(
-            "total_sleep_minutes", start_date, end_date,
-        )
-        return {"status": "ok", "data": {
-            "overview": qs.get_overview(end_date), "report": report,
-            "series": series, "evidence": evidence,
-            "total_sleep_series": total_sleep_series,
-            "total_sleep_evidence": total_sleep_evidence,
-            "personal": (
-                qs.get_personal_insights(end_date, steps_only=compact) if end_date >= "0001-01-31" else None
-            ),
-        }}
+            series, evidence = {}, {}
+            for metric in ("steps", "resting_heart_rate", "sleep_minutes", "spo2", "stress"):
+                series[metric], evidence[metric] = qs.get_metric_series_with_evidence(
+                    metric, start_date, end_date,
+                )
+            total_sleep_series, total_sleep_evidence = qs.get_metric_series_with_evidence(
+                "total_sleep_minutes", start_date, end_date,
+            )
+            return {"status": "ok", "data": {
+                "overview": qs.get_overview(end_date), "report": report,
+                "series": series, "evidence": evidence,
+                "total_sleep_series": total_sleep_series,
+                "total_sleep_evidence": total_sleep_evidence,
+                "personal": (
+                    qs.get_personal_insights(end_date, steps_only=compact) if end_date >= "0001-01-31" else None
+                ),
+            }}
 
     return await _cached_json(
         request, "dashboard", {"start_date": start_date, "end_date": end_date, "compact": compact},
@@ -517,8 +607,12 @@ async def get_annual_report_html(
     is_demo = bool(getattr(request.app.state, "demo", False))
     nonce = secrets.token_urlsafe(16)
 
-    # Coalesce concurrent full-year report builds via async Singleflight; render fresh nonce HTML per request.
-    qs_ver = qs._cache_version() if hasattr(qs, "_cache_version") else "0"
+    # Coalesce concurrent full-year report builds via async Singleflight; render fresh nonce HTML off-loop.
+    qs_ver = (
+        await anyio.to_thread.run_sync(qs._cache_version)
+        if hasattr(qs, "_cache_version")
+        else "0"
+    )
     clear_epoch = getattr(qs, "_clear_epoch", 0)
     end_date = f"{year}-12-31" if year is not None else local_today_str()
     cache_params = {
@@ -558,7 +652,15 @@ async def get_annual_report_html(
 
     report = await cache_obj.get_or_set_async(cache_key, _produce_report, ttl)
     resolved_year = int(report["year"])
-    document = render_annual_html(report, theme=theme, csp_nonce=nonce)
+    want_gz = _accepts_gzip(request)
+
+    def _render_bytes() -> tuple[bytes, bool]:
+        raw_html = render_annual_html(report, theme=theme, csp_nonce=nonce).encode("utf-8")
+        if want_gz and len(raw_html) >= _GZ_MIN_BYTES:
+            return gzip.compress(raw_html, compresslevel=5), True
+        return raw_html, False
+
+    body_bytes, is_gz = await anyio.to_thread.run_sync(_render_bytes)
     headers = {
         "Content-Security-Policy": (
             f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
@@ -566,10 +668,13 @@ async def get_annual_report_html(
             "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
         ),
         "Cache-Control": "no-store",
+        "Vary": "Accept-Encoding",
     }
+    if is_gz:
+        headers["Content-Encoding"] = "gzip"
     if download:
         headers["Content-Disposition"] = f'attachment; filename="mi-fitness-annual-{resolved_year}.html"'
-    return Response(content=document.encode("utf-8"), media_type="text/html; charset=utf-8", headers=headers)
+    return Response(content=body_bytes, media_type="text/html; charset=utf-8", headers=headers)
 
 
 @router.get("/api/records")

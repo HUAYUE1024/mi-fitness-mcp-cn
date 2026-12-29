@@ -562,15 +562,17 @@ async def create_key_from_session(body: CreateSessionKeyRequest, request: Reques
                     return
                 cur_token = cur_creds[1]
             # Never perform blocking vault/keyring I/O while holding state.context_lock.
-            if (
-                cur_token != pass_token
-                and contexts.store_api_key_secret(key_id, cur_token)
-                and secret_cache is not None
-            ):
-                secret_cache.set(key_id, cur_token, contexts.API_KEY_SECRET_TTL_SECONDS)
-            with state.context_lock:
-                if getattr(state, "default_context", None) is default_ctx:
-                    default_ctx.bound_key_ids.add(key_id)
+            # Only bind the key into default_ctx when credentials match or rotation storage succeeded.
+            can_bind = True
+            if cur_token != pass_token:
+                stored_ok = bool(contexts.store_api_key_secret(key_id, cur_token))
+                if stored_ok and secret_cache is not None:
+                    secret_cache.set(key_id, cur_token, contexts.API_KEY_SECRET_TTL_SECONDS)
+                can_bind = stored_ok
+            if can_bind:
+                with state.context_lock:
+                    if getattr(state, "default_context", None) is default_ctx:
+                        default_ctx.bound_key_ids.add(key_id)
 
     if default_ctx is not None:
         await anyio.to_thread.run_sync(_bind_session_key)

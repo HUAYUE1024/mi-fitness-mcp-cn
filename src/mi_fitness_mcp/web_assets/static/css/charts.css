@@ -51,7 +51,7 @@
 .ring .track { stroke: #fffa; }
 [data-theme="dark"] .ring .rim { fill: #190d2344; stroke: #ffffff38; }
 [data-theme="dark"] .ring .track { stroke: #ffffff21; }
-.progress { filter: drop-shadow(0 4px 5px #f5482336); animation: lap .74s var(--ease) backwards; }
+.progress { animation: lap .74s var(--ease) backwards; }
 @keyframes lap { from { stroke-dasharray: 0 100; } }
 .ring-in { position: absolute; inset: 0; display: grid; text-align: center; place-content: center; line-height: 1.3; }
 .ring-in b { font-size: 32px; font-size: 16cqw; letter-spacing: -.05em; }
