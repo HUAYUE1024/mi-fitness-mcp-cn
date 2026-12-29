@@ -3,7 +3,7 @@
 import math
 from collections import defaultdict
 from collections.abc import AsyncIterator
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 from mi_fitness_mcp.adapters.base import InvalidRecordError
@@ -58,7 +58,6 @@ class ActivityRecords:
         # parsed_steps: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, dist, kcal)
         parsed_steps: list[tuple[int, int, str, datetime, datetime, str, str, int | None, float, float]] = []
         for item in records:
-            item_day = self._item_day_if_known(item)
             try:
                 payload = self._parse_value(item)
                 if not payload:
@@ -93,6 +92,7 @@ class ActivityRecords:
                             "invalid_step_count", field="steps", expected="<= MAX_SQLITE_LIMIT", received=payload.get("steps")
                         )
             except InvalidRecordError:
+                item_day = self._item_day_if_known(item)
                 if item_day is not None and not (start_date <= item_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
@@ -107,7 +107,6 @@ class ActivityRecords:
         # parsed_cals: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, kcal)
         parsed_cals: list[tuple[int, int, str, datetime, datetime, str, str, float]] = []
         for item in calorie_records:
-            item_day = self._item_day_if_known(item)
             try:
                 payload = self._parse_value(item)
                 if not payload:
@@ -129,6 +128,7 @@ class ActivityRecords:
                         diag.record_skip("sentinel_value", fatal=False)
                     continue
             except InvalidRecordError:
+                item_day = self._item_day_if_known(item)
                 if item_day is not None and not (start_date <= item_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
@@ -340,10 +340,12 @@ class ActivityRecords:
                 bmap_c[bucket] = smap_c
             calorie_buckets[date_str] = bmap_c
 
+        now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         daily_records: list[DailyActivity] = []
         sample_records: list[ActivitySample] = []
         day_streams: dict[str, tuple[bool, bool]] = {}
+        bucket_iso_cache: dict[tuple[str, int, int, Any], str] = {}
 
         for date_str in sorted(daily_meta):
             steps_total = 0
@@ -435,6 +437,8 @@ class ActivityRecords:
                     steps_recorded=has_steps_observed,
                     distance_m=distance_total,
                     active_kcal=active_kcal_total,
+                    created_at=now,
+                    updated_at=now,
                 )
             )
 
@@ -471,6 +475,12 @@ class ActivityRecords:
                     kcal_val = float(c_row[0])
                     cal_src = "calories"
 
+                bkey = (date_str, measured_at.hour, 0 if measured_at.minute < 30 else 30, measured_at.tzinfo)
+                bucket_start = bucket_iso_cache.get(bkey)
+                if bucket_start is None:
+                    bucket_start = _bucket_start_iso(measured_at)
+                    bucket_iso_cache[bkey] = bucket_start
+
                 sample_records.append(
                     ActivitySample(
                         id=f"mi_fitness_act_min_{raw_ts}",
@@ -482,12 +492,14 @@ class ActivityRecords:
                         collected_at=collected_at,
                         date=date_str,
                         timestamp=measured_at,
-                        bucket_start=_bucket_start_iso(measured_at),
+                        bucket_start=bucket_start,
                         sid=sid_val,
                         steps=steps_val,
                         distance_m=dist_val,
                         active_kcal=kcal_val,
                         calories_source=cal_src,
+                        created_at=now,
+                        updated_at=now,
                     )
                 )
 

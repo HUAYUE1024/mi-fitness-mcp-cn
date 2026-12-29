@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import statistics
 from collections import Counter, defaultdict
-from datetime import timedelta
+from datetime import date, timedelta
 from typing import Any, Literal
 
 from mi_fitness_mcp.constants import REPORT_CHARTS
@@ -63,9 +63,7 @@ def _extract_wake_date(row: dict[str, Any]) -> str:
     if len(end_at) >= 10:
         candidate_day = end_at[:10]
         try:
-            from datetime import date as _date
-
-            _date.fromisoformat(candidate_day)
+            date.fromisoformat(candidate_day)
             return candidate_day
         except ValueError:
             return ""
@@ -316,6 +314,12 @@ def _resolve_all_sessions(
             totals[name] += minutes
 
         is_invalid = check["invalid_reason"] is not None
+        wall_end = check["wall_end"]
+        wake_date = (
+            date.fromordinal(wall_end.days).isoformat()
+            if wall_end is not None and 1 <= wall_end.days <= date.max.toordinal()
+            else _extract_wake_date(row)
+        )
         entry: dict[str, Any] = {
             "row": row,
             "idx": idx,
@@ -323,7 +327,7 @@ def _resolve_all_sessions(
             "bed": check["bed"],
             "wake": check["wake"],
             "wall_start": check["wall_start"],
-            "wall_end": check["wall_end"],
+            "wall_end": wall_end,
             "span": check["span"],
             "raw_stages": raw_stages,
             "has_stages": bool(raw_stages),
@@ -334,7 +338,7 @@ def _resolve_all_sessions(
             "sleep_score": valid_score,
             "has_score": valid_score is not None,
             "sleep_id": str(row.get("sleep_id") or ""),
-            "wake_date": _extract_wake_date(row),
+            "wake_date": wake_date,
             "wake_date_conflict": False,
             "stage_totals": totals,
             "stage_conflict_minutes": 0,
@@ -471,6 +475,7 @@ def _aggregate_sleep_days_bundle(
     start_date: str | None = None,
     end_date: str | None = None,
     include_stages: bool = False,
+    include_timeline: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], Counter[str]]:
     """Aggregate sleep days once, returning (days, selected_all_mains, unbucketed_invalid_reasons)."""
     if not sessions:
@@ -557,7 +562,11 @@ def _aggregate_sleep_days_bundle(
             stage_session_count += 1
             for st_name, st_mins in totals.items():
                 stage_minutes[st_name] = stage_minutes.get(st_name, 0) + st_mins
-        public_items = [{k: v for k, v in it.items() if k != "_stage_totals"} for it in items]
+        public_items = (
+            [{k: v for k, v in it.items() if k != "_stage_totals"} for it in items]
+            if include_timeline
+            else []
+        )
 
         overlap_excluded = sum(1 for it in items if it["excluded_as_duplicate"])
         overlap_adjusted_count = sum(1 for it in kept if it["overlap_adjusted"])
@@ -603,26 +612,29 @@ def _aggregate_sleep_days_bundle(
             sum(it["contributed_asleep_minutes"] for it in main_kept) if main_kept else None
         )
 
-        overlap_note: str | None = None
+        overlap_notes: list[str] = []
         if overlap_uncertain:
+            candidates: list[str] = []
             if any(it["dedup_method"] in ("conservative_non_overlapping_span", "stage_interval_union") or it["stage_conflict_minutes"] for it in kept):
-                overlap_note = _append_note(overlap_note, _UNCERTAIN_NOTE)
+                candidates.append(_UNCERTAIN_NOTE)
             if unstaged_conflicts:
-                overlap_note = _append_note(overlap_note, _CONFLICT_UNSTAGED_NOTE)
+                candidates.append(_CONFLICT_UNSTAGED_NOTE)
             if merged_mixed_tz:
-                overlap_note = _append_note(overlap_note, _MIXED_TZ_NOTE)
+                candidates.append(_MIXED_TZ_NOTE)
             if any(it.get("suspected_mixed_tz_duplicate") for it in items):
-                overlap_note = _append_note(overlap_note, _SUSPECTED_MIXED_TZ_NOTE)
+                candidates.append(_SUSPECTED_MIXED_TZ_NOTE)
             if any(it.get("wake_date_conflict") for it in items):
-                overlap_note = _append_note(overlap_note, _CONFLICT_WAKE_DATE_NOTE)
+                candidates.append(_CONFLICT_WAKE_DATE_NOTE)
             if any(it["stage_mismatch"] for it in items):
-                overlap_note = _append_note(overlap_note, "分期与净睡、清醒或实际跨度不符，已排除该记录的分期。")
+                candidates.append("分期与净睡、清醒或实际跨度不符，已排除该记录的分期。")
             if main_nap_conflict:
-                overlap_note = _append_note(overlap_note, "主睡眠与小睡重叠导致分类冲突，主睡眠合计与展示状态不一致，结果不确定。")
+                candidates.append("主睡眠与小睡重叠导致分类冲突，主睡眠合计与展示状态不一致，结果不确定。")
             if conservation_warnings:
-                overlap_note = _append_note(overlap_note, _CONSERVATION_NOTE)
-            if overlap_note is None:
-                overlap_note = _UNCERTAIN_NOTE
+                candidates.append(_CONSERVATION_NOTE)
+            if not candidates:
+                candidates.append(_UNCERTAIN_NOTE)
+            overlap_notes = list(dict.fromkeys(candidates))
+        overlap_note: str | None = " ".join(overlap_notes) if overlap_notes else None
 
         if kept:
             total_asleep: int | None = sum(it["contributed_asleep_minutes"] for it in kept)
@@ -672,6 +684,7 @@ def _aggregate_sleep_days_bundle(
                 "stage_coverage_ratio": stage_cov,
                 "stage_conflict_minutes": conflicts,
                 "overlap_note": overlap_note,
+                "_overlap_notes": tuple(overlap_notes),
                 "stage_minutes": stage_minutes,
                 "sessions": public_items,
             }
@@ -688,8 +701,10 @@ def aggregate_sleep_days(
 ) -> list[dict[str, Any]]:
     """Aggregate all sleep records into unified per-wake-date totals with full dedup provenance."""
     days_out, _, _ = _aggregate_sleep_days_bundle(
-        sessions, start_date=start_date, end_date=end_date, include_stages=include_stages
+        sessions, start_date=start_date, end_date=end_date, include_stages=include_stages, include_timeline=True
     )
+    for d in days_out:
+        d.pop("_overlap_notes", None)
     return days_out
 
 
@@ -704,7 +719,10 @@ def summarize_sleep_days(
 ) -> dict[str, Any]:
     """Build unified sleep summary preserving every legacy main-sleep field."""
     days, selected_all_main, unbucketed_invalid_reasons = _aggregate_sleep_days_bundle(
-        all_sessions, start_date=start_date, end_date=end_date
+        all_sessions,
+        start_date=start_date,
+        end_date=end_date,
+        include_timeline=include_timeline,
     )
 
     # Reuse the deduplicated main sessions from the single global pass above.
@@ -746,7 +764,11 @@ def summarize_sleep_days(
     total_staged = sum(total_stage_minutes.values())
     combined_note: str | None = None
     for d in days:
-        if d.get("overlap_note"):
+        parts = d.get("_overlap_notes")
+        if parts:
+            for sentence in parts:
+                combined_note = _append_note(combined_note, sentence)
+        elif d.get("overlap_note"):
             combined_note = _append_note(combined_note, d["overlap_note"])
 
     result: dict[str, Any] = {

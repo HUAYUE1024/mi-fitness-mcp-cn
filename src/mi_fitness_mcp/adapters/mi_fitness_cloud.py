@@ -221,7 +221,11 @@ def _rc4_crypt(key: bytes, payload: bytes) -> bytes:
 
 
 async def _rc4_crypt_async(key: bytes, payload: bytes) -> bytes:
-    if len(payload) >= RC4_OFFLOAD_THRESHOLD or not _native_arc4.cache_info().currsize:
+    if (
+        len(payload) >= RC4_OFFLOAD_THRESHOLD
+        or not _native_arc4.cache_info().currsize
+        or _native_arc4() is None
+    ):
         return await asyncio.to_thread(_rc4_crypt, key, payload)
     return _rc4_crypt(key, payload)
 
@@ -238,7 +242,11 @@ async def _decrypt_and_parse_json_async(key: bytes, encoded_text: str) -> dict:
     if _rc4_crypt_async is not _DEFAULT_RC4_CRYPT_ASYNC:
         plaintext = await _rc4_crypt_async(key, base64.b64decode(encoded_text))
         return json.loads(plaintext)
-    if len(encoded_text) >= RC4_OFFLOAD_THRESHOLD or not _native_arc4.cache_info().currsize:
+    if (
+        len(encoded_text) >= RC4_OFFLOAD_THRESHOLD
+        or not _native_arc4.cache_info().currsize
+        or _native_arc4() is None
+    ):
         return await asyncio.to_thread(_decrypt_and_parse_json, key, encoded_text)
     return _decrypt_and_parse_json(key, encoded_text)
 

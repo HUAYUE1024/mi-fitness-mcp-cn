@@ -155,8 +155,15 @@ _DEFAULT_QUERY_TIMEOUT_SECONDS = 30.0
 
 
 def _mcp_entry_weight(item: Any) -> int:
-    text = item[1] if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], str) else str(item)
-    size = len(text.encode("utf-8"))
+    if isinstance(item, tuple):
+        if len(item) >= 3 and isinstance(item[2], int):
+            size = item[2]
+        elif len(item) >= 2 and isinstance(item[1], str):
+            size = len(item[1].encode("utf-8"))
+        else:
+            size = len(str(item).encode("utf-8"))
+    else:
+        size = len(str(item).encode("utf-8"))
     if size > _MCP_CACHE_MAX_ENTRY_BYTES:
         return _MCP_CACHE_MAX_BYTES + 1  # Skip caching oversized raw payloads.
     return max(1, size)
@@ -532,15 +539,7 @@ def _compact_context(data: dict) -> dict:
 
 
 async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
-    payload, text = await _call_tool_payload(params.name, params.arguments)
-    if agent_mode and payload.get("status") == "ok":
-        json_text = os.environ.get("MI_FITNESS_MCP_TEXT") == "json"
-        if not json_text:
-            text = _agent_text(params.name, payload)
-        if params.name == "get_health_context" and payload["data"]["detail"] != "full":
-            payload = {**payload, "data": _compact_context(payload["data"])}
-            if json_text:
-                text = _serialize(payload)
+    payload, text = await _call_tool_payload(params.name, params.arguments, for_agent_wire=agent_mode)
     content = [TextContent(type="text", text=text)]
     is_error = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
     if params.name in _STRUCTURED_TOOLS:
@@ -962,19 +961,51 @@ def _tool_cache_end_date(name: str, arguments: dict[str, Any]) -> str | None:
     return arguments.get("end_date") or arguments.get("date")
 
 
+def _format_mcp_wire(
+    name: str,
+    payload: dict[str, Any],
+    raw_text: str,
+    raw_bytes: int,
+    extra: dict[str, Any] | None,
+    *,
+    for_agent_wire: bool,
+    json_text: bool,
+) -> tuple[dict[str, Any], str, int]:
+    if not (for_agent_wire and payload.get("status") == "ok"):
+        return payload, raw_text, raw_bytes
+    if extra is not None:
+        key = "agent_json" if json_text else "agent_text"
+        cached = extra.get(key)
+        if cached is not None:
+            return cached
+    out_payload = payload
+    text = None if json_text else _agent_text(name, payload)
+    if name == "get_health_context" and payload["data"]["detail"] != "full":
+        out_payload = {**payload, "data": _compact_context(payload["data"])}
+    if text is None:
+        text = raw_text if out_payload is payload else _serialize(out_payload)
+    byte_len = raw_bytes if text is raw_text else len(text.encode("utf-8"))
+    formatted = (out_payload, text, byte_len)
+    if extra is not None:
+        extra["agent_json" if json_text else "agent_text"] = formatted
+    return formatted
+
+
 async def _call_tool_payload(
-    name: str, arguments: dict[str, Any] | None
+    name: str, arguments: dict[str, Any] | None, *, for_agent_wire: bool = False
 ) -> tuple[dict[str, Any], str]:
     try:
         tz_ctx = reporting_time(getattr(config, "timezone", "UTC"))
         with tz_ctx:
-            return await _invoke_tool(name, arguments)
+            return await _invoke_tool(name, arguments, for_agent_wire=for_agent_wire)
     except ValueError as exc:
         payload = _error(str(exc), code="invalid_argument", retryable=False)
         return payload, _serialize(payload)
 
 
-async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dict[str, Any], str]:
+async def _invoke_tool(
+    name: str, arguments: dict[str, Any] | None, *, for_agent_wire: bool = False
+) -> tuple[dict[str, Any], str]:
     t0 = time.perf_counter()
     # Enforce the same allowlist on direct calls, before any cache lookup.
     spec = TOOLS.get(name) if _enabled(name) else None
@@ -991,6 +1022,7 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
         return payload, text
 
     args = arguments or {}
+    json_text = for_agent_wire and os.environ.get("MI_FITNESS_MCP_TEXT") == "json"
     try:
         if agent_mode and args.keys() - spec.properties.keys():
             raise ValueError(f"unknown argument; use only: {', '.join(spec.properties)}")
@@ -1032,12 +1064,13 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
             and not (name == "get_annual_report" and args.get("save_html"))
         )
 
-        async def _run_and_encode() -> tuple[dict[str, Any], str]:
+        async def _run_and_encode() -> tuple[dict[str, Any], str, int, dict[str, Any]]:
             if iscoroutinefunction(spec.handler):
                 res = await spec.handler(args)
-                return res, _serialize(res)
+                raw = _serialize(res)
+                return res, raw, len(raw.encode("utf-8")), {}
 
-            def read() -> tuple[dict[str, Any], str]:
+            def read() -> tuple[dict[str, Any], str, int, dict[str, Any]]:
                 qs_db = getattr(query_service, "db", None)
                 deadline_ctx = (
                     qs_db.query_deadline(timeout)
@@ -1046,7 +1079,8 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 )
                 with deadline_ctx:
                     res = spec.handler(args)
-                    return res, _serialize(res)
+                    raw = _serialize(res)
+                    return res, raw, len(raw.encode("utf-8")), {}
 
             if _query_pool is None:
                 return read()
@@ -1074,21 +1108,29 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
                 cache_params,
             )
             ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
-            payload, text = await _mcp_response_cache.get_or_set_async(
+            raw_payload, raw_text, raw_bytes, extra = await _mcp_response_cache.get_or_set_async(
                 cache_key,
                 _run_and_encode,
                 ttl,
                 force_refresh=force_refresh,
                 coalesce_refresh=True,
             )
+            payload, text, byte_len = _format_mcp_wire(
+                name, raw_payload, raw_text, raw_bytes, extra,
+                for_agent_wire=for_agent_wire, json_text=json_text,
+            )
             is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
-            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, byte_len, is_err)
             return payload, text
 
         if name in _CACHEABLE_TOOLS and not iscoroutinefunction(spec.handler):
-            payload, text = await _run_and_encode()
+            raw_payload, raw_text, raw_bytes, extra = await _run_and_encode()
+            payload, text, byte_len = _format_mcp_wire(
+                name, raw_payload, raw_text, raw_bytes, extra,
+                for_agent_wire=for_agent_wire, json_text=json_text,
+            )
             is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
-            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+            _tool_stats.record(name, (time.perf_counter() - t0) * 1000, byte_len, is_err)
             return payload, text
 
         result = spec.handler(args)
@@ -1100,9 +1142,14 @@ async def _invoke_tool(name: str, arguments: dict[str, Any] | None) -> tuple[dic
             logger.exception("Mi Fitness tool error")
         result = _error(message, code=code, retryable=retryable)
 
-    text = _serialize(result)
+    raw_text = _serialize(result)
+    raw_bytes = len(raw_text.encode("utf-8"))
+    result, text, byte_len = _format_mcp_wire(
+        name, result, raw_text, raw_bytes, None,
+        for_agent_wire=for_agent_wire, json_text=json_text,
+    )
     is_err = result.get("status") in {"error", "incomplete", "partial", "cancelled"}
-    _tool_stats.record(name, (time.perf_counter() - t0) * 1000, len(text.encode("utf-8")), is_err)
+    _tool_stats.record(name, (time.perf_counter() - t0) * 1000, byte_len, is_err)
     return result, text
 
 
@@ -1664,7 +1711,14 @@ async def _handle_sync_recent(arguments: dict) -> dict:
     synced_at = datetime.now(UTC).isoformat(timespec="seconds")
     window_through = max((day for _, day in after), default=None)
     local_through = window_through
-    if hasattr(query.db, "get_data_coverage"):
+    if hasattr(query.db, "latest_dates"):
+        with suppress(Exception):
+            latest_map = await asyncio.to_thread(
+                query.db.latest_dates, query.user_id, types, start_date="0001-01-01", end_date=end
+            )
+            if latest_map:
+                local_through = max(latest_map.values())
+    elif hasattr(query.db, "get_data_coverage"):
         with suppress(Exception):
             cov = await asyncio.to_thread(
                 query.db.get_data_coverage, query.user_id, types, window=("0001-01-01", end)

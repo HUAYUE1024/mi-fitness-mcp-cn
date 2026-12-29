@@ -4,7 +4,6 @@ import os
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import UTC, datetime
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 _clock: ContextVar[datetime | None] = ContextVar("reporting_clock", default=None)
 
@@ -12,8 +11,12 @@ _clock: ContextVar[datetime | None] = ContextVar("reporting_clock", default=None
 def _now(name: str) -> datetime:
     env_tz = (os.getenv("MI_FITNESS_TIMEZONE") or "").strip()
     name = env_tz or (name.strip() if isinstance(name, str) else name)
+    if name == "UTC":
+        return datetime.now(UTC)
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
     try:
-        zone = UTC if name == "UTC" else ZoneInfo(name)
+        zone = ZoneInfo(name)
     except (ZoneInfoNotFoundError, ValueError):
         raise ValueError("无效的报表时区，请使用 IANA 名称，例如 Asia/Shanghai 或 UTC") from None
     return datetime.now(zone)

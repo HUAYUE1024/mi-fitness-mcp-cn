@@ -37,7 +37,14 @@ from mi_fitness_mcp.services.sleep_metrics import (
 )
 from mi_fitness_mcp.storage import Database, validate_date
 from mi_fitness_mcp.storage.schema import TABLES
-from mi_fitness_mcp.storage.sleep import select_main_sleep, usable_sleep_stages
+from mi_fitness_mcp.storage.sleep import (
+    _parse_usable_stages,
+    _validate_sleep_row,
+    select_main_sleep,
+)
+from mi_fitness_mcp.storage.sleep import (
+    usable_sleep_stages as usable_sleep_stages,
+)
 
 T = TypeVar("T")
 _SLEEP_BASE_COLS = (
@@ -454,9 +461,13 @@ def _estimate_query_weight(value: Any) -> int:
         if n == 0:
             return 64
         sample = value[0]
-        per = 256 if isinstance(sample, dict) else 64
         if isinstance(sample, dict):
             per = max(128, len(sample) * 96)
+            nested_stages = sample.get("stages")
+            if isinstance(nested_stages, list):
+                per += len(nested_stages) * 96
+        else:
+            per = 64
         return 64 + n * per
     if isinstance(value, dict):
         return 128 + sum(64 + _estimate_query_weight(v) for v in itertools.islice(value.values(), 32))
@@ -636,7 +647,20 @@ class QueryService:
             else None
         )
 
+        total_cache_key = make_cache_key(
+            "query",
+            self.user_id,
+            self._cache_version(),
+            "activity_intraday_total",
+            {"s": start_date, "e": end_date, "g": granularity},
+        )
+        total_ttl = ttl_for_date_range(end_date)
+
         def _compute() -> dict[str, Any]:
+            cached_total_hit = False
+            cached_total: int | None = None
+            if after is not None and not force_refresh:
+                cached_total_hit, cached_total = self._cache.get(total_cache_key, copy=False)
             page = self.db.activity_samples_page(
                 self.user_id,
                 start_date,
@@ -644,8 +668,14 @@ class QueryService:
                 granularity=granularity,
                 limit=effective_limit,
                 after=after,
-                include_total=True,
+                include_total=not cached_total_hit,
             )
+            if cached_total_hit:
+                total_available = cached_total
+            else:
+                total_available = page.get("total_available")
+                if total_available is not None:
+                    self._cache.set(total_cache_key, total_available, total_ttl, copy=False)
             next_key = page["next_key"]
             next_cursor = (
                 encode_activity_cursor(granularity, next_key[0], next_key[1], next_key[2], scope=scope)
@@ -665,8 +695,8 @@ class QueryService:
                 "truncated": has_more,
                 "next_cursor": next_cursor,
             }
-            if "total_available" in page:
-                result["total_available"] = page["total_available"]
+            if total_available is not None:
+                result["total_available"] = total_available
             return result
 
         # Never pin unbounded or large multi-year responses into QueryService._cache.
@@ -711,11 +741,9 @@ class QueryService:
                     "sleep_type": classify_sleep_session({"is_nap": is_nap}),
                 }
                 if include_stages and record.get("stages"):
-                    from mi_fitness_mcp.storage.sleep import _validate_sleep_row
-
-                    stages = usable_sleep_stages(record["stages"], record["duration_minutes"])
+                    stages, pairs = _parse_usable_stages(record["stages"], record["duration_minutes"])
                     if stages is not None:
-                        check = _validate_sleep_row({**session, "stages": stages})
+                        check = _validate_sleep_row(session, _preparsed_stages=pairs)
                         session["stages"] = aggregate_sleep_stages(stages) if compact_stages else stages
                         if check["stage_mismatch"]:
                             session["stage_mismatch"] = True

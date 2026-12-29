@@ -608,10 +608,6 @@ def register_query_tools(
                 end_date=end if start <= end else arguments["end_date"],
                 main_summary_builder=qs._summarize_sleep_sessions,
             )
-            in_range_count = sum(
-                1 for s in padded
-                if start <= str(s.get("end_at") or "")[:10] <= end
-            ) if start <= end else 0
             return _ok({
                 "summary": summary,
                 "total_sleep_days": summary.get("total_sleep_days", 0),
@@ -620,7 +616,7 @@ def register_query_tools(
                 "unknown_count": summary.get("unknown_count", 0),
                 "overlap_excluded": summary.get("total_overlap_excluded", 0),
                 "overlap_uncertain_days": summary.get("overlap_uncertain_days", 0),
-                "count": in_range_count,
+                "count": int(summary.get("total_session_count", 0)),
             })
         # Fetch all when unknown records might be requested separately from naps.
         fetch_all = include_naps or include_unknown
@@ -1146,24 +1142,45 @@ def register_query_tools(
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         qs = _need_query()
         records = qs.get_personal_records(goal, force_refresh=force)
-        cov = qs.get_data_coverage(["daily_activity"], force_refresh=force) if hasattr(qs, "get_data_coverage") else []
-        act = cov[0] if cov else None
         ev = None
-        if act and act.get("first_date") and act.get("last_date"):
-            try:
-                first_d = date.fromisoformat(act["first_date"])
-                last_d = date.fromisoformat(act["last_date"])
-                if first_d <= last_d:
-                    span_days = max(1, (last_d - first_d).days + 1)
-                    ev = metric_evidence(
-                        first_d.isoformat(),
-                        last_d.isoformat(),
-                        "steps",
-                        min(int(act["days_with_data"]), span_days),
-                        last_d.isoformat(),
-                    )
-            except (TypeError, ValueError):
-                ev = None
+        daily_steps_fn = getattr(getattr(qs, "db", None), "daily_max_steps", None)
+        if callable(daily_steps_fn):
+            step_days = []
+            for day_str, _ in daily_steps_fn(qs.user_id):
+                try:
+                    if date.fromisoformat(day_str).isoformat() == day_str:
+                        step_days.append(day_str)
+                except (TypeError, ValueError):
+                    continue
+            if step_days:
+                first_d = date.fromisoformat(step_days[0])
+                last_d = date.fromisoformat(step_days[-1])
+                span_days = max(1, (last_d - first_d).days + 1)
+                ev = metric_evidence(
+                    first_d.isoformat(),
+                    last_d.isoformat(),
+                    "steps",
+                    min(len(step_days), span_days),
+                    last_d.isoformat(),
+                )
+        elif hasattr(qs, "get_data_coverage"):
+            cov = qs.get_data_coverage(["daily_activity"], force_refresh=force)
+            act = cov[0] if cov else None
+            if act and act.get("first_date") and act.get("last_date"):
+                try:
+                    first_d = date.fromisoformat(act["first_date"])
+                    last_d = date.fromisoformat(act["last_date"])
+                    if first_d <= last_d:
+                        span_days = max(1, (last_d - first_d).days + 1)
+                        ev = metric_evidence(
+                            first_d.isoformat(),
+                            last_d.isoformat(),
+                            "steps",
+                            min(int(act["days_with_data"]), span_days),
+                            last_d.isoformat(),
+                        )
+                except (TypeError, ValueError):
+                    ev = None
         if ev is None:
             from mi_fitness_mcp.cache import local_today_str
             today = local_today_str()

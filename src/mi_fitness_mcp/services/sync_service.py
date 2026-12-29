@@ -286,7 +286,8 @@ class SyncService:
                 payload["affected_range"] = affected_range
             return payload
 
-        for cursor, chunk_end in _chunks(ranges, self.chunk_days):
+        planned = list(_chunks(ranges, self.chunk_days))
+        for idx, (cursor, chunk_end) in enumerate(planned):
             chunk = {
                 "start_date": cursor.date().isoformat(),
                 "end_date": chunk_end.date().isoformat(),
@@ -370,9 +371,16 @@ class SyncService:
                     "error_code": code,
                     "error": message,
                     "diagnostics": _build_diag_payload(retryable=retryable, affected_range=dict(chunk)),
-                    **({"unprocessed_range": {
-                        "start_date": (chunk_end + timedelta(days=1)).date().isoformat(), "end_date": end_date,
-                    }} if chunk_end < end_dt else {}),
+                    **(
+                        {
+                            "unprocessed_range": {
+                                "start_date": planned[idx + 1][0].date().isoformat(),
+                                "end_date": planned[-1][1].date().isoformat(),
+                            }
+                        }
+                        if idx + 1 < len(planned)
+                        else {}
+                    ),
                 }
             if chunk_diag is not None and chunk_diag.upstream_records == 0 and chunk_diag.skipped_records == 0:
                 chunk_diag.record_skip("upstream_empty", fatal=False)

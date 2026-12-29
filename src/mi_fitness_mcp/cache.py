@@ -26,7 +26,9 @@ import threading
 import time
 import weakref
 from collections import OrderedDict
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -38,6 +40,20 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 _FALSY = {"0", "false", "no", "off"}
+_READONLY_CACHE_READS: ContextVar[bool] = ContextVar("mi_fitness_readonly_cache_reads", default=False)
+
+
+@contextmanager
+def readonly_cache_reads() -> Iterator[None]:
+    """Skip defensive deep copies inside read-only internal analytics/serialization scopes."""
+    if _READONLY_CACHE_READS.get():
+        yield
+        return
+    token = _READONLY_CACHE_READS.set(True)
+    try:
+        yield
+    finally:
+        _READONLY_CACHE_READS.reset(token)
 
 
 def cache_enabled() -> bool:
@@ -187,9 +203,13 @@ class TTLCache:
     def max_entries(self) -> int:
         return self._max_entries_override or default_max_entries()
 
+    def _should_copy(self, copy: bool | None) -> bool:
+        if copy is not None:
+            return copy
+        return self.copy_on_read and not _READONLY_CACHE_READS.get()
+
     def _read_value(self, value: Any, *, copy: bool | None = None) -> Any:
-        should_copy = self.copy_on_read if copy is None else copy
-        return _clone(value) if should_copy else value
+        return _clone(value) if self._should_copy(copy) else value
 
     def _drop(self, key: str) -> None:
         entry = self._entries.pop(key, None)
@@ -265,9 +285,10 @@ class TTLCache:
                         self._bump_key_epoch_locked(key)
                         self._detach_inflight_locked(key=key)
             return value
-        should_copy = self.copy_on_read if copy is None else copy
+        should_copy = self._should_copy(copy)
         stored = _clone(value) if should_copy else value
-        expires_at = time.monotonic() + ttl_seconds
+        now = time.monotonic()
+        expires_at = now + ttl_seconds
         limit = self.max_entries
         with self._lock:
             if expected_epoch is not None and self._epoch_for_locked(key) != expected_epoch:
@@ -276,11 +297,12 @@ class TTLCache:
                 self._bump_key_epoch_locked(key)
                 self._detach_inflight_locked(key=key)
             self._drop(key)
-            now = time.monotonic()
-            expired_keys = [k for k, e in self._entries.items() if e.expires_at <= now]
-            for ek in expired_keys:
-                self._drop(ek)
-                self.expirations += 1
+            # Only sweep expired entries when approaching entry/byte limits instead of O(N) on every insert.
+            if len(self._entries) >= limit or (weigh is not None and self._weight + weight > cap):
+                expired_keys = [k for k, e in self._entries.items() if e.expires_at <= now]
+                for ek in expired_keys:
+                    self._drop(ek)
+                    self.expirations += 1
             self._entries[key] = _Entry(stored, expires_at, weight)
             self._weight += weight
             while self._entries and (
@@ -331,7 +353,7 @@ class TTLCache:
         copy: bool | None = None,
     ) -> T:
         """Async lookup with cancellation-safe Singleflight coalescing for concurrent misses."""
-        should_copy = self.copy_on_read if copy is None else copy
+        should_copy = self._should_copy(copy)
         use_cache = self._is_enabled()
         if not use_cache:
             with self._lock:
@@ -349,20 +371,32 @@ class TTLCache:
                 )
             return result
 
-        if force_refresh:
-            with self._lock:
-                self.bypasses += 1
-            registry = self._refresh_inflight
-        else:
-            hit, cached = self.get(key, copy=should_copy)
-            if hit:
-                return cached
-            registry = self._inflight
-
         import asyncio
 
         loop = asyncio.get_running_loop()
+        registry = self._refresh_inflight if force_refresh else self._inflight
+        now = time.monotonic()
         with self._lock:
+            if force_refresh:
+                self.bypasses += 1
+            else:
+                entry = self._entries.get(key)
+                if entry is not None:
+                    if entry.expires_at > now:
+                        self._entries.move_to_end(key)
+                        self.hits += 1
+                        val = entry.value
+                        hit = True
+                    else:
+                        self._drop(key)
+                        self.expirations += 1
+                        self.misses += 1
+                        hit = False
+                else:
+                    self.misses += 1
+                    hit = False
+                if hit:
+                    return self._read_value(val, copy=should_copy)
             flight = registry.get(loop, {}).get(key)
             if flight is not None and not flight.task.done():
                 flight.waiters += 1

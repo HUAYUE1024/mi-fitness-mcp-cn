@@ -226,6 +226,24 @@ class RecordDecoding:
     def _record_datetime(self, item: dict) -> datetime:
         return self._timestamp_to_datetime(item.get("time", 0), item.get("zone_offset", 0))
 
+    def _require_positive_record_datetime(self, item: dict) -> datetime:
+        raw_time = item.get("time")
+        if raw_time is None or raw_time == "" or isinstance(raw_time, bool):
+            raise InvalidRecordError(
+                "invalid_timestamp", field="time", expected="positive Unix timestamp", received=raw_time
+            )
+        try:
+            ts = int(raw_time)
+        except (TypeError, ValueError, OverflowError):
+            raise InvalidRecordError(
+                "invalid_timestamp", field="time", expected="positive Unix timestamp", received=raw_time
+            ) from None
+        if ts <= 0:
+            raise InvalidRecordError(
+                "invalid_timestamp", field="time", expected="positive Unix timestamp", received=raw_time
+            )
+        return self._timestamp_to_datetime(ts, item.get("zone_offset", 0))
+
     @staticmethod
     def _parse_value(item: dict) -> dict[str, Any]:
         raw = item.get("value")

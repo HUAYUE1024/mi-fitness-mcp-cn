@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from mi_fitness_mcp.cache import local_today_str
+from mi_fitness_mcp.cache import local_today_str, readonly_cache_reads
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.services.analytics import _circular_mean_minutes, _clock
 from mi_fitness_mcp.services.query_service import _combine, metric_evidence
@@ -91,22 +91,38 @@ def resolve_target_year(
     if explicit is not None:
         return explicit, "explicit"
 
-    coverage = service.get_data_coverage(
-        start_date=f"{_MIN_YEAR}-01-01",
-        end_date=today_date.isoformat(),
-        force_refresh=force_refresh,
-    )
     latest_years: list[int] = []
     has_current_year = False
-    for item in coverage:
-        for bound_key in ("first_date", "last_date"):
-            raw = item.get(bound_key)
+    latest_fn = getattr(getattr(service, "db", None), "latest_dates", None)
+    if callable(latest_fn):
+        # O(log N) per-table index seek avoids full multi-year coverage scans.
+        latest_map = latest_fn(
+            service.user_id,
+            start_date=f"{_MIN_YEAR}-01-01",
+            end_date=today_date.isoformat(),
+        )
+        for raw in latest_map.values():
             if isinstance(raw, str) and len(raw) >= 4 and raw[:4].isdigit():
                 y = int(raw[:4])
                 if _MIN_YEAR <= y <= current_year:
                     if y == current_year:
                         has_current_year = True
                     latest_years.append(y)
+    else:
+        coverage = service.get_data_coverage(
+            start_date=f"{_MIN_YEAR}-01-01",
+            end_date=today_date.isoformat(),
+            force_refresh=force_refresh,
+        )
+        for item in coverage:
+            for bound_key in ("first_date", "last_date"):
+                raw = item.get(bound_key)
+                if isinstance(raw, str) and len(raw) >= 4 and raw[:4].isdigit():
+                    y = int(raw[:4])
+                    if _MIN_YEAR <= y <= current_year:
+                        if y == current_year:
+                            has_current_year = True
+                        latest_years.append(y)
     if has_current_year:
         return current_year, "current_year"
     if latest_years:
@@ -676,9 +692,12 @@ def _extract_workouts(
     # Only a fully closed, synced month proves absence. Future and unobserved months stay null.
     synced_by_month: Counter[int] = Counter()
     if ev["coverage"].get("synced_days"):
-        synced_by_month.update(
-            int(d[5:7]) for d in service.db.synced_days(service.user_id, "workouts", start_date, end_date)
-        )
+        if hasattr(service, "_workout_days"):
+            with readonly_cache_reads():
+                _, synced_dates = service._workout_days(start_date, end_date, force_refresh=False)
+        else:
+            synced_dates = service.db.synced_days(service.user_id, "workouts", start_date, end_date)
+        synced_by_month.update(int(d[5:7]) for d in synced_dates)
     monthly = []
     for info in _month_skeleton(year):
         m = info["month"]

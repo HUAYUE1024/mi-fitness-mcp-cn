@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 from platformdirs import user_data_dir
 
 from mi_fitness_mcp import __version__
+from mi_fitness_mcp.cache import readonly_cache_reads
 from mi_fitness_mcp.reporting import timezone_name
 from mi_fitness_mcp.security import _replace_with_retry
 
@@ -55,9 +56,12 @@ def build_annual_report(
     }
 
     def _compute() -> dict[str, Any]:
-        metrics = extract_annual_metrics(
-            service, year=year, step_goal=step_goal, force_refresh=force_refresh
-        )
+        pin_fn = getattr(service, "_pin_cache_version", None)
+        pin_ctx = pin_fn() if callable(pin_fn) else contextlib.nullcontext()
+        with pin_ctx, readonly_cache_reads():
+            metrics = extract_annual_metrics(
+                service, year=year, step_goal=step_goal, force_refresh=force_refresh
+            )
         persona = derive_annual_persona(metrics)
         chapters = compose_chapters(metrics, persona)
         notes = [
