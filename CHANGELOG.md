@@ -1,5 +1,19 @@
 # Changelog
 
+## 1.1.3（全栈深度审查修复与大库性能优化，2026-12-29）
+
+**从 1.1.0–1.1.2 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。
+
+- **全链路性能优化（基于 1,469 天 / ~91 万行合成库实测对比）**：
+  - **SQLite 与流式导出提速 2.4–2.5×**：`export_rows` CSV 导出引入纯 SQLite C 安全 ASCII 快速路径（仅在含公式前导符、逗号/引号/换行等边界时回退 Python `csv_text()`，字节输出 100% 一致），35.2 万行心率 CSV 导出由 `1,195.8 ms` 降至 **`480.0 ms`**（**2.49×**），35.2 万行日内活动 CSV 导出由 `2,135.7 ms` 降至 **`885.4 ms`**（**2.41×**）。
+  - **睡眠聚合、心率与缓存零深拷贝**：`cache.py` 新增上下文级 `readonly_cache_reads()`，消除内部分析与序列化路径的 69,000+ 次递归深拷贝；`storage/sleep.py` 单次解析分期并传递 `_preparsed_stages`，`sleep_metrics.py` 非时间线模式跳过冗余明细构造；1,469 天冷睡眠汇总实测提速 **4.6×**（无 tracemalloc `256 ms` → **`55.4 ms`**；带 tracemalloc 峰值内存 `12.23 MiB` → **`9.11 MiB`，-25.5%**）；`_indexed_days` 去掉多余排序并将稠密探针封顶 `4095`，365 天心率汇总由 `55.7 ms` 降至 **`30.5 ms`**（**1.83×**）。
+  - **大库分页、写入、年报与冷启动**：`QueryService.get_activity_samples` 跨游标页复用范围总数缓存，1,469 天 `hour` 游标续页由 `87.5 ms` 降至 **`0.42 ms`**（**208×**）；`activity_samples` 覆盖索引补全 `sid` 并使用元组游标与按日折叠；`upsert_activity_bundle` 全量批次预检与多行 `INSERT ... ON CONFLICT` 令 30 天 7,200 条分钟样本写入仅 **`49.8 ms`**（幂等重同步 **`36.3 ms`**）；`resolve_target_year` 与 `sync_recent` 改用 `O(log N)` 有界 `latest_dates()`（`~65 ms` → **`0.24 ms`**）；`table_stats()` 改用索引跳跃扫描统计去重账号数；`find_data_gaps` 批量单 SQL 读取 `failed_sync_days_batch`；`reporting.py` 延迟导入 `zoneinfo` 令 CLI 冷启动由 `73.0 ms` 降至 **`53.3 ms`**（**-27.0%**）。
+  - **FastAPI 预压缩缓存、ETag 304 与前端响应优化**：`_cached_json` 在工作线程完成 JSON 序列化与预压缩 gzip 并支持 `If-None-Match` **`304 Not Modified`**（零事件循环压缩），超过 512 KiB 的高压缩比 JSON（如 1,469 天 `/api/sleep`，512.5 KiB → 13.9 KiB）自动以纯压缩态缓存，命中耗时由 `108.8 ms` 降至 **`2.78 ms`**（304 为 **`1.84 ms`**）；静态版本化资源启用内存预压缩缓存、`os.scandir` 扫描与已安装包零线程跳转快路径；`/api/annual-report/html` 渲染与压缩卸载至工作线程；MCP `--agent` 响应在同缓存项内复用格式化文本与精简上下文；前端新增关键模块 `<link rel="modulepreload">`、`api.js` 真实 LRU + 分级 TTL（历史 5 分钟 / 实时 60 秒）+ `ETag 304` + `/api/status` 并发合并、`charts.js` 调色板缓存与高密度（>120 点）快渲染及主题原地 `update('none')`、`sleep.js` 增量 `insertAdjacentHTML` 与视图退出内存释放、`components.css` 表格行 `content-visibility: auto`。
+- **深度对抗审查缺陷修复（18 项边界修复）**：
+  - **存储与日内守恒**：修复跨日主键迁移在旧日同时含单流更新时漏算旧日汇总的问题；将全零卡路里无操作判定前移至跨日主键清理之前，防止无操作日误删邻日样本；修复步数单流覆盖陈旧 `distance_m` 并在 `(dist=0, kcal=0)` 时保留既有独立热量、且仅对 `calories_source='calories'` 保留热量；`storage/sleep.py` 校验 `stage_mismatch` 防止分期损坏旧行阻挡正常重同步；修复 `activity_samples_page(include_total=True)` 游标末页遗漏 `total_available`；`db.top()` 增加 `typeof(col) IN ('integer', 'real')` 过滤损坏文本。
+  - **同步、云端解析、分析与 MCP**：`heart_rate`、`resting_heart_rate` 与 `body_measurements` 拒绝 `time<=0` 或缺失时间戳，阻止静默写入 `1970-01-01` 记录；非 CN 区域将字段与时间戳解析整体纳入 `InvalidRecordError` 范围保护（且仅在异常时延迟计算 `_item_day_if_known`），防止扩展窗外脏记录污染合法分片；修复 `_rc4_crypt_async` / `_decrypt_and_parse_json_async` 在无原生 `cryptography` 时未卸载至工作线程的问题；修复 `SyncService` `gaps_only=True` 末分片失败时构造越界 `unprocessed_range` 的问题；修复 `get_health_context(compare="none", include_baseline=True)` 遗漏 `weight` `metric_periods`、`_slice_group_part` 遗漏运动覆盖率字段及 `summarize_sleep_days` 多日 `overlap_note` 句子重复；修复 MCP `query_sleep(detail="summary")` 过滤计数与 `get_personal_records` 步数证据包含纯热量日的问题。
+  - **API 与前端健壮性**：`/api/dashboard` 纳入统一 SQLite 快照与版本固定，`_cached_json` 在并发写库触发版本漂移时跳过缓存写入杜绝撕裂快照；`_SelectiveGZipMiddleware` 尊重 `Accept-Encoding: gzip;q=0`；修复 `_weak_etag_for_file` 未绑定调用方 `asset_version`、`_STATIC_VERSION_CACHE` 遗漏 `templates/index.html` 与 `annual/renderer.py`、`_bind_session_key` 凭据存储失败仍绑定 Key；修复前端 `app.js` `refreshCalendar` 误将 DOM `Event` 视为 `force=true` 绕过 `document.hidden`、清除 Key 后身份变更检测失明、`report.js` 零宽度除零与未知 `dataset.report` 守卫、`overview.js` 全 `null` 序列空态判定。
+
 ## 1.1.2（大规模历史回填加固、高并发锁安全与全链路对抗审查修复，2026-12-28）
 
 **从 1.1.0 / 1.1.1 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖。如准备为多年历史数据补拉日内活动明细（`mi-fitness-mcp sync --type daily_activity --start-date ... --force`），请先升级至 **`1.1.2`** 并提前备份 SQLite 文件。

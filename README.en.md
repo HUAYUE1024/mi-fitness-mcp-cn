@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.2"><img src="https://img.shields.io/badge/release-v1.1.2-d4a664.svg" alt="Release v1.1.2"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.3"><img src="https://img.shields.io/badge/release-v1.1.3-d4a664.svg" alt="Release v1.1.3"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,7 +29,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Latest release [`v1.1.2`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.2)** (SQLite v13): Deep adversarial hardening for multi-year intraday activity backfills ([#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17)) and concurrent server workloads — fixes cross-chunk cross-offset PK theft, zero-calorie stream wipes/poisoning, pagination duplicate double-counting, distance-only step wipes, ancient failure rewind starvation, `touch_api_key_last_used` transaction leaks & 30s event-loop stalls, DST export ordering, `MAX_SQLITE_LIMIT`/crafted-cursor 500s, `activity_samples` coverage sync days, sleep dedup order-invariance, cloud cookie staging & cooldown clobbering, and complete v13 schema/diagnostic column checks. Stays on SQLite v13 with zero migration from `v1.1.0`/`v1.1.1` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
+> **Latest release [`v1.1.3`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.3)** (SQLite v13): Full-stack deep audit fixes and large-archive performance release — benchmarked on a 1,469-day / ~910k-row SQLite archive: **2.4–2.5× faster** streaming CSV exports, **4.6× faster** 4-year cold sleep summaries (**-25.5%** peak RAM), **208× faster** intraday cursor pagination, **`0.24 ms`** annual year resolution, **-27%** CLI cold start, worker-thread pre-compressed gzip + `ETag 304` + compressed-only large JSON caching in FastAPI, `modulepreload` + tiered LRU/304 caching + high-density chart rendering on the frontend, plus 18 verified correctness fixes across storage, cloud decoding, sync, analytics, MCP, API, and UI. Stays on SQLite v13 with zero migration from `v1.1.0–1.1.2` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 Annual Report & Local Web Dashboard Demo" width="820">
@@ -43,10 +43,10 @@ First-time package or image installation needs network access; every demo below 
 
 ```bash
 # 1. Open the 2026 synthetic Annual Health Report (~79 KB standalone zero-network HTML; omit --year for current year)
-uvx --from "mi-fitness-mcp==1.1.2" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.3" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. Launch the single-port local web dashboard (http://127.0.0.1:8321)
-uvx --from "mi-fitness-mcp[all]==1.1.2" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.3" mi-fitness-mcp dashboard --demo
 
 # 3. One-line Docker demo (set MI_FITNESS_API_KEY first and enter the same key on the Access page)
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -153,7 +153,7 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 
 ```bash
 # Recommended: uv tool global install
-uv tool install --force "mi-fitness-mcp[all]==1.1.2"
+uv tool install --force "mi-fitness-mcp[all]==1.1.3"
 
 # Or pip
 pip install -U "mi-fitness-mcp[all]"
