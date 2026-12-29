@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.1.4（跨本地日期单流重同步守恒修复、缓存隔离与前端图表/接入回归修复，2026-12-29）
+
+**从 1.1.0–1.1.3 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。建议所有使用 `v1.1.0–1.1.3` 且计划执行多年历史 `--force` 补拉的用户先升级至 **`1.1.4`** 并提前备份 SQLite 数据库（含 `-wal` / `-shm`）。
+
+- **P0 跨本地日期单流重同步与存量数据保护**：
+  - **消除跨日主键无条件删除导致的数据丢失**：`Database.upsert_activity_bundle` 在遇到同一物理 UTC 秒（`mi_fitness_act_min_{raw_ts}`）因不同偏移（如 `UTC` vs `+08:00`）跨本地日期碰撞时，不再无条件删除原日期整行；改为复用与 `cloud_activity.py` 一致的确定性偏移优先级（非 UTC > UTC > 新 `collected_at` > 非手机设备 > 确定性 tie-break），按流语义合并保留未同步流的 `steps`/`distance_m` 或 `calories_source='calories'` 热量并同步重算新旧两日 `daily_activity`，做到与同步先后顺序无关且与单次全量同步一致。
+  - **跨日零热量保护与 v1.0.x 存量 `daily_activity` 守卫**：全零独立卡路里 no-op 判定扩展至跨日碰撞行且不为无操作空日写入幽灵零值行；当跨日样本从仅含升级前旧版 `daily_activity` 汇总（无步数分钟样本支撑）的日期移出时，保留存量步数与距离，不再误删 `daily_activity` 行。
+- **P1 缓存隔离与前端回归修复**：
+  - **修复 `readonly_cache_reads()` 跨缓存别名污染**：`AnalyticsService.get_health_context`、`get_anomalies` 与 `annual.metrics` 对复用自内部缓存的可变子字典执行脱钩拷贝，防止外部修改返回值反向污染 `period_report`、`personal_insights` 与 `sleep_summary` 缓存。
+  - **修复 >120 天稀疏按日图表空白与主题渐变不刷新**：`charts.js` 在 `data.length > 120` 窗口下对稀疏序列（`observed.length <= 35`）与前后均为 `null` 的孤立单点恢复可见圆点，避免 `spanGaps: false` 导致年度体重/体脂等非连续日图完全不可见；`updateTheme()` 同步刷新面积图渐变填充色。
+  - **修复「接入」页清除/切换 Key 后旧账号状态残留**：`access.js` 在清除或切换 `X-API-Key` 时同步清空 `state.status` 并无条件允许 `ui.refreshStatus` 重拉 `/api/status`，消除非解锁/远程/无头模式下清除或输入无效 Key 后残留上一账号已登录横幅的问题。
+- **P2/P3 后端缓存、API、MCP、导出与舍入细节修复**：
+  - **MCP 响应缓存与事件循环非阻塞**：`server.py` 移除入库后原地向 `extra` 写入可变对象导致的预算绕过，改为按不可变三元组缓存并在出站按需格式化，并将 `query_service._cache_version()` 下放至 `_query_pool` 工作线程执行；公开调用返回脱钩副本（stdio 线路由内层只读传输保持零额外拷贝）。
+  - **API 预压缩预算、`Vary`、静态缓存与 `q = 0` 解析**：`_cached_json` 对不可压缩大载荷（`raw + gz > 512 KiB`）按真实合并体积 `combined` 计重并跳过缓存；`_accepts_gzip_header` 兼容 `gzip; q = 0` 空格格式；`_SelectiveGZipMiddleware` 在跳过 gzip 时补齐 `Vary: Accept-Encoding`；`_cached_static_asset` / `_weak_etag_for_file` 将 `st_ctime_ns` 纳入缓存键、增加读后 re-stat TOCTOU 守卫并限制 `_FILE_ETAG_CACHE` 上限。
+  - **并发锁、小时舍入、BLOB CSV 与年报刷新**：`TTLCache.get_or_set_async` 将命中深拷贝移出 `self._lock`；`activity_samples_page` `hour` 折叠改用半远离零四舍五入与 `30m` SQLite `ROUND(..., 2)` 保持一致，无界分组查询显式附带 `ORDER BY date ASC, bucket_start ASC`（保持覆盖索引扫描、零临时 B-Tree）；`_csv_col_sql` 数值列补齐 `BLOB` 转义；`annual/metrics.py` `_extract_workouts` 正确透传 `force_refresh` 至 `_workout_days`；前端 `api.js` 导出 `getCacheEpoch()` 并在 `overview.js` `primeTrendCache` 写入前校验 `cacheEpoch`。
+
 ## 1.1.3（全栈深度审查修复与大库性能优化，2026-12-29）
 
 **从 1.1.0–1.1.2 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。

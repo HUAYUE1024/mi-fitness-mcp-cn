@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.3"><img src="https://img.shields.io/badge/release-v1.1.3-d4a664.svg" alt="Release v1.1.3"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.4"><img src="https://img.shields.io/badge/release-v1.1.4-d4a664.svg" alt="Release v1.1.4"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,7 +29,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-> **最新正式版 [`v1.1.3`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.3)**（SQLite v13）：全栈深度审查修复与大库性能优化版——基于 1,469 天 / ~91 万行合成库实测，流式 CSV 导出提速 **2.4–2.5×**、4 年冷睡眠汇总提速 **4.6×**（峰值内存 **-25.5%**）、日内游标续页提速 **208×**、年报年份定位 **`0.24 ms`**、CLI 冷启动 **-27%**，FastAPI 新增工作线程预压缩 gzip + `ETag 304` + 大载荷纯压缩态缓存，前端新增 `modulepreload`、分级缓存 + `304` 复验与高密度图表优化，并修复 18 项存储/解析/分析/MCP/API/前端对抗审查边界。沿用 **SQLite v13**、零迁移、零新增依赖；从 `v1.0.5–1.0.26` 升级自动原子迁移至 v13（建议升级前停服备份）。支持中国大陆（`cn`）及海外全区域（`de` / `i2` / `ru` / `sg` / `us`）。
+> **最新正式版 [`v1.1.4`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.4)**（SQLite v13）：稳定性热修复版——修复 `v1.1.2–1.1.3` 在跨本地日期单流重同步（如 `UTC` 与 `+08:00` 混合偏移延迟上传）时误删既有步数、距离、热量或 v1.0.x 存量 `daily_activity` 的缺陷，并修复 `readonly_cache_reads()` 跨缓存别名污染、>120 天稀疏按日折线图圆点不可见、深浅主题切换面积图渐变滞留、「接入」页清除/切换 Key 状态残留，以及 MCP/API/小时舍入/CSV BLOB 等多项边界问题；完整保留 `v1.1.3` 全部大库性能优化（SQLite v13、零迁移、零新增依赖）。从 `v1.0.5–1.0.26` 升级自动原子迁移至 v13（建议升级前停服备份）。支持中国大陆（`cn`）及海外全区域（`de` / `i2` / `ru` / `sg` / `us`）。
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 年度报告与本地 Web 仪表盘动态预览" width="820">
@@ -43,10 +43,10 @@
 
 ```bash
 # 1. 打开 2026 合成示例「年度健康报告」（零外链、约 79 KB 单文件网页；省略 --year 则演示当年）
-uvx --from "mi-fitness-mcp==1.1.3" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.4" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. 启动单端口本地 Web 仪表盘（http://127.0.0.1:8321）
-uvx --from "mi-fitness-mcp[all]==1.1.3" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.4" mi-fitness-mcp dashboard --demo
 
 # 3. Docker 一行体验（需先在当前终端设置 MI_FITNESS_API_KEY，并在接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -170,7 +170,7 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 
 ```bash
 # 方式 A：uv tool 全局安装（推荐）
-uv tool install --force "mi-fitness-mcp[all]==1.1.3"
+uv tool install --force "mi-fitness-mcp[all]==1.1.4"
 
 # 方式 B：pip 安装
 pip install -U "mi-fitness-mcp[all]"
