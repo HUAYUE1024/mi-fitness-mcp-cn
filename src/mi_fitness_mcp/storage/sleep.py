@@ -108,21 +108,34 @@ def _stored_stages(raw: str | list | None) -> list[tuple[str, int]]:
     return []
 
 
-def usable_sleep_stages(raw: str | None, duration: int | None) -> list[dict] | None:
-    """Treat invalid or truncated historical stage data as unknown, not a partial distribution."""
+def _parse_usable_stages(
+    raw: str | None, duration: int | None
+) -> tuple[list[dict] | None, list[tuple[str, int]]]:
+    """Parse stage JSON once, returning (usable_stage_dicts_or_None, canonical_pairs)."""
     dur = _safe_nonneg_int(duration)
     if not raw or dur is None or dur <= 0:
-        return None
+        return None, []
     with suppress(ValueError, TypeError, RecursionError):
         stages = json.loads(raw)
         if isinstance(stages, list):
-            if not _stage_detail(_stored_stages(stages), dur):
-                return []
-            return [s for s in stages if isinstance(s, dict) and type(s.get("minutes")) is int and s["minutes"] > 0]
-    return None
+            pairs = _stored_stages(stages)
+            if not _stage_detail(pairs, dur):
+                return [], []
+            usable = [
+                s for s in stages if isinstance(s, dict) and type(s.get("minutes")) is int and s["minutes"] > 0
+            ]
+            return usable, pairs
+    return None, []
 
 
-def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
+def usable_sleep_stages(raw: str | None, duration: int | None) -> list[dict] | None:
+    """Treat invalid or truncated historical stage data as unknown, not a partial distribution."""
+    return _parse_usable_stages(raw, duration)[0]
+
+
+def _validate_sleep_row(
+    row: dict[str, Any], *, _preparsed_stages: list[tuple[str, int]] | None = None
+) -> dict[str, Any]:
     """Validate datetime endpoints, numeric fields, duration bounds, and time conservation."""
     raw_start = row.get("start_at")
     raw_end = row.get("end_at")
@@ -173,7 +186,12 @@ def _validate_sleep_row(row: dict[str, Any]) -> dict[str, Any]:
 
     # Keep only minutes supported by both the clock and the reported totals.
     # Reserve reported awake time first; do not assign unexplained gaps to either state.
-    stages = _stored_stages(row.get("stages")) if invalid_reason is None else []
+    if invalid_reason is not None:
+        stages: list[tuple[str, int]] = []
+    elif _preparsed_stages is not None:
+        stages = _preparsed_stages
+    else:
+        stages = _stored_stages(row.get("stages"))
     staged_sleep = sum(m for name, m in stages if name != "awake")
     staged_awake = sum(m for name, m in stages if name == "awake")
     staged_total = staged_sleep + staged_awake
@@ -418,9 +436,13 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
             _canonical_stages_tiebreak(row.get("stages")),
         )
 
+    # Pre-compute deterministic keys once so neighbor traversal avoids repeated json.dumps sorting.
+    seed_keys = [_seed_key(i) for i in range(len(group))]
+    order_all = sorted(range(len(group)), key=seed_keys.__getitem__, reverse=True)
+
     # Anchor from aware records in deterministic order so alignment never depends on input order.
     shifts: dict[int, tuple[timedelta, timedelta]] = {}
-    queue: list[int] = sorted((i for i, item in enumerate(group) if item["bed"][0]), key=_seed_key, reverse=True)
+    queue: list[int] = [i for i in order_all if group[i]["bed"][0]]
     for i in queue:
         shifts[i] = (timedelta(0), timedelta(0))
 
@@ -432,9 +454,10 @@ def _align_mixed_group(group: list[dict[str, Any]]) -> dict[int, tuple[timedelta
         cur_bed_shift, cur_wake_shift = shifts[cur]
         c_start = ci["bed"][1] + cur_bed_shift
         c_end = ci["wake"][1] + cur_wake_shift
-        # Deterministic neighbor traversal.
-        candidates = sorted((j for j in range(len(group)) if j not in shifts), key=_seed_key, reverse=True)
-        for j in candidates:
+        # Deterministic neighbor traversal using pre-sorted order.
+        for j in order_all:
+            if j in shifts:
+                continue
             nj = group[j]
             if ci["bed"][0] == nj["bed"][0]:
                 # Propagate an already-aligned naive node's shift to overlapping naive siblings
@@ -587,10 +610,14 @@ def _stored_candidates(
         )}
 
     # An exact ID may point to a different bedtime or an unparseable legacy row.
-    for record_id in ids - rows.keys():
-        row = conn.execute(select + " AND id = ?", (user_id, record_id)).fetchone()
-        if row is not None:
-            rows[record_id] = row
+    missing_ids = sorted(ids - rows.keys())
+    if missing_ids:
+        chunk_sz = 900
+        for i in range(0, len(missing_ids), chunk_sz):
+            part = missing_ids[i : i + chunk_sz]
+            ph = ",".join("?" * len(part))
+            for row in conn.execute(select + f" AND id IN ({ph})", [user_id, *part]):
+                rows[row["id"]] = row
 
     # Only a re-read of the exact same record and interval can invalidate
     # historical estimates. Do not weaken dedup for other sources or shorter replays.
@@ -605,10 +632,14 @@ def _stored_candidates(
             continue
         check = _validate_sleep_row(dict(row))
         # Preserve long-span bedtime replay dedup (excessive_duration), while letting valid
-        # resyncs repair genuinely corrupt rows (e.g. asleep_exceeds_span / bad timestamps).
+        # resyncs repair genuinely corrupt rows (e.g. asleep_exceeds_span / bad timestamps / stage_mismatch).
         is_valid = check["invalid_reason"] in (None, "excessive_duration")
         asleep = row["time_asleep_minutes"]
-        detail = _stage_detail(_stored_stages(row["stages"]), span) if is_valid else -2
+        detail = (
+            _stage_detail(_stored_stages(row["stages"]), span)
+            if (is_valid and not check["stage_mismatch"])
+            else (-2 if not is_valid else 0)
+        )
         revision = revisions.get((record_id, bed, _time_key(row["end_at"])))
         if revision and is_valid and (
             row["duration_minutes"] != span
@@ -673,10 +704,11 @@ def write_sleep_sessions(
 
         obsolete = stored.keys() - winners.keys()
         obsolete_beds = {stored[record_id].bed for record_id in obsolete} - {None}
-        conn.executemany(
-            "DELETE FROM sleep_sessions WHERE user_id = ? AND id = ?",
-            ((user_id, record_id) for record_id in obsolete),
-        )
+        if obsolete:
+            conn.executemany(
+                "DELETE FROM sleep_sessions WHERE user_id = ? AND id = ?",
+                ((user_id, record_id) for record_id in obsolete),
+            )
         stats["skipped"] += len(incoming)
         for winner in winners.values():
             if winner.incoming is None:

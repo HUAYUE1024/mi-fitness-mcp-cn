@@ -414,7 +414,7 @@ _TABLES = (
         "calories_source TEXT NOT NULL DEFAULT 'steps'",
         "timestamp",
         "timestamp",
-        extra_indexes=(("user_date_bucket", "user_id, date, bucket_start, steps, distance_m, active_kcal"),),
+        extra_indexes=(("user_date_bucket", "user_id, date, bucket_start, steps, distance_m, active_kcal, sid"),),
         time_index_extra_cols=("steps", "distance_m", "active_kcal"),
     ),
 )

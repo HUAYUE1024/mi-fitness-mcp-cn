@@ -7,7 +7,7 @@ import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any
 
@@ -17,6 +17,7 @@ from mi_fitness_mcp.security import api_key_id
 from .schema import STEP_OBSERVED, TABLES, Table
 
 _DENSE_SKIP_TABLES = frozenset({"heart_rate", "stress", "spo2", "activity_samples"})
+_EPOCH_SENTINEL = -9223372036854775808
 
 
 def csv_cell(value: Any) -> Any:
@@ -36,6 +37,47 @@ def _csv_text(value: str | None) -> str:
     if '"' in text or "," in text or "\n" in text or "\r" in text:
         return '"' + text.replace('"', '""') + '"'
     return text
+
+
+def _csv_col_sql(col: str, *, is_numeric: bool) -> str:
+    """Pure-SQLite C fast path for safe ASCII text & numbers; falls back to csv_text() on any edge case."""
+    if is_numeric:
+        return f"CASE WHEN typeof({col})='text' THEN csv_text({col}) ELSE coalesce({col},'') END"
+    return (
+        f"CASE WHEN typeof({col})='text' "
+        f"AND substr({col},1,1) GLOB '[0-9A-Za-z_]' "
+        f"AND instr({col},',')=0 AND instr({col},'\"')=0 "
+        f"AND instr({col},char(10))=0 AND instr({col},char(13))=0 "
+        f"THEN {col} ELSE csv_text({col}) END"
+    )
+
+
+def _normalize_hour_bucket(bucket_start: str) -> str:
+    """Normalize a 30m bucket_start to its hourly bucket, preserving timezone offset (DST-safe)."""
+    if len(bucket_start) >= 19 and bucket_start[10] == "T":
+        tail = bucket_start[19:]
+        if not tail or tail == "Z" or tail[0] == "+" or (tail[0] == "-" and "+" not in tail):
+            return bucket_start[:13] + ":00:00" + tail
+    prefix = bucket_start[:13].replace(" ", "T")
+    tail = bucket_start[19:]
+    for sep in ("+", "-"):
+        pos = tail.find(sep)
+        if pos >= 0:
+            return prefix + ":00:00" + tail[pos:]
+    if "Z" in tail:
+        return prefix + ":00:00Z"
+    return prefix + ":00:00"
+
+
+def _iso_epoch_key(iso: str) -> int:
+    """Match SQLite COALESCE(CAST(strftime('%s', iso) AS INTEGER), _EPOCH_SENTINEL)."""
+    try:
+        dt = datetime.fromisoformat(iso)
+    except (TypeError, ValueError):
+        return _EPOCH_SENTINEL
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=UTC)
+    return int(dt.timestamp() // 1)
 
 
 def timestamp_key(iso: str) -> tuple[bool, datetime, str]:
@@ -257,12 +299,7 @@ class StorageQueries:
             select = f"json_object({json_args})"
         elif as_csv:
             numeric = table._numeric_columns
-            # SQLite's flexible typing allows text even in numeric columns.
-            parts = [
-                f"CASE WHEN typeof({col})='text' THEN csv_text({col}) ELSE coalesce({col},'') END"
-                if col in numeric else f"csv_text({col})"
-                for col in columns
-            ]
+            parts = [_csv_col_sql(col, is_numeric=col in numeric) for col in columns]
             if len(parts) == 1 and columns[0] in numeric:
                 select = f"CAST({parts[0]} AS TEXT)"
             else:
@@ -422,7 +459,7 @@ class StorageQueries:
                             AND {column} >= substr(day, 1, 9) || char(unicode(substr(day, 10, 1)) + 1))
                     FROM days WHERE day GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
                 )
-                SELECT day FROM days WHERE day IS NOT NULL ORDER BY day
+                SELECT day FROM days WHERE day IS NOT NULL
                 """,
                 params,
             )]
@@ -436,8 +473,9 @@ class StorageQueries:
         except (TypeError, ValueError):
             return None
         # Grouped statistics still need every sample; avoid a query per day on sparse data.
+        # Cap probe offset at 4095 so multi-year dense scans don't walk tens of thousands of entries.
         if dense_only and len(days) > 1 and conn.execute(
-            probe, {**params, "offset": 32 * len(days) - 1},
+            probe, {**params, "offset": min(4095, 32 * len(days) - 1)},
         ).fetchone() is None:
             return None
         return days
@@ -738,8 +776,20 @@ class StorageQueries:
             ).fetchall()
         return [(r["date"], int(r["steps"])) for r in rows]
 
-    def latest_dates(self, user_id: str, data_types: Sequence[str] | None = None) -> dict[str, str]:
+    def latest_dates(
+        self,
+        user_id: str,
+        data_types: Sequence[str] | None = None,
+        *,
+        start_date: str | None = None,
+        end_date: str | None = None,
+    ) -> dict[str, str]:
         """O(log N) per-table latest local date lookup using covering time indexes (no full table scans)."""
+        if start_date is not None:
+            validate_date(start_date, "start_date")
+        if end_date is not None:
+            validate_date(end_date, "end_date")
+        end_upper = _next_day(end_date) if end_date is not None else None
         wanted = tuple(data_types) if data_types else DATA_TYPES
         out: dict[str, str] = {}
         with self._read_snapshot() as conn:
@@ -747,9 +797,17 @@ class StorageQueries:
                 table = TABLES.get(data_type)
                 if table is None:
                     continue
+                clauses = ["user_id = ?"]
+                params: list[Any] = [user_id]
+                if start_date is not None:
+                    clauses.append(f"{table.time_col} >= ?")
+                    params.append(start_date)
+                if end_upper is not None:
+                    clauses.append(f"{table.time_col} < ?")
+                    params.append(end_upper)
                 row = conn.execute(
-                    f"SELECT substr(MAX({table.time_col}), 1, 10) FROM {table.name} WHERE user_id = ?",
-                    (user_id,),
+                    f"SELECT substr(MAX({table.time_col}), 1, 10) FROM {table.name} WHERE {' AND '.join(clauses)}",
+                    params,
                 ).fetchone()
                 if row and row[0]:
                     out[data_type] = row[0]
@@ -788,7 +846,7 @@ class StorageQueries:
             f"WHEN instr({tz_tail}, '-') > 0 THEN substr({tz_tail}, instr({tz_tail}, '-')) "
             f"WHEN instr({tz_tail}, 'Z') > 0 THEN 'Z' ELSE '' END"
         )
-        epoch_sentinel = -9223372036854775808
+        epoch_sentinel = _EPOCH_SENTINEL
 
         def _count_total(conn: sqlite3.Connection) -> int:
             if granularity == "minute":
@@ -807,7 +865,7 @@ class StorageQueries:
                         (user_id, start_date, end_date),
                     ).fetchone()[0]
                 )
-            # Pre-collapse to distinct (date, bucket_start) via covering index before hourly grouping (~4x faster).
+            # Pre-collapse to distinct (date, bucket_start) via covering index inside SQLite C engine.
             return int(
                 conn.execute(
                     "SELECT COUNT(*) FROM ("
@@ -820,48 +878,54 @@ class StorageQueries:
                 ).fetchone()[0]
             )
 
-        def _row_to_item(row: sqlite3.Row) -> tuple[dict[str, Any], tuple[str, int, str]]:
-            if granularity == "minute":
+        def _fold_hour_rows(
+            day_str: str,
+            raw_30m: list[tuple[Any, ...]],
+            after_key: tuple[int, str] | None,
+            need: int | None,
+        ) -> list[tuple[dict[str, Any], tuple[str, int, str]]]:
+            # Fold covering 30m tuples (bucket_start, steps, dist, kcal, sample_minutes) into DST-safe hours.
+            buckets: dict[str, list[Any]] = {}
+            for bs, steps, dist, kcal, cnt in raw_30m:
+                hb = _normalize_hour_bucket(bs)
+                acc = buckets.get(hb)
+                if acc is None:
+                    buckets[hb] = [steps, float(dist or 0.0), float(kcal or 0.0), int(cnt)]
+                else:
+                    if steps is not None:
+                        acc[0] = steps if acc[0] is None else acc[0] + steps
+                    acc[1] += float(dist or 0.0)
+                    acc[2] += float(kcal or 0.0)
+                    acc[3] += int(cnt)
+            keyed: list[tuple[int, str, list[Any]]] = [
+                (_iso_epoch_key(hb), hb, acc) for hb, acc in buckets.items()
+            ]
+            keyed.sort(key=lambda entry: (entry[0], entry[1]))
+            out_list: list[tuple[dict[str, Any], tuple[str, int, str]]] = []
+            for ep, hb, acc in keyed:
+                if after_key is not None and (ep, hb) <= after_key:
+                    continue
                 item = {
-                    "date": row["date"],
-                    "timestamp": row["timestamp"],
-                    "bucket_start": row["bucket_start"],
-                    "sid": row["sid"],
-                    "steps": row["steps"],
-                    "distance_m": row["distance_m"],
-                    "active_kcal": row["active_kcal"],
+                    "bucket_start": hb,
+                    "date": day_str,
+                    "steps": acc[0],
+                    "distance_m": round(acc[1], 2),
+                    "active_kcal": round(acc[2], 2),
+                    "sample_minutes": acc[3],
                 }
-                key = (str(row["date"]), int(row["_epoch"]), str(row["id"]))
-                return item, key
-            if granularity == "30m":
-                item = {
-                    "bucket_start": row["bucket_start"],
-                    "date": row["date"],
-                    "steps": row["steps"],
-                    "distance_m": row["distance_m"],
-                    "active_kcal": row["active_kcal"],
-                    "sample_minutes": row["sample_minutes"],
-                    "sid": row["sid"],
-                }
-                key = (str(row["date"]), int(row["_epoch"]), str(row["bucket_start"]))
-                return item, key
-            item = {
-                "bucket_start": row["hour_bucket"],
-                "date": row["date"],
-                "steps": row["steps"],
-                "distance_m": row["distance_m"],
-                "active_kcal": row["active_kcal"],
-                "sample_minutes": row["sample_minutes"],
-            }
-            key = (str(row["date"]), int(row["_epoch"]), str(row["hour_bucket"]))
-            return item, key
+                out_list.append((item, (day_str, ep, hb)))
+                if need is not None and len(out_list) >= need:
+                    break
+            return out_list
 
         def _query_day(
             conn: sqlite3.Connection,
             day_str: str,
             after_key: tuple[int, str] | None,
             need: int | None,
-        ) -> list[sqlite3.Row]:
+        ) -> list[tuple[dict[str, Any], tuple[str, int, str]]]:
+            cur = conn.cursor()
+            cur.row_factory = None
             if granularity == "minute":
                 ep = f"COALESCE(CAST(strftime('%s', timestamp) AS INTEGER), {epoch_sentinel})"
                 sql = (
@@ -873,83 +937,152 @@ class StorageQueries:
                     sql += f" AND ({ep} > ? OR ({ep} = ? AND id > ?))"
                     params.extend((after_key[0], after_key[0], after_key[1]))
                 sql += " ORDER BY _epoch ASC, id ASC"
-            elif granularity == "30m":
-                ep = f"COALESCE(CAST(strftime('%s', bucket_start) AS INTEGER), {epoch_sentinel})"
-                sql = (
-                    f"SELECT bucket_start, date, "
-                    "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
-                    "ROUND(SUM(distance_m), 2) AS distance_m, "
-                    "ROUND(SUM(active_kcal), 2) AS active_kcal, "
-                    "COUNT(*) AS sample_minutes, "
-                    f"MAX(sid) AS sid, {ep} AS _epoch "
-                    "FROM activity_samples WHERE user_id = ? AND date = ? "
-                    "GROUP BY bucket_start, date"
-                )
-                params = [user_id, day_str]
-                if after_key is not None:
-                    sql += " HAVING (_epoch > ? OR (_epoch = ? AND bucket_start > ?))"
-                    params.extend((after_key[0], after_key[0], after_key[1]))
-                sql += " ORDER BY _epoch ASC, bucket_start ASC"
-            else:
-                ep = f"COALESCE(CAST(strftime('%s', {hour_expr}) AS INTEGER), {epoch_sentinel})"
-                sql = (
-                    f"SELECT {hour_expr} AS hour_bucket, date, "
-                    "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
-                    "ROUND(SUM(distance_m), 2) AS distance_m, "
-                    "ROUND(SUM(active_kcal), 2) AS active_kcal, "
-                    f"COUNT(*) AS sample_minutes, {ep} AS _epoch "
-                    "FROM activity_samples WHERE user_id = ? AND date = ? "
-                    f"GROUP BY date, {hour_expr}"
-                )
-                params = [user_id, day_str]
-                if after_key is not None:
-                    sql += " HAVING (_epoch > ? OR (_epoch = ? AND hour_bucket > ?))"
-                    params.extend((after_key[0], after_key[0], after_key[1]))
-                sql += " ORDER BY _epoch ASC, hour_bucket ASC"
-            if need is not None:
-                sql += " LIMIT ?"
-                params.append(need)
-            return conn.execute(sql, params).fetchall()
+                if need is not None:
+                    sql += " LIMIT ?"
+                    params.append(need)
+                return [
+                    (
+                        {
+                            "date": r_date,
+                            "timestamp": r_ts,
+                            "bucket_start": r_bs,
+                            "sid": r_sid,
+                            "steps": r_steps,
+                            "distance_m": r_dist,
+                            "active_kcal": r_kcal,
+                        },
+                        (str(r_date), int(r_ep), str(r_id)),
+                    )
+                    for r_id, r_date, r_ts, r_bs, r_sid, r_steps, r_dist, r_kcal, r_ep in cur.execute(sql, params)
+                ]
+            if granularity == "30m":
+                # 100% covering index scan on (user_id, date, bucket_start, steps, distance_m, active_kcal, sid).
+                raw = cur.execute(
+                    "SELECT bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
+                    "ROUND(SUM(distance_m), 2), ROUND(SUM(active_kcal), 2), COUNT(*), MAX(sid) "
+                    "FROM activity_samples WHERE user_id = ? AND date = ? GROUP BY date, bucket_start",
+                    (user_id, day_str),
+                ).fetchall()
+                keyed = [(_iso_epoch_key(r[0]), r[0], r) for r in raw]
+                keyed.sort(key=lambda entry: (entry[0], entry[1]))
+                out_30m: list[tuple[dict[str, Any], tuple[str, int, str]]] = []
+                for r_ep, r_bs, r in keyed:
+                    if after_key is not None and (r_ep, r_bs) <= after_key:
+                        continue
+                    out_30m.append(
+                        (
+                            {
+                                "bucket_start": r_bs,
+                                "date": day_str,
+                                "steps": r[1],
+                                "distance_m": r[2],
+                                "active_kcal": r[3],
+                                "sample_minutes": r[4],
+                                "sid": r[5],
+                            },
+                            (day_str, r_ep, str(r_bs)),
+                        )
+                    )
+                    if need is not None and len(out_30m) >= need:
+                        break
+                return out_30m
+            raw_30m = cur.execute(
+                "SELECT bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
+                "SUM(distance_m), SUM(active_kcal), COUNT(*) "
+                "FROM activity_samples WHERE user_id = ? AND date = ? GROUP BY date, bucket_start",
+                (user_id, day_str),
+            ).fetchall()
+            return _fold_hour_rows(day_str, raw_30m, after_key, need)
 
         with self._read_snapshot() as conn:
             if limit is None and after is None:
-                # Single-pass sorted query for explicit unbounded reads (e.g. export / full-range Python API).
+                cur = conn.cursor()
+                cur.row_factory = None
                 if granularity == "minute":
                     ep = f"COALESCE(CAST(strftime('%s', timestamp) AS INTEGER), {epoch_sentinel})"
                     sql = (
-                        f"SELECT id, date, timestamp, bucket_start, sid, steps, distance_m, active_kcal, {ep} AS _epoch "
+                        f"SELECT date, timestamp, bucket_start, sid, steps, distance_m, active_kcal "
                         "FROM activity_samples WHERE user_id = ? AND date >= ? AND date <= ? "
-                        "ORDER BY date ASC, _epoch ASC, id ASC"
+                        f"ORDER BY date ASC, {ep} ASC, id ASC"
                     )
+                    items = [
+                        {
+                            "date": r_date,
+                            "timestamp": r_ts,
+                            "bucket_start": r_bs,
+                            "sid": r_sid,
+                            "steps": r_steps,
+                            "distance_m": r_dist,
+                            "active_kcal": r_kcal,
+                        }
+                        for r_date, r_ts, r_bs, r_sid, r_steps, r_dist, r_kcal in cur.execute(
+                            sql, (user_id, start_date, end_date)
+                        )
+                    ]
                 elif granularity == "30m":
-                    ep = f"COALESCE(CAST(strftime('%s', bucket_start) AS INTEGER), {epoch_sentinel})"
-                    sql = (
-                        "SELECT bucket_start, date, "
-                        "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
-                        "ROUND(SUM(distance_m), 2) AS distance_m, "
-                        "ROUND(SUM(active_kcal), 2) AS active_kcal, "
-                        f"COUNT(*) AS sample_minutes, MAX(sid) AS sid, {ep} AS _epoch "
+                    # Stream covering index per day with zero multi-year TEMP B-TREE.
+                    cur.execute(
+                        "SELECT date, bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
+                        "ROUND(SUM(distance_m), 2), ROUND(SUM(active_kcal), 2), COUNT(*), MAX(sid) "
                         "FROM activity_samples WHERE user_id = ? AND date >= ? AND date <= ? "
-                        "GROUP BY date, bucket_start ORDER BY date ASC, _epoch ASC, bucket_start ASC"
+                        "GROUP BY date, bucket_start",
+                        (user_id, start_date, end_date),
                     )
+                    items = []
+                    cur_d: str | None = None
+                    day_buf: list[tuple[int, str, tuple[Any, ...]]] = []
+
+                    def _flush_30m(d_str: str, buf: list[tuple[int, str, tuple[Any, ...]]]) -> None:
+                        buf.sort(key=lambda e: (e[0], e[1]))
+                        for _, r_bs, r in buf:
+                            items.append(
+                                {
+                                    "bucket_start": r_bs,
+                                    "date": d_str,
+                                    "steps": r[2],
+                                    "distance_m": r[3],
+                                    "active_kcal": r[4],
+                                    "sample_minutes": r[5],
+                                    "sid": r[6],
+                                }
+                            )
+
+                    for row in cur:
+                        row_d = row[0]
+                        if cur_d is not None and row_d != cur_d:
+                            _flush_30m(cur_d, day_buf)
+                            day_buf.clear()
+                        cur_d = row_d
+                        day_buf.append((_iso_epoch_key(row[1]), row[1], row))
+                    if cur_d is not None and day_buf:
+                        _flush_30m(cur_d, day_buf)
                 else:
-                    ep = f"COALESCE(CAST(strftime('%s', {hour_expr}) AS INTEGER), {epoch_sentinel})"
-                    sql = (
-                        f"SELECT {hour_expr} AS hour_bucket, date, "
-                        "CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END AS steps, "
-                        "ROUND(SUM(distance_m), 2) AS distance_m, "
-                        "ROUND(SUM(active_kcal), 2) AS active_kcal, "
-                        f"COUNT(*) AS sample_minutes, {ep} AS _epoch "
+                    # Stream covering 30m groups in date order and fold to hours per day.
+                    cur.execute(
+                        "SELECT date, bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
+                        "SUM(distance_m), SUM(active_kcal), COUNT(*) "
                         "FROM activity_samples WHERE user_id = ? AND date >= ? AND date <= ? "
-                        f"GROUP BY date, {hour_expr} ORDER BY date ASC, _epoch ASC, hour_bucket ASC"
+                        "GROUP BY date, bucket_start",
+                        (user_id, start_date, end_date),
                     )
-                items = [_row_to_item(r)[0] for r in conn.execute(sql, (user_id, start_date, end_date))]
+                    items = []
+                    cur_d = None
+                    raw_buf: list[tuple[Any, ...]] = []
+                    for row in cur:
+                        row_d = row[0]
+                        if cur_d is not None and row_d != cur_d:
+                            items.extend(it for it, _ in _fold_hour_rows(cur_d, raw_buf, None, None))
+                            raw_buf.clear()
+                        cur_d = row_d
+                        raw_buf.append(row[1:])
+                    if cur_d is not None and raw_buf:
+                        items.extend(it for it, _ in _fold_hour_rows(cur_d, raw_buf, None, None))
                 out: dict[str, Any] = {"items": items, "has_more": False, "next_key": None}
                 if include_total:
                     out["total_available"] = len(items)
                 return out
 
-            items: list[dict[str, Any]] = []
+            items = []
             last_key: tuple[str, int, str] | None = None
             has_more = False
             cur_day = max(start_date, after[0]) if after is not None else start_date
@@ -969,11 +1102,10 @@ class StorageQueries:
                 else:
                     need = target + 1 - len(items)
                 day_rows = _query_day(conn, day_str, after_key, need)
-                for r in day_rows:
+                for item, key in day_rows:
                     if target is not None and len(items) >= target:
                         has_more = True
                         break
-                    item, key = _row_to_item(r)
                     items.append(item)
                     last_key = key
                 if has_more:
@@ -986,10 +1118,10 @@ class StorageQueries:
                 "next_key": last_key if (has_more and items) else None,
             }
             if include_total:
-                if has_more or target == 0:
-                    out["total_available"] = _count_total(conn)
-                elif after is None:
+                if after is None and not has_more and target != 0:
                     out["total_available"] = len(items)
+                else:
+                    out["total_available"] = _count_total(conn)
             return out
 
     def intraday_activity_buckets(
@@ -1024,8 +1156,14 @@ class StorageQueries:
                 source = f"FROM {table.name} WHERE {where}"
                 days = None
                 count: int | None = None
+                precomputed_steps: int | None = None
                 if data_type in _DENSE_SKIP_TABLES:
-                    count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
+                    if include_fields and data_type == "activity_samples":
+                        # Combine total count and non-null steps count in one covering index pass.
+                        row_cnt = conn.execute(f"SELECT COUNT(*), COUNT(steps) {source}", params).fetchone()
+                        count, precomputed_steps = row_cnt[0], row_cnt[1]
+                    else:
+                        count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
                     if not count:
                         if not window:
                             continue
@@ -1065,6 +1203,8 @@ class StorageQueries:
                             continue
                         if field == "steps" and data_type == "daily_activity":
                             optional.append(f"COUNT(CASE WHEN {STEP_OBSERVED} THEN steps END) AS steps")
+                        elif field == "steps" and precomputed_steps is not None:
+                            counts[field] = precomputed_steps
                         elif "NOT NULL" in spec:
                             # All dense sample metrics are required; don't scan those tables again.
                             counts[field] = item["record_count"]
@@ -1117,7 +1257,7 @@ class StorageQueries:
         if column not in table.field_names:
             raise ValueError(f"{data_type} 没有字段 {column!r}")
         select_cols = self._select_clause(table, columns)
-        clauses = ["user_id = ?", f"{column} > 0"]
+        clauses = ["user_id = ?", f"typeof({column}) IN ('integer', 'real')", f"{column} > 0"]
         params: list[Any] = [user_id]
         for key, value in (where or {}).items():
             if key not in table.field_names:
@@ -1136,12 +1276,34 @@ class StorageQueries:
     def table_stats(self) -> dict[str, dict[str, Any]]:
         """每张表的总行数与账号数（status 命令用，不区分账号）。"""
         stats = {}
-        with self._get_connection() as conn:
+        with self._read_snapshot() as conn:
             for data_type, table in TABLES.items():
-                row = conn.execute(
-                    f"SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS users FROM {table.name}"
-                ).fetchone()
-                stats[data_type] = {"records": row["n"], "users": row["users"]}
+                try:
+                    n = conn.execute(f"SELECT COUNT(*) FROM {table.name}").fetchone()[0]
+                    if n == 0:
+                        users = 0
+                    else:
+                        # Skip-scan distinct user_ids via leading index column (O(users * log N) vs full scan).
+                        users = conn.execute(
+                            f"""
+                            WITH RECURSIVE uids(u) AS (
+                                SELECT MIN(user_id) FROM {table.name} INDEXED BY {table.time_index}
+                                UNION ALL
+                                SELECT (SELECT MIN(user_id) FROM {table.name} INDEXED BY {table.time_index}
+                                        WHERE user_id > u)
+                                FROM uids WHERE u IS NOT NULL
+                            )
+                            SELECT COUNT(u) FROM uids WHERE u IS NOT NULL
+                            """
+                        ).fetchone()[0]
+                except sqlite3.OperationalError as exc:
+                    if str(exc) != f"no such index: {table.time_index}":
+                        raise
+                    row = conn.execute(
+                        f"SELECT COUNT(*) AS n, COUNT(DISTINCT user_id) AS users FROM {table.name}"
+                    ).fetchone()
+                    n, users = row["n"], row["users"]
+                stats[data_type] = {"records": n, "users": users}
         return stats
 
     # --------------------------------------------------------------- API keys
