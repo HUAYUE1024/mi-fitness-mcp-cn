@@ -5,7 +5,7 @@ import statistics
 from datetime import date, datetime, timedelta
 from typing import Any
 
-from mi_fitness_mcp.cache import cache_enabled, local_today_str, readonly_cache_reads
+from mi_fitness_mcp.cache import _clone, cache_enabled, local_today_str, readonly_cache_reads
 from mi_fitness_mcp.constants import (
     ANOMALY_SERIES,
     BASELINE_SERIES,
@@ -853,7 +853,7 @@ class AnalyticsService(QueryService):
                 if name == "heart_rate":
                     ev = {**ev, "aggregation": "mean_of_daily_means", "daily_aggregation": "avg",
                           "source": "resting" if values else "none", "day_mean": value}
-                evidence[name] = {**ev, "weighting": "day", "baseline": history}
+                evidence[name] = {**ev, "weighting": "day", "baseline": _clone(history)}
                 if level:
                     deviations.append(item)
             return {
@@ -1267,7 +1267,7 @@ class AnalyticsService(QueryService):
                 rep_key, base_key, data_type = HEALTH_CONTEXT_METRICS[name]
                 if data_type in DEFAULT_GAP_TYPES:
                     gap_types.append(data_type)
-                ev = rep_evidence[rep_key]
+                ev = _clone(rep_evidence[rep_key])
                 val = rep_metrics.get(rep_key)
                 evidence[name] = ev
                 entry: dict[str, Any] = {
@@ -1318,7 +1318,7 @@ class AnalyticsService(QueryService):
                     entry["total_steps"] = rep_metrics.get("total_steps")
                 elif name == "heart_rate":
                     entry["statistic"] = rep_key
-                    evidence[name] = {**ev, "fields": {"avg_heart_rate": rep_evidence["avg_heart_rate"]}}
+                    evidence[name] = {**ev, "fields": {"avg_heart_rate": _clone(rep_evidence["avg_heart_rate"])}}
                     entry["avg_heart_rate"] = rep_metrics.get("avg_heart_rate")
                     entry["avg_resting_heart_rate"] = rep_metrics.get("avg_resting_heart_rate")
                 elif name == "spo2":
@@ -1326,7 +1326,7 @@ class AnalyticsService(QueryService):
                 elif name == "workouts":
                     entry["statistic"] = rep_key
                     entry["workout_kcal_quality"] = rep_evidence["workout_kcal"]["quality"]
-                    evidence[name] = {**ev, "fields": {k: rep_evidence[k] for k in ("workout_minutes", "workout_kcal")}}
+                    evidence[name] = {**ev, "fields": {k: _clone(rep_evidence[k]) for k in ("workout_minutes", "workout_kcal")}}
                     entry["workout_minutes"] = rep_metrics.get("workout_minutes")
                     entry["workout_kcal"] = rep_metrics.get("workout_kcal")
                     wm_base = baseline.get("workout_minutes", {}).get("mean")
@@ -1337,22 +1337,26 @@ class AnalyticsService(QueryService):
                 selected_metrics[name] = entry
 
             result: dict[str, Any] = {
-                "period": report["period"],
+                "period": _clone(report["period"]),
                 "detail": detail,
                 "metrics": selected_metrics,
                 "highlights": highlights,
                 "evidence": evidence,
             }
             if comparison:
-                result["comparison"] = {k: comparison[k] for k in ("basis", "period", "previous_period", "metric_periods") if k in comparison}
+                result["comparison"] = {
+                    k: _clone(comparison[k])
+                    for k in ("basis", "period", "previous_period", "metric_periods")
+                    if k in comparison
+                }
             if "previous_period" in report:
-                result["previous_period"] = report["previous_period"]
-                result["change_pct_suppressed"] = report["change_pct_suppressed"]
+                result["previous_period"] = _clone(report["previous_period"])
+                result["change_pct_suppressed"] = _clone(report["change_pct_suppressed"])
             if insights:
                 result["baseline_period"] = _previous_period(start, baseline_window)
-                result["baseline_evidence"] = insights["evidence"]
+                result["baseline_evidence"] = _clone(insights["evidence"])
             if "sleep" in wanted and detail != "summary":
-                result["sleep"] = report["sleep"]
+                result["sleep"] = _clone(report["sleep"])
             if gap_types and detail != "summary" and start < local_today_str():
                 last = min(anchor, (date.fromisoformat(local_today_str()) - timedelta(days=1)).isoformat())
                 gaps = self.find_data_gaps(
@@ -1367,10 +1371,10 @@ class AnalyticsService(QueryService):
                     for g in gaps
                 ]
             if detail == "full":
-                result["coverage"] = report["coverage"]
+                result["coverage"] = _clone(report["coverage"])
                 if insights:
                     result["baseline_window"] = baseline_window
-                    result["associations"] = insights["associations"]
+                    result["associations"] = _clone(insights["associations"])
                     if insights["associations"]:
                         result["association_note"] = insights["note"]
             return result

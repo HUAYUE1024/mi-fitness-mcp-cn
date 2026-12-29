@@ -75,9 +75,10 @@ def _accepts_gzip_header(raw: str) -> bool:
         tok, *params = (p.strip() for p in part.split(";"))
         if tok == "gzip":
             for param in params:
-                if param.startswith("q="):
+                k, sep, v = param.partition("=")
+                if sep and k.strip() == "q":
                     try:
-                        if float(param[2:]) <= 0:
+                        if float(v.strip()) <= 0:
                             return False
                     except ValueError:
                         pass
@@ -149,7 +150,7 @@ async def _cached_json(
         if gz is not None and len(gz) <= _GZ_ONLY_MAX_BYTES:
             # Keep compressed-only entry for large, highly compressible JSON (e.g. multi-year sleep).
             return contexts._CachedPayload(raw=None, gz=gz, etag=etag, weight=len(gz))
-        return contexts._CachedPayload(raw=raw, gz=gz, etag=etag, weight=len(raw))
+        return contexts._CachedPayload(raw=raw, gz=gz, etag=etag, weight=combined)
 
     async def _produce() -> contexts._CachedPayload:
         return await anyio.to_thread.run_sync(_build_payload)

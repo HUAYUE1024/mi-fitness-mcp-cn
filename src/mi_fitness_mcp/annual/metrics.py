@@ -566,7 +566,7 @@ def _extract_sleep(
         "unknown_count": int(summary.get("unknown_count") or 0),
         "stage_nights": int(summary.get("stage_nights") or 0),
         "total_stage_days": int(summary.get("total_stage_days") or 0),
-        "stage_share_pct": summary.get("total_stage_share_pct") or {},
+        "stage_share_pct": dict(summary.get("total_stage_share_pct") or {}),
         "stage_coverage_ratio": summary.get("stage_coverage_ratio"),
         "latest_bedtime_night": latest_bedtime_night,
         "earliest_wake_day": earliest_wake_day,
@@ -694,7 +694,7 @@ def _extract_workouts(
     if ev["coverage"].get("synced_days"):
         if hasattr(service, "_workout_days"):
             with readonly_cache_reads():
-                _, synced_dates = service._workout_days(start_date, end_date, force_refresh=False)
+                _, synced_dates = service._workout_days(start_date, end_date, force_refresh=force_refresh)
         else:
             synced_dates = service.db.synced_days(service.user_id, "workouts", start_date, end_date)
         synced_by_month.update(int(d[5:7]) for d in synced_dates)

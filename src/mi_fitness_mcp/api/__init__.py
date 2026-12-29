@@ -77,8 +77,8 @@ _INSTALLED_PACKAGE_REVISION = (PACKAGE_DIR / "_revision.txt").is_file()
 _INSTALLED_STATIC_VERSION: str | None = None
 _HTML_TEMPLATE_LOCK = threading.Lock()
 _HTML_TEMPLATE_CACHE: tuple[tuple[int, int, int] | None, bytes] | None = None
-_FILE_ETAG_CACHE: dict[tuple[str, int, int, int], str] = {}
-_STATIC_ASSET_CACHE: dict[tuple[str, int, int, int], tuple[bytes, bytes | None, str]] = {}
+_FILE_ETAG_CACHE: dict[tuple[str, int, int, int, int], str] = {}
+_STATIC_ASSET_CACHE: dict[tuple[str, int, int, int, int], tuple[bytes, bytes | None, str]] = {}
 _STATIC_COMPRESSIBLE_SUFFIXES = frozenset({".js", ".css", ".svg", ".json", ".html", ".txt"})
 _STATIC_ASSET_MAX_BYTES = 512 * 1024
 
@@ -234,15 +234,20 @@ def _dashboard_html() -> HTMLResponse:
 
 def _weak_etag_for_file(target: Path, asset_version: str) -> str:
     st = target.stat()
-    cache_key = (str(target), st.st_ino, st.st_mtime_ns, st.st_size)
+    cache_key = (str(target), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
     with _STATIC_VERSION_LOCK:
         digest = _FILE_ETAG_CACHE.get(cache_key)
     if digest is None:
-        digest = hashlib.sha256(target.read_bytes()).hexdigest()[:12]
-        with _STATIC_VERSION_LOCK:
-            if len(_FILE_ETAG_CACHE) > 256:
-                _FILE_ETAG_CACHE.clear()
-            _FILE_ETAG_CACHE[cache_key] = digest
+        raw = target.read_bytes()
+        st_after = target.stat()
+        digest = hashlib.sha256(raw).hexdigest()[:12]
+        if (st_after.st_ino, st_after.st_ctime_ns, st_after.st_mtime_ns, st_after.st_size) == (
+            st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+        ):
+            with _STATIC_VERSION_LOCK:
+                if len(_FILE_ETAG_CACHE) > 256:
+                    _FILE_ETAG_CACHE.clear()
+                _FILE_ETAG_CACHE[cache_key] = digest
     # Weak ETag always reflects the caller's asset_version and stays valid across identity/gzip (RFC 9110).
     return f'W/"{asset_version}-{digest}"'
 
@@ -254,20 +259,26 @@ def _cached_static_asset(target: Path) -> tuple[bytes, bytes | None, str] | None
     st = target.stat()
     if st.st_size > _STATIC_ASSET_MAX_BYTES:
         return None
-    cache_key = (str(target), st.st_ino, st.st_mtime_ns, st.st_size)
+    cache_key = (str(target), st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size)
     with _STATIC_VERSION_LOCK:
         cached = _STATIC_ASSET_CACHE.get(cache_key)
         if cached is not None:
             return cached
     raw = target.read_bytes()
+    st_after = target.stat()
     digest = hashlib.sha256(raw).hexdigest()[:12]
     gz = gzip.compress(raw, compresslevel=6) if len(raw) >= 500 else None
     entry = (raw, gz, digest)
-    with _STATIC_VERSION_LOCK:
-        if len(_STATIC_ASSET_CACHE) >= 64:
-            _STATIC_ASSET_CACHE.clear()
-        _STATIC_ASSET_CACHE[cache_key] = entry
-        _FILE_ETAG_CACHE[cache_key] = digest
+    if (st_after.st_ino, st_after.st_ctime_ns, st_after.st_mtime_ns, st_after.st_size) == (
+        st.st_ino, st.st_ctime_ns, st.st_mtime_ns, st.st_size
+    ):
+        with _STATIC_VERSION_LOCK:
+            if len(_STATIC_ASSET_CACHE) >= 64:
+                _STATIC_ASSET_CACHE.clear()
+            if len(_FILE_ETAG_CACHE) > 256:
+                _FILE_ETAG_CACHE.clear()
+            _STATIC_ASSET_CACHE[cache_key] = entry
+            _FILE_ETAG_CACHE[cache_key] = digest
     return entry
 
 
@@ -485,7 +496,21 @@ class _SelectiveGZipMiddleware:
                 v.decode("latin-1") for k, v in scope.get("headers", ()) if k == b"accept-encoding"
             )
             if not _queries._accepts_gzip_header(accept_enc):
-                await self.app(scope, receive, send)
+                async def send_with_vary(message):
+                    if message["type"] == "http.response.start":
+                        headers = list(message.get("headers", ()))
+                        vary_idx = next((i for i, (k, _) in enumerate(headers) if k.lower() == b"vary"), None)
+                        if vary_idx is None:
+                            headers.append((b"vary", b"Accept-Encoding"))
+                        else:
+                            cur = headers[vary_idx][1].decode("latin-1")
+                            tokens = {t.strip().lower() for t in cur.split(",") if t.strip()}
+                            if "accept-encoding" not in tokens and "*" not in tokens:
+                                headers[vary_idx] = (headers[vary_idx][0], f"{cur}, Accept-Encoding".encode("latin-1"))
+                        message = {**message, "headers": headers}
+                    await send(message)
+
+                await self.app(scope, receive, send_with_vary)
                 return
         await self._gzip(scope, receive, send)
 

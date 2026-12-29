@@ -376,6 +376,8 @@ class TTLCache:
         loop = asyncio.get_running_loop()
         registry = self._refresh_inflight if force_refresh else self._inflight
         now = time.monotonic()
+        hit = False
+        val: Any = None
         with self._lock:
             if force_refresh:
                 self.bypasses += 1
@@ -391,20 +393,19 @@ class TTLCache:
                         self._drop(key)
                         self.expirations += 1
                         self.misses += 1
-                        hit = False
                 else:
                     self.misses += 1
-                    hit = False
-                if hit:
-                    return self._read_value(val, copy=should_copy)
-            flight = registry.get(loop, {}).get(key)
-            if flight is not None and not flight.task.done():
-                flight.waiters += 1
-                flight.max_waiters = max(flight.waiters, flight.max_waiters)
-                self.coalesced += 1
-            else:
-                flight = None
-                start_epoch = self._epoch_for_locked(key)
+            if not hit:
+                flight = registry.get(loop, {}).get(key)
+                if flight is not None and not flight.task.done():
+                    flight.waiters += 1
+                    flight.max_waiters = max(flight.waiters, flight.max_waiters)
+                    self.coalesced += 1
+                else:
+                    flight = None
+                    start_epoch = self._epoch_for_locked(key)
+        if hit:
+            return self._read_value(val, copy=should_copy)
 
         is_leader = flight is None
         if flight is None:
