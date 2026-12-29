@@ -10,7 +10,7 @@ import time
 import weakref
 from collections.abc import Iterable, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
@@ -37,6 +37,75 @@ __all__ = ["COMMON_COLUMNS", "TABLES", "Database", "validate_date"]
 UPSERT_CHUNK = 2000
 _MULTI_USER_PROBE_CHUNK = 400  # 2 bound params per row stays far below SQLite limits
 _SQLITE_MMAP_BYTES = 134_217_728  # 128 MiB memory-mapped I/O for fast covering index scans
+
+
+def _activity_placement_rank(
+    ts_val: datetime | str | None,
+    tz_name: str,
+    collected_at: datetime | str | None,
+    sid: str,
+    day_str: str,
+) -> tuple[Any, ...]:
+    """Deterministic cross-day placement rank matching cloud_activity.py (non-UTC > UTC > upload > non-phone)."""
+    off_sec = 0
+    if isinstance(ts_val, datetime):
+        off = ts_val.utcoffset()
+        if off is not None:
+            off_sec = int(off.total_seconds())
+    elif isinstance(ts_val, str) and ts_val:
+        try:
+            dt = datetime.fromisoformat(ts_val)
+            off = dt.utcoffset()
+            if off is not None:
+                off_sec = int(off.total_seconds())
+        except ValueError:
+            pass
+    col_epoch = float("-inf")
+    if isinstance(collected_at, datetime):
+        cdt = collected_at if collected_at.tzinfo is not None else collected_at.replace(tzinfo=UTC)
+        col_epoch = cdt.timestamp()
+    elif isinstance(collected_at, str) and collected_at:
+        try:
+            cdt = datetime.fromisoformat(collected_at)
+            if cdt.tzinfo is None:
+                cdt = cdt.replace(tzinfo=UTC)
+            col_epoch = cdt.timestamp()
+        except ValueError:
+            pass
+    tz_clean = str(tz_name or "UTC")
+    sid_clean = str(sid or "")
+    return (
+        int(off_sec != 0 or tz_clean != "UTC"),
+        col_epoch,
+        0 if sid_clean.startswith("hlth.gen_") else 1,
+        off_sec,
+        day_str,
+        tz_clean,
+    )
+
+
+def _max_collected_at(a: datetime | str | None, b: datetime | str | None) -> datetime | None:
+    """Return the chronologically later collected_at as a datetime (or None)."""
+    best_dt: datetime | None = None
+    best_ep = float("-inf")
+    for val in (a, b):
+        if val is None:
+            continue
+        dt: datetime | None = None
+        if isinstance(val, datetime):
+            dt = val
+        elif isinstance(val, str) and val:
+            try:
+                dt = datetime.fromisoformat(val)
+            except ValueError:
+                continue
+        if dt is None:
+            continue
+        ep = (dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)).timestamp()
+        if best_dt is None or ep > best_ep:
+            best_dt = dt
+            best_ep = ep
+    return best_dt
 
 
 def _close_tracked_connections(
@@ -564,9 +633,11 @@ class Database(StorageMigrations, StorageQueries):
                     ph = ",".join("?" * len(part))
                     conn.execute(f"{sql_prefix} ({ph})", [*prefix_params, *part])
 
-            # Pre-inspect existing rows per day in one batched query across the chunk to:
-            # 1) Identify zero-calorie no-op days BEFORE cross-day deletion so no-op days never delete prior rows.
-            # 2) Delete cross-day PK collisions chunk-wide BEFORE computing step_only_preserved_cal & Step 1.
+            # Pre-inspect existing rows per day and any cross-day PK collisions in batched queries:
+            # 1) Identify zero-calorie no-op days across BOTH same-day and cross-day colliding rows.
+            # 2) For cross-day PK collisions, merge single-stream/partial payloads deterministically
+            #    (matching cloud_activity.py offset rank) instead of deleting the un-synced stream.
+            # 3) Record legacy pre-v1.1.0 daily_activity guards before reconciling any affected day.
             all_days = sorted(day_streams)
             existing_by_day: dict[str, list[tuple[Any, ...]]] = {d: [] for d in all_days}
             for k in range(0, len(all_days), del_chunk_size):
@@ -579,53 +650,240 @@ class Database(StorageMigrations, StorageQueries):
                 ):
                     existing_by_day[row[0]].append(row[1:])
 
+            all_incoming_target: dict[str, str] = {}
+            for day_str in all_days:
+                for r in samples_by_day.get(day_str, {}).values():
+                    all_incoming_target[r.id] = day_str
+            cross_by_id: dict[str, tuple[Any, ...]] = {}
+            if all_incoming_target:
+                incoming_ids = list(all_incoming_target)
+                for k in range(0, len(incoming_ids), del_chunk_size):
+                    part = incoming_ids[k : k + del_chunk_size]
+                    ph = ",".join("?" * len(part))
+                    for row in raw_cur.execute(
+                        f"SELECT id, date, timestamp, bucket_start, timezone, sid, collected_at, "
+                        f"steps, distance_m, active_kcal, calories_source "
+                        f"FROM activity_samples WHERE user_id = ? AND id IN ({ph})",
+                        [user_id, *part],
+                    ):
+                        if row[1] != all_incoming_target[row[0]]:
+                            cross_by_id[row[0]] = row
+
             noop_cal_days: set[str] = set()
             for day_str, (has_activity, has_calories) in day_streams.items():
                 if not has_activity and has_calories:
                     day_rows = list(samples_by_day.get(day_str, {}).values())
                     incoming_cal_total = sum(float(getattr(r, "active_kcal", 0.0) or 0.0) for r in day_rows)
                     existing_pos_cal = any(float(r[4] or 0.0) > 0.0 for r in existing_by_day[day_str])
-                    if incoming_cal_total == 0.0 and existing_pos_cal:
+                    cross_pos_cal = any(
+                        float(cross_by_id[r.id][9] or 0.0) > 0.0 for r in day_rows if r.id in cross_by_id
+                    )
+                    if incoming_cal_total == 0.0 and (existing_pos_cal or cross_pos_cal):
                         noop_cal_days.add(day_str)
+                        if not existing_by_day[day_str]:
+                            daily_unique.pop((user_id, f"mi_fitness_activity_{day_str}"), None)
 
-            # Collect and delete cross-day PK collisions across all non-noop days before Step 1.
-            displaced_dates: set[str] = set()
-            id_target_day: dict[str, str] = {}
+            # Collect every day that might be touched by cross-day merges/moves and capture
+            # legacy pre-v1.1.0 daily_activity rows (steps/distance with no backing step samples).
+            cross_candidate_days: set[str] = set()
             for day_str in all_days:
                 if day_str in noop_cal_days:
                     continue
                 for r in samples_by_day.get(day_str, {}).values():
-                    id_target_day[r.id] = day_str
-            if id_target_day:
-                all_new_ids = list(id_target_day)
-                stale_cross_ids: list[str] = []
-                for k in range(0, len(all_new_ids), del_chunk_size):
-                    part = all_new_ids[k : k + del_chunk_size]
-                    ph = ",".join("?" * len(part))
-                    for old_id, old_day in raw_cur.execute(
-                        f"SELECT id, date FROM activity_samples WHERE user_id = ? AND id IN ({ph})",
-                        [user_id, *part],
-                    ):
-                        if old_day != id_target_day[old_id]:
-                            stale_cross_ids.append(old_id)
-                            displaced_dates.add(old_day)
-                if stale_cross_ids:
-                    _delete_ids(stale_cross_ids)
-                    stale_set = set(stale_cross_ids)
-                    for old_day in displaced_dates:
+                    old = cross_by_id.get(r.id)
+                    if old is not None:
+                        cross_candidate_days.add(old[1])
+                        cross_candidate_days.add(day_str)
+
+            legacy_daily_guard: dict[str, tuple[int, int, float, float, bool, bool, float]] = {}
+            for cand_day in sorted(cross_candidate_days):
+                orig_daily = raw_cur.execute(
+                    "SELECT steps, steps_recorded, distance_m, active_kcal "
+                    "FROM daily_activity WHERE user_id = ? AND id = ?",
+                    (user_id, f"mi_fitness_activity_{cand_day}"),
+                ).fetchone()
+                if orig_daily is None:
+                    continue
+                orig_samp = raw_cur.execute(
+                    "SELECT COUNT(*), MAX(CASE WHEN steps IS NOT NULL THEN 1 ELSE 0 END), "
+                    "COALESCE(SUM(distance_m), 0.0), COALESCE(SUM(active_kcal), 0.0) "
+                    "FROM activity_samples WHERE user_id = ? AND date = ?",
+                    (user_id, cand_day),
+                ).fetchone()
+                orig_steps = int(orig_daily[0] or 0)
+                orig_rec = int(orig_daily[1]) if orig_daily[1] is not None else int(orig_steps > 0)
+                orig_dist = float(orig_daily[2] or 0.0)
+                orig_kcal = float(orig_daily[3] or 0.0)
+                has_step_samp = bool(orig_samp and orig_samp[1])
+                samp_dist = float(orig_samp[2] or 0.0) if orig_samp else 0.0
+                samp_kcal = float(orig_samp[3] or 0.0) if orig_samp else 0.0
+                legacy_steps = (orig_rec == 1 or orig_steps > 0) and not has_step_samp
+                legacy_dist = orig_dist > 0.0 and samp_dist == 0.0
+                if legacy_steps or legacy_dist:
+                    legacy_daily_guard[cand_day] = (
+                        orig_steps,
+                        orig_rec,
+                        orig_dist,
+                        orig_kcal,
+                        legacy_steps,
+                        legacy_dist,
+                        samp_kcal,
+                    )
+
+            # Resolve cross-day PK collisions by merging streams instead of blindly deleting old rows.
+            reconcile_days: set[str] = set()
+            stale_cross_ids: list[str] = []
+            in_place_updates: list[tuple[Any, ...]] = []
+            protected_ids_by_day: dict[str, set[str]] = {}
+            dropped_from_day: set[str] = set()
+            cross_preserved_cal_days: set[str] = set()
+
+            for day_str in all_days:
+                if day_str in noop_cal_days:
+                    continue
+                has_activity, has_calories = day_streams[day_str]
+                day_map = samples_by_day.get(day_str)
+                if not day_map:
+                    continue
+                has_steps_in_day = any(getattr(r, "steps", None) is not None for r in day_map.values())
+                is_full_authoritative = has_activity and has_calories and has_steps_in_day
+
+                for (uid_k, rid), r in list(day_map.items()):
+                    old = cross_by_id.get(rid)
+                    if old is None:
+                        continue
+                    (
+                        _old_id,
+                        old_day,
+                        old_ts,
+                        _old_bucket,
+                        old_tz,
+                        old_sid,
+                        old_col,
+                        old_steps,
+                        old_dist_raw,
+                        old_kcal_raw,
+                        old_csrc_raw,
+                    ) = old
+                    old_dist = float(old_dist_raw or 0.0)
+                    old_kcal = float(old_kcal_raw or 0.0)
+                    old_csrc = str(old_csrc_raw or "none")
+                    old_sid_s = str(old_sid or "")
+
+                    if is_full_authoritative:
+                        stale_cross_ids.append(rid)
+                        reconcile_days.add(old_day)
+                        continue
+
+                    inc_rank = _activity_placement_rank(
+                        getattr(r, "timestamp", None),
+                        str(getattr(r, "timezone", "UTC") or "UTC"),
+                        getattr(r, "collected_at", None),
+                        str(getattr(r, "sid", "") or ""),
+                        day_str,
+                    )
+                    old_rank = _activity_placement_rank(old_ts, str(old_tz or "UTC"), old_col, old_sid_s, old_day)
+                    incoming_wins = inc_rank >= old_rank
+
+                    new_steps = getattr(r, "steps", None)
+                    new_dist = float(getattr(r, "distance_m", 0.0) or 0.0)
+                    new_kcal = float(getattr(r, "active_kcal", 0.0) or 0.0)
+                    new_csrc = str(getattr(r, "calories_source", "none") or "none")
+                    new_sid_s = str(getattr(r, "sid", "") or "")
+                    merged_col = _max_collected_at(getattr(r, "collected_at", None), old_col)
+
+                    if not has_activity and has_calories:
+                        m_steps = old_steps
+                        m_dist = old_dist
+                        m_sid = (old_sid_s or new_sid_s) if (old_steps is not None or old_dist > 0.0) else (new_sid_s or old_sid_s)
+                        m_kcal = new_kcal
+                        m_csrc = new_csrc
+                    elif has_activity and not has_steps_in_day:
+                        m_steps = old_steps
+                        m_dist = new_dist if new_dist > 0.0 else old_dist
+                        m_sid = (old_sid_s or new_sid_s) if old_steps is not None else (new_sid_s or old_sid_s)
+                        if not has_calories:
+                            if (old_csrc == "calories" and old_kcal > 0.0) or (new_kcal == 0.0 and old_kcal > 0.0):
+                                m_kcal, m_csrc = old_kcal, old_csrc
+                            else:
+                                m_kcal, m_csrc = new_kcal, new_csrc
+                        elif new_kcal == 0.0 and new_dist == 0.0 and old_kcal > 0.0:
+                            m_kcal, m_csrc = old_kcal, old_csrc
+                        else:
+                            m_kcal, m_csrc = new_kcal, new_csrc
+                    else:
+                        m_steps = new_steps
+                        m_dist = new_dist
+                        m_sid = new_sid_s or old_sid_s
+                        if old_csrc == "calories" and old_kcal > 0.0:
+                            m_kcal, m_csrc = old_kcal, "calories"
+                        else:
+                            m_kcal, m_csrc = new_kcal, new_csrc
+
+                    reconcile_days.add(old_day)
+                    reconcile_days.add(day_str)
+
+                    if incoming_wins:
+                        stale_cross_ids.append(rid)
+                        day_map[(uid_k, rid)] = r.model_copy(
+                            update={
+                                "steps": m_steps,
+                                "distance_m": m_dist,
+                                "active_kcal": m_kcal,
+                                "calories_source": m_csrc,
+                                "sid": m_sid,
+                                "collected_at": merged_col,
+                            }
+                        )
+                        if has_activity and not has_calories and m_csrc == "calories" and m_kcal > 0.0:
+                            cross_preserved_cal_days.add(day_str)
+                    else:
+                        merged_col_iso = merged_col.isoformat() if isinstance(merged_col, datetime) else merged_col
+                        in_place_updates.append(
+                            (m_steps, m_dist, m_kcal, m_csrc, m_sid, merged_col_iso, user_id, rid)
+                        )
+                        protected_ids_by_day.setdefault(old_day, set()).add(rid)
+                        dropped_from_day.add(day_str)
+                        del day_map[(uid_k, rid)]
                         if old_day in existing_by_day:
-                            existing_by_day[old_day] = [r for r in existing_by_day[old_day] if r[0] not in stale_set]
+                            existing_by_day[old_day] = [
+                                (rid, m_csrc, m_steps, m_dist, m_kcal) if row[0] == rid else row
+                                for row in existing_by_day[old_day]
+                            ]
+
+            if stale_cross_ids:
+                _delete_ids(stale_cross_ids)
+                stale_set = set(stale_cross_ids)
+                for old_day in reconcile_days:
+                    if old_day in existing_by_day:
+                        existing_by_day[old_day] = [r for r in existing_by_day[old_day] if r[0] not in stale_set]
+            if in_place_updates:
+                conn.executemany(
+                    "UPDATE activity_samples SET steps = ?, distance_m = ?, active_kcal = ?, "
+                    "calories_source = ?, sid = ?, collected_at = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE user_id = ? AND id = ?",
+                    in_place_updates,
+                )
+            for day_str in dropped_from_day:
+                if not samples_by_day.get(day_str):
+                    daily_unique.pop((user_id, f"mi_fitness_activity_{day_str}"), None)
 
             # Pre-compute existing positive standalone calories for step-only days AFTER cross-day
-            # cleanup so Step 1 writes the exact reconciled active_kcal in one pass (zero no-op churn).
+            # cleanup/merge so Step 1 writes the exact reconciled active_kcal in one pass (zero no-op churn).
             step_only_preserved_cal: dict[str, float] = {}
             for day_str, (has_activity, has_calories) in day_streams.items():
                 if has_activity and not has_calories:
                     ex_rows = existing_by_day[day_str]
-                    if any(r[1] == "calories" and float(r[4] or 0.0) > 0.0 for r in ex_rows):
-                        step_only_preserved_cal[day_str] = round(
-                            sum(float(r[4] or 0.0) for r in ex_rows if r[1] == "calories"), 2
-                        )
+                    ex_has_cal = any(r[1] == "calories" and float(r[4] or 0.0) > 0.0 for r in ex_rows)
+                    inc_rows = list(samples_by_day.get(day_str, {}).values())
+                    inc_cal_sum = sum(
+                        float(getattr(r, "active_kcal", 0.0) or 0.0)
+                        for r in inc_rows
+                        if getattr(r, "calories_source", None) == "calories"
+                    )
+                    if ex_has_cal or day_str in cross_preserved_cal_days or inc_cal_sum > 0.0:
+                        ex_cal_sum = sum(float(r[4] or 0.0) for r in ex_rows if r[1] == "calories")
+                        step_only_preserved_cal[day_str] = round(ex_cal_sum + inc_cal_sum, 2)
             if step_only_preserved_cal:
                 for key, rec in list(daily_unique.items()):
                     d_str = getattr(rec, "date", None)
@@ -712,14 +970,18 @@ class Database(StorageMigrations, StorageQueries):
                 "date = excluded.date, timestamp = excluded.timestamp, "
                 "steps = excluded.steps, distance_m = excluded.distance_m, sid = excluded.sid, "
                 "bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
-                "active_kcal = CASE WHEN calories_source = 'calories' THEN active_kcal ELSE 0.0 END, "
-                "calories_source = CASE WHEN calories_source = 'calories' THEN 'calories' ELSE 'none' END, "
+                "active_kcal = CASE WHEN excluded.calories_source = 'calories' AND excluded.active_kcal > 0 "
+                "THEN excluded.active_kcal WHEN calories_source = 'calories' THEN active_kcal ELSE 0.0 END, "
+                "calories_source = CASE WHEN excluded.calories_source = 'calories' AND excluded.active_kcal > 0 "
+                "THEN 'calories' WHEN calories_source = 'calories' THEN 'calories' ELSE 'none' END, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
                 "WHERE (date, timestamp, steps, distance_m, sid, bucket_start, timezone, active_kcal, calories_source, collected_at) IS NOT "
                 "(excluded.date, excluded.timestamp, excluded.steps, excluded.distance_m, excluded.sid, "
                 "excluded.bucket_start, excluded.timezone, "
-                "CASE WHEN calories_source = 'calories' THEN active_kcal ELSE 0.0 END, "
-                f"CASE WHEN calories_source = 'calories' THEN 'calories' ELSE 'none' END, {collected_expr})"
+                "CASE WHEN excluded.calories_source = 'calories' AND excluded.active_kcal > 0 "
+                "THEN excluded.active_kcal WHEN calories_source = 'calories' THEN active_kcal ELSE 0.0 END, "
+                "CASE WHEN excluded.calories_source = 'calories' AND excluded.active_kcal > 0 "
+                f"THEN 'calories' WHEN calories_source = 'calories' THEN 'calories' ELSE 'none' END, {collected_expr})"
             )
             dist_replace_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
@@ -755,7 +1017,9 @@ class Database(StorageMigrations, StorageQueries):
                 if day_str in noop_cal_days:
                     continue
                 day_rows = list(samples_by_day.get(day_str, {}).values())
-                new_id_set = {r.id for r in day_rows}
+                if not day_rows and day_str in dropped_from_day:
+                    continue
+                new_id_set = {r.id for r in day_rows} | protected_ids_by_day.get(day_str, set())
                 existing_rows = existing_by_day[day_str]
                 has_steps_in_day = any(getattr(r, "steps", None) is not None for r in day_rows)
                 has_existing_steps = any(row[2] is not None for row in existing_rows)
@@ -830,8 +1094,9 @@ class Database(StorageMigrations, StorageQueries):
                             stripped = []
                             for r in day_rows:
                                 vals = list(encode_sample(r))
-                                vals[kcal_idx] = 0.0
-                                vals[csrc_idx] = "none"
+                                if not (vals[csrc_idx] == "calories" and float(vals[kcal_idx] or 0.0) > 0.0):
+                                    vals[kcal_idx] = 0.0
+                                    vals[csrc_idx] = "none"
                                 stripped.append(tuple(vals))
                             suffix = dist_preserve_cal_suffix if has_pos_dist else nodist_preserve_cal_suffix
                             _exec_multi_conflict(stripped, suffix)
@@ -880,8 +1145,9 @@ class Database(StorageMigrations, StorageQueries):
                             stripped = []
                             for r in day_rows:
                                 vals = list(encode_sample(r))
-                                vals[kcal_idx] = 0.0
-                                vals[csrc_idx] = "none"
+                                if not (vals[csrc_idx] == "calories" and float(vals[kcal_idx] or 0.0) > 0.0):
+                                    vals[kcal_idx] = 0.0
+                                    vals[csrc_idx] = "none"
                                 stripped.append(tuple(vals))
                             _exec_multi_conflict(stripped, step_preserve_cal_suffix)
                         sum_kcal = raw_cur.execute(
@@ -919,27 +1185,47 @@ class Database(StorageMigrations, StorageQueries):
                     if day_rows:
                         _exec_multi_conflict([encode_sample(r) for r in day_rows], cal_merge_suffix)
 
-            # Reconcile every day that lost a sample row to cross-day PK movement (unless both streams
-            # fully replaced that day in the current chunk).
-            for old_day in sorted(displaced_dates - fully_replaced_days):
+            # Reconcile every day affected by cross-day PK movement/merge (unless both streams
+            # fully replaced that day in the current chunk), preserving legacy pre-v1.1.0 daily rows.
+            for affected_day in sorted(reconcile_days - fully_replaced_days):
                 rem = raw_cur.execute(
                     "SELECT COUNT(*), COALESCE(SUM(steps), 0), "
                     "MAX(CASE WHEN steps IS NOT NULL THEN 1 ELSE 0 END), "
                     "ROUND(COALESCE(SUM(distance_m), 0.0), 2), "
                     "ROUND(COALESCE(SUM(active_kcal), 0.0), 2) "
                     "FROM activity_samples WHERE user_id = ? AND date = ?",
-                    (user_id, old_day),
+                    (user_id, affected_day),
                 ).fetchone()
-                if rem and rem[0] > 0:
+                guard = legacy_daily_guard.get(affected_day)
+                if guard is not None:
+                    orig_steps, orig_rec, orig_dist, orig_kcal, legacy_steps, legacy_dist, orig_samp_kcal = guard
+                    rem_cnt = int(rem[0] or 0) if rem else 0
+                    rem_has_step = bool(rem and rem[2])
+                    rem_dist = float(rem[3] or 0.0) if rem else 0.0
+                    rem_kcal = float(rem[4] or 0.0) if rem else 0.0
+                    final_steps = int(rem[1]) if rem_has_step else (orig_steps if legacy_steps else 0)
+                    final_rec = 1 if (rem_has_step or legacy_steps and orig_rec) else 0
+                    final_dist = rem_dist if (rem_dist > 0.0 or not legacy_dist) else orig_dist
+                    final_kcal = (
+                        rem_kcal
+                        if rem_cnt > 0
+                        else (orig_kcal if orig_kcal > orig_samp_kcal else 0.0)
+                    )
                     conn.execute(
                         "UPDATE daily_activity SET steps = ?, steps_recorded = ?, distance_m = ?, active_kcal = ?, "
                         "updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?",
-                        (int(rem[1]), int(rem[2] or 0), float(rem[3]), float(rem[4]), user_id, f"mi_fitness_activity_{old_day}"),
+                        (final_steps, final_rec, final_dist, final_kcal, user_id, f"mi_fitness_activity_{affected_day}"),
+                    )
+                elif rem and rem[0] > 0:
+                    conn.execute(
+                        "UPDATE daily_activity SET steps = ?, steps_recorded = ?, distance_m = ?, active_kcal = ?, "
+                        "updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?",
+                        (int(rem[1]), int(rem[2] or 0), float(rem[3]), float(rem[4]), user_id, f"mi_fitness_activity_{affected_day}"),
                     )
                 else:
                     conn.execute(
                         "DELETE FROM daily_activity WHERE user_id = ? AND id = ?",
-                        (user_id, f"mi_fitness_activity_{old_day}"),
+                        (user_id, f"mi_fitness_activity_{affected_day}"),
                     )
 
             if last_record_ts is not None or completed is not None:

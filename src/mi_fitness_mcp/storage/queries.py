@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import sqlite3
 import threading
 from collections.abc import Iterator, Sequence
@@ -30,9 +31,11 @@ def csv_cell(value: Any) -> Any:
     return value
 
 
-def _csv_text(value: str | None) -> str:
+def _csv_text(value: Any) -> str:
     if value is None:
         return ""
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        value = bytes(value).decode("utf-8", errors="replace")
     text = str(csv_cell(value))
     if '"' in text or "," in text or "\n" in text or "\r" in text:
         return '"' + text.replace('"', '""') + '"'
@@ -42,7 +45,7 @@ def _csv_text(value: str | None) -> str:
 def _csv_col_sql(col: str, *, is_numeric: bool) -> str:
     """Pure-SQLite C fast path for safe ASCII text & numbers; falls back to csv_text() on any edge case."""
     if is_numeric:
-        return f"CASE WHEN typeof({col})='text' THEN csv_text({col}) ELSE coalesce({col},'') END"
+        return f"CASE WHEN typeof({col}) IN ('text','blob') THEN csv_text({col}) ELSE coalesce({col},'') END"
     return (
         f"CASE WHEN typeof({col})='text' "
         f"AND substr({col},1,1) GLOB '[0-9A-Za-z_]' "
@@ -50,6 +53,13 @@ def _csv_col_sql(col: str, *, is_numeric: bool) -> str:
         f"AND instr({col},char(10))=0 AND instr({col},char(13))=0 "
         f"THEN {col} ELSE csv_text({col}) END"
     )
+
+
+def _round_half_up_2(value: float) -> float:
+    """Match SQLite ROUND(x, 2) half-away-from-zero semantics for hourly folding."""
+    if not math.isfinite(value) or value.is_integer():
+        return float(value)
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
 
 
 def _normalize_hour_bucket(bucket_start: str) -> str:
@@ -909,8 +919,8 @@ class StorageQueries:
                     "bucket_start": hb,
                     "date": day_str,
                     "steps": acc[0],
-                    "distance_m": round(acc[1], 2),
-                    "active_kcal": round(acc[2], 2),
+                    "distance_m": _round_half_up_2(acc[1]),
+                    "active_kcal": _round_half_up_2(acc[2]),
                     "sample_minutes": acc[3],
                 }
                 out_list.append((item, (day_str, ep, hb)))
@@ -1025,7 +1035,7 @@ class StorageQueries:
                         "SELECT date, bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
                         "ROUND(SUM(distance_m), 2), ROUND(SUM(active_kcal), 2), COUNT(*), MAX(sid) "
                         "FROM activity_samples WHERE user_id = ? AND date >= ? AND date <= ? "
-                        "GROUP BY date, bucket_start",
+                        "GROUP BY date, bucket_start ORDER BY date ASC, bucket_start ASC",
                         (user_id, start_date, end_date),
                     )
                     items = []
@@ -1062,7 +1072,7 @@ class StorageQueries:
                         "SELECT date, bucket_start, CASE WHEN COUNT(steps) > 0 THEN SUM(steps) END, "
                         "SUM(distance_m), SUM(active_kcal), COUNT(*) "
                         "FROM activity_samples WHERE user_id = ? AND date >= ? AND date <= ? "
-                        "GROUP BY date, bucket_start",
+                        "GROUP BY date, bucket_start ORDER BY date ASC, bucket_start ASC",
                         (user_id, start_date, end_date),
                     )
                     items = []
