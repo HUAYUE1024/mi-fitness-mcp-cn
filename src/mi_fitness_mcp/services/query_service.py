@@ -647,19 +647,25 @@ class QueryService:
             else None
         )
 
-        total_cache_key = make_cache_key(
-            "query",
-            self.user_id,
-            self._cache_version(),
-            "activity_intraday_total",
-            {"s": start_date, "e": end_date, "g": granularity},
-        )
         total_ttl = ttl_for_date_range(end_date)
 
         def _compute() -> dict[str, Any]:
+            token_fn = getattr(self.db, "cache_token", None)
+            token_before = token_fn() if token_fn is not None else None
+            total_cache_key = (
+                make_cache_key(
+                    "query",
+                    self.user_id,
+                    f"{token_before[0]}.{token_before[1]}",
+                    "activity_intraday_total",
+                    {"s": start_date, "e": end_date, "g": granularity},
+                )
+                if token_before is not None
+                else None
+            )
             cached_total_hit = False
             cached_total: int | None = None
-            if after is not None and not force_refresh:
+            if after is not None and not force_refresh and total_cache_key is not None:
                 cached_total_hit, cached_total = self._cache.get(total_cache_key, copy=False)
             page = self.db.activity_samples_page(
                 self.user_id,
@@ -668,14 +674,19 @@ class QueryService:
                 granularity=granularity,
                 limit=effective_limit,
                 after=after,
-                include_total=not cached_total_hit,
+                include_total=True,
+                cached_total=cached_total if cached_total_hit else None,
+                expected_cache_token=token_before if cached_total_hit else None,
             )
-            if cached_total_hit:
-                total_available = cached_total
-            else:
-                total_available = page.get("total_available")
-                if total_available is not None:
-                    self._cache.set(total_cache_key, total_available, total_ttl, copy=False)
+            total_available = page.get("total_available")
+            if (
+                total_available is not None
+                and total_cache_key is not None
+                and not cached_total_hit
+                and token_fn is not None
+                and token_fn() == token_before
+            ):
+                self._cache.set(total_cache_key, total_available, total_ttl, copy=False)
             next_key = page["next_key"]
             next_cursor = (
                 encode_activity_cursor(granularity, next_key[0], next_key[1], next_key[2], scope=scope)

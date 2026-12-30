@@ -833,6 +833,8 @@ class StorageQueries:
         limit: int | None = None,
         after: tuple[str, int, str] | None = None,
         include_total: bool = False,
+        cached_total: int | None = None,
+        expected_cache_token: tuple[int, int] | None = None,
     ) -> dict[str, Any]:
         """Bounded, DST-chronological, rowid-independent intraday activity query.
 
@@ -1130,6 +1132,13 @@ class StorageQueries:
             if include_total:
                 if after is None and not has_more and target != 0:
                     out["total_available"] = len(items)
+                elif (
+                    cached_total is not None
+                    and expected_cache_token is not None
+                    and hasattr(self, "cache_token")
+                    and self.cache_token() == expected_cache_token
+                ):
+                    out["total_available"] = cached_total
                 else:
                     out["total_available"] = _count_total(conn)
             return out
