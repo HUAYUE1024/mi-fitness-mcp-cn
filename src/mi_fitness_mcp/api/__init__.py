@@ -47,9 +47,9 @@ from mi_fitness_mcp.security import (
     public_origin_from_env,
 )
 from mi_fitness_mcp.services.query_service import SERIES_METRICS
-from mi_fitness_mcp.storage import SCHEMA_VERSION
+from mi_fitness_mcp.storage import SCHEMA_VERSION, DatabaseNotReadyError
 
-from . import _auth, _queries, _sync
+from . import _auth, _context, _queries, _sync
 from ._context import _gate, _trusted_tls_proxy, _wants_html, lifespan
 
 PACKAGE_DIR = Path(__file__).resolve().parent.parent
@@ -600,6 +600,16 @@ async def _value_error(_: Request, exc: ValueError) -> JSONResponse:
     return JSONResponse({"detail": str(exc)}, status_code=400)
 
 
+@app.exception_handler(TimeoutError)
+async def _timeout_error(_: Request, exc: TimeoutError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc) or "Query timed out"}, status_code=504)
+
+
+@app.exception_handler(DatabaseNotReadyError)
+async def _db_not_ready_error(_: Request, exc: DatabaseNotReadyError) -> JSONResponse:
+    return JSONResponse({"detail": str(exc)}, status_code=503)
+
+
 @app.exception_handler(RequestValidationError)
 async def _validation_error(_: Request, exc: RequestValidationError) -> JSONResponse:
     # Strip raw `input` and `ctx` so failed auth requests never reflect plaintext passwords/passTokens.
@@ -653,8 +663,11 @@ async def healthz() -> dict[str, str]:
 
 
 @app.get("/api/info")
-def api_info(response: Response) -> dict[str, Any]:
+def api_info(request: Request, response: Response) -> dict[str, Any]:
     """服务元数据（与 JSON 访问 / 一致）。"""
+    key_row = getattr(request.state, "_api_key_row", None)
+    if key_row is not None and not _context.parse_key_scopes(key_row.get("scopes")):
+        raise HTTPException(status_code=403, detail="API key lacks required scope")
     return _service_info(response)
 
 

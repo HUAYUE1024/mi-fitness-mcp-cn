@@ -275,7 +275,9 @@ async def get_metric_series(
     contexts.require_key_scopes(request, f"read:{SERIES_METRICS[metric][0]}", allow_read_all=True)
 
     def compute(qs: AnalyticsService) -> dict:
-        series, evidence = qs.get_metric_series_with_evidence(metric, start_date, end_date, granularity, aggregation)
+        series, evidence = qs.get_metric_series_with_evidence(
+            metric, start_date, end_date, granularity, aggregation
+        )
         return {**_listing(series), "evidence": {metric: evidence}}
 
     return await _cached_json(
@@ -632,7 +634,7 @@ async def get_annual_report_html(
     ttl = ttl_for_date_range(end_date)
     cache_obj = _response_cache(request)
 
-    def _compute_report() -> dict[str, Any]:
+    def _compute_report() -> tuple[dict[str, Any], bool]:
         qs_db = getattr(qs, "db", None)
         deadline_ctx = (
             qs_db.query_deadline(30.0)
@@ -640,18 +642,23 @@ async def get_annual_report_html(
             else nullcontext()
         )
         with deadline_ctx:
-            return build_annual_report(
+            built = build_annual_report(
                 qs,
                 year=year,
                 step_goal=step_goal,
                 theme="moonlight",
                 source="demo" if is_demo else "local",
             )
+        stale_write = hasattr(qs, "_cache_version") and qs._cache_version(unpinned=True) != qs_ver
+        return built, stale_write
 
-    async def _produce_report() -> dict[str, Any]:
-        return await anyio.to_thread.run_sync(_compute_report)
-
-    report = await cache_obj.get_or_set_async(cache_key, _produce_report, ttl)
+    hit, cached_report = cache_obj.get(cache_key, copy=False)
+    if hit and isinstance(cached_report, dict):
+        report = cached_report
+    else:
+        report, stale_write = await anyio.to_thread.run_sync(_compute_report)
+        if not stale_write:
+            cache_obj.set(cache_key, report, ttl, copy=False)
     resolved_year = int(report["year"])
     want_gz = _accepts_gzip(request)
 

@@ -31,14 +31,19 @@ function stageSums(stages) {
 }
 
 function nightDetailMarkup(sel) {
-  const hasStages = Boolean(sel.stages?.length);
-  const { sums, present } = stageSums(sel.stages);
+  const usableStages = sel.stage_mismatch ? [] : (sel.stages || []);
+  const hasStages = usableStages.length > 0;
+  const { sums, present } = stageSums(usableStages);
   const stageList = STAGE_KEYS.filter((k) => present[k]);
   const label = typeLabel(sel);
   const heading = sleepTypeOf(sel) === 'unknown' ? `${weekday(nightDate(sel))}醒来的睡眠（分类未知）` : `${weekday(nightDate(sel))}醒来的${label}`;
+  const emptyTitle = sel.stage_mismatch ? '这一晚分期与总时长不一致' : '这一晚没有分期数据';
+  const emptySub = sel.stage_mismatch
+    ? '已隐藏异常分期，仅展示净睡与清醒时长，不计入分期占比。'
+    : '仅计净睡与清醒时长，不推算深睡或浅睡。';
   return html`
     <div class="card-head"><div><h2>${heading}</h2><p>${sel.start_at.slice(5, 10).replace('-', '/')} ${hm(sel.start_at)} 至 ${hm(sel.end_at)}，总跨度 ${duration(sel.duration_minutes)}</p></div>${sel.sleep_score != null ? html`<span class="chip chip-accent">评分 ${sel.sleep_score}</span>` : html`<span class="chip">${label}</span>`}</div>
-    <div id="c-hyp" class="chart">${hasStages ? '' : empty('这一晚没有分期数据', '仅计净睡与清醒时长，不推算深睡或浅睡。', 'moon')}</div>
+    <div id="c-hyp" class="chart">${hasStages ? '' : empty(emptyTitle, emptySub, 'moon')}</div>
     ${stageList.length ? html`<ul class="legend" style="margin-top:16px">${stageList.map((k) =>
       html`<li><i style="background:${raw(COLORS[k])}"></i>${NAMES[k]} <b>${duration(sums[k])}</b></li>`
     )}</ul>` : html`<div class="meta-strip" style="margin-top:12px"><i class="meta-dot" style="--c:var(--c-sleep)" aria-hidden="true"></i><span>净睡 ${duration(sel.time_asleep_minutes)} · 清醒 ${duration(sel.time_awake_minutes)}</span></div>`}`;
@@ -46,11 +51,11 @@ function nightDetailMarkup(sel) {
 
 function renderNightRow(n) {
   let stagesCell;
-  if (n.stages?.length) {
+  if (!n.stage_mismatch && n.stages?.length) {
     const { sums } = stageSums(n.stages);
     stagesCell = raw(stack(STAGE_KEYS.map((k) => ({ label: NAMES[k], value: sums[k], color: COLORS[k] }))));
   } else {
-    stagesCell = html`<span class="sleep-unclassified">仅时长 · 无分期</span>`;
+    stagesCell = html`<span class="sleep-unclassified">${n.stage_mismatch ? '分期异常 · 已忽略' : '仅时长 · 无分期'}</span>`;
   }
   return html`<tr data-night="${n.sleep_id}" tabindex="0" ${n.sleep_id === ui.selected ? raw('aria-selected="true"') : ''}>
     <td class="num">${nightDate(n)} <span class="weekday-tag">${weekday(nightDate(n))}</span></td>
@@ -82,7 +87,7 @@ export default {
     }
     destroyChartsIn(panel);
     panel.innerHTML = String(nightDetailMarkup(sel));
-    if (sel.stages?.length) hypnogram(panel.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
+    if (!sel.stage_mismatch && sel.stages?.length) hypnogram(panel.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
     root.querySelectorAll?.('[data-night]').forEach((tr) => {
       if (tr.dataset.night === sel.sleep_id) tr.setAttribute('aria-selected', 'true');
       else tr.removeAttribute('aria-selected');
@@ -219,6 +224,6 @@ export default {
       type: 'bar', color: 'var(--c-sleep)', ref: 480, height: 240, label: '每日全天睡眠时长', fmt: (v) => duration(v),
       dailyRange: (hasTotalDaily || hasMainDaily) ? { start, end } : null,
     });
-    if (sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
+    if (!sel.stage_mismatch && sel.stages?.length) hypnogram(root.querySelector('#c-hyp'), sel.stages, COLORS, sel.start_at);
   },
 };

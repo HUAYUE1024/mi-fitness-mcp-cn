@@ -14,7 +14,7 @@ const CHARTS = {
   spo2: ['spo2'], stress: ['stress'],
 };
 const JOB_KEY = 'mi_fitness_sync_job';
-const ui = { picked: new Set(TYPES.map((t) => t[0])), avail: TYPES.map((t) => t[0]), full: false, start: '', end: '', job: null, timer: null, abort: null, key: null, seq: 0 };
+const ui = { picked: new Set(TYPES.map((t) => t[0])), avail: TYPES.map((t) => t[0]), full: false, start: '', end: '', job: null, timer: null, abort: null, key: null, userId: null, seq: 0 };
 const running = (job) => ['queued', 'running'].includes(job?.status);
 const readJobId = () => {
   try { return sessionStorage.getItem(JOB_KEY) || ''; } catch { return ''; }
@@ -229,6 +229,12 @@ export default {
     const [st, cov] = await Promise.all([statusPromise, get('/api/coverage')]);
     if (!root.isConnected || seq !== ui.seq || key !== getKey()) return;
     const s = st.data || {}, c = cov.ok ? cov.data : [];
+    const activeUserId = st.ok ? (s.user_id || null) : null;
+    if (ui.userId !== null && activeUserId !== ui.userId) {
+      ui.job = null;
+      saveJobId('');
+    }
+    ui.userId = activeUserId;
     if (s.timezone) setReportingZone(s.timezone);
     const demo = s.mode === 'demo';
     const needsSetup = !demo && (st.status === 401 || st.status === 403 || s.mode === 'not_configured');

@@ -166,7 +166,7 @@ async function paintStatus() {
     const sess = sessRes?.ok ? sessRes.raw : null;
     if (sess?.unlocked && sess?.stale_api_key && getKey()) {
       setKey('');
-      return;
+      return paintStatus();
     }
     if (sess?.can_unlock && !sess?.unlocked && routeId() !== 'access') {
       if (booted) {

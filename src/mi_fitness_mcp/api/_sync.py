@@ -63,6 +63,8 @@ async def get_status(request: Request, deep: bool = False) -> dict:
     narrow_key = False
     if key_row is not None:
         scopes = contexts.parse_key_scopes(key_row.get("scopes"))
+        if not scopes:
+            raise HTTPException(status_code=403, detail="API key lacks required scope")
         narrow_key = "read" not in scopes and "sync" not in scopes
     with state.context_lock:
         syncing = bool(

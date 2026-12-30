@@ -38,6 +38,8 @@ function completeDirectLogin(root, { userId, region }, view) {
   setLoginNotice(root, null);
   setQrNotice(root, null);
   state.firstSync = { step: 'range', userId };
+  state.statusAt = 0;
+  try { sessionStorage.removeItem('mi_fitness_sync_job'); } catch { /* ignore */ }
   state.status = {
     ...(state.status || {}),
     mode: 'mi_fitness_cloud',
@@ -238,6 +240,8 @@ export default {
       if (!result.ok) return toast(result.error, 'error', '锁定失败');
       state.firstSync = null;
       state.status = null;
+      state.statusAt = 0;
+      try { sessionStorage.removeItem('mi_fitness_sync_job'); } catch { /* ignore */ }
       notifyAuthChanged();
       toast('已锁定当前浏览器的本机仪表盘会话', 'info');
       await this.load(root);
