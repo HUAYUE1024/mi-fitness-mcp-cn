@@ -453,20 +453,27 @@ class MiFitnessCloudAdapter(
                 try:
                     sig = inspect.signature(callback)
                 except (TypeError, ValueError):
-                    return callback(user_id, new_token)
-                params = sig.parameters
-                if "expected_old_token" in params or any(
-                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
-                ):
-                    return callback(user_id, new_token, expected_old_token=old_token)
-                return callback(user_id, new_token)
+                    res = callback(user_id, new_token)
+                else:
+                    params = sig.parameters
+                    if "expected_old_token" in params or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                    ):
+                        res = callback(user_id, new_token, expected_old_token=old_token)
+                    else:
+                        res = callback(user_id, new_token)
+                if res is False:
+                    self.last_token_persist_error = "TokenPersistenceFailed"
+                else:
+                    # Update CAS cursor inside the worker thread so timeout/cancellation of the
+                    # awaiting coroutine never leaves _persisted_token behind the committed vault.
+                    self._persisted_token = new_token
+                    self.last_token_persist_error = None
+                return res
 
-            persisted = await asyncio.to_thread(_invoke)
-            if persisted is False:
-                self.last_token_persist_error = "TokenPersistenceFailed"
-                return
-            self._persisted_token = new_token
-            self.last_token_persist_error = None
+            await asyncio.shield(asyncio.to_thread(_invoke))
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:
             self.last_token_persist_error = type(exc).__name__
             logger.warning("Failed to persist rotated passToken (%s)", type(exc).__name__)
@@ -508,7 +515,17 @@ class MiFitnessCloudAdapter(
                 if type(uid) not in (str, int) or str(uid) != user_id:
                     raise RuntimeError("Xiaomi login identity mismatch")
                 new_token = payload["passToken"]
-                new_security = base64.b64decode(payload["ssecurity"])
+                raw_security = payload["ssecurity"]
+                if (
+                    not isinstance(new_token, str)
+                    or not new_token.strip()
+                    or not isinstance(raw_security, str)
+                    or not raw_security.strip()
+                ):
+                    raise KeyError("passToken/ssecurity")
+                new_security = base64.b64decode(raw_security)
+                if not new_security:
+                    raise KeyError("ssecurity")
                 redirect = await client.get(xiaomi_https_url(payload["location"]))
                 self._capture_http_cooldown(redirect)
                 redirect.raise_for_status()
@@ -517,7 +534,7 @@ class MiFitnessCloudAdapter(
                     for value in redirect.headers.get_list("set-cookie")
                     if value.split(";", 1)[0].strip()
                 ]
-                if not new_token or not new_security or not cookie_parts:
+                if not cookie_parts:
                     raise RuntimeError("Xiaomi login returned incomplete session credentials")
                 previous = None
                 old_token = self._persisted_token if self._persisted_token is not None else pass_token
@@ -683,11 +700,12 @@ class MiFitnessCloudAdapter(
                         raise IncompletePageError("Upstream response is not a valid payload") from exc
                 if not isinstance(body, dict) or "code" not in body:
                     raise IncompletePageError("Upstream response has no status envelope")
-                if body.get("code") != 0:
+                body_code = body.get("code")
+                if isinstance(body_code, bool) or body_code != 0:
                     message = str(body.get("message", "unknown mi fitness error"))
-                    if _is_authentication_error(body.get("code"), message):
+                    if _is_authentication_error(body_code, message):
                         raise MiFitnessAuthenticationError("Mi Fitness authentication failed")
-                    if _is_rate_limit_error(body.get("code"), message):
+                    if _is_rate_limit_error(body_code, message):
                         raise MiFitnessRateLimitError("Mi Fitness rate limit reached")
                     raise RuntimeError("Mi Fitness rejected the request")
                 res = body.get("result")
@@ -756,6 +774,13 @@ class MiFitnessCloudAdapter(
                 await asyncio.sleep(min(4.0, 0.5 * (2**attempt)) + random.random() * 0.1)
         if isinstance(last_error, (MiFitnessAuthenticationError, IncompletePageError, MiFitnessRateLimitError)):
             raise last_error
+        if isinstance(last_error, httpx.HTTPStatusError):
+            status = last_error.response.status_code
+            if status in (401, 403):
+                raise MiFitnessAuthenticationError(f"Mi Fitness authentication failed: HTTP {status}") from None
+            if status == 429 or (status == 503 and "Retry-After" in last_error.response.headers):
+                ra = _parse_retry_after(last_error.response.headers.get("Retry-After"))
+                raise MiFitnessRateLimitError(f"Mi Fitness rate limit reached: HTTP {status}", retry_after=ra) from None
         raise RuntimeError(f"Mi Fitness request failed: {_connection_error(last_error)}") from None
 
     @staticmethod

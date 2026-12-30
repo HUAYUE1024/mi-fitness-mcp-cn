@@ -369,6 +369,12 @@ class TTLCache:
                     key, result, ttl_seconds, copy=should_copy,
                     expected_epoch=start_epoch, bump_epoch=True,
                 )
+            else:
+                with self._lock:
+                    if self._epoch_for_locked(key) == start_epoch:
+                        self._drop(key)
+                        self._bump_key_epoch_locked(key)
+                        self._detach_inflight_locked(key=key)
             return result
 
         import asyncio

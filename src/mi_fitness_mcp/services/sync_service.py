@@ -214,9 +214,15 @@ class SyncService:
                 start_dt = rewind_floor_dt
             if earliest_failed and earliest_failed < rewind_floor and start_dt < rewind_floor_dt:
                 start_dt = rewind_floor_dt
-            if earliest_failed and rewind_floor <= earliest_failed <= end_dt.date().isoformat():
+            recent_failed = earliest_failed
+            if earliest_failed and earliest_failed < rewind_floor and hasattr(self.db, "earliest_failed_sync_day"):
+                try:
+                    recent_failed = self.db.earliest_failed_sync_day(self.user_id, data_type, since=rewind_floor)
+                except TypeError:
+                    recent_failed = None
+            if recent_failed and rewind_floor <= recent_failed <= end_dt.date().isoformat():
                 with contextlib.suppress(ValueError):
-                    start_dt = min(start_dt, datetime.fromisoformat(earliest_failed))
+                    start_dt = min(start_dt, datetime.fromisoformat(recent_failed))
         if start_dt > end_dt:
             raise ValueError("start_date must not be after end_date")
         return start_dt, end_dt

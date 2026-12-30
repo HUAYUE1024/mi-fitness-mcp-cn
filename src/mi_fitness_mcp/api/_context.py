@@ -493,6 +493,18 @@ def _make_rotation_handler(
                                 and cur_creds[1] in (expected_def, new_token)
                             ):
                                 state.default_credentials = _context_cache_key(new_uid, new_token, ctx.region)
+                                def_ctx = getattr(state, "default_context", None)
+                                def_adapter = getattr(def_ctx, "adapter", None)
+                                if (
+                                    def_ctx is not None
+                                    and def_ctx is not ctx
+                                    and def_ctx.user_id == new_uid
+                                    and def_ctx.region == ctx.region
+                                    and def_adapter is not None
+                                    and getattr(def_adapter, "pass_token", None) in (expected_def, new_token)
+                                ):
+                                    def_adapter.pass_token = new_token
+                                    def_adapter._persisted_token = new_token
                 except Exception as exc:
                     logger.warning("Sibling default credential persistence failed (%s)", type(exc).__name__)
 
