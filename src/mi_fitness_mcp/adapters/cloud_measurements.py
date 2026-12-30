@@ -31,6 +31,7 @@ class MeasurementRecords:
         if diag is not None:
             diag.record_upstream_fallback(len(records))
         for item in records:
+            measured_day: str | None = None
             try:
                 payload = self._parse_value(item)
                 if not payload:
@@ -57,7 +58,8 @@ class MeasurementRecords:
                         diag.record_skip("invalid_timestamp" if has_ts else "missing_timestamp", fatal=True)
                     continue
                 start_at = self._timestamp_to_datetime(start_ts, zone_offset)
-                if pad and not (start_date <= start_at.date().isoformat() <= end_date):
+                measured_day = start_at.date().isoformat()
+                if pad and not (start_date <= measured_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
@@ -71,7 +73,10 @@ class MeasurementRecords:
                 else:
                     duration_minutes = max(0, (int(end_ts) - int(start_ts)) // 60)
 
-                workout_id = f"{item.get('sid', self.user_id)}_{item.get('key', 'workout')}_{item.get('time', start_ts)}"
+                workout_id = (
+                    f"{item.get('sid') or self.user_id}_{item.get('key') or 'workout'}_"
+                    f"{collected_ts if collected_ts is not None else start_ts}"
+                )
                 # Zero is a reading, not a request to fall back to an alternate field.
                 calories = self._parse_non_negative_float(payload.get("calories"), field="calories")
                 if calories is None:
@@ -87,8 +92,8 @@ class MeasurementRecords:
                 max_pace = self._optional_float(payload.get("max_pace"), field="max_pace")
             except InvalidRecordError:
                 if pad:
-                    item_day = self._item_day_if_known(item)
-                    if item_day is not None and not (start_date <= item_day <= end_date):
+                    effective_day = measured_day or self._item_day_if_known(item)
+                    if effective_day is not None and not (start_date <= effective_day <= end_date):
                         if diag is not None:
                             diag.record_skip("out_of_range", fatal=False)
                         continue
@@ -139,9 +144,11 @@ class MeasurementRecords:
         if diag is not None:
             diag.record_upstream_fallback(len(records))
         for item in records:
+            measured_day: str | None = None
             try:
                 measured_at = self._require_positive_record_datetime(item)
-                if pad and not (start_date <= measured_at.date().isoformat() <= end_date):
+                measured_day = measured_at.date().isoformat()
+                if pad and not (start_date <= measured_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
@@ -161,8 +168,8 @@ class MeasurementRecords:
                 metabolic_age = self._optional_int(payload.get("body_age"), field="body_age")
             except InvalidRecordError:
                 if pad:
-                    item_day = self._item_day_if_known(item)
-                    if item_day is not None and not (start_date <= item_day <= end_date):
+                    effective_day = measured_day or self._item_day_if_known(item)
+                    if effective_day is not None and not (start_date <= effective_day <= end_date):
                         if diag is not None:
                             diag.record_skip("out_of_range", fatal=False)
                         continue

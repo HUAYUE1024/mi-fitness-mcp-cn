@@ -775,10 +775,6 @@ class Database(StorageMigrations, StorageQueries):
                             if day_str in cross_candidate_days and new_csrc == "calories" and new_kcal > 0.0:
                                 days_with_pos_cal.add(day_str)
                             continue
-                        if is_full_authoritative:
-                            if new_csrc == "calories" and new_kcal > 0.0:
-                                days_with_pos_cal.add(day_str)
-                            continue
                         old_day = old[1]
                         old_ts = old[2]
                         old_tz = old[4]
@@ -797,6 +793,12 @@ class Database(StorageMigrations, StorageQueries):
                         incoming_wins = inc_rank >= old_rank
                         target_day = day_str if incoming_wins else old_day
                         cross_decisions[(day_str, rid)] = (incoming_wins, target_day)
+                        if is_full_authoritative:
+                            if incoming_wins and new_csrc == "calories" and new_kcal > 0.0:
+                                days_with_pos_cal.add(day_str)
+                            elif not incoming_wins and old_csrc == "calories" and old_kcal > 0.0:
+                                days_with_pos_cal.add(old_day)
+                            continue
                         if (not has_activity and has_calories) or (has_activity and has_calories):
                             if new_csrc == "calories" and new_kcal > 0.0:
                                 days_with_pos_cal.add(target_day)
@@ -835,12 +837,20 @@ class Database(StorageMigrations, StorageQueries):
                     old_csrc = str(old_csrc_raw or "none")
                     old_sid_s = str(old_sid or "")
 
-                    if is_full_authoritative:
-                        stale_cross_ids.append(rid)
-                        reconcile_days.add(old_day)
-                        continue
-
                     incoming_wins, target_day = cross_decisions[(day_str, rid)]
+
+                    if is_full_authoritative:
+                        if incoming_wins:
+                            stale_cross_ids.append(rid)
+                            reconcile_days.add(old_day)
+                        else:
+                            # Keep strictly higher-ranked placement on old_day instead of letting a
+                            # lower-ranked cross-chunk duplicate steal the row across calendar days.
+                            protected_ids_by_day.setdefault(old_day, set()).add(rid)
+                            dropped_from_day.add(day_str)
+                            del day_map[(uid_k, rid)]
+                            reconcile_days.add(day_str)
+                        continue
 
                     new_steps = getattr(r, "steps", None)
                     new_dist = float(getattr(r, "distance_m", 0.0) or 0.0)
@@ -1171,7 +1181,7 @@ class Database(StorageMigrations, StorageQueries):
                             suffix = dist_replace_cal_suffix if has_pos_dist else nodist_replace_cal_suffix
                             _exec_multi_conflict([encode_sample(r) for r in day_rows], suffix)
                 elif has_activity and has_calories:
-                    if has_steps_in_day:
+                    if has_steps_in_day and day_str not in dropped_from_day:
                         fully_replaced_days.add(day_str)
                     obsolete = [row[0] for row in existing_rows if row[0] not in new_id_set]
                     if obsolete:
@@ -1565,14 +1575,22 @@ class Database(StorageMigrations, StorageQueries):
             ).fetchone()
             return row[0] if row and row[0] else None
 
-    def earliest_failed_sync_day(self, user_id: str, data_type: str) -> str | None:
+    def earliest_failed_sync_day(
+        self, user_id: str, data_type: str, *, since: str | None = None
+    ) -> str | None:
         with self._get_connection() as conn:
             if not self._has_sync_failures_table(conn):
                 return None
-            row = conn.execute(
-                "SELECT MIN(day) FROM sync_failures WHERE user_id = ? AND data_type = ?",
-                (user_id, data_type),
-            ).fetchone()
+            if since is not None:
+                row = conn.execute(
+                    "SELECT MIN(day) FROM sync_failures WHERE user_id = ? AND data_type = ? AND day >= ?",
+                    (user_id, data_type, since),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT MIN(day) FROM sync_failures WHERE user_id = ? AND data_type = ?",
+                    (user_id, data_type),
+                ).fetchone()
             return row[0] if row and row[0] else None
 
     @staticmethod

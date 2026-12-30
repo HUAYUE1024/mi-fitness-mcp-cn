@@ -100,14 +100,14 @@ class Workout(BaseEntity):
     activity_type: str = Field(description="Type of activity (running, cycling, etc.)")
     start_at: datetime = Field(description="Workout start time")
     end_at: datetime = Field(description="Workout end time")
-    duration_minutes: int = Field(ge=0, description="Duration in minutes")
+    duration_minutes: int = Field(ge=0, le=MAX_SQLITE_LIMIT, description="Duration in minutes")
     distance_m: float | None = Field(None, ge=0, description="Distance in meters")
     calories_kcal: float | None = Field(None, ge=0, description="Calories burned")
-    avg_heart_rate_bpm: int | None = Field(None, ge=0, description="Average heart rate")
-    max_heart_rate_bpm: int | None = Field(None, ge=0, description="Maximum heart rate")
+    avg_heart_rate_bpm: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Average heart rate")
+    max_heart_rate_bpm: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Maximum heart rate")
     avg_pace_sec_per_km: float | None = Field(None, ge=0, description="Average pace")
     max_pace_sec_per_km: float | None = Field(None, ge=0, description="Maximum pace")
-    total_steps: int | None = Field(None, ge=0, description="Steps during workout")
+    total_steps: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Steps during workout")
 
 
 class BodyMeasurement(BaseEntity):
@@ -121,15 +121,15 @@ class BodyMeasurement(BaseEntity):
     water_pct: float | None = Field(None, ge=0, le=100, description="Body water percentage")
     bone_mass_kg: float | None = Field(None, ge=0, description="Bone mass")
     visceral_fat_score: float | None = Field(None, ge=0, description="Visceral fat level")
-    basal_metabolism_kcal: int | None = Field(None, ge=0, description="BMR in kcal")
-    metabolic_age: int | None = Field(None, ge=0, description="Metabolic age")
+    basal_metabolism_kcal: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="BMR in kcal")
+    metabolic_age: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Metabolic age")
 
 
 class HeartRateSample(BaseEntity):
     """Heart rate measurement."""
 
     timestamp: datetime = Field(description="Measurement time")
-    bpm: int = Field(gt=0, description="Heart rate in beats per minute")
+    bpm: int = Field(gt=0, le=MAX_SQLITE_LIMIT, description="Heart rate in beats per minute")
     sample_type: Literal["resting", "active", "passive", "workout"] = Field(
         default="passive", description="Type of measurement"
     )

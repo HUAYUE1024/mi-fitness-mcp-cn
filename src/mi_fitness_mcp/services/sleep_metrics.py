@@ -190,11 +190,23 @@ def _resolve_overlap(
         previous = instant
 
     for item in ordered:
-        duration = int(item["contributed_duration_td"] // _MINUTE)
-        if item["conservation_mismatch"]:
+        duration_td = item["contributed_duration_td"]
+        duration = int(duration_td // _MINUTE)
+        span_exact = item["wake"][1] - item["bed"][1]
+        conflict_min = int(item["stage_conflict_td"] // _MINUTE)
+        untrimmed_exact = (
+            not item["conservation_mismatch"]
+            and duration_td == span_exact
+            and item["stage_conflict_td"] == _ZERO
+        )
+        if untrimmed_exact:
+            # When a session kept 100% of its exact span with zero overlap trimmed and zero
+            # stage conflict, preserve its validated duration/asleep/awake totals verbatim so
+            # sub-minute remainders never drop total_sleep_minutes below main_sleep_minutes.
+            duration = item["duration"]
+        elif item["conservation_mismatch"]:
             duration = min(duration, item["duration"])
         asleep_exact = int(item["contributed_asleep_td"] // _MINUTE)
-        conflict_min = int(item["stage_conflict_td"] // _MINUTE)
         item["contributed_duration_minutes"] = duration
         item["stage_conflict_minutes"] = conflict_min
         item["stage_totals"] = Counter()
@@ -234,7 +246,9 @@ def _resolve_overlap(
                 item["dedup_method"] = "conservative_non_overlapping_span"
                 item["overlap_uncertain"] = True
 
-        if not item["has_stages"]:
+        if untrimmed_exact:
+            item["contributed_asleep_minutes"] = item["asleep"]
+        elif not item["has_stages"]:
             item["contributed_asleep_minutes"] = min(item["asleep"], duration)
         else:
             owned_unknown_min = int(item["owned_unknown_td"] // _MINUTE)
@@ -355,8 +369,10 @@ def _resolve_all_sessions(
             "contributed_duration_minutes": 0 if is_invalid else check["duration"],
             "contributed_awake_minutes": 0 if is_invalid else check["awake"],
             "dedup_method": "invalid_excluded" if is_invalid else "none",
-            "stage_mismatch": check["stage_mismatch"],
-            "overlap_uncertain": check["conservation_mismatch"] or check["stage_mismatch"],
+            "stage_mismatch": bool(check["stage_mismatch"] or row.get("stage_mismatch")),
+            "overlap_uncertain": bool(
+                check["conservation_mismatch"] or check["stage_mismatch"] or row.get("stage_mismatch")
+            ),
         }
         if is_invalid:
             invalid_entries.append(entry)

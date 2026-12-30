@@ -171,7 +171,7 @@ def _inspect_local_sqlite(
                 pad_start, pad_end = svc._sleep_padded_bounds(start_date, through)
                 pad_end_dt = date.fromisoformat(pad_end)
                 end_exclusive = (
-                    (pad_end_dt + timedelta(days=1)).isoformat() if pad_end_dt < date.max else "9999-12-31"
+                    (pad_end_dt + timedelta(days=1)).isoformat() if pad_end_dt < date.max else "9999-12-32"
                 )
                 for row_id, raw_end in conn.execute(
                     "SELECT id, end_at FROM sleep_sessions WHERE user_id = ? AND end_at >= ? AND end_at < ?",
@@ -236,7 +236,7 @@ def _inspect_local_sqlite(
             sleep_stat_status = "overlap_uncertain"
         elif overview_total_present and not overview_present:
             sleep_stat_status = "short_or_unknown_only"
-        elif not overview_total_present and reasons:
+        elif not overview_total_present and any(r != "no_main_sleep_on_end_date" for r in reasons):
             sleep_stat_status = "filtered_by_timezone_or_date"
         else:
             sleep_stat_status = "ok"

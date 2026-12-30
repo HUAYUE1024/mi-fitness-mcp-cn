@@ -776,13 +776,19 @@ class StorageQueries:
             ).fetchall()
         return [{k: v for k, v in dict(row).items() if k == "steps" or v is not None} for row in rows]
 
-    def daily_max_steps(self, user_id: str) -> list[tuple[str, int]]:
-        """Fetch deduplicated daily max steps across all history in one indexed scan."""
+    def daily_max_steps(self, user_id: str, *, end_date: str | None = None) -> list[tuple[str, int]]:
+        """Fetch deduplicated daily max steps across history (optionally capped at end_date) in one indexed scan."""
+        clauses = ["user_id = ?", STEP_OBSERVED]
+        params: list[Any] = [user_id]
+        if end_date is not None:
+            validate_date(end_date, "end_date")
+            clauses.append("date <= ?")
+            params.append(end_date)
         with self._get_connection() as conn:
             rows = conn.execute(
-                "SELECT date, MAX(steps) AS steps FROM daily_activity "
-                f"WHERE user_id = ? AND {STEP_OBSERVED} GROUP BY date ORDER BY date",
-                (user_id,),
+                f"SELECT date, MAX(steps) AS steps FROM daily_activity "
+                f"WHERE {' AND '.join(clauses)} GROUP BY date ORDER BY date",
+                params,
             ).fetchall()
         return [(r["date"], int(r["steps"])) for r in rows]
 
@@ -897,17 +903,25 @@ class StorageQueries:
             need: int | None,
         ) -> list[tuple[dict[str, Any], tuple[str, int, str]]]:
             # Fold covering 30m tuples (bucket_start, steps, dist, kcal, sample_minutes) into DST-safe hours.
+            # Preserve SQL NULL as None for distance_m and active_kcal (matching 30m and minute granularities).
             buckets: dict[str, list[Any]] = {}
             for bs, steps, dist, kcal, cnt in raw_30m:
                 hb = _normalize_hour_bucket(bs)
                 acc = buckets.get(hb)
                 if acc is None:
-                    buckets[hb] = [steps, float(dist or 0.0), float(kcal or 0.0), int(cnt)]
+                    buckets[hb] = [
+                        steps,
+                        float(dist) if dist is not None else None,
+                        float(kcal) if kcal is not None else None,
+                        int(cnt),
+                    ]
                 else:
                     if steps is not None:
                         acc[0] = steps if acc[0] is None else acc[0] + steps
-                    acc[1] += float(dist or 0.0)
-                    acc[2] += float(kcal or 0.0)
+                    if dist is not None:
+                        acc[1] = float(dist) if acc[1] is None else acc[1] + float(dist)
+                    if kcal is not None:
+                        acc[2] = float(kcal) if acc[2] is None else acc[2] + float(kcal)
                     acc[3] += int(cnt)
             keyed: list[tuple[int, str, list[Any]]] = [
                 (_iso_epoch_key(hb), hb, acc) for hb, acc in buckets.items()
@@ -921,8 +935,8 @@ class StorageQueries:
                     "bucket_start": hb,
                     "date": day_str,
                     "steps": acc[0],
-                    "distance_m": _round_half_up_2(acc[1]),
-                    "active_kcal": _round_half_up_2(acc[2]),
+                    "distance_m": _round_half_up_2(acc[1]) if acc[1] is not None else None,
+                    "active_kcal": _round_half_up_2(acc[2]) if acc[2] is not None else None,
                     "sample_minutes": acc[3],
                 }
                 out_list.append((item, (day_str, ep, hb)))
@@ -1270,6 +1284,7 @@ class StorageQueries:
         descending: bool = True,
         where: dict[str, Any] | None = None,
         columns: Sequence[str] | None = None,
+        end_date: str | None = None,
     ) -> dict[str, Any] | None:
         """某数值列（忽略 NULL 与 0）的极值所在整行，用于个人纪录。"""
         table = TABLES[data_type]
@@ -1278,6 +1293,10 @@ class StorageQueries:
         select_cols = self._select_clause(table, columns)
         clauses = ["user_id = ?", f"typeof({column}) IN ('integer', 'real')", f"{column} > 0"]
         params: list[Any] = [user_id]
+        if end_date is not None:
+            validate_date(end_date, "end_date")
+            clauses.append(f"{table.time_col} < ?")
+            params.append(_next_day(end_date))
         for key, value in (where or {}).items():
             if key not in table.field_names:
                 raise ValueError(f"{data_type} 没有可过滤的字段 {key!r}")

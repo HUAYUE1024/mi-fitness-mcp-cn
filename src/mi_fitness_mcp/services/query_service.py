@@ -115,6 +115,15 @@ def _day(dt: datetime) -> str:
     return dt.date().isoformat()
 
 
+def _valid_iso_day(value: Any) -> bool:
+    if not isinstance(value, str) or len(value) != 10:
+        return False
+    try:
+        return date.fromisoformat(value).isoformat() == value
+    except ValueError:
+        return False
+
+
 def _validate_range(start_date: str, end_date: str) -> None:
     validate_date(start_date, "start_date")
     validate_date(end_date, "end_date")
@@ -755,9 +764,10 @@ class QueryService:
                     stages, pairs = _parse_usable_stages(record["stages"], record["duration_minutes"])
                     if stages is not None:
                         check = _validate_sleep_row(session, _preparsed_stages=pairs)
-                        session["stages"] = aggregate_sleep_stages(stages) if compact_stages else stages
                         if check["stage_mismatch"]:
                             session["stage_mismatch"] = True
+                        if stages:
+                            session["stages"] = aggregate_sleep_stages(stages) if compact_stages else stages
                 sessions.append(session)
             return sessions
 
@@ -1405,7 +1415,11 @@ class QueryService:
                 ),
                 force_refresh=force_refresh,
             )
-            return [(r[time_col][:10], r[column]) for r in rows if r[column] is not None]
+            return [
+                (r[time_col][:10], r[column])
+                for r in rows
+                if r[column] is not None and _valid_iso_day(str(r[time_col])[:10])
+            ]
 
         return [
             (r["bucket"], r["sum"] / r["count"] if data_type == "heart_rate" and how == "avg" else r[how])
@@ -1438,7 +1452,7 @@ class QueryService:
         )
         return [
             r for rows in parts for r in rows
-            if r["count"] and start_date <= r["bucket"] <= end_date
+            if r["count"] and start_date <= r["bucket"] <= end_date and _valid_iso_day(r["bucket"])
         ]
 
     # ------------------------------------------------------------- analytics

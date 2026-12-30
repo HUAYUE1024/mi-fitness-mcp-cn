@@ -31,6 +31,11 @@ class SleepRecords:
         name = self._SLEEP_STAGES.get(code)
         if name is not None:
             return name
+        if code == 6:
+            # Observed on Mi Fitness CN phone-tracked coarse sleep (`sleep_trace_duration`):
+            # asleep without deep/light/REM staging; intentionally omit stage breakdown.
+            logger.debug("Observed Mi Fitness coarse sleep-trace stage code 6; omitting stage breakdown")
+            return None
         if code not in self._UNVERIFIED_SLEEP_STAGE_WARNED and len(self._UNVERIFIED_SLEEP_STAGE_WARNED) < 64:
             self._UNVERIFIED_SLEEP_STAGE_WARNED.add(code)
             logger.warning("Observed an unverified Mi Fitness sleep stage; omitting the stage breakdown")
@@ -243,7 +248,8 @@ class SleepRecords:
             collected_at = self._optional_timestamp_datetime(
                 self._optional_int(item.get("time"), strict=False), zone_offset
             ) or end_at
-            sleep_id = f"{item.get('sid', self.user_id)}_{item.get('time', int(sleep_end))}"
+            raw_record_time = self._optional_int(item.get("time"), strict=False)
+            sleep_id = f"{item.get('sid', self.user_id)}_{raw_record_time if raw_record_time is not None else int(sleep_end)}"
             if diag is not None:
                 diag.record_parsed()
             yield SleepSession(

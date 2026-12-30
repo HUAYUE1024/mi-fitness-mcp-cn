@@ -120,7 +120,7 @@ def _parse_usable_stages(
         if isinstance(stages, list):
             pairs = _stored_stages(stages)
             if not _stage_detail(pairs, dur):
-                return [], []
+                return [], pairs
             usable = [
                 s for s in stages if isinstance(s, dict) and type(s.get("minutes")) is int and s["minutes"] > 0
             ]

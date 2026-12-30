@@ -58,17 +58,26 @@ class ActivityRecords:
         # parsed_steps: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, dist, kcal)
         parsed_steps: list[tuple[int, int, str, datetime, datetime, str, str, int | None, float, float]] = []
         for item in records:
+            measured_day: str | None = None
             try:
                 payload = self._parse_value(item)
                 if not payload:
                     if diag is not None:
                         diag.record_skip("empty_value", fatal=False)
                     continue
-                collected_at = self._record_datetime(item)
-                raw_ts = self._optional_int(payload.get("time"), field="time") or int(collected_at.timestamp())
-                zone_offset = int(item.get("zone_offset", 0) or 0)
+                collected_ts = self._optional_int(item.get("time"), strict=False)
+                raw_ts = self._optional_int(payload.get("time"), field="time") or collected_ts
+                zone_offset = item.get("zone_offset", 0)
+                self._validate_zone_offset(zone_offset)
+                if not raw_ts or raw_ts <= 0:
+                    raise InvalidRecordError(
+                        "invalid_timestamp", field="time", expected="positive Unix timestamp", received=payload.get("time", item.get("time"))
+                    )
+                zone_offset = int(zone_offset or 0)
                 measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
+                collected_at = self._optional_timestamp_datetime(collected_ts, zone_offset) or measured_at
                 date_str = measured_at.date().isoformat()
+                measured_day = date_str
                 if not (fetch_start <= date_str <= fetch_end):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
@@ -92,8 +101,8 @@ class ActivityRecords:
                             "invalid_step_count", field="steps", expected="<= MAX_SQLITE_LIMIT", received=payload.get("steps")
                         )
             except InvalidRecordError:
-                item_day = self._item_day_if_known(item)
-                if item_day is not None and not (start_date <= item_day <= end_date):
+                effective_day = measured_day or self._item_day_if_known(item)
+                if effective_day is not None and not (start_date <= effective_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
@@ -107,17 +116,26 @@ class ActivityRecords:
         # parsed_cals: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, kcal)
         parsed_cals: list[tuple[int, int, str, datetime, datetime, str, str, float]] = []
         for item in calorie_records:
+            measured_day = None
             try:
                 payload = self._parse_value(item)
                 if not payload:
                     if diag is not None:
                         diag.record_skip("empty_value", fatal=False)
                     continue
-                collected_at = self._record_datetime(item)
-                raw_ts = self._optional_int(payload.get("time"), field="time") or int(collected_at.timestamp())
-                zone_offset = int(item.get("zone_offset", 0) or 0)
+                collected_ts = self._optional_int(item.get("time"), strict=False)
+                raw_ts = self._optional_int(payload.get("time"), field="time") or collected_ts
+                zone_offset = item.get("zone_offset", 0)
+                self._validate_zone_offset(zone_offset)
+                if not raw_ts or raw_ts <= 0:
+                    raise InvalidRecordError(
+                        "invalid_timestamp", field="time", expected="positive Unix timestamp", received=payload.get("time", item.get("time"))
+                    )
+                zone_offset = int(zone_offset or 0)
                 measured_at = self._timestamp_to_datetime(raw_ts, zone_offset)
+                collected_at = self._optional_timestamp_datetime(collected_ts, zone_offset) or measured_at
                 date_str = measured_at.date().isoformat()
+                measured_day = date_str
                 if not (fetch_start <= date_str <= fetch_end):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
@@ -128,8 +146,8 @@ class ActivityRecords:
                         diag.record_skip("sentinel_value", fatal=False)
                     continue
             except InvalidRecordError:
-                item_day = self._item_day_if_known(item)
-                if item_day is not None and not (start_date <= item_day <= end_date):
+                effective_day = measured_day or self._item_day_if_known(item)
+                if effective_day is not None and not (start_date <= effective_day <= end_date):
                     if diag is not None:
                         diag.record_skip("out_of_range", fatal=False)
                     continue
@@ -415,7 +433,8 @@ class ActivityRecords:
 
             # Never discard positive step-embedded calories when the standalone calorie stream only emitted 0.0.
             use_standalone_cal = bool(cal_date_buckets) and (cal_stream_total > 0.0 or step_kcal_total == 0.0)
-            active_kcal_total = cal_stream_total if use_standalone_cal else step_kcal_total
+            active_kcal_total = round(cal_stream_total if use_standalone_cal else step_kcal_total, 2)
+            distance_total = round(distance_total, 2)
 
             meta = daily_meta[date_str]
             has_activity_stream = bool(winning_steps_by_ts)

@@ -177,23 +177,26 @@ class SampleRecords:
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item in records:
+            measured_day: str | None = None
             try:
                 payload = self._parse_value(item)
                 collected_ts = self._optional_int(item.get("time"), strict=False)
                 timestamp = self._optional_int(payload.get("time"), field="time") or collected_ts
                 offset = item.get("zone_offset", 0)
                 measured_at = self._optional_timestamp_datetime(timestamp, offset)
-                if pad and measured_at is not None and not (start_date <= measured_at.date().isoformat() <= end_date):
-                    if diag is not None:
-                        diag.record_skip("out_of_range", fatal=False)
-                    continue
+                if measured_at is not None:
+                    measured_day = measured_at.date().isoformat()
+                    if pad and not (start_date <= measured_day <= end_date):
+                        if diag is not None:
+                            diag.record_skip("out_of_range", fatal=False)
+                        continue
                 spo2_val = self._optional_int(payload.get("spo2"), field="spo2", max_value=100)
                 if spo2_val is None:
                     spo2_val = self._optional_int(payload.get("value"), field="value", max_value=100)
             except InvalidRecordError:
                 if pad:
-                    item_day = self._item_day_if_known(item)
-                    if item_day is not None and not (start_date <= item_day <= end_date):
+                    effective_day = measured_day or self._item_day_if_known(item)
+                    if effective_day is not None and not (start_date <= effective_day <= end_date):
                         if diag is not None:
                             diag.record_skip("out_of_range", fatal=False)
                         continue
@@ -247,16 +250,19 @@ class SampleRecords:
         now = datetime.now(UTC).replace(tzinfo=None)
         uid = self.user_id or "unknown"
         for item in records:
+            measured_day: str | None = None
             try:
                 payload = self._parse_value(item)
                 collected_ts = self._optional_int(item.get("time"), strict=False)
                 timestamp = self._optional_int(payload.get("time"), field="time") or collected_ts
                 offset = item.get("zone_offset", 0)
                 measured_at = self._optional_timestamp_datetime(timestamp, offset)
+                if measured_at is not None:
+                    measured_day = measured_at.date().isoformat()
             except InvalidRecordError:
                 if pad:
-                    item_day = self._item_day_if_known(item)
-                    if item_day is not None and not (start_date <= item_day <= end_date):
+                    effective_day = measured_day or self._item_day_if_known(item)
+                    if effective_day is not None and not (start_date <= effective_day <= end_date):
                         if diag is not None:
                             diag.record_skip("out_of_range", fatal=False)
                         continue
@@ -284,8 +290,8 @@ class SampleRecords:
                         break
             except InvalidRecordError:
                 if pad:
-                    item_day = self._item_day_if_known(item)
-                    if item_day is not None and not (start_date <= item_day <= end_date):
+                    effective_day = measured_day or self._item_day_if_known(item)
+                    if effective_day is not None and not (start_date <= effective_day <= end_date):
                         if diag is not None:
                             diag.record_skip("out_of_range", fatal=False)
                         continue
