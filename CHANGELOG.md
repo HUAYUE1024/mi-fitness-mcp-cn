@@ -1,14 +1,18 @@
 # Changelog
 
-## 1.1.5（跨日期多记录热量顺序无关性与并发续页快照一致性修复，2026-12-30）
+## 1.1.5（跨日期多记录热量守恒、并发续页快照一致性与真实账号全链路深度审查修复，2026-12-30）
 
 **从 1.1.0–1.1.4 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。
 
 - **P1 跨本地日期多记录单流重同步热量顺序无关性**：
   - **统一受影响日期的独立热量优先口径**：修复 `v1.1.4` 在跨本地日期单流重同步包含多条分钟样本时（例如同日既有共享碰撞分钟又有非共享步数分钟，且 `steps` 流与 `calories` 流采用不同时区偏移分批到达），先步数后热量与先热量后步数或单次全量同步得到不同卡路里总计的问题。`Database.upsert_activity_bundle` 在同事务跨日 reconcile 阶段先校验受影响最终日期是否存在正值独立卡路里（`calories_source='calories' AND active_kcal > 0`），按与 `cloud_activity.py` 一致的单日独立热量优先规则归一化同日残留的 `calories_source='steps'` 行，再重算 `daily_activity`；不含正值独立卡路里的日期、原始来源标记及 v1.0.x 存量 `daily_activity` 行均保持不变。
-  - **跨日零值独立热量保护**：预判跨日碰撞各目标日期是否具备正值独立卡路里，避免单条 `0.0 kcal` 跨日独立热量样本覆盖无独立热量日期的既有步数内嵌热量，同时确保带正值独立热量日期的零值分钟与单次全量同步一致。覆盖正负偏移方向（如 `+08:00` / `-05:00` 与 `UTC`）、正反顺序、`ABA`/`BAB` 重复同步、混合零热量与存量日汇总回归。
+  - **跨日零值独立热量与全量批次防偷行保护**：预判跨日碰撞各目标日期是否具备正值独立卡路里，避免单条 `0.0 kcal` 跨日独立热量样本覆盖无独立热量日期的既有步数内嵌热量；`is_full_authoritative=True` 同步同样评估 `_activity_placement_rank`，阻止低优先级跨分片重复记录把高优先级样本偷移到另一本地日。覆盖正负偏移方向（如 `+08:00` / `-05:00` 与 `UTC`）、正反顺序、`ABA`/`BAB` 重复同步、混合零热量与存量日汇总回归。
 - **P2 并发续页 `total_available` 快照一致性**：
   - **总数复用绑定读取快照**：修复 `QueryService.get_activity_samples` 在游标续页复用 `total_available` 缓存时，若在开启新 SQLite 快照前发生同进程或跨进程写入（插入/删除），返回旧 `total_available` 与当前页实际读取快照不一致的问题。`Database.activity_samples_page` 新增可选 `cached_total` 与 `expected_cache_token` 参数，在同一次 `_read_snapshot()` 只读事务内核对 `cache_token()`：数据库未变化时沿用零额外计数查询快路径（1,469 天合成库续页中位数 `minute` `0.42 ms`、`30m` `0.50 ms`、`hour` `0.69 ms`），检测到任意并发提交时立即在**同一快照连接**上执行 `_count_total(conn)` 重算且跳过写入过期缓存，确保单次响应的 `items` 与 `total_available` 始终来自同一 SQLite 快照。
+- **真实小米 CN 账号实测与全仓库深度审查修复**：
+  - **睡眠异常分期一致性与亚分钟取整守恒**：修复 `_parse_usable_stages` 丢弃已存储分期对导致 `get_sleep_summary` 与 `diagnose_data_type` 的 `overlap_uncertain_days` 统计分歧（真实历史库 `62` vs `96` 统一为 `96 == 96`）；`get_overview` 与前端 `sleep.js` 自动隐藏 `stage_mismatch` 的异常分期；`sleep_metrics.py` 对未被重叠裁剪且无分期冲突的精确睡眠区间保留已校验时长，消除亚分钟余数导致 `total_sleep_minutes < main_sleep_minutes` 的 1 分钟倒挂（修复真实账号 2026 年 5 晚异常）。
+  - **真实云端数据解析与幂等重同步**：`cloud_activity.py` 对每日 `distance_m` 与 `active_kcal` 总计统一舍入 2 位小数，消除小米云端 IEEE-754 浮点尾差引起的重复无谓更新（实测 CN 30 天二次同步由 11 次无谓更新降至 `added=0, updated=0`）；拒绝 `time <= 0` 的非法时间戳；迟到上传但测量日在同步窗内的脏活动/样本记录不再被误判为 `out_of_range`；`cloud_sleep.py` 将已证实的小米 CN 手机端粗粒度睡眠轨迹码 `state=6`（`sleep_trace_duration`）降级为 `DEBUG` 日志（仍保持无分期细分）并修复 `item["time"]` 缺失时的 `sleep_id` / `workout_id` 碰撞；`storage/queries.py` 小时级活动折叠保留 SQL `NULL` 为 `None` 不再伪造 `0.0`；补齐 `outdoor_riding`（户外骑行）、`indoor_running`（室内跑）、`free_exercise`（自由训练）等小米 CN 运动类型中文标签（年度报告 + Web 前端）。
+  - **云端鉴权、同步回溯、分析、API 与前端加固**：`mi_fitness_cloud.py` 将 `_persisted_token` 更新移入受 `asyncio.shield` 保护的工作线程回调防止取消卡死 CAS，校验空/非字符串 `passToken`/`ssecurity` 与布尔 `code: false`，并在 HTTP 429/503/401/403 重试耗尽时保留带 `retry_after` 的类型化异常；`api/_context.py` 同步更新兄弟默认上下文的 `adapter.pass_token`；`sync_service.py` 在存在远古失败记录时仍检查回溯窗内的近期失败日；`cache.py` 在 `force_refresh=True, ttl_seconds<=0` 时清除陈旧缓存；`models/__init__.py` 为 `Workout`/`BodyMeasurement`/`HeartRateSample` 整数字段补充 `MAX_SQLITE_LIMIT` 上界；`analytics.py` 与 `query_service.py` 过滤非法日历日期桶、严格按非空列统计距离/热量覆盖率、防止未来日污染个人基线与个人纪录、修复单日今日 `baseline_delta_suppressed` 与 `compare="none"` 运动截断；`api` 新增 `TimeoutError` (`504`) 与 `DatabaseNotReadyError` (`503`) 处理器、拒绝零/损坏作用域 API Key 访问 `/api/info` 与 `/api/status`、为 `/api/annual-report/html` 补齐写缓存前版本漂移守卫；`diagnostics.py` 修复 `9999-12-31` 边界与正常缺测日状态分类；前端 `sync.js`/`access.js`/`app.js` 在本地解锁切换账号时清理旧同步任务状态并消除陈旧 Key 自动清理竞态。
 
 ## 1.1.4（跨本地日期单流重同步守恒修复、缓存隔离与前端图表/接入回归修复，2026-12-29）
 
