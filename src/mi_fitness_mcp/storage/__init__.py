@@ -738,6 +738,71 @@ class Database(StorageMigrations, StorageQueries):
             dropped_from_day: set[str] = set()
             cross_preserved_cal_days: set[str] = set()
 
+            # Pre-compute which cross-day candidate dates will have positive standalone calories
+            # (from surviving DB rows or incoming rows after placement resolution) so zero-valued
+            # standalone calorie samples never wipe positive embedded step calories on days without
+            # positive standalone calories, matching cloud_activity.py's per-day dominance rule.
+            cross_decisions: dict[tuple[str, str], tuple[bool, str]] = {}
+            days_with_pos_cal: set[str] = set()
+            if cross_candidate_days:
+                cand_list = sorted(cross_candidate_days)
+                for k in range(0, len(cand_list), del_chunk_size):
+                    part = cand_list[k : k + del_chunk_size]
+                    ph = ",".join("?" * len(part))
+                    for row in raw_cur.execute(
+                        f"SELECT date, id FROM activity_samples "
+                        f"WHERE user_id = ? AND date IN ({ph}) "
+                        f"AND calories_source = 'calories' AND active_kcal > 0",
+                        [user_id, *part],
+                    ):
+                        if row[1] not in all_incoming_target:
+                            days_with_pos_cal.add(row[0])
+
+                for day_str in all_days:
+                    if day_str in noop_cal_days:
+                        continue
+                    has_activity, has_calories = day_streams[day_str]
+                    day_map = samples_by_day.get(day_str)
+                    if not day_map:
+                        continue
+                    has_steps_in_day = any(getattr(r, "steps", None) is not None for r in day_map.values())
+                    is_full_authoritative = has_activity and has_calories and has_steps_in_day
+                    for (_uid_k, rid), r in day_map.items():
+                        old = cross_by_id.get(rid)
+                        new_kcal = float(getattr(r, "active_kcal", 0.0) or 0.0)
+                        new_csrc = str(getattr(r, "calories_source", "none") or "none")
+                        if old is None:
+                            if day_str in cross_candidate_days and new_csrc == "calories" and new_kcal > 0.0:
+                                days_with_pos_cal.add(day_str)
+                            continue
+                        if is_full_authoritative:
+                            if new_csrc == "calories" and new_kcal > 0.0:
+                                days_with_pos_cal.add(day_str)
+                            continue
+                        old_day = old[1]
+                        old_ts = old[2]
+                        old_tz = old[4]
+                        old_sid_s = str(old[5] or "")
+                        old_col = old[6]
+                        old_kcal = float(old[9] or 0.0)
+                        old_csrc = str(old[10] or "none")
+                        inc_rank = _activity_placement_rank(
+                            getattr(r, "timestamp", None),
+                            str(getattr(r, "timezone", "UTC") or "UTC"),
+                            getattr(r, "collected_at", None),
+                            str(getattr(r, "sid", "") or ""),
+                            day_str,
+                        )
+                        old_rank = _activity_placement_rank(old_ts, str(old_tz or "UTC"), old_col, old_sid_s, old_day)
+                        incoming_wins = inc_rank >= old_rank
+                        target_day = day_str if incoming_wins else old_day
+                        cross_decisions[(day_str, rid)] = (incoming_wins, target_day)
+                        if (not has_activity and has_calories) or (has_activity and has_calories):
+                            if new_csrc == "calories" and new_kcal > 0.0:
+                                days_with_pos_cal.add(target_day)
+                        elif old_csrc == "calories" and old_kcal > 0.0:
+                            days_with_pos_cal.add(target_day)
+
             for day_str in all_days:
                 if day_str in noop_cal_days:
                     continue
@@ -775,15 +840,7 @@ class Database(StorageMigrations, StorageQueries):
                         reconcile_days.add(old_day)
                         continue
 
-                    inc_rank = _activity_placement_rank(
-                        getattr(r, "timestamp", None),
-                        str(getattr(r, "timezone", "UTC") or "UTC"),
-                        getattr(r, "collected_at", None),
-                        str(getattr(r, "sid", "") or ""),
-                        day_str,
-                    )
-                    old_rank = _activity_placement_rank(old_ts, str(old_tz or "UTC"), old_col, old_sid_s, old_day)
-                    incoming_wins = inc_rank >= old_rank
+                    incoming_wins, target_day = cross_decisions[(day_str, rid)]
 
                     new_steps = getattr(r, "steps", None)
                     new_dist = float(getattr(r, "distance_m", 0.0) or 0.0)
@@ -796,14 +853,24 @@ class Database(StorageMigrations, StorageQueries):
                         m_steps = old_steps
                         m_dist = old_dist
                         m_sid = (old_sid_s or new_sid_s) if (old_steps is not None or old_dist > 0.0) else (new_sid_s or old_sid_s)
-                        m_kcal = new_kcal
-                        m_csrc = new_csrc
+                        if (
+                            new_kcal == 0.0
+                            and old_csrc == "steps"
+                            and old_kcal > 0.0
+                            and target_day not in days_with_pos_cal
+                        ):
+                            m_kcal, m_csrc = old_kcal, old_csrc
+                        else:
+                            m_kcal, m_csrc = new_kcal, new_csrc
                     elif has_activity and not has_steps_in_day:
                         m_steps = old_steps
                         m_dist = new_dist if new_dist > 0.0 else old_dist
                         m_sid = (old_sid_s or new_sid_s) if old_steps is not None else (new_sid_s or old_sid_s)
                         if not has_calories:
-                            if (old_csrc == "calories" and old_kcal > 0.0) or (new_kcal == 0.0 and old_kcal > 0.0):
+                            if (
+                                (old_csrc == "calories" and (old_kcal > 0.0 or target_day in days_with_pos_cal))
+                                or (new_kcal == 0.0 and old_kcal > 0.0)
+                            ):
                                 m_kcal, m_csrc = old_kcal, old_csrc
                             else:
                                 m_kcal, m_csrc = new_kcal, new_csrc
@@ -815,7 +882,7 @@ class Database(StorageMigrations, StorageQueries):
                         m_steps = new_steps
                         m_dist = new_dist
                         m_sid = new_sid_s or old_sid_s
-                        if old_csrc == "calories" and old_kcal > 0.0:
+                        if old_csrc == "calories" and (old_kcal > 0.0 or target_day in days_with_pos_cal):
                             m_kcal, m_csrc = old_kcal, "calories"
                         else:
                             m_kcal, m_csrc = new_kcal, new_csrc
@@ -835,7 +902,7 @@ class Database(StorageMigrations, StorageQueries):
                                 "collected_at": merged_col,
                             }
                         )
-                        if has_activity and not has_calories and m_csrc == "calories" and m_kcal > 0.0:
+                        if has_activity and not has_calories and m_csrc == "calories" and target_day in days_with_pos_cal:
                             cross_preserved_cal_days.add(day_str)
                     else:
                         merged_col_iso = merged_col.isoformat() if isinstance(merged_col, datetime) else merged_col
@@ -1186,8 +1253,27 @@ class Database(StorageMigrations, StorageQueries):
                         _exec_multi_conflict([encode_sample(r) for r in day_rows], cal_merge_suffix)
 
             # Reconcile every day affected by cross-day PK movement/merge (unless both streams
-            # fully replaced that day in the current chunk), preserving legacy pre-v1.1.0 daily rows.
-            for affected_day in sorted(reconcile_days - fully_replaced_days):
+            # fully replaced that day in the current chunk without cross-day protected updates).
+            # Enforce the per-day standalone-calorie dominance rule (matching cloud_activity.py)
+            # before re-aggregating daily_activity so arrival order never changes totals, while
+            # preserving legacy pre-v1.1.0 daily rows and untouched days without standalone calories.
+            for affected_day in sorted(reconcile_days - (fully_replaced_days - set(protected_ids_by_day))):
+                has_pos_standalone = (
+                    raw_cur.execute(
+                        "SELECT 1 FROM activity_samples "
+                        "WHERE user_id = ? AND date = ? AND calories_source = 'calories' AND active_kcal > 0 "
+                        "LIMIT 1",
+                        (user_id, affected_day),
+                    ).fetchone()
+                    is not None
+                )
+                if has_pos_standalone:
+                    conn.execute(
+                        "UPDATE activity_samples SET active_kcal = 0.0, calories_source = 'none', "
+                        "updated_at = CURRENT_TIMESTAMP "
+                        "WHERE user_id = ? AND date = ? AND calories_source = 'steps'",
+                        (user_id, affected_day),
+                    )
                 rem = raw_cur.execute(
                     "SELECT COUNT(*), COALESCE(SUM(steps), 0), "
                     "MAX(CASE WHEN steps IS NOT NULL THEN 1 ELSE 0 END), "
