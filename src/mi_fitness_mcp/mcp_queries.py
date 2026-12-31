@@ -232,7 +232,16 @@ def _pack_sample_page(
     if page["has_more"]:
         body["truncated"] = True
         body["limit_applied"] = eff_limit
-        body["total_available"] = qs.db.count(data_type, qs.user_id, start_date, end_date, where=where)
+        if hasattr(qs, "_cached"):
+            body["total_available"] = qs._cached(
+                f"sample_count:{data_type}",
+                {"s": start_date, "e": end_date, "w": where},
+                end_date,
+                lambda: qs.db.count(data_type, qs.user_id, start_date, end_date, where=where),
+                force_refresh=force_refresh,
+            )
+        else:
+            body["total_available"] = qs.db.count(data_type, qs.user_id, start_date, end_date, where=where)
         if page["next_cursor"] is not None:
             body["next_cursor"] = page["next_cursor"]
             body["hint"] = hint
@@ -1138,6 +1147,8 @@ def register_query_tools(
         },
     )
     def _handle_get_personal_records(arguments: dict) -> dict:
+        from mi_fitness_mcp.cache import local_today_str
+
         goal = _strict_int(arguments.get("step_goal"), "step_goal", default=8000, minimum=1)
         force = _strict_bool(arguments.get("force_refresh"), "force_refresh")
         qs = _need_query()
@@ -1145,10 +1156,15 @@ def register_query_tools(
         ev = None
         daily_steps_fn = getattr(getattr(qs, "db", None), "daily_max_steps", None)
         if callable(daily_steps_fn):
+            today_str = local_today_str()
             step_days = []
-            for day_str, _ in daily_steps_fn(qs.user_id):
+            try:
+                rows_iter = daily_steps_fn(qs.user_id, end_date=today_str)
+            except TypeError:
+                rows_iter = daily_steps_fn(qs.user_id)
+            for day_str, _ in rows_iter:
                 try:
-                    if date.fromisoformat(day_str).isoformat() == day_str:
+                    if day_str <= today_str and date.fromisoformat(day_str).isoformat() == day_str:
                         step_days.append(day_str)
                 except (TypeError, ValueError):
                     continue
@@ -1182,7 +1198,6 @@ def register_query_tools(
                 except (TypeError, ValueError):
                     ev = None
         if ev is None:
-            from mi_fitness_mcp.cache import local_today_str
             today = local_today_str()
             ev = metric_evidence(today, today, "steps", 0, None)
         return _ok({**records, "evidence": {"steps": ev}})

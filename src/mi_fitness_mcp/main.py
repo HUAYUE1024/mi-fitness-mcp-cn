@@ -39,32 +39,62 @@ def _print_json(data) -> None:
     print(json.dumps(data, ensure_ascii=False, indent=2, default=str))
 
 
-def _fail(message: str, hint: str | None = None) -> None:
-    print(f"❌ {message}")
+@contextlib.contextmanager
+def _closing_db(service):
+    try:
+        yield service
+    finally:
+        if getattr(service, "_cli_owns_db", False):
+            close = getattr(getattr(service, "db", None), "close", None)
+            if callable(close):
+                close()
+
+
+def _fail(message: str, hint: str | None = None, *, stream=None) -> None:
+    out = sys.stdout if stream is None else stream
+    print(f"❌ {message}", file=out)
     if hint:
-        print(f"   {hint}")
+        print(f"   {hint}", file=out)
     sys.exit(1)
 
 
 # ------------------------------------------------------------------ context
 
 
-def _open_service(args, *, read_only=False):
+def _open_service(args, *, read_only: bool | None = None):
     """返回分析服务与数据来源说明。--demo 用合成数据，否则读本机库中当前账号的数据。"""
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
     if getattr(args, "demo", False):
         from mi_fitness_mcp.demo import DEMO_USER_ID, demo_database
 
-        return AnalyticsService(demo_database(), DEMO_USER_ID), "演示数据"
+        svc = AnalyticsService(demo_database(), DEMO_USER_ID)
+        svc._cli_owns_db = True
+        return svc, "演示数据"
     from mi_fitness_mcp.auth import load_default_account
-    from mi_fitness_mcp.storage import Database
+    from mi_fitness_mcp.security import WEB_CREDENTIALS, clear_vault_cache
+    from mi_fitness_mcp.storage import Database, DatabaseNotReadyError
 
-    config, user_id, _ = load_default_account(local_only=True)
+    non_interactive = not _interactive_terminal()
+    marker = WEB_CREDENTIALS.set(True) if non_interactive else None
+    try:
+        config, user_id, _ = load_default_account(local_only=True)
+    finally:
+        clear_vault_cache()
+        if marker is not None:
+            WEB_CREDENTIALS.reset(marker)
     if not user_id:
         _fail("未找到账号凭据", f"先运行 `{PROGRAM_NAME} setup`，或加 --demo 看看演示数据")
     bind_reporting_time(config.timezone)
-    return AnalyticsService(Database(config.database_path, read_only=read_only), user_id), f"账号 {user_id}"
+    db_path = config.database_path.expanduser()
+    use_ro = db_path.exists() if read_only is None else read_only
+    try:
+        db = Database(db_path, read_only=use_ro)
+    except DatabaseNotReadyError as exc:
+        _fail(str(exc), f"可运行 `{PROGRAM_NAME} doctor --offline` 检查本地库状态")
+    svc = AnalyticsService(db, user_id)
+    svc._cli_owns_db = True
+    return svc, f"账号 {user_id}"
 
 
 # ------------------------------------------------------------------ setup / doctor / sync
@@ -215,6 +245,8 @@ def cmd_setup(args):
     token_login = args.user_id is not None or args.pass_token is not None
     if qr and (password_login or token_login):
         _fail("--qr 不能与账号密码或 passToken 参数混用")
+    if password_login and token_login:
+        _fail("账号密码参数不能与 --user-id / --pass-token 混用")
     if getattr(args, "allow_unconfirmed_region", False) and not qr:
         _fail("--allow-unconfirmed-region 仅用于 setup --qr")
     if qr:
@@ -234,18 +266,18 @@ def cmd_setup(args):
         if method != "3":
             _fail("请选择 1、2 或 3")
 
-    if args.mode == "mi_fitness_cloud" and args.user_id and args.pass_token:
+    if args.mode in (None, "mi_fitness_cloud") and args.user_id and args.pass_token:
         user_id, pass_token = args.user_id.strip(), args.pass_token.strip()
         region = MiFitnessCloudAdapter.normalize_region(args.region or "cn")
     else:
         print(f"{PROGRAM_NAME} - 配置向导\n{'=' * 50}\n")
         print(f"提示：如需直接用账号密码登录，请运行 `{PROGRAM_NAME} login`\n")
         try:
-            user_id = input("Mi Fitness user_id： ").strip()
+            user_id = (args.user_id or input("Mi Fitness user_id： ")).strip()
             # getpass 不回显，passToken 不会留在终端滚动缓冲区里
             import getpass
 
-            pass_token = getpass.getpass("Mi Fitness passToken（输入不可见）： ").strip()
+            pass_token = (args.pass_token or getpass.getpass("Mi Fitness passToken（输入不可见）： ")).strip()
             default_region = args.region or "cn"
             raw_region = args.region or input(f"区域 [{default_region}]： ").strip() or default_region
         except EOFError:
@@ -602,7 +634,8 @@ def cmd_sync(args):
 def cmd_status(args):
     """本地库概况：每类数据的记录数与覆盖范围，不联网。"""
     service, source = _open_service(args)
-    coverage = {c["data_type"]: c for c in service.get_data_coverage()}
+    with _closing_db(service):
+        coverage = {c["data_type"]: c for c in service.get_data_coverage()}
     if args.json:
         return _print_json({"source": source, "coverage": list(coverage.values())})
     print(f"{PROGRAM_NAME} {__version__} - 本地数据（{source}）\n{'=' * 50}")
@@ -624,7 +657,8 @@ def _fmt(value, suffix="", empty="—"):
 
 def cmd_overview(args):
     service, source = _open_service(args)
-    data = service.get_overview(args.date)
+    with _closing_db(service):
+        data = service.get_overview(args.date)
     if args.json:
         return _print_json(data)
     today, night, week = data["today"] or {}, data["sleep_last_night"], data["last_7_days"]
@@ -673,7 +707,7 @@ def cmd_brief(args):
     marker = WEB_CREDENTIALS.set(WEB_CREDENTIALS.get() or not _interactive_terminal())
     try:
         service, _ = _open_service(args, read_only=True)
-        with contextlib.closing(service.db):
+        with _closing_db(service):
             _print_brief(args, service)
     except DatabaseNotReadyError as exc:
         _fail(str(exc))
@@ -777,7 +811,8 @@ def cmd_report(args):
         start = args.start_date or (
             datetime.strptime(end, "%Y-%m-%d") - timedelta(days=span_days)
         ).date().isoformat()
-        report = service.get_period_report(start, end)
+        with _closing_db(service):
+            report = service.get_period_report(start, end)
     except OverflowError as exc:
         raise ValueError("报告日期超出可比较范围") from exc
     if args.json:
@@ -922,7 +957,8 @@ def cmd_annual(args):
 
 def cmd_records(args):
     service, source = _open_service(args)
-    data = service.get_personal_records(args.step_goal)
+    with _closing_db(service):
+        data = service.get_personal_records(args.step_goal)
     if args.json:
         return _print_json(data)
     print(f"🏆 个人纪录（{source}）\n{'=' * 50}")
@@ -942,7 +978,8 @@ def cmd_records(args):
 def cmd_gaps(args):
     service, source = _open_service(args)
     start, end = args.start_date or _days_ago(29), args.end_date or _today()
-    report = service.find_data_gaps(start, end, args.type or None)
+    with _closing_db(service):
+        report = service.find_data_gaps(start, end, args.type or None)
     if args.json:
         return _print_json(report)
     print(f"🕳️  数据缺口 {start} ~ {end}（{source}）\n{'=' * 50}")
@@ -991,17 +1028,18 @@ def cmd_export(args):
 
     service, _ = _open_service(args)
     start, end = args.start_date or _days_ago(29), args.end_date or _today()
-    if columns := RAW_SAMPLE_COLUMNS.get(args.type):
-        with service.db.export_rows(
-            args.type, service.user_id, start, end, columns, include_count=bool(args.output),
-        ) as (count, cursor):
-            serialize = iter_sample_csv if args.format == "csv" else iter_sample_json
-            _write_export(serialize(cursor, columns), args.output)
-    else:
-        rows = EXPORT_SOURCES[args.type](service, start, end)
-        count = len(rows)
-        text = _to_csv(rows) if args.format == "csv" else json.dumps(rows, ensure_ascii=False, indent=2, default=str)
-        _write_export((text,), args.output)
+    with _closing_db(service):
+        if columns := RAW_SAMPLE_COLUMNS.get(args.type):
+            with service.db.export_rows(
+                args.type, service.user_id, start, end, columns, include_count=bool(args.output),
+            ) as (count, cursor):
+                serialize = iter_sample_csv if args.format == "csv" else iter_sample_json
+                _write_export(serialize(cursor, columns), args.output)
+        else:
+            rows = EXPORT_SOURCES[args.type](service, start, end)
+            count = len(rows)
+            text = _to_csv(rows) if args.format == "csv" else json.dumps(rows, ensure_ascii=False, indent=2, default=str)
+            _write_export((text,), args.output)
     if args.output:
         print(f"✅ 已导出 {count} 条 → {args.output}", file=sys.stderr)
 
@@ -1327,7 +1365,8 @@ def main(argv: list[str] | None = None) -> None:
     except KeyboardInterrupt:
         sys.exit(130)
     except ValueError as exc:
-        _fail(str(exc))
+        err_stream = sys.stderr if args.func in (cmd_serve, cmd_export) else sys.stdout
+        _fail(str(exc), stream=err_stream)
 
 
 if __name__ == "__main__":

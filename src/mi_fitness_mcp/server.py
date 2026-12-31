@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import math
@@ -91,31 +92,12 @@ _METRIC_EVIDENCE_SCHEMA = {
     "type": "object",
     "required": ["start_date", "end_date", "data_through", "unit", "coverage"],
     "properties": {
-        "start_date": {"type": "string", "format": "date"},
-        "end_date": {"type": "string", "format": "date"},
-        "data_through": {"type": ["string", "null"], "format": "date"},
+        "start_date": {"type": "string"},
+        "end_date": {"type": "string"},
+        "data_through": {"type": ["string", "null"]},
         "unit": {"type": "string"},
-        "source": {"type": ["string", "null"]},
-        "quality": {"type": "string", "enum": ["complete", "partial", "empty", "in_progress", "future"]},
-        "sample_count": {"type": "integer", "minimum": 0},
+        "quality": {"enum": ["complete", "partial", "empty", "in_progress", "future"]},
         "stale": {"type": "boolean"},
-        "staleness_days": {"type": ["integer", "null"]},
-        "includes_in_progress_day": {"type": "boolean"},
-        "aggregation": {"type": "string"},
-        "fields": {"type": "object", "description": "Per-field evidence; a complete count does not prove calorie coverage."},
-        "note": {"type": "string"},
-        "weighting": {"enum": ["day", "sample"]},
-        "day_mean": {"type": ["number", "null"], "description": "Equal-day mean across the requested range."},
-        "field_coverage": {
-            "type": "object",
-            "required": ["total_records", "observed_records", "missing_records", "ratio"],
-            "properties": {
-                "total_records": {"type": "integer", "minimum": 0},
-                "observed_records": {"type": "integer", "minimum": 0},
-                "missing_records": {"type": "integer", "minimum": 0},
-                "ratio": {"type": ["number", "null"], "minimum": 0, "maximum": 1},
-            },
-        },
         "coverage": {
             "type": "object",
             "required": ["days_in_range", "observed_days", "missing_days", "ratio"],
@@ -123,9 +105,6 @@ _METRIC_EVIDENCE_SCHEMA = {
                 "days_in_range": {"type": "integer", "minimum": 1},
                 "observed_days": {"type": "integer", "minimum": 0},
                 "missing_days": {"type": "integer", "minimum": 0},
-                "synced_days": {"type": "integer", "minimum": 0},
-                "synced_empty_days": {"type": "integer", "minimum": 0},
-                "not_applicable_days": {"type": "integer", "minimum": 0},
                 "ratio": {"type": "number", "minimum": 0, "maximum": 1},
             },
         },
@@ -154,8 +133,52 @@ _MCP_CACHE_MAX_ENTRY_BYTES = 256 * 1024
 _DEFAULT_QUERY_TIMEOUT_SECONDS = 30.0
 
 
+class _WireCachedPayload:
+    """Cached tool payload shared across raw, agent-text, and agent-json wire formats."""
+
+    __slots__ = ("payload", "formats", "weight", "_lock")
+
+    def __init__(self, payload: dict[str, Any], wire_key: str, formatted: tuple[dict[str, Any], str, int]) -> None:
+        self.payload = payload
+        self.formats: dict[str, tuple[dict[str, Any], str, int]] = {wire_key: formatted}
+        self.weight = formatted[2]
+        self._lock = threading.Lock()
+
+    def resolve(
+        self,
+        name: str,
+        *,
+        for_agent_wire: bool,
+        json_text: bool,
+        copy_result: bool,
+    ) -> tuple[dict[str, Any], str, int]:
+        wire_key = ("agent_json" if json_text else "agent") if for_agent_wire else "raw"
+        with self._lock:
+            hit = self.formats.get(wire_key)
+        if hit is None:
+            raw_entry = self.formats.get("raw")
+            raw_text = raw_entry[1] if raw_entry is not None else None
+            raw_bytes = raw_entry[2] if raw_entry is not None else None
+            hit = _format_mcp_wire(
+                name,
+                self.payload,
+                raw_text,
+                raw_bytes,
+                for_agent_wire=for_agent_wire,
+                json_text=json_text,
+            )
+            with self._lock:
+                self.formats.setdefault(wire_key, hit)
+        out_payload, text, byte_len = hit
+        if copy_result:
+            out_payload = copy.deepcopy(out_payload)
+        return out_payload, text, byte_len
+
+
 def _mcp_entry_weight(item: Any) -> int:
-    if isinstance(item, tuple):
+    if isinstance(item, _WireCachedPayload):
+        size = item.weight
+    elif isinstance(item, tuple):
         if len(item) >= 3 and isinstance(item[2], int):
             size = item[2]
         elif len(item) >= 2 and isinstance(item[1], str):
@@ -208,6 +231,8 @@ def _classify_error(exc: BaseException) -> tuple[str, str, bool]:
         return "timeout", "Query timed out", True
     if type(exc).__name__ == "SyncInProgressError":
         return "sync_in_progress", str(exc), True
+    if agent_mode:
+        return "internal_error", "Internal error while querying local health data", False
     return "internal_error", str(exc), False
 
 
@@ -877,6 +902,9 @@ class ToolSpec:
         if name == "sync_recent":
             output = {"type": "object", "required": ["status"], "properties": {
                 "status": {"enum": ["ok", "error"]},
+                "error": {"type": "string"},
+                "error_code": {"type": "string"},
+                "retryable": {"type": "boolean"},
                 "retry_after_seconds": {"type": "integer", "minimum": 1},
                 "retry_after_truncated": {"type": "boolean"},
                 "data": {"type": "object", "required": ["added_days", "data_through"],
@@ -1069,36 +1097,59 @@ async def _invoke_tool(
             and not (name == "get_annual_report" and args.get("save_html"))
         )
 
-        async def _run_and_encode() -> tuple[dict[str, Any], str, int]:
+        wire_key = ("agent_json" if json_text else "agent") if for_agent_wire else "raw"
+
+        async def _run_and_encode() -> _WireCachedPayload:
             if iscoroutinefunction(spec.handler):
                 res = await spec.handler(args)
-                raw = _serialize(res)
-                return res, raw, len(raw.encode("utf-8"))
+                formatted = _format_mcp_wire(
+                    name, res, None, None, for_agent_wire=for_agent_wire, json_text=json_text
+                )
+                return _WireCachedPayload(res, wire_key, formatted)
 
-            def read() -> tuple[dict[str, Any], str, int]:
+            cancel_event = threading.Event()
+            req_started = time.monotonic()
+
+            def read() -> _WireCachedPayload:
                 qs_db = getattr(query_service, "db", None)
+                rem_timeout = (
+                    max(0.001, timeout - (time.monotonic() - req_started))
+                    if timeout is not None
+                    else None
+                )
                 deadline_ctx = (
-                    qs_db.query_deadline(timeout)
+                    qs_db.query_deadline(rem_timeout, cancel_event=cancel_event)
                     if qs_db is not None and hasattr(qs_db, "query_deadline")
                     else nullcontext()
                 )
                 with deadline_ctx:
                     res = spec.handler(args)
-                    raw = _serialize(res)
-                    return res, raw, len(raw.encode("utf-8"))
+                    formatted = _format_mcp_wire(
+                        name, res, None, None, for_agent_wire=for_agent_wire, json_text=json_text
+                    )
+                    return _WireCachedPayload(res, wire_key, formatted)
 
             if _query_pool is None:
                 return read()
             fut = asyncio.get_running_loop().run_in_executor(_query_pool, copy_context().run, read)
-            if timeout is not None:
-                return await asyncio.wait_for(fut, timeout=timeout)
-            return await fut
+            try:
+                if timeout is not None:
+                    return await asyncio.wait_for(fut, timeout=timeout)
+                return await fut
+            except BaseException:
+                cancel_event.set()
+                raise
 
         if use_cache:
             if hasattr(query_service, "_cache_version"):
                 if _query_pool is not None:
-                    qs_ver = await asyncio.get_running_loop().run_in_executor(
+                    ver_fut = asyncio.get_running_loop().run_in_executor(
                         _query_pool, copy_context().run, query_service._cache_version
+                    )
+                    qs_ver = (
+                        await asyncio.wait_for(ver_fut, timeout=timeout)
+                        if timeout is not None
+                        else await ver_fut
                     )
                 else:
                     qs_ver = query_service._cache_version()
@@ -1121,27 +1172,25 @@ async def _invoke_tool(
                 cache_params,
             )
             ttl = ttl_for_date_range(_tool_cache_end_date(name, args))
-            raw_payload, raw_text, raw_bytes = await _mcp_response_cache.get_or_set_async(
+            entry = await _mcp_response_cache.get_or_set_async(
                 cache_key,
                 _run_and_encode,
                 ttl,
                 force_refresh=force_refresh,
                 coalesce_refresh=True,
-                copy=copy_result,
+                copy=False,
             )
-            payload, text, byte_len = _format_mcp_wire(
-                name, raw_payload, raw_text, raw_bytes,
-                for_agent_wire=for_agent_wire, json_text=json_text,
+            payload, text, byte_len = entry.resolve(
+                name, for_agent_wire=for_agent_wire, json_text=json_text, copy_result=copy_result
             )
             is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
             _tool_stats.record(name, (time.perf_counter() - t0) * 1000, byte_len, is_err)
             return payload, text
 
         if name in _CACHEABLE_TOOLS and not iscoroutinefunction(spec.handler):
-            raw_payload, raw_text, raw_bytes = await _run_and_encode()
-            payload, text, byte_len = _format_mcp_wire(
-                name, raw_payload, raw_text, raw_bytes,
-                for_agent_wire=for_agent_wire, json_text=json_text,
+            entry = await _run_and_encode()
+            payload, text, byte_len = entry.resolve(
+                name, for_agent_wire=for_agent_wire, json_text=json_text, copy_result=copy_result
             )
             is_err = payload.get("status") in {"error", "incomplete", "partial", "cancelled"}
             _tool_stats.record(name, (time.perf_counter() - t0) * 1000, byte_len, is_err)
@@ -1249,29 +1298,44 @@ async def _handle_get_connection_status(arguments: dict | None = None) -> dict:
     )
     local_readable = bool(db is not None and local_uid)
     if db is not None and local_uid:
-        if hasattr(db, "get_all_sync_states"):
-            states = db.get_all_sync_states(local_uid)
+        def _read_local_status() -> tuple[list[str], datetime | None, str | None]:
+            timeout_s = _query_timeout_seconds()
+            dl_ctx = db.query_deadline(timeout_s) if hasattr(db, "query_deadline") else nullcontext()
+            with dl_ctx:
+                if hasattr(db, "get_all_sync_states"):
+                    states = db.get_all_sync_states(local_uid)
+                else:
+                    states = {
+                        dt: st for dt in DATA_TYPES if (st := db.get_sync_state(local_uid, dt)) is not None
+                    }
+                s_types: list[str] = []
+                l_sync: datetime | None = None
+                for data_type in DATA_TYPES:
+                    state = states.get(data_type)
+                    if state and state.get("last_sync_at"):
+                        s_types.append(data_type)
+                        when = datetime.fromisoformat(state["last_sync_at"])
+                        if when.tzinfo is None:
+                            when = when.replace(tzinfo=UTC)
+                        l_sync = when if l_sync is None or when > l_sync else l_sync
+                l_through: str | None = None
+                if hasattr(db, "latest_dates"):
+                    with suppress(Exception):
+                        dates = [d for d in db.latest_dates(local_uid).values() if d]
+                        l_through = max(dates) if dates else None
+                elif hasattr(db, "get_data_coverage"):
+                    with suppress(Exception):
+                        cov = db.get_data_coverage(local_uid)
+                        dates = [c["last_date"] for c in cov if c.get("last_date")]
+                        l_through = max(dates) if dates else None
+                return s_types, l_sync, l_through
+
+        if _query_pool is not None:
+            synced_types, last_sync, local_data_through = await asyncio.get_running_loop().run_in_executor(
+                _query_pool, copy_context().run, _read_local_status
+            )
         else:
-            states = {
-                dt: st for dt in DATA_TYPES if (st := db.get_sync_state(local_uid, dt)) is not None
-            }
-        for data_type in DATA_TYPES:
-            state = states.get(data_type)
-            if state and state.get("last_sync_at"):
-                synced_types.append(data_type)
-                when = datetime.fromisoformat(state["last_sync_at"])
-                if when.tzinfo is None:
-                    when = when.replace(tzinfo=UTC)
-                last_sync = when if last_sync is None or when > last_sync else last_sync
-        if hasattr(db, "latest_dates"):
-            with suppress(Exception):
-                dates = [d for d in db.latest_dates(local_uid).values() if d]
-                local_data_through = max(dates) if dates else None
-        elif hasattr(db, "get_data_coverage"):
-            with suppress(Exception):
-                cov = db.get_data_coverage(local_uid)
-                dates = [c["last_date"] for c in cov if c.get("last_date")]
-                local_data_through = max(dates) if dates else None
+            synced_types, last_sync, local_data_through = await asyncio.to_thread(_read_local_status)
     cloud_types = adapter.get_available_data_types() if connected and adapter is not None else []
     sync_health = "syncing" if syncing else ("ready" if connected else ("local_only" if local_readable else "unknown"))
     result: dict[str, Any] = {
@@ -1332,7 +1396,7 @@ async def _background_sync(sync_id: str, arguments: dict) -> None:
             "sync_id": sync_id,
             "status": "error",
             "error_code": type(exc).__name__,
-            "error": str(exc),
+            "error": "Background sync failed; check server logs for details",
             "retryable": False,
         }
     finally:
@@ -1589,14 +1653,15 @@ _MAX_PERSISTED_RETRY_AFTER_SECONDS = 30 * 86400
 async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: str, end: str) -> bool:
     global _lazy_credentials, adapter, sync_service, _last_recent_retry_after, _last_recent_retry_after_truncated
     from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.security import clear_vault_cache
 
     _last_recent_retry_after = 60
     _last_recent_retry_after_truncated = False
-    current, uid, token = await asyncio.to_thread(load_default_account)
-    if not token or uid != query.user_id or current.database_path != config.database_path or current.region != config.region:
-        return False
-    _lazy_credentials = (uid, token)
     try:
+        current, uid, token = await asyncio.to_thread(load_default_account)
+        if not token or uid != query.user_id or current.database_path != config.database_path or current.region != config.region:
+            return False
+        _lazy_credentials = (uid, token)
         result = await _run_sync_data({"data_types": types, "start_date": start, "end_date": end})
         ok = result.get("status") == "ok"
         if not ok and adapter is not None:
@@ -1630,8 +1695,6 @@ async def _recent_cloud_sync(query: AnalyticsService, types: list[str], start: s
             _last_recent_retry_after_truncated = truncated
         return ok
     finally:
-        from mi_fitness_mcp.security import clear_vault_cache
-
         client = adapter
         adapter = sync_service = _lazy_credentials = None
         clear_vault_cache()
@@ -1875,12 +1938,14 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
             from mi_fitness_mcp.services.analytics import AnalyticsService
             from mi_fitness_mcp.storage import Database
 
-            if agent:
-                config, user_id, _ = await asyncio.to_thread(load_default_account, local_only=True)
+            try:
+                if agent:
+                    config, user_id, _ = await asyncio.to_thread(load_default_account, local_only=True)
+                    pass_token = ""
+                else:
+                    config, user_id, pass_token = await asyncio.to_thread(load_default_account)
+            finally:
                 clear_vault_cache()
-                pass_token = ""
-            else:
-                config, user_id, pass_token = await asyncio.to_thread(load_default_account)
             if user_id or not agent:
                 with reporting_time(config.timezone):
                     if agent and not allow_recent_sync:
