@@ -11,13 +11,15 @@ import time
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import anyio
-import httpx
 from fastapi import APIRouter, Body, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, Field
+
+if TYPE_CHECKING:
+    import httpx
 
 from mi_fitness_mcp.auth import qr_login, save_default_account
 from mi_fitness_mcp.auth.password_login import (
@@ -142,7 +144,7 @@ def _normalize_region(region: str | None) -> str:
     return normalized
 
 
-def _get_qr_http_client(session: dict) -> httpx.AsyncClient:
+def _get_qr_http_client(session: dict) -> "httpx.AsyncClient":
     if "client" not in session:
         session["client"] = build_async_http_client(**qr_login.client_options(session["device_id"]))
     return session["client"]
@@ -970,6 +972,8 @@ async def qr_start(
         session["device_id"] = await anyio.to_thread.run_sync(_login_device_id)
     except (FileLockBusyError, OSError, ValueError):
         raise HTTPException(503, "本机配置不可读写或配置锁忙，请检查配置目录权限后重试") from None
+    import httpx
+
     try:
         client = _get_qr_http_client(session)
         ticket = await qr_login.fetch_ticket(client, region, allow_unconfirmed_region=allow_unconfirmed_region)
@@ -1071,6 +1075,8 @@ async def qr_poll(token: str, request: Request) -> dict:
         sess["status"] = "expired"
         await _close_qr(sess)
         return {"status": "expired"}
+
+    import httpx
 
     sess["polling"] = True
     try:

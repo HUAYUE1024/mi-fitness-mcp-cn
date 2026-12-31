@@ -61,11 +61,13 @@ async def get_status(request: Request, deep: bool = False) -> dict:
         }
     key_row = getattr(request.state, "_api_key_row", None)
     narrow_key = False
+    can_sync = True
     if key_row is not None:
         scopes = contexts.parse_key_scopes(key_row.get("scopes"))
         if not scopes:
             raise HTTPException(status_code=403, detail="API key lacks required scope")
         narrow_key = "read" not in scopes and "sync" not in scopes
+        can_sync = "sync" in scopes
     with state.context_lock:
         syncing = bool(
             ctx.sync_running or ctx.user_id in contexts._active_sync_users(state)
@@ -85,6 +87,7 @@ async def get_status(request: Request, deep: bool = False) -> dict:
             **calendar, "mode": "mi_fitness_cloud",
             "connected": connected,
             "sync_in_progress": syncing,
+            "can_sync": can_sync,
         }
     payload = {
         **calendar, "mode": "mi_fitness_cloud",
@@ -94,6 +97,7 @@ async def get_status(request: Request, deep: bool = False) -> dict:
         "available_data_types": adapter.get_available_data_types() if connected else [],
         "error": None if connected else adapter.last_error,
         "sync_in_progress": syncing,
+        "can_sync": can_sync,
     }
     persist_err = getattr(adapter, "last_token_persist_error", None)
     if persist_err:

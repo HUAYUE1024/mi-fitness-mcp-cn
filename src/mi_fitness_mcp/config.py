@@ -61,9 +61,11 @@ def get_config_path() -> Path:
 
 
 @contextmanager
-def config_lock() -> Iterator[None]:
+def config_lock(*, read_only_fallback: bool = False) -> Iterator[None]:
     """Serialize default-account changes. Acquire before accessing the credential vault."""
-    with _CONFIG_LOCK, file_lock(get_config_path().with_name("config.json.lock")):
+    with _CONFIG_LOCK, file_lock(
+        get_config_path().with_name("config.json.lock"), read_only_fallback=read_only_fallback
+    ):
         yield
 
 

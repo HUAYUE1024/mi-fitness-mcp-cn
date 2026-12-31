@@ -147,8 +147,14 @@ class _CachedPayload:
     weight: int
 
 
+@dataclass(slots=True, frozen=True)
+class _WeightedCacheValue:
+    value: Any
+    weight: int
+
+
 def _api_entry_weight(payload: Any) -> int:
-    if isinstance(payload, _CachedPayload):
+    if isinstance(payload, (_CachedPayload, _WeightedCacheValue)):
         size = payload.weight
     elif isinstance(payload, (bytes, bytearray)):
         size = len(payload)
@@ -837,6 +843,8 @@ async def _gate(request: Request, x_api_key: str | None = Header(default=None)) 
     row_dict = dict(row)
     if _is_key_expired(row_dict):
         raise HTTPException(status_code=401, detail="API key expired")
+    if not request.url.path.startswith("/api/auth/") and not parse_key_scopes(row_dict.get("scopes")):
+        raise HTTPException(status_code=403, detail="API key lacks required scope")
     _check_key_rate_limit(request.app.state, row_dict.get("key") or api_key_id(x_api_key), row_dict.get("rate_limit_rpm"))
     request.state._api_key_row = row_dict
 

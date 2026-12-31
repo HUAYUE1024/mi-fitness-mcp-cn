@@ -396,7 +396,16 @@ class LocalSecurityMiddleware:
             return
 
         is_docs = path.startswith(("/docs", "/redoc", "/openapi.json"))
-        if (is_docs or path.startswith("/api/")) and not _allowed_origin(scope, host, self.public_origin):
+        accept_hdr = b""
+        if path == "/":
+            for k, v in scope.get("headers", ()):
+                if k.lower() == b"accept":
+                    accept_hdr = v.lower()
+                    break
+        is_root_json = path == "/" and b"text/html" not in accept_hdr
+        if (is_docs or is_root_json or path.startswith("/api/")) and not _allowed_origin(
+            scope, host, self.public_origin
+        ):
             request = Request(scope)
             if _is_cross_site_fetch(request.headers):
                 hint = "请直接打开仪表盘，从同一来源操作，不要在其他站点内嵌或跨站调用。"
@@ -423,11 +432,7 @@ class LocalSecurityMiddleware:
                 await JSONResponse(
                     {"detail": exc.detail},
                     status_code=exc.status_code,
-                    headers={
-                        "Cache-Control": "no-store",
-                        "X-Content-Type-Options": "nosniff",
-                        **(exc.headers or {}),
-                    },
+                    headers={**_EARLY_SECURITY_HEADERS, **(exc.headers or {})},
                 )(scope, receive, send)
                 return
         no_store = is_docs or path in ("/", "/dashboard") or path.startswith("/api/")

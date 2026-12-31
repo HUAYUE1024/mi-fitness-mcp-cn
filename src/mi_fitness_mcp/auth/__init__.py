@@ -76,7 +76,7 @@ def delete_mi_fitness_token() -> None:
 
 def load_default_account(*, local_only: bool = False) -> tuple[config_store.Config, str | None, str | None]:
     """Read the account and its configuration under the same lock as setup."""
-    with config_store.config_lock():
+    with config_store.config_lock(read_only_fallback=local_only):
         config = config_store.load_config(initialize=False)
         if config.mode != "mi_fitness_cloud":
             return config, None, None

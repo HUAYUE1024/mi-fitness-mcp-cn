@@ -314,13 +314,28 @@ class FileLockBusyError(OSError):
 
 
 @contextlib.contextmanager
-def file_lock(lock_path: Path, *, wait: bool = True, timeout: float = 5.0) -> Iterator[None]:
-    """Cross-process exclusive lock on a private, persistent lock file with bounded wait."""
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + max(0.0, timeout)
-    with open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags, 0o600)) as lock_file:
+def file_lock(
+    lock_path: Path, *, wait: bool = True, timeout: float = 5.0, read_only_fallback: bool = False
+) -> Iterator[None]:
+    """Cross-process exclusive lock on a private, persistent lock file with bounded wait.
+
+    When ``read_only_fallback=True``, read-only callers gracefully fall back to lock-free
+    atomic reads if the containing volume is mounted read-only (EROFS/EACCES/EPERM).
+    """
+    with contextlib.ExitStack() as stack:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = stack.enter_context(
+                open(lock_path, "a+b", opener=lambda path, flags: os.open(path, flags, 0o600))
+            )
+        except OSError as exc:
+            if read_only_fallback and exc.errno in (errno.EROFS, errno.EACCES, errno.EPERM):
+                yield
+                return
+            raise
         with contextlib.suppress(OSError):
             os.chmod(lock_path, 0o600)
+        deadline = time.monotonic() + max(0.0, timeout)
         fd = lock_file.fileno()
         if os.name == "nt":
             import msvcrt
@@ -362,8 +377,8 @@ def file_lock(lock_path: Path, *, wait: bool = True, timeout: float = 5.0) -> It
                     fcntl.flock(fd, fcntl.LOCK_UN)
 
 
-def _vault_file_lock(path: Path) -> contextlib.AbstractContextManager[None]:
-    return file_lock(path.with_name(path.name + ".lock"))
+def _vault_file_lock(path: Path, *, read_only_fallback: bool = False) -> contextlib.AbstractContextManager[None]:
+    return file_lock(path.with_name(path.name + ".lock"), read_only_fallback=read_only_fallback)
 
 
 def _replace_with_retry(src: Path, dst: Path) -> None:
@@ -609,7 +624,7 @@ def load_secrets(accounts: Iterable[str], *, strict: bool = False) -> dict[str, 
                 if strict:
                     raise ValueError("Secret vault passphrase is empty")
                 return dict.fromkeys(targets)
-            with _VAULT_LOCK, _vault_file_lock(_vault_path()):
+            with _VAULT_LOCK, _vault_file_lock(_vault_path(), read_only_fallback=True):
                 data = _read_vault(passphrase)
                 return {account: data.get(account) for account in targets}
         except Exception as exc:

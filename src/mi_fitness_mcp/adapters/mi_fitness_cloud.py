@@ -668,6 +668,9 @@ class MiFitnessCloudAdapter(
                         last_error = MiFitnessAuthenticationError(self.last_error or "Session refresh failed")
                         break
                     observed_epoch = self._auth_epoch
+                    client = self._client
+                    if client is None:
+                        raise RuntimeError("client not initialized")
                     cookies = self._cookies
                     form = {"data": json.dumps(payload, separators=(",", ":"))}
                     nonce = _gen_nonce()
@@ -685,7 +688,7 @@ class MiFitnessCloudAdapter(
                     )
                     encrypted["_nonce"] = base64.b64encode(nonce).decode()
 
-                    response = await self._client.post(
+                    response = await client.post(
                         base_url + api_path,
                         headers={
                             "Cookie": cookies,

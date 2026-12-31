@@ -1,6 +1,7 @@
 """Display Xiaomi's original QR image in an interactive terminal, entirely in memory."""
 
 import asyncio
+import os
 import shutil
 import time
 from io import BytesIO
@@ -52,6 +53,24 @@ def _render(png: bytes) -> list[str]:
     ]
 
 
+def _enable_windows_vt_mode() -> None:
+    """Enable ANSI VT100 escape sequences on legacy Windows conhost.exe consoles."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.GetStdHandle(-11)  # STD_OUTPUT_HANDLE
+        if handle in (0, -1):
+            return
+        mode = ctypes.c_uint32()
+        if kernel32.GetConsoleMode(handle, ctypes.byref(mode)):
+            kernel32.SetConsoleMode(handle, mode.value | 0x0004)  # ENABLE_VIRTUAL_TERMINAL_PROCESSING
+    except Exception:
+        pass
+
+
 async def scan(region: str, *, allow_unconfirmed_region: bool) -> tuple[str, str]:
     try:
         device_id = _login_device_id()
@@ -66,6 +85,7 @@ async def scan(region: str, *, allow_unconfirmed_region: bool) -> tuple[str, str
             if width < columns or height < lines:
                 raise QRLoginError(400, f"终端过小，请放大到至少 {columns} 列 × {lines} 行后重新扫码。")
             area = region if ticket.region_verified else f"{region}（未确认）"
+            _enable_windows_vt_mode()
             print(f"\033[?1049h\033[2J\033[H小米账号扫码 · {area} · Ctrl+C 取消")
             try:
                 print("\n".join(f"\033[30;107m{row}\033[0m" for row in rows), end="", flush=True)

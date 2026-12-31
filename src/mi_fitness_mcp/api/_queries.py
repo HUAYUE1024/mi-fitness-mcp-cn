@@ -4,6 +4,7 @@ import asyncio
 import gzip
 import hashlib
 import json
+import os
 import secrets
 from collections.abc import AsyncIterator, Callable, Generator
 from contextlib import nullcontext, suppress
@@ -101,6 +102,19 @@ def _etag_matches_header(if_none_match: str | None, etag: str) -> bool:
     return False
 
 
+def _rest_query_timeout_seconds() -> float | None:
+    raw = os.environ.get("MI_FITNESS_QUERY_TIMEOUT_SECONDS")
+    if raw is None or not raw.strip():
+        return 30.0
+    try:
+        val = float(raw.strip())
+        if not (val == val and val != float("inf")):
+            return 30.0
+        return val if val > 0 else None
+    except ValueError:
+        return 30.0
+
+
 async def _cached_json(
     request: Request,
     op: str,
@@ -128,10 +142,17 @@ async def _cached_json(
     )
     ttl = ttl_for_date_range(end_date)
     cache_obj = _response_cache(request)
+    timeout = _rest_query_timeout_seconds()
 
     def _build_payload() -> contexts._CachedPayload:
         pin_ctx = qs._pin_cache_version() if hasattr(qs, "_pin_cache_version") else nullcontext()
-        with pin_ctx, readonly_cache_reads():
+        qs_db = getattr(qs, "db", None)
+        deadline_ctx = (
+            qs_db.query_deadline(timeout)
+            if timeout is not None and qs_db is not None and hasattr(qs_db, "query_deadline")
+            else nullcontext()
+        )
+        with deadline_ctx, pin_ctx, readonly_cache_reads():
             raw = _json_bytes({**compute(qs), "timezone": timezone_name()})
         etag = f'W/"{hashlib.blake2b(raw, digest_size=8).hexdigest()}"'
         gz = gzip.compress(raw, compresslevel=5) if len(raw) >= _GZ_MIN_BYTES else None
@@ -211,6 +232,7 @@ async def get_activity_samples(
     granularity: str = "30m",
     limit: int | None = None,
     cursor: str | None = None,
+    include_total: bool = True,
 ) -> Response:
     """日内步数、距离与活动热量明细（支持 30m、hour、minute 三种粒度，均支持游标分页，默认每页 500 条）。"""
     if granularity not in ACTIVITY_SAMPLE_GRANULARITIES:
@@ -224,7 +246,12 @@ async def get_activity_samples(
     def compute(qs: AnalyticsService) -> dict[str, Any]:
         with qs.db.query_deadline(15.0):
             page = qs.get_activity_samples(
-                start_date, end_date, granularity=granularity, limit=effective_limit, cursor=cursor
+                start_date,
+                end_date,
+                granularity=granularity,
+                limit=effective_limit,
+                cursor=cursor,
+                include_total=include_total,
             )
         return {
             "status": "ok",
@@ -251,6 +278,7 @@ async def get_activity_samples(
             "granularity": granularity,
             "limit": effective_limit,
             "cursor": cursor,
+            "include_total": include_total,
         },
         end_date,
         compute,
@@ -311,14 +339,52 @@ async def get_heart_rate(
 
 
 @router.get("/api/sleep")
-async def get_sleep(request: Request, start_date: Date, end_date: Date, include_naps: bool = True) -> Response:
+async def get_sleep(
+    request: Request,
+    start_date: Date,
+    end_date: Date,
+    include_naps: bool = True,
+    include_stages: bool = True,
+    compact_stages: bool = False,
+    limit: int | None = None,
+) -> Response:
     contexts.require_key_scopes(request, "read:sleep", allow_read_all=True)
+    checked_limit = _check_limit(limit)
+
+    def _compute(qs: AnalyticsService) -> dict[str, Any]:
+        rows = qs.get_sleep_sessions(
+            start_date,
+            end_date,
+            include_naps=include_naps,
+            include_stages=include_stages,
+            compact_stages=compact_stages,
+        )
+        if checked_limit is not None:
+            total = len(rows)
+            truncated = total > checked_limit
+            if truncated:
+                rows = rows[:checked_limit] if checked_limit > 0 else []
+            return {
+                **_listing(rows),
+                "total_available": total,
+                "has_more": truncated,
+                "truncated": truncated,
+            }
+        return _listing(rows)
+
     return await _cached_json(
         request,
         "sleep",
-        {"start_date": start_date, "end_date": end_date, "include_naps": include_naps},
+        {
+            "start_date": start_date,
+            "end_date": end_date,
+            "include_naps": include_naps,
+            "include_stages": include_stages,
+            "compact_stages": compact_stages,
+            "limit": checked_limit,
+        },
         end_date,
-        lambda qs: _listing(qs.get_sleep_sessions(start_date, end_date, include_naps)),
+        _compute,
     )
 
 
@@ -634,7 +700,7 @@ async def get_annual_report_html(
     ttl = ttl_for_date_range(end_date)
     cache_obj = _response_cache(request)
 
-    def _compute_report() -> tuple[dict[str, Any], bool]:
+    def _compute_report() -> contexts._WeightedCacheValue:
         qs_db = getattr(qs, "db", None)
         deadline_ctx = (
             qs_db.query_deadline(30.0)
@@ -650,15 +716,17 @@ async def get_annual_report_html(
                 source="demo" if is_demo else "local",
             )
         stale_write = hasattr(qs, "_cache_version") and qs._cache_version(unpinned=True) != qs_ver
-        return built, stale_write
+        if stale_write:
+            return contexts._WeightedCacheValue(value=built, weight=contexts._API_CACHE_MAX_BYTES + 1)
+        # Measure weight off the event loop so _api_entry_weight never serializes on asyncio's loop thread.
+        est_weight = len(_json_bytes(built))
+        return contexts._WeightedCacheValue(value=built, weight=est_weight)
 
-    hit, cached_report = cache_obj.get(cache_key, copy=False)
-    if hit and isinstance(cached_report, dict):
-        report = cached_report
-    else:
-        report, stale_write = await anyio.to_thread.run_sync(_compute_report)
-        if not stale_write:
-            cache_obj.set(cache_key, report, ttl, copy=False)
+    async def _produce_report() -> contexts._WeightedCacheValue:
+        return await anyio.to_thread.run_sync(_compute_report)
+
+    entry = await cache_obj.get_or_set_async(cache_key, _produce_report, ttl, copy=False)
+    report = entry.value if isinstance(entry, contexts._WeightedCacheValue) else entry
     resolved_year = int(report["year"])
     want_gz = _accepts_gzip(request)
 
