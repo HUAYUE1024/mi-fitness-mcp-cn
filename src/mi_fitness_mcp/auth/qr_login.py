@@ -42,8 +42,9 @@ def client_options(device_id: str) -> dict:
 def _check_ticket_region(
     data: dict, urls: tuple[str, ...], region: str, *, allow_unconfirmed_region: bool = False
 ) -> bool:
+    # c3 is Xiaomi's Mainland China auth cluster (c3.account.xiaomi.com / c3.lp.account.xiaomi.com).
     # ak identifies a route, not a country. Never translate it into the requested region.
-    aliases = {"sgp": "sg", "in": "i2", "ak": "ak"}
+    aliases = {"c3": "cn", "sgp": "sg", "in": "i2", "ak": "ak"}
     raw_dc = data.get("dc")
     if raw_dc is not None and not isinstance(raw_dc, str):
         raise ValueError("invalid ticket dc")

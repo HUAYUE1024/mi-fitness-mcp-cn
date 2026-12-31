@@ -256,6 +256,15 @@ def test_qr_ticket_region_null_and_blank_dc_and_strict_xiaomi_url():
         ("https://cn.account.xiaomi.com/poll?dc=", "https://account.xiaomi.com/qr"),
         "cn",
     ) is True
+    c3_urls = (
+        "https://c3.account.xiaomi.com/longPolling/login?ticket=t&dc=c3&sid=xiaomiio",
+        "https://c3.lp.account.xiaomi.com/lp/s?k=t",
+        "https://account.xiaomi.com/pass/qr/login?ticket=t&dc=c3&sid=xiaomiio",
+    )
+    assert qr_login._check_ticket_region({}, c3_urls, "cn") is True
+    with pytest.raises(qr_login.QRLoginError) as mismatch:
+        qr_login._check_ticket_region({}, c3_urls, "sg", allow_unconfirmed_region=True)
+    assert mismatch.value.status_code == 409 and "cn" in str(mismatch.value)
     assert qr_login._check_ticket_region(
         {"dc": ""},
         ("https://account.xiaomi.com/poll", "https://account.xiaomi.com/qr"),

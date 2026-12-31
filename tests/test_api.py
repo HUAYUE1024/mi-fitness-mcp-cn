@@ -1879,6 +1879,9 @@ def test_issued_remote_key_and_proxy_admin_require_separate_opt_in(client, monke
     ("sgp", "cn", "account", 409), ("sgp", "sg", "account", 200),
     (None, "cn", "sgp.account", 409), (None, "sg", "sgp.account", 200),
     ("cn", "cn", "account", 200), ("cn", "cn", "sgp.account", 409),
+    ("c3", "cn", "account", 200), ("c3", "sg", "account", 409),
+    (None, "cn", "c3.account", 200), (None, "cn", "c3.lp.account", 200),
+    (None, "sg", "c3.lp.account", 409), ("c3", "cn", "sgp.account", 409),
     (None, "cn", "account", 409), ("ak", "cn", "account", 409),
     ("in", "i2", "account", 200), ("unknown", "cn", "account", 409),
 ])
@@ -1904,6 +1907,10 @@ def test_qr_ticket_dc_aliases_and_host(client, monkeypatch, dc, region, host, ex
         assert "xiaomi.com" not in detail and "unknown" not in detail
         if dc == "sgp":
             assert "sg" in detail and "cn" in detail
+        elif dc == "c3" and host == "sgp.account":
+            assert "冲突" in detail
+        elif dc == "c3":
+            assert "cn" in detail and region in detail
         elif dc == "cn":
             assert "冲突" in detail
         elif dc in {"ak", "unknown"}:
@@ -2113,7 +2120,17 @@ def test_qr_ak_requires_explicit_choice_and_verified_session(client, monkeypatch
     assert len(client.get("/api/auth/keys").json()["data"]) == int(outcome == "connected")
 
 
-@pytest.mark.parametrize("dc,host", [("ak", "sgp.account"), ("other", "cn.account"), ("sg", "account"), ("cn", "sgp.account")])
+@pytest.mark.parametrize(
+    "dc,host",
+    [
+        ("ak", "sgp.account"),
+        ("ak", "c3.account"),
+        ("other", "cn.account"),
+        ("sg", "account"),
+        ("cn", "sgp.account"),
+        ("c3", "sgp.account"),
+    ],
+)
 def test_qr_compat_does_not_override_other_routing_errors(client, monkeypatch, dc, host):
     monkeypatch.setattr(client.app.state, "demo", False)
 

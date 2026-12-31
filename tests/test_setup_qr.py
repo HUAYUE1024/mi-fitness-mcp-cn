@@ -99,6 +99,13 @@ def test_setup_menu_qr_verifies_before_saving_and_never_syncs(account, monkeypat
         assert secret not in config.get_config_path().read_text("utf8")
 
 
+def test_qr_accepts_c3_cluster_for_cn_without_unconfirmed_opt_in(account):
+    account.dc = "c3"
+    main(["setup", "--qr"])
+    assert auth.load_mi_fitness_token() == ("123456", "rotated-secret")
+    assert config.load_config().region == "cn"
+
+
 def test_qr_only_allows_unknown_region_with_explicit_opt_in(account, capsys):
     account.dc = "ak"
     with pytest.raises(SystemExit, match="1"):
