@@ -42,9 +42,9 @@ THEMES: dict[str, ThemeSpec] = {
         color_scheme="light",
         poster_bg_top="#f7f3eb",
         poster_bg_bottom="#e9e0d0",
-        poster_accent="#b64d36",
+        poster_accent="#9c3e29",
         poster_ink="#1c212c",
-        poster_muted="#616777",
+        poster_muted="#535d70",
         poster_line="rgba(28,33,44,0.16)",
     ),
 }
@@ -1545,7 +1545,13 @@ _JS = r"""
     while (lastRecorded >= 0 && hm.steps[lastRecorded] === null) lastRecorded--;
     selectDay(lastRecorded < 0 ? 0 : lastRecorded, true);
     if ('ResizeObserver' in window) {
-      new ResizeObserver(() => selectDay(Number(picker.value), true)).observe(mount);
+      let lastW = mount.clientWidth;
+      new ResizeObserver(() => {
+        if (Math.abs(mount.clientWidth - lastW) > 1) {
+          lastW = mount.clientWidth;
+          selectDay(Number(picker.value), true);
+        }
+      }).observe(mount);
     }
   }
   hydrateHeatmap();
@@ -1621,7 +1627,7 @@ _JS = r"""
       sheenRaf = requestAnimationFrame(() => {
         sheenRaf = 0;
         const card = lastEv?.target?.closest?.('.glass-card');
-        if (!card) return;
+        if (!card || card.querySelector('.hm-svg')) return;
         const r = card.getBoundingClientRect();
         card.style.setProperty('--gx', (lastEv.clientX - r.left).toFixed(0) + 'px');
         card.style.setProperty('--gy', (lastEv.clientY - r.top).toFixed(0) + 'px');
@@ -1761,9 +1767,10 @@ _JS = r"""
     ctx.restore();
   }
 
-  function renderPosterPng() {
+  async function renderPosterPng() {
     const status = document.getElementById('poster-status');
     try {
+      if (document.fonts?.ready) await document.fonts.ready;
       const themeId = docEl.dataset.theme || 'moonlight';
       const pal = (payload.themes && payload.themes[themeId]) || {
         bgTop: '#070b17', bgBottom: '#131c36', accent: '#ebd09e',
@@ -1784,16 +1791,18 @@ _JS = r"""
       ctx.fillStyle = bg;
       ctx.fillRect(0, 0, 1080, 1920);
 
-      // Ambient Liquid Glass orbs
+      // Ambient Liquid Glass orbs (use same-hue zero alpha so light paper theme stays clean)
+      const orb1 = p.accent_hex || pal.accent;
+      const orb2 = p.secondary_hex || pal.accent;
       const g1 = ctx.createRadialGradient(260, 360, 40, 260, 360, 560);
-      g1.addColorStop(0, (p.accent_hex || pal.accent) + '44');
-      g1.addColorStop(1, 'transparent');
+      g1.addColorStop(0, orb1 + (themeId === 'paper' ? '2e' : '44'));
+      g1.addColorStop(1, orb1 + '00');
       ctx.fillStyle = g1;
       ctx.fillRect(0, 0, 1080, 1920);
 
       const g2 = ctx.createRadialGradient(860, 1380, 40, 860, 1380, 520);
-      g2.addColorStop(0, (p.secondary_hex || pal.accent) + '34');
-      g2.addColorStop(1, 'transparent');
+      g2.addColorStop(0, orb2 + (themeId === 'paper' ? '24' : '34'));
+      g2.addColorStop(1, orb2 + '00');
       ctx.fillStyle = g2;
       ctx.fillRect(0, 0, 1080, 1920);
 
@@ -1881,13 +1890,24 @@ _JS = r"""
       ctx.fillText((payload.span || '') + '  ·  ' + (payload.source || ''), 540, 1756, 860);
       ctx.fillText('mi-fitness-mcp v' + (payload.version || '') + '  ·  数据留于本机，仅供个人回顾', 540, 1798, 860);
 
-      const link = document.createElement('a');
-      link.download = 'mi-fitness-annual-' + (payload.year || 'report') + '-' + (p.id || 'card') + '.png';
-      link.href = canvas.toDataURL('image/png');
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      if (status) status.textContent = '纪念海报已生成并开始下载（1080 × 1920 PNG，全程本地绘制，未上传任何数据）。';
+      const filename = 'mi-fitness-annual-' + (payload.year || 'report') + '-' + (p.id || 'card') + '.png';
+      const triggerDownload = (href, revokeAfter) => {
+        const link = document.createElement('a');
+        link.download = filename;
+        link.href = href;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+        if (revokeAfter) setTimeout(() => URL.revokeObjectURL(href), 60000);
+        if (status) status.textContent = '纪念海报已生成并开始下载（1080 × 1920 PNG，全程本地绘制，未上传任何数据）。';
+      };
+      if (typeof canvas.toBlob === 'function' && window.URL && typeof window.URL.createObjectURL === 'function') {
+        const pngBlob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+        if (!pngBlob || !pngBlob.size) throw new Error('Empty poster blob');
+        triggerDownload(URL.createObjectURL(pngBlob), true);
+      } else {
+        triggerDownload(canvas.toDataURL('image/png'), false);
+      }
     } catch (err) {
       if (status) status.textContent = '当前环境无法导出图片，可使用「打印 / 存为 PDF」保存。';
     }

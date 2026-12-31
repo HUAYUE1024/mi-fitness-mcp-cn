@@ -9,8 +9,6 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import TYPE_CHECKING, Any
 
-from platformdirs import user_data_dir
-
 from mi_fitness_mcp import __version__
 from mi_fitness_mcp.cache import readonly_cache_reads
 from mi_fitness_mcp.reporting import timezone_name
@@ -26,10 +24,47 @@ from .metrics import (
 from .models import ANNUAL_REPORT_SCHEMA, compact_report_for_mcp
 from .narrative import compose_chapters, format_annual_terminal
 from .persona import PERSONA_ARCHETYPES, derive_annual_persona
-from .renderer import DEFAULT_THEME, THEMES, list_themes, render_annual_html, resolve_theme
+
+DEFAULT_THEME = "moonlight"
+_THEME_IDS = ("moonlight", "paper")
+_WIN_RESERVED_STEMS = frozenset(
+    {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+)
 
 if TYPE_CHECKING:
     from mi_fitness_mcp.services.analytics import AnalyticsService
+
+    from .renderer import THEMES as THEMES
+    from .renderer import list_themes as list_themes
+    from .renderer import render_annual_html as render_annual_html
+    from .renderer import resolve_theme as resolve_theme
+
+
+def list_themes() -> tuple[str, ...]:
+    """Return available annual HTML theme IDs without importing the full renderer."""
+    return _THEME_IDS
+
+
+def resolve_theme(theme: str | None = None):
+    from .renderer import resolve_theme as _resolve_theme
+
+    return _resolve_theme(theme)
+
+
+def render_annual_html(
+    report: dict[str, Any], *, theme: str | None = None, csp_nonce: str | None = None
+) -> str:
+    from .renderer import render_annual_html as _render_annual_html
+
+    return _render_annual_html(report, theme=theme, csp_nonce=csp_nonce)
+
+
+def __getattr__(name: str) -> Any:
+    if name == "THEMES":
+        from .renderer import THEMES
+
+        return THEMES
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def build_annual_report(
@@ -94,8 +129,11 @@ def build_annual_report(
 
 
 def _default_reports_dir(data_dir: Path | None = None) -> Path:
-    base = Path(data_dir) if data_dir is not None else Path(user_data_dir("mi-fitness-mcp"))
-    return base / "reports"
+    if data_dir is not None:
+        return Path(data_dir) / "reports"
+    from platformdirs import user_data_dir
+
+    return Path(user_data_dir("mi-fitness-mcp")) / "reports"
 
 
 def default_annual_html_path(
@@ -114,6 +152,10 @@ def _reject_unc_or_device_path(raw_str: str, raw: Path) -> None:
         raise ValueError("Refusing network or device path for output_path")
     if raw.drive.startswith(("\\\\", "//")):
         raise ValueError("Refusing network or device path for output_path")
+    for part in raw.parts:
+        stem = part.split(".", 1)[0].rstrip(" ").upper()
+        if stem in _WIN_RESERVED_STEMS:
+            raise ValueError(f"Refusing reserved device name in output_path: {part!r}")
 
 
 def _validate_html_output_path(
@@ -196,9 +238,16 @@ def export_annual_html(
         target = _validate_html_output_path(raw_default, allowed_root=reports_dir)
 
     target.parent.mkdir(parents=True, exist_ok=True)
-    if os.name != "nt" and target.parent == reports_dir.resolve():
-        with contextlib.suppress(OSError):
-            os.chmod(target.parent, 0o700)
+    if os.name != "nt":
+        root_res = reports_dir.resolve()
+        if target.parent == root_res or target.parent.is_relative_to(root_res):
+            cur = target.parent
+            while True:
+                with contextlib.suppress(OSError):
+                    os.chmod(cur, 0o700)
+                if cur == root_res or cur.parent == cur:
+                    break
+                cur = cur.parent
 
     document = render_annual_html(report, theme=theme)
     temporary: Path | None = None

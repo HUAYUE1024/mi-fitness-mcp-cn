@@ -19,7 +19,7 @@ from collections import Counter, defaultdict
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
-from mi_fitness_mcp.cache import local_today_str, readonly_cache_reads
+from mi_fitness_mcp.cache import local_today_str
 from mi_fitness_mcp.constants import DATA_TYPES
 from mi_fitness_mcp.services.analytics import _circular_mean_minutes, _clock
 from mi_fitness_mcp.services.query_service import _combine, metric_evidence
@@ -96,12 +96,15 @@ def resolve_target_year(
     latest_fn = getattr(getattr(service, "db", None), "latest_dates", None)
     if callable(latest_fn):
         # O(log N) per-table index seek avoids full multi-year coverage scans.
+        # Exclude abnormal_heart_beat because it alone does not populate companion_days.
         latest_map = latest_fn(
             service.user_id,
             start_date=f"{_MIN_YEAR}-01-01",
             end_date=today_date.isoformat(),
         )
-        for raw in latest_map.values():
+        for dtype, raw in latest_map.items():
+            if dtype == "abnormal_heart_beat":
+                continue
             if isinstance(raw, str) and len(raw) >= 4 and raw[:4].isdigit():
                 y = int(raw[:4])
                 if _MIN_YEAR <= y <= current_year:
@@ -692,11 +695,7 @@ def _extract_workouts(
     # Only a fully closed, synced month proves absence. Future and unobserved months stay null.
     synced_by_month: Counter[int] = Counter()
     if ev["coverage"].get("synced_days"):
-        if hasattr(service, "_workout_days"):
-            with readonly_cache_reads():
-                _, synced_dates = service._workout_days(start_date, end_date, force_refresh=force_refresh)
-        else:
-            synced_dates = service.db.synced_days(service.user_id, "workouts", start_date, end_date)
+        _, synced_dates = service._workout_days(start_date, end_date, force_refresh=force_refresh)
         synced_by_month.update(int(d[5:7]) for d in synced_dates)
     monthly = []
     for info in _month_skeleton(year):
@@ -799,55 +798,133 @@ def _extract_vitals(
         hr_days_indexed = service.db._indexed_days(
             conn, TABLES["heart_rate"], uid, start_date, next_day, dense_only=True
         )
-        if hr_days_indexed is not None:
-            hr_day_sql = (
-                "SELECT ? AS day, "
-                "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
-                f"{hr_zone_expr}"
-                "FROM heart_rate_samples "
-                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
-            )
-            hr_daily = [
-                conn.execute(
-                    hr_day_sql,
-                    (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d))),
-                ).fetchone()
-                for d in hr_days_indexed
-            ]
-        else:
-            hr_daily = conn.execute(
-                "SELECT substr(timestamp, 1, 10) AS day, "
-                "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
-                f"{hr_zone_expr}"
-                "FROM heart_rate_samples "
-                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
-                "GROUP BY day ORDER BY day",
-                (uid, start_date, next_day),
-            ).fetchall()
-
-        hr_daily = [r for r in hr_daily if _valid_iso_day(r["day"], start_date, end_date)]
-        # 1c) Only pinpoint timestamp of the peak BPM inside its single peak day (<= 1,440 rows -> < 0.2ms!)
+        hr_days: set[str] = set()
+        total_hr_samples = 0
+        total_hr_sum = 0.0
+        hr_min: int | None = None
+        hr_max: int | None = None
+        z_rest = z_light = z_mod = z_vig = 0
         highest_bpm_moment = None
-        if hr_daily:
-            peak_day_row = max(
-                (r for r in hr_daily if r["max_bpm"] is not None),
-                key=lambda r: (int(r["max_bpm"]), str(r["day"])),
-                default=None,
-            )
-            if peak_day_row is not None:
-                p_day = str(peak_day_row["day"])
-                p_next = (date.fromisoformat(p_day) + timedelta(days=1)).isoformat()
+
+        if hr_days_indexed is not None:
+            valid_hr_days = [d for d in hr_days_indexed if _valid_iso_day(d, start_date, end_date)]
+            hr_days.update(valid_hr_days)
+            if valid_hr_days and len(valid_hr_days) == len(hr_days_indexed):
+                # Single covering-index scan over (user_id, timestamp, sample_type, bpm) replaces up to 366 per-day seeks.
+                tot = conn.execute(
+                    "SELECT COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+                    f"{hr_zone_expr}"
+                    "FROM heart_rate_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?",
+                    (uid, start_date, next_day),
+                ).fetchone()
+                if tot and tot["cnt"]:
+                    total_hr_samples = int(tot["cnt"])
+                    total_hr_sum = float(tot["s_bpm"] or 0.0)
+                    hr_min = int(tot["min_bpm"])
+                    hr_max = int(tot["max_bpm"])
+                    z_rest = int(tot["z_rest"] or 0)
+                    z_light = int(tot["z_light"] or 0)
+                    z_mod = int(tot["z_mod"] or 0)
+                    z_vig = int(tot["z_vig"] or 0)
+                    top_row = conn.execute(
+                        "SELECT timestamp, bpm, sample_type FROM heart_rate_samples "
+                        "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? AND bpm = ? "
+                        "ORDER BY timestamp DESC LIMIT 1",
+                        (uid, start_date, next_day, hr_max),
+                    ).fetchone()
+                    if top_row is not None:
+                        ts_str = str(top_row["timestamp"])
+                        highest_bpm_moment = {
+                            "date": ts_str[:10],
+                            "timestamp": ts_str,
+                            "bpm": int(top_row["bpm"]),
+                            "sample_type": str(top_row["sample_type"]),
+                        }
+            elif valid_hr_days:
+                # Some malformed dates existed in range; isolate valid days precisely.
+                hr_day_sql = (
+                    "SELECT ? AS day, "
+                    "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+                    f"{hr_zone_expr}"
+                    "FROM heart_rate_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+                )
+                peak_day: str | None = None
+                for d in valid_hr_days:
+                    row = conn.execute(
+                        hr_day_sql, (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d)))
+                    ).fetchone()
+                    cnt = int(row["cnt"] or 0) if row else 0
+                    if cnt:
+                        total_hr_samples += cnt
+                        total_hr_sum += float(row["s_bpm"] or 0.0)
+                        r_min, r_max = int(row["min_bpm"]), int(row["max_bpm"])
+                        hr_min = r_min if hr_min is None or r_min < hr_min else hr_min
+                        if hr_max is None or r_max > hr_max or (r_max == hr_max and d > (peak_day or "")):
+                            hr_max = r_max
+                            peak_day = d
+                        z_rest += int(row["z_rest"] or 0)
+                        z_light += int(row["z_light"] or 0)
+                        z_mod += int(row["z_mod"] or 0)
+                        z_vig += int(row["z_vig"] or 0)
+                if peak_day is not None and hr_max is not None:
+                    p_next = (date.fromisoformat(peak_day) + timedelta(days=1)).isoformat()
+                    top_row = conn.execute(
+                        "SELECT timestamp, bpm, sample_type FROM heart_rate_samples "
+                        "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? AND bpm = ? "
+                        "ORDER BY timestamp DESC LIMIT 1",
+                        (uid, peak_day, p_next, hr_max),
+                    ).fetchone()
+                    if top_row is not None:
+                        highest_bpm_moment = {
+                            "date": peak_day,
+                            "timestamp": str(top_row["timestamp"]),
+                            "bpm": int(top_row["bpm"]),
+                            "sample_type": str(top_row["sample_type"]),
+                        }
+        else:
+            hr_daily = [
+                r
+                for r in conn.execute(
+                    "SELECT substr(timestamp, 1, 10) AS day, "
+                    "COUNT(bpm) AS cnt, SUM(bpm) AS s_bpm, MIN(bpm) AS min_bpm, MAX(bpm) AS max_bpm, "
+                    f"{hr_zone_expr}"
+                    "FROM heart_rate_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                    "GROUP BY day ORDER BY day",
+                    (uid, start_date, next_day),
+                ).fetchall()
+                if _valid_iso_day(r["day"], start_date, end_date)
+            ]
+            peak_day = None
+            for row in hr_daily:
+                hr_days.add(row["day"])
+                cnt = int(row["cnt"] or 0)
+                if cnt:
+                    total_hr_samples += cnt
+                    total_hr_sum += float(row["s_bpm"] or 0.0)
+                    r_min, r_max = int(row["min_bpm"]), int(row["max_bpm"])
+                    hr_min = r_min if hr_min is None or r_min < hr_min else hr_min
+                    if hr_max is None or r_max > hr_max or (r_max == hr_max and row["day"] > (peak_day or "")):
+                        hr_max = r_max
+                        peak_day = str(row["day"])
+                    z_rest += int(row["z_rest"] or 0)
+                    z_light += int(row["z_light"] or 0)
+                    z_mod += int(row["z_mod"] or 0)
+                    z_vig += int(row["z_vig"] or 0)
+            if peak_day is not None and hr_max is not None:
+                p_next = (date.fromisoformat(peak_day) + timedelta(days=1)).isoformat()
                 top_row = conn.execute(
                     "SELECT timestamp, bpm, sample_type FROM heart_rate_samples "
                     "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? AND bpm = ? "
                     "ORDER BY timestamp DESC LIMIT 1",
-                    (uid, p_day, p_next, int(peak_day_row["max_bpm"])),
+                    (uid, peak_day, p_next, hr_max),
                 ).fetchone()
                 if top_row is not None:
-                    ts_str = str(top_row["timestamp"])
                     highest_bpm_moment = {
-                        "date": p_day,
-                        "timestamp": ts_str,
+                        "date": peak_day,
+                        "timestamp": str(top_row["timestamp"]),
                         "bpm": int(top_row["bpm"]),
                         "sample_type": str(top_row["sample_type"]),
                     }
@@ -889,33 +966,57 @@ def _extract_vitals(
                 (uid, start_date, next_day),
             ).fetchall()
 
-        # 3) Daily SpO2 aggregation (indexed per-day seek when dense, avoiding TEMP B-TREE)
+        # 3) SpO2 aggregation: single yearly covering scan when indexed valid days cover the range.
         spo2_days_indexed = service.db._indexed_days(
             conn, TABLES["spo2"], uid, start_date, next_day, dense_only=True
         )
+        spo2_valid_days: list[str] = []
+        spo2_total_sum = 0.0
+        spo2_total_cnt = 0
+        spo2_min_val: int | None = None
         if spo2_days_indexed is not None:
-            spo2_day_sql = (
-                "SELECT ? AS day, SUM(spo2_pct) AS total, "
-                "COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
-                "FROM spo2_samples "
-                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
-            )
-            spo2_rows = [
-                conn.execute(
-                    spo2_day_sql,
-                    (d, uid, max(start_date, d), min(next_day, _after_day_prefix(d))),
+            spo2_valid_days = [d for d in spo2_days_indexed if _valid_iso_day(d, start_date, end_date)]
+            if spo2_valid_days and len(spo2_valid_days) == len(spo2_days_indexed):
+                st_row = conn.execute(
+                    "SELECT SUM(spo2_pct) AS total, COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
+                    "FROM spo2_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?",
+                    (uid, start_date, next_day),
                 ).fetchone()
-                for d in spo2_days_indexed
-            ]
+                if st_row and st_row["cnt"]:
+                    spo2_total_cnt = int(st_row["cnt"])
+                    spo2_total_sum = float(st_row["total"] or 0.0)
+                    spo2_min_val = int(st_row["min_spo2"])
+            elif spo2_valid_days:
+                spo2_day_sql = (
+                    "SELECT SUM(spo2_pct) AS total, COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
+                    "FROM spo2_samples "
+                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+                )
+                for d in spo2_valid_days:
+                    r = conn.execute(
+                        spo2_day_sql, (uid, max(start_date, d), min(next_day, _after_day_prefix(d)))
+                    ).fetchone()
+                    if r and r["cnt"]:
+                        spo2_total_cnt += int(r["cnt"])
+                        spo2_total_sum += float(r["total"] or 0.0)
+                        rm = int(r["min_spo2"])
+                        spo2_min_val = rm if spo2_min_val is None or rm < spo2_min_val else spo2_min_val
         else:
-            spo2_rows = conn.execute(
+            for r in conn.execute(
                 "SELECT substr(timestamp, 1, 10) AS day, SUM(spo2_pct) AS total, "
                 "COUNT(spo2_pct) AS cnt, MIN(spo2_pct) AS min_spo2 "
                 "FROM spo2_samples "
                 "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
                 "GROUP BY day ORDER BY day",
                 (uid, start_date, next_day),
-            ).fetchall()
+            ).fetchall():
+                if r["cnt"] and _valid_iso_day(r["day"], start_date, end_date):
+                    spo2_valid_days.append(str(r["day"]))
+                    spo2_total_cnt += int(r["cnt"])
+                    spo2_total_sum += float(r["total"] or 0.0)
+                    rm = int(r["min_spo2"])
+                    spo2_min_val = rm if spo2_min_val is None or rm < spo2_min_val else spo2_min_val
 
         # 4) Abnormal heart beat single query
         abn_rows = conn.execute(
@@ -932,27 +1033,6 @@ def _extract_vitals(
         d = _valid_iso_day(row["day"], start_date, end_date)
         if d is not None and row["avg_bpm"] is not None:
             rhr_valid.append((d, float(row["avg_bpm"])))
-
-    hr_days: set[str] = set()
-    total_hr_samples = 0
-    total_hr_sum = 0.0
-    hr_min: int | None = None
-    hr_max: int | None = None
-    z_rest = z_light = z_mod = z_vig = 0
-    for row in hr_daily:
-        hr_days.add(row["day"])
-        cnt = int(row["cnt"] or 0)
-        if cnt:
-            total_hr_samples += cnt
-            total_hr_sum += float(row["s_bpm"] or 0.0)
-            r_min = int(row["min_bpm"])
-            r_max = int(row["max_bpm"])
-            hr_min = r_min if hr_min is None or r_min < hr_min else hr_min
-            hr_max = r_max if hr_max is None or r_max > hr_max else hr_max
-            z_rest += int(row["z_rest"] or 0)
-            z_light += int(row["z_light"] or 0)
-            z_mod += int(row["z_mod"] or 0)
-            z_vig += int(row["z_vig"] or 0)
     observed_days |= hr_days
 
     rhr_values = [v for _, v in rhr_valid]
@@ -1056,18 +1136,16 @@ def _extract_vitals(
     }
 
     # Assemble SpO2 metrics
-    spo2_valid = [r for r in spo2_rows if r["cnt"] and _valid_iso_day(r["day"], start_date, end_date)]
-    observed_days.update(r["day"] for r in spo2_valid)
-    count = sum(r["cnt"] for r in spo2_valid)
+    observed_days.update(spo2_valid_days)
     spo2_ev = metric_evidence(
-        start_date, end_date, "%", len(spo2_valid), spo2_valid[-1]["day"] if spo2_valid else None
+        start_date, end_date, "%", len(spo2_valid_days), max(spo2_valid_days) if spo2_valid_days else None
     )
-    spo2_ev.update(aggregation="mean_of_samples", weighting="sample", sample_count=count)
+    spo2_ev.update(aggregation="mean_of_samples", weighting="sample", sample_count=spo2_total_cnt)
     spo2_block = {
-        "has_data": bool(spo2_valid),
-        "observed_days": len(spo2_valid),
-        "avg_spo2": service.db.sample_mean(sum(r["total"] for r in spo2_valid), count),
-        "min_spo2": min((r["min_spo2"] for r in spo2_valid), default=None),
+        "has_data": bool(spo2_valid_days and spo2_total_cnt),
+        "observed_days": len(spo2_valid_days),
+        "avg_spo2": service.db.sample_mean(spo2_total_sum, spo2_total_cnt),
+        "min_spo2": spo2_min_val,
     }
 
     # Assemble Body measurements
@@ -1296,7 +1374,7 @@ def extract_annual_metrics(
                 "detail": f"睡眠评分 {ls['sleep_score']} 分" if ls.get("sleep_score") else "这一年主睡眠最长的一天",
             }
         )
-    if workouts["longest_workout"]:
+    if workouts["longest_workout"] and (workouts["longest_workout"].get("duration_minutes") or 0) > 0:
         lw = workouts["longest_workout"]
         milestones.append(
             {

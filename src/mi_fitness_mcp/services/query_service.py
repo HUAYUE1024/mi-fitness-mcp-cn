@@ -634,6 +634,7 @@ class QueryService:
         cursor: str | None = None,
         force_refresh: bool = False,
         default_minute_limit: bool = True,
+        include_total: bool = True,
     ) -> dict[str, Any]:
         """Intraday steps, distance and active calories at 30m, hour, or minute granularity.
 
@@ -660,7 +661,7 @@ class QueryService:
 
         def _compute() -> dict[str, Any]:
             token_fn = getattr(self.db, "cache_token", None)
-            token_before = token_fn() if token_fn is not None else None
+            token_before = token_fn() if (include_total and token_fn is not None) else None
             total_cache_key = (
                 make_cache_key(
                     "query",
@@ -669,12 +670,12 @@ class QueryService:
                     "activity_intraday_total",
                     {"s": start_date, "e": end_date, "g": granularity},
                 )
-                if token_before is not None
+                if include_total and token_before is not None
                 else None
             )
             cached_total_hit = False
             cached_total: int | None = None
-            if after is not None and not force_refresh and total_cache_key is not None:
+            if include_total and after is not None and not force_refresh and total_cache_key is not None:
                 cached_total_hit, cached_total = self._cache.get(total_cache_key, copy=False)
             page = self.db.activity_samples_page(
                 self.user_id,
@@ -683,13 +684,14 @@ class QueryService:
                 granularity=granularity,
                 limit=effective_limit,
                 after=after,
-                include_total=True,
+                include_total=include_total,
                 cached_total=cached_total if cached_total_hit else None,
                 expected_cache_token=token_before if cached_total_hit else None,
             )
             total_available = page.get("total_available")
             if (
-                total_available is not None
+                include_total
+                and total_available is not None
                 and total_cache_key is not None
                 and not cached_total_hit
                 and token_fn is not None
@@ -724,7 +726,14 @@ class QueryService:
             return _compute()
         return self._cached(
             "activity_intraday",
-            {"s": start_date, "e": end_date, "g": granularity, "l": effective_limit, "c": cursor},
+            {
+                "s": start_date,
+                "e": end_date,
+                "g": granularity,
+                "l": effective_limit,
+                "c": cursor,
+                "t": include_total,
+            },
             end_date,
             _compute,
             force_refresh=force_refresh,
@@ -1436,7 +1445,7 @@ class QueryService:
         first, last = start_date, end_date
         if data_type in ("heart_rate", "spo2", "stress") and cache_enabled():
             end = date.fromisoformat(end_date)
-            if (end - date.fromisoformat(start_date)).days >= 89:
+            if (end - date.fromisoformat(start_date)).days >= 85:
                 first = start_date[:8] + "01"
                 last = end.replace(day=calendar.monthrange(end.year, end.month)[1]).isoformat()
 
@@ -1469,18 +1478,28 @@ class QueryService:
                 "overall": self.db.heart_rate_overall([]),
                 "zone_samples": {name: 0 for name, _, _ in HEART_RATE_ZONES},
             }
-        parts = self._range_parts(
-            "heart_rate_summary", start_date, through,
-            lambda a, b: self.db.heart_rate_summary_data(self.user_id, a, b, HEART_RATE_ZONES),
-            data_type="heart_rate", force_refresh=force_refresh,
-        )
-        if len(parts) == 1:
-            return parts[0]
-        return {
-            "days": [day for part in parts for day in part["days"]],
-            "overall": self.db.heart_rate_overall([part["overall"] for part in parts]),
-            "zone_samples": {
-                name: sum(part["zone_samples"][name] for part in parts)
-                for name, _, _ in HEART_RATE_ZONES
-            },
-        }
+        def _compute() -> dict[str, Any]:
+            parts = self._range_parts(
+                "heart_rate_summary", start_date, through,
+                lambda a, b: self.db.heart_rate_summary_data(self.user_id, a, b, HEART_RATE_ZONES),
+                data_type="heart_rate", force_refresh=force_refresh,
+            )
+            if len(parts) == 1:
+                return parts[0]
+            return {
+                "days": [day for part in parts for day in part["days"]],
+                "overall": self.db.heart_rate_overall([part["overall"] for part in parts]),
+                "zone_samples": {
+                    name: sum(part["zone_samples"][name] for part in parts)
+                    for name, _, _ in HEART_RATE_ZONES
+                },
+            }
+
+        with self._pin_cache_version():
+            return self._cached(
+                "heart_rate_summary_merged",
+                {"s": start_date, "e": through},
+                through,
+                _compute,
+                force_refresh=force_refresh,
+            )

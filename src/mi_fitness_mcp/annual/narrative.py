@@ -240,7 +240,7 @@ def compose_chapters(metrics: dict[str, Any], persona: dict[str, Any]) -> list[d
             prose.append(
                 f"最让你屡屡回头的，是{fav['label']}——全年共 {fav['sessions']} 次、累计 {_fmt_hm(fav['minutes'])}{tod}。"
             )
-        if workouts["longest_workout"]:
+        if workouts["longest_workout"] and (workouts["longest_workout"].get("duration_minutes") or 0) > 0:
             lw = workouts["longest_workout"]
             dist_part = f"、{lw['distance_km']} 公里" if lw.get("distance_km") is not None else ""
             prose.append(
@@ -407,7 +407,7 @@ def format_annual_terminal(report: dict[str, Any]) -> str:
     if act["has_data"]:
         dist = f" · 约 {act['total_distance_km']:,.1f} km" if act["total_distance_km"] is not None else ""
         lines.append(f"  步履山河：累计 {act['total_steps']:,} 步（日均 {act['avg_daily_steps']:,} 步{dist}）")
-        if act["peak_day"]:
+        if act["peak_day"] and (act["peak_day"].get("steps") or 0) > 0:
             lines.append(f"            最远一日 {act['peak_day']['date']} · {act['peak_day']['steps']:,} 步")
     slp = report["sleep"]
     if slp["has_data"]:

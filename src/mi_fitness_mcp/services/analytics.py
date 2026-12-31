@@ -33,13 +33,13 @@ from mi_fitness_mcp.services.query_service import (
 )
 from mi_fitness_mcp.services.sleep_metrics import (
     SLEEP_WAKE_DATE_BASIS,
-    aggregate_sleep_days,
+    _aggregate_sleep_days_bundle,
     empty_sleep_day,
     normalize_is_nap,
     summarize_sleep_days,
 )
 from mi_fitness_mcp.storage import validate_date
-from mi_fitness_mcp.storage.queries import timestamp_key
+from mi_fitness_mcp.storage.queries import _next_day, timestamp_key
 from mi_fitness_mcp.storage.schema import TABLES
 from mi_fitness_mcp.storage.sleep import select_main_sleep
 
@@ -496,6 +496,13 @@ class AnalyticsService(QueryService):
                     "avg": _round(statistics.fmean(r["avg"] for r in rows)) if rows else None}
         if daily and cache_enabled():  # The overview also needs these exact rows for the charts.
             rows = self._daily_stats(data_type, column, start, end, force_refresh=force_refresh)
+            count = sum(r["count"] for r in rows)
+            return {
+                "count": count,
+                "min": min((r["min"] for r in rows), default=None),
+                "avg": self.db.sample_mean(sum(r["sum"] for r in rows), count),
+                "days": [r["bucket"] for r in rows],
+            }
         else:  # Avoid calculating hundreds of daily buckets for a single report value.
             rows = self._range_parts(
                 f"period:{metric}", start, end,
@@ -643,7 +650,11 @@ class AnalyticsService(QueryService):
                 "count": 0, "avg": None, "min": None, "days": [],
             }
             count = cov[key + "_samples"] = stats["count"]
-            days = stats["days"] if key == "stress" else self._valid_days_in_range(key, start, end) if count else []
+            days = (
+                stats["days"]
+                if "days" in stats
+                else (self._valid_days_in_range(key, start, end) if count else [])
+            )
             cov[key + "_days"] = len(days)
             put("avg_" + key, stats["avg"], unit, days, sample_count=count)
             if key == "stress":
@@ -680,7 +691,10 @@ class AnalyticsService(QueryService):
                 evidence[key] = ev
                 values[key] = workout_total(observed.values(), ev)
         if "weight" in wanted:
-            weights = [] if future else self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
+            weights = [] if future else [
+                w for w in self.db.query("body_measurements", uid, start, end, columns=("timestamp", "weight_kg"))
+                if _valid_iso_day(str(w.get("timestamp") or "")[:10])
+            ]
             weights.sort(key=lambda r: timestamp_key(r["timestamp"]))
             days = {w["timestamp"][:10] for w in weights}
             put("weight_kg_end", weights[-1]["weight_kg"] if weights else None, "kg", days)
@@ -724,8 +738,9 @@ class AnalyticsService(QueryService):
                     all_sessions = self.get_sleep_sessions(
                         pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
                     )
-                main_sessions = [s for s in all_sessions if s.get("is_nap") is False]
-                selected_mains = select_main_sleep(main_sessions)
+                day_buckets, selected_mains, _ = _aggregate_sleep_days_bundle(
+                    all_sessions, start_date=day, end_date=day, include_timeline=False
+                )
                 night = next((s for s in reversed(selected_mains) if str(s.get("end_at") or "")[:10] == day), None)
                 if night is not None:
                     # Detach night dict from read-only cached session before returning to caller.
@@ -736,7 +751,6 @@ class AnalyticsService(QueryService):
                             **night,
                             **({"stages": aggregate_sleep_stages(night["stages"])} if night.get("stages") else {}),
                         }
-                day_buckets = aggregate_sleep_days(all_sessions, start_date=day, end_date=day)
                 sleep_day = day_buckets[0] if day_buckets else empty_sleep_day(day)
                 if night is not None and (sleep_day["mixed_timezone_detected"] or sleep_day["overlap_uncertain"]):
                     night = {
@@ -825,6 +839,7 @@ class AnalyticsService(QueryService):
                     start,
                     30,
                     selected=tuple(ANOMALY_SERIES[k] for k in wanted),
+                    include_current=False,
                     include_associations=False,
                     force_refresh=force_refresh,
                 )
@@ -991,7 +1006,12 @@ class AnalyticsService(QueryService):
             )
 
     def _best_main_sleep_score(self, uid: str, *, end_date: str | None = None) -> dict[str, Any] | None:
-        """Return highest valid deduplicated main-sleep score (1..100), capped at end_date."""
+        """Return highest valid deduplicated main-sleep score (1..100), capped at end_date.
+
+        Evaluates descending score candidates against ALL sessions (including unscored authoritative
+        sessions) within each candidate's ±2 day overlap window so excluded overlap duplicates can
+        never win the all-time best sleep score, while avoiding O(N) full-history stage JSON parsing.
+        """
         clauses = [
             "user_id = ?",
             "typeof(sleep_score) IN ('integer', 'real')",
@@ -1002,36 +1022,66 @@ class AnalyticsService(QueryService):
         if end_date is not None:
             validate_date(end_date, "end_date")
             clauses.append("end_at < ?")
-            params.append((date.fromisoformat(end_date) + timedelta(days=1)).isoformat())
+            params.append(_next_day(end_date))
         with self.db._get_connection() as conn:
-            rows = [
-                dict(r)
-                for r in conn.execute(
-                    "SELECT sleep_id, start_at, end_at, duration_minutes, time_asleep_minutes, "
-                    "time_awake_minutes, sleep_score, is_nap, stages "
-                    f"FROM sleep_sessions WHERE {' AND '.join(clauses)}",
-                    params,
-                ).fetchall()
-            ]
-        main_rows = [r for r in rows if normalize_is_nap(r.get("is_nap")) is False]
-        if not main_rows:
-            return None
-        selected = select_main_sleep(main_rows)
-        best: dict[str, Any] | None = None
-        best_key: tuple[float, str, str] | None = None
-        for r in selected:
-            sc = r.get("sleep_score")
-            if isinstance(sc, bool) or not isinstance(sc, (int, float)) or not (0 < sc <= 100):
-                continue
-            cand_key = (float(sc), str(r.get("end_at") or ""), str(r.get("sleep_id") or ""))
-            if best_key is None or cand_key > best_key:
-                best_key = cand_key
-                best = {
-                    "start_at": r.get("start_at"),
-                    "sleep_score": int(sc) if float(sc).is_integer() else sc,
-                    "time_asleep_minutes": r.get("time_asleep_minutes"),
-                }
-        return best
+            candidates = conn.execute(
+                "SELECT sleep_id, end_at, sleep_score, is_nap "
+                f"FROM sleep_sessions WHERE {' AND '.join(clauses)} "
+                "ORDER BY sleep_score DESC, end_at DESC, sleep_id DESC",
+                params,
+            ).fetchall()
+            if not candidates:
+                return None
+
+            checked_windows: dict[str, dict[str, dict[str, Any]]] = {}
+            best: dict[str, Any] | None = None
+            best_key: tuple[float, str, str] | None = None
+            for cand in candidates:
+                if normalize_is_nap(cand["is_nap"]) is not False:
+                    continue
+                sc = cand["sleep_score"]
+                if isinstance(sc, bool) or not isinstance(sc, (int, float)) or not (0 < sc <= 100):
+                    continue
+                # Candidates are ordered by sleep_score DESC; once score drops below best we are done.
+                if best_key is not None and float(sc) < best_key[0]:
+                    break
+                end_at_str = str(cand["end_at"] or "")
+                wake_day = end_at_str[:10]
+                if not _valid_iso_day(wake_day):
+                    continue
+                if wake_day not in checked_windows:
+                    pad_start, pad_end = self._sleep_padded_bounds(wake_day, wake_day)
+                    win_rows = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT sleep_id, start_at, end_at, duration_minutes, time_asleep_minutes, "
+                            "time_awake_minutes, sleep_score, is_nap, stages "
+                            "FROM sleep_sessions WHERE user_id = ? AND end_at >= ? AND end_at < ?",
+                            (uid, pad_start, _next_day(pad_end)),
+                        ).fetchall()
+                    ]
+                    main_rows = [r for r in win_rows if normalize_is_nap(r.get("is_nap")) is False]
+                    surviving = select_main_sleep(main_rows)
+                    checked_windows[wake_day] = {
+                        str(r.get("sleep_id") or ""): r
+                        for r in surviving
+                        if str(r.get("end_at") or "")[:10] == wake_day
+                    }
+                winner = checked_windows[wake_day].get(str(cand["sleep_id"] or ""))
+                if winner is None:
+                    continue
+                w_sc = winner.get("sleep_score")
+                if isinstance(w_sc, bool) or not isinstance(w_sc, (int, float)) or not (0 < w_sc <= 100):
+                    continue
+                cand_key = (float(w_sc), str(winner.get("end_at") or ""), str(winner.get("sleep_id") or ""))
+                if best_key is None or cand_key > best_key:
+                    best_key = cand_key
+                    best = {
+                        "start_at": winner.get("start_at"),
+                        "sleep_score": int(w_sc) if float(w_sc).is_integer() else w_sc,
+                        "time_asleep_minutes": winner.get("time_asleep_minutes"),
+                    }
+            return best
 
     def get_personal_records(
         self, step_goal: int = 8000, *, force_refresh: bool = False
@@ -1168,7 +1218,7 @@ class AnalyticsService(QueryService):
                     dates = (p["date"] for p in points)
                 else:
                     dates = self.db.distinct_dates(data_type, self.user_id, start_date, end_date)
-                failed_days = failed_by_type.get(data_type, set())
+                failed_days = set(failed_by_type.get(data_type, ()))
                 for day in dates:
                     if day in failed_days:
                         continue
