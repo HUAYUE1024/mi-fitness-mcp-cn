@@ -35,7 +35,7 @@ const LOADERS = {
   access: () => import('./views/access.js'),
 };
 const VIEW_CACHE = new Map();
-const STATUS_DEPENDENT = new Set(['insights', 'sync', 'access']);
+const STATUS_DEPENDENT = new Set(['insights', 'sync']);
 let current = null;
 let token = 0;
 let statusSeq = 0;
@@ -200,6 +200,7 @@ async function paintStatus() {
 
 async function show(id) {
   const prevView = current;
+  const preserveScroll = calendarRefreshing;
   const mine = ++token;
   let view;
   try {
@@ -209,9 +210,14 @@ async function show(id) {
     console.error(err);
     VIEW_CACHE.delete(id);
     if (handleAssetVersionMismatch('chunk-reload')) return;
-    const box = $('#view');
-    if (box) {
-      destroyChartsIn(box);
+    prevView?.cleanup?.();
+    current = null;
+    state.view = null;
+    const oldBox = $('#view');
+    if (oldBox) {
+      destroyChartsIn(oldBox);
+      const box = oldBox.cloneNode ? oldBox.cloneNode(false) : oldBox;
+      if (box !== oldBox) oldBox.replaceWith(box);
       mount(box, html`<div class="card"><div class="empty"><b>页面模块加载失败</b><p>检测到前端版本可能已升级，请手动刷新页面后重试。（${String(err.message || err)}）</p><button type="button" class="btn btn-sm" data-retry-view>刷新页面</button></div></div>`);
       box.querySelector?.('[data-retry-view]')?.addEventListener('click', () => { clearAssetReloadGuard(); location.reload(); });
     }
@@ -241,7 +247,6 @@ async function show(id) {
   const fresh = old.cloneNode(false);
   old.replaceWith(fresh);
   mount(fresh, html`<div class="grid g-4">${[1, 2, 3, 4].map(() => skeleton(132))}</div>${skeleton(300)}`);
-  const preserveScroll = calendarRefreshing;
   try {
     view.init?.(fresh);
     await view.load(fresh);
@@ -306,6 +311,7 @@ function bind() {
   document.addEventListener('auth-changed', () => { void paintStatus(); });
   document.addEventListener('sync-completed', () => { void paintStatus(); });
   document.addEventListener('auth-required', () => {
+    if (!booted) return;
     const now = performance.now();
     if (now - lastAuthToast < 3000) return;
     lastAuthToast = now;

@@ -176,13 +176,17 @@ function describe(json, status) {
 
 export async function request(method, path, { body, params, signal, cache } = {}) {
   const url = path + qs(params);
-  const cacheable = method === 'GET' && !signal && isCacheablePath(path);
+  const cacheable = method === 'GET' && isCacheablePath(path);
   const useCache = cacheable && cache !== false;
+  const coalesceInflight = useCache && !signal;
   const coalesceStatus = method === 'GET' && !signal && path === '/api/status';
   const key = (cacheable || coalesceStatus) ? cacheKey(url) : null;
   if (method !== 'GET') clearCache();
   let staleEntry = null;
   if (useCache) {
+    if (signal?.aborted) {
+      return { ok: false, status: 0, error: '请求已取消', method, path: url, body: undefined, ms: 0, raw: null, data: null };
+    }
     const hit = responseCache.get(key);
     if (hit && hit.expiresAt > performance.now()) {
       // Touch entry for true LRU eviction order.
@@ -195,8 +199,10 @@ export async function request(method, path, { body, params, signal, cache } = {}
       staleEntry = hit;
       responseCache.delete(key);
     }
-    const pending = inflight.get(key);
-    if (pending) return pending;
+    if (coalesceInflight) {
+      const pending = inflight.get(key);
+      if (pending) return pending;
+    }
   } else if (coalesceStatus) {
     const pending = statusInflight.get(key);
     if (pending) return pending;
@@ -278,7 +284,7 @@ export async function request(method, path, { body, params, signal, cache } = {}
     return out;
   };
 
-  if (useCache) {
+  if (coalesceInflight) {
     const promise = run().finally(() => {
       if (inflight.get(key) === promise) inflight.delete(key);
     });
@@ -306,7 +312,10 @@ export async function unlockFromFragment() {
   history.replaceState(null, '', location.pathname);
   if (globalThis.isSecureContext === false || !/^mif_ses_[A-Za-z0-9_-]{32}$/.test(token)) return;
   const res = await post('/api/auth/session/unlock', { token });
-  if (!res.ok) location.hash = '#access';
+  if (!res.ok) {
+    if (history.replaceState) history.replaceState(null, '', '#access');
+    else location.hash = '#access';
+  }
 }
 
 async function fetchFile(path, params, { signal } = {}) {
@@ -341,8 +350,8 @@ export async function downloadFile(path, params, filename, opts = {}) {
       // Ask before fetch: the picker needs the activation from the export button.
       file = await window.showSaveFilePicker({ suggestedName: filename });
     } catch (err) {
-      if (err.name === 'AbortError') return false;
-      if (err.name !== 'SecurityError') throw err;
+      if (err?.name === 'AbortError') return false;
+      // Fall back to standard blob download on permission/gesture/platform errors.
     }
   }
 
@@ -368,7 +377,7 @@ export async function downloadFile(path, params, filename, opts = {}) {
     document.body.append(anchor);
     anchor.click();
     anchor.remove();
-    setTimeout(() => URL.revokeObjectURL(href), 2000);
+    setTimeout(() => URL.revokeObjectURL(href), 60000);
   }
   return true;
 }

@@ -29,7 +29,7 @@ function metricTile(key, value, detail, points) {
   const sleep = key === 'sleep_minutes';
   return html`<a href="${sleep ? '#sleep' : '#trends'}" class="card metric" style="--c:${color}" data-trend="${sleep ? '' : key}">
     <div class="metric-head"><span>${icon(symbol)}${name}</span>${icon('next')}</div>
-    <div class="metric-number" title="${sleep ? '趋势为按设备本地醒来日汇总的全天净睡眠（含主睡眠、小睡及分类未知）' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b> ${unit}</div>
+    <div class="metric-number" title="${sleep ? '趋势为按设备本地醒来日汇总的全天净睡眠（含主睡眠、小睡及分类未知）' : '曲线为最近一段有记录的日趋势'}"><div><b>${value}</b>${value !== '—' && unit ? ` ${unit}` : ''}</div>
       ${raw(spark(points, color))}
     </div>
     <small>${detail}</small>
@@ -192,11 +192,11 @@ export default {
         </section>
       </div>
       <div class="grid g-4 vitals">
-        ${metricTile('resting_heart_rate', num(o.resting_heart_rate), `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm`, series.resting_heart_rate)}
+        ${metricTile('resting_heart_rate', num(o.resting_heart_rate), o.latest_heart_rate != null ? `近 7 天最新心率 ${num(o.latest_heart_rate)} bpm` : '近 7 天暂无心率记录', series.resting_heart_rate)}
         ${metricTile('sleep_minutes', sleepTotalMin != null ? num(sleepTotalMin / 60, 1) : '—',
           sleepSub, sleepSpark)}
-        ${metricTile('spo2', num(o.latest_spo2), `近 7 天最新 · 区间最低 ${num(report.metrics.min_spo2)}%`, series.spo2)}
-        ${metricTile('stress', num(o.latest_stress), `近 7 天最新 · 区间均值 ${num(report.metrics.avg_stress)}`, series.stress)}
+        ${metricTile('spo2', num(o.latest_spo2), report.metrics.min_spo2 != null ? `近 7 天最新 · 区间最低 ${num(report.metrics.min_spo2)}%` : '近 7 天最新 · 区间暂无血氧', series.spo2)}
+        ${metricTile('stress', num(o.latest_stress), report.metrics.avg_stress != null ? `近 7 天最新 · 区间均值 ${num(report.metrics.avg_stress)}` : '近 7 天最新 · 区间暂无压力', series.stress)}
       </div>
       <div class="grid g-2">${sleepBreakdown(night, sleepDay)}${baseline(personal, o)}</div>
       ${evidence?.resting_heart_rate?.source === 'none' ? html`<p class="muted">没有静息心率记录。全部样本的平均心率可在「趋势」单独查看。</p>` : ''}

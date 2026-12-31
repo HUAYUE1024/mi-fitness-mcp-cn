@@ -93,8 +93,14 @@ export default {
       else tr.removeAttribute('aria-selected');
     });
     const rect = panel.getBoundingClientRect?.();
-    if (rect && typeof window !== 'undefined' && (rect.top < 12 || rect.bottom > (window.innerHeight || 800) - 90)) {
-      panel.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' });
+    if (rect && typeof window !== 'undefined') {
+      const wide = (window.innerWidth || 1024) > 980;
+      const topPad = wide ? 88 : 12;
+      const bottomPad = wide ? 24 : 96;
+      if (rect.top < topPad || rect.bottom > (window.innerHeight || 800) - bottomPad) {
+        const reduced = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches;
+        panel.scrollIntoView?.({ behavior: reduced ? 'auto' : 'smooth', block: 'nearest' });
+      }
     }
   },
 

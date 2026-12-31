@@ -79,6 +79,10 @@ export default {
 
   init(root) {
     root.addEventListener('change', async (e) => {
+      if (e.target.id === 'annual-theme') {
+        ui.annualTheme = e.target.value === 'paper' ? 'paper' : 'moonlight';
+        return;
+      }
       if (e.target.id !== 'goal') return;
       const rawGoal = Math.round(Number(e.target.value));
       const goal = ui.goal = Number.isFinite(rawGoal) && rawGoal >= 1 ? Math.min(MAX_STEP_GOAL, rawGoal) : 8000;
@@ -177,6 +181,7 @@ export default {
       state.status?.mode
       && state.status.mode !== 'demo'
       && state.status.mode !== 'not_configured'
+      && state.status.can_sync !== false
       && state.firstSync?.step !== 'readonly'
     );
     const zoneTotal = h?.zone_samples ? Object.values(h.zone_samples).reduce((a, b) => a + b, 0) : 0;

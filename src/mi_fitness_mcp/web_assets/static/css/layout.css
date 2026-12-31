@@ -115,7 +115,7 @@ tr[data-night]:focus-visible { outline: 2px solid var(--accent); outline-offset:
   .brand { font-size: 18px; gap: 7px; }
   .brand img { width: 32px; height: 32px; }
   .utilities { gap: 8px; }
-  .source { font-size: 12px; gap: 6px; min-height: 32px; padding: 0 10px 0 8px; }
+  .source { font-size: 12px; gap: 6px; min-height: 44px; padding: 0 10px 0 8px; }
   .topbar-theme { width: 44px; height: 44px; }
   .topbar { align-items: stretch; flex-direction: column; gap: 13px; }
   .page-title p { margin-top: 3px; }

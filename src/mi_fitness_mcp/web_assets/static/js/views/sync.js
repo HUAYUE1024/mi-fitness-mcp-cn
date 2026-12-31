@@ -142,7 +142,7 @@ export default {
         if (succeeded) {
           toast(`新增 ${num(completed.records_added)}，更新 ${num(completed.records_updated)}`, completed.status === 'ok' ? 'ok' : 'info', completed.status === 'ok' ? '同步完成' : '部分完成');
           void this.load(root);
-        } else if (completed.status === 'incomplete' || completed.status === 'error') {
+        } else if (completed.status === 'incomplete' || completed.status === 'error' || completed.status === 'cancelled') {
           void this.load(root);
         }
       }
@@ -185,11 +185,15 @@ export default {
     const el = root.querySelector('#job');
     if (!el) return;
     const j = ui.job;
-    if (!j) { el.innerHTML = ''; return; }
     const active = running(j);
+    const runBtn = root.querySelector?.('[data-run]');
+    if (runBtn && runBtn !== el && 'disabled' in runBtn) {
+      runBtn.disabled = active || Boolean(state.status?.sync_in_progress);
+    }
+    if (!j) { el.innerHTML = ''; return; }
     const progress = Object.values(j.progress || {});
-    const title = { ok: '同步完成', partial: '部分完成', incomplete: '上游数据不完整' }[j.status] || '同步失败';
-    const status = { ok: '成功', partial: '部分成功', incomplete: '不完整' }[j.status] || '失败';
+    const title = { ok: '同步完成', partial: '部分完成', incomplete: '上游数据不完整', cancelled: '同步已取消' }[j.status] || '同步失败';
+    const status = { ok: '成功', partial: '部分成功', incomplete: '不完整', cancelled: '已取消' }[j.status] || '失败';
     el.innerHTML = String(html`<div class="job-panel">
       <div class="card-head" style="margin-bottom:${j.results || progress.length ? 14 : 0}px"><div><h2>${active ? '同步进行中' : title}</h2>
         <p>${j.error || j.pollError || (active ? '后台按类型和日期分块同步。' : `新增 ${num(j.records_added)} 条，更新 ${num(j.records_updated)} 条，未变化 ${num(j.records_skipped)} 条`)}</p></div>
@@ -249,7 +253,7 @@ export default {
     const pruned = [...ui.picked].filter((k) => availSet.has(k));
     ui.picked = new Set(pruned.length ? pruned : availList);
     const first = !demo && ['range', 'syncing'].includes(state.firstSync?.step);
-    const isReadonlyKey = !demo && state.firstSync?.step === 'readonly';
+    const isReadonlyKey = !demo && (state.firstSync?.step === 'readonly' || s.can_sync === false);
     const needsCheck = state.firstSync?.step === 'check';
     if (first && !flow.prefilled) {
       ui.end = todayStr();
@@ -272,7 +276,7 @@ export default {
               <div class="field"><label for="sync-end">结束日期${first ? '' : '（可选）'}</label><input id="sync-end" class="input" type="date" value="${ui.end}" ${first ? raw('required') : ''}></div>
             </div>
             <label class="check" style="margin-bottom:22px"><input id="sync-full" type="checkbox" ${ui.full ? raw('checked') : ''}> 忽略断点，重新拉取（数据量大时较慢）</label>
-            <div><button class="btn btn-primary" data-run>${raw(icon('sync'))}开始同步</button></div>`}
+            <div><button class="btn btn-primary" data-run ${running(ui.job) || s.sync_in_progress ? raw('disabled') : ''}>${raw(icon('sync'))}开始同步</button></div>`}
           <div id="job" style="margin-top:22px"></div>
         </section>
         <section class="card">

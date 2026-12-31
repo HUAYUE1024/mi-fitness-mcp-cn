@@ -264,7 +264,7 @@
 @media screen and (max-width: 560px) {
   .plot-head { display: block; }
   .plot-head > div { justify-content: flex-start; }
-  .plot-date:not(:first-child):not(:last-child):nth-of-type(even), .plot-date:not(:first-child):nth-last-of-type(2) { display: none; }
+  .plot-date:not(:first-of-type):not(:last-of-type):nth-of-type(even), .plot-date:not(:first-of-type):nth-last-of-type(2) { display: none; }
   .plot-foot { align-items: flex-start; flex-direction: column; }
   .report-table small { display: block; }
 }

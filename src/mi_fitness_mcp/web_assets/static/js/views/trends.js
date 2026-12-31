@@ -73,13 +73,13 @@ export default {
       setMenuOpen(root, false, { focusTrigger: true });
       if (next && FLAT[next] && next !== ui.metric) {
         ui.metric = next;
-        this.load(root);
+        this.load(root, { focusSelector: '#metric' });
       }
     });
     root.addEventListener('keydown', (e) => {
       const trigger = e.target?.closest?.('[data-metric-toggle]');
-      if (trigger && (e.key === 'ArrowDown' || e.key === 'Enter' || e.key === ' ')) {
-        if (e.key === 'ArrowDown') {
+      if (trigger && (e.key === 'ArrowDown' || e.key === 'ArrowUp' || e.key === 'Enter' || e.key === ' ')) {
+        if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
           e.preventDefault();
           setMenuOpen(root, true, { focusSelected: true });
         }
@@ -93,7 +93,7 @@ export default {
         return;
       }
       if (e.key === 'Tab') {
-        setMenuOpen(root, false);
+        setMenuOpen(root, false, { focusTrigger: true });
         return;
       }
       const opts = [...(root.querySelectorAll?.('[data-metric-opt]') || [])];

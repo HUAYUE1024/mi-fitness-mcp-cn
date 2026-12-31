@@ -83,16 +83,21 @@ export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   }
   const prev = document.activeElement;
   let closed = false;
+  const appRoot = typeof document.getElementById === 'function' ? document.getElementById('app') : null;
   const close = () => {
     if (closed) return;
     closed = true;
     openModals = Math.max(0, openModals - 1);
-    if (openModals === 0) document.body?.classList?.remove('has-modal');
+    if (openModals === 0) {
+      document.body?.classList?.remove('has-modal');
+      if (appRoot && 'inert' in appRoot) appRoot.inert = false;
+    }
     scrim.remove();
     document.removeEventListener('keydown', onKey);
     globalThis.removeEventListener?.('hashchange', close);
     globalThis.removeEventListener?.('pagehide', close);
-    prev?.focus?.();
+    if (prev && prev.isConnected !== false) prev.focus?.();
+    else document.querySelector?.('#view')?.focus?.({ preventScroll: true });
     onClose?.();
   };
   const focusables = () => [...dlg.querySelectorAll('a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])')]
@@ -128,6 +133,7 @@ export function modal(content, { onClose, dismissOnBackdrop = true } = {}) {
   document.body.append(scrim);
   openModals += 1;
   document.body?.classList?.add('has-modal');
+  if (appRoot && 'inert' in appRoot) appRoot.inert = true;
   if (dlg.querySelectorAll) focusables()[0]?.focus({ preventScroll: true });
   return { el: dlg, close };
 }

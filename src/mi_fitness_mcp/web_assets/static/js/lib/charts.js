@@ -237,7 +237,7 @@ export function chart(el, series, opt = {}) {
     }
     const C = globalThis.Chart;
     if (!C) {
-      el.innerHTML = '';
+      el.innerHTML = '<div class="empty"><b>图表组件未加载</b><p>请刷新页面后重试。</p></div>';
       return;
     }
     const pal = themePalette();
@@ -558,7 +558,7 @@ export function hypnogram(el, stages, colors, startIso = null) {
     }
     const C = globalThis.Chart;
     if (!C) {
-      el.innerHTML = '';
+      el.innerHTML = '<div class="empty"><b>图表组件未加载</b><p>请刷新页面后重试。</p></div>';
       return;
     }
     const pal = themePalette();

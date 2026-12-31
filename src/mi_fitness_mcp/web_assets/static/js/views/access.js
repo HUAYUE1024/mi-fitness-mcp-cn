@@ -278,12 +278,14 @@ export default {
     on(root, 'click', '[data-copy-curl]', () => copy(`curl "${location.origin}/api/overview" -H "X-API-Key: ${getKey() || 'mif_sk_...'}"`, 'cURL 命令已复制'));
     on(root, 'click', '[data-clear-key]', () => { state.firstSync = null; state.status = null; state.statusOk = false; state.statusAt = 0; setLoginNotice(root, null); setKey(''); toast('已清除 X-API-Key', 'info'); this.load(root); });
     on(root, 'click', '[data-clear-admin-key]', () => { setLoginNotice(root, null); setAdminKey(''); toast('已清除 X-Admin-Key', 'info'); this.load(root); });
-    on(root, 'click', '[data-revoke]', async (e, b) => {
+    on(root, 'click', '[data-revoke]', (e, b) => busy(b, async () => {
       if (!(await confirmDialog('吊销这个 Key？', `前缀 ${b.dataset.revoke}。使用它的程序会立刻失去访问权限，无法撤销。`, '吊销'))) return;
+      if (!root.isConnected) return;
       const res = await del(`/api/auth/keys/${encodeURIComponent(b.dataset.revoke)}`);
+      if (!root.isConnected) return;
       res.ok ? toast('Key 已吊销', 'ok') : toast(res.error, 'error', '吊销失败');
-      this.load(root);
-    });
+      await this.load(root);
+    }));
     root.addEventListener('submit', (e) => {
       if (globalThis.isSecureContext === false && e.target.id !== 'browser-api-key') {
         e.preventDefault();
@@ -466,7 +468,7 @@ export default {
       <input class="input mono" readonly value="${key}" aria-label="API Key">
       <div style="display:flex;gap:10px;justify-content:flex-end;margin-top:20px">
         <button class="btn" data-copy>${raw(icon('copy'))}复制</button>
-        <button class="btn btn-primary" data-use>在此浏览器中使用</button></div>`, { onClose: () => this.load(root) });
+        <button class="btn btn-primary" data-use>在此浏览器中使用</button></div>`, { onClose: () => { if (root.isConnected && (!state.view || state.view === 'access')) this.load(root); } });
     m.el.querySelector('input').addEventListener('focus', (e) => e.target.select());
     m.el.querySelector('[data-copy]').addEventListener('click', () => copy(key, 'Key 已复制'));
     m.el.querySelector('[data-use]').addEventListener('click', () => {
