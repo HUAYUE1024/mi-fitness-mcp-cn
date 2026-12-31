@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.5"><img src="https://img.shields.io/badge/release-v1.1.5-d4a664.svg" alt="Release v1.1.5"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6"><img src="https://img.shields.io/badge/release-v1.1.6-d4a664.svg" alt="Release v1.1.6"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,7 +29,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Latest release [`v1.1.5`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.5)** (SQLite v13): Stability fix release — eliminates cross-local-date multi-record single-stream calorie reconciliation order dependence (ensuring identical totals across forward, reverse, `ABA`/`BAB`, and one-batch syncs under both positive and negative timezone offsets while protecting zero standalone calories and legacy pre-v1.1.0 `daily_activity` rows) and binds intraday cursor pagination `total_available` cache reuse to the active SQLite read snapshot so concurrent inserts or deletes never return stale totals while preserving the steady-state fast path. Stays on SQLite v13 with zero migration from `v1.1.0–1.1.4` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
+> **Latest release [`v1.1.6`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6)** (SQLite v13): Deep stability & full-stack performance release — preserves per-minute step/calorie fields during cross-day dual-stream merges, unifies same-day & cross-day timezone offset placement ranking, decouples zero-calorie value protection from placement updates, and restores async singleflight coalescing for annual report HTML; cuts annual report SQL queries by **68%**, trims MCP `tools/list` schema payloads by **21%+** with cooperative SQLite query cancellation, accelerates uniform-offset intraday activity CSV/JSON exports (**1.32×** covering-index scan), and hardens zero-scope key rejection, REST query deadlines (`504`), read-only CLI defaults, and web accessibility/bandwidth. Stays on SQLite v13 with zero migration from `v1.1.0–1.1.5` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 Annual Report & Local Web Dashboard Demo" width="820">
@@ -43,10 +43,10 @@ First-time package or image installation needs network access; every demo below 
 
 ```bash
 # 1. Open the 2026 synthetic Annual Health Report (~79 KB standalone zero-network HTML; omit --year for current year)
-uvx --from "mi-fitness-mcp==1.1.5" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.6" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. Launch the single-port local web dashboard (http://127.0.0.1:8321)
-uvx --from "mi-fitness-mcp[all]==1.1.5" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.6" mi-fitness-mcp dashboard --demo
 
 # 3. One-line Docker demo (set MI_FITNESS_API_KEY first and enter the same key on the Access page)
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -153,7 +153,7 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 
 ```bash
 # Recommended: uv tool global install
-uv tool install --force "mi-fitness-mcp[all]==1.1.5"
+uv tool install --force "mi-fitness-mcp[all]==1.1.6"
 
 # Or pip
 pip install -U "mi-fitness-mcp[all]"

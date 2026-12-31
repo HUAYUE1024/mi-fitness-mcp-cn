@@ -1,5 +1,24 @@
 # Changelog
 
+## 1.1.6（跨日期多流精细合并、全栈性能优化与安全/前端深度加固，2026-12-31）
+
+**从 1.1.0–1.1.5 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。
+
+- **日内活动多流与跨偏移守恒加固（深度复审 1 项 P1 + 3 项 P2）**：
+  - **P1 跨日期双流同日碰撞逐分钟字段保留**：修复 `Database.upsert_activity_bundle` 在跨本地日期主键碰撞且同日为双流（`is_full_authoritative=True`）时，仅凭日级标志覆盖既有独立 `steps`/`distance_m` 或 `calories` 分钟字段的问题；改为统一按 `_activity_placement_rank` 决策后再逐分钟按实际观测字段（`inc_has_step`、`inc_has_cal`）合并，并追踪 `cross_merged_days` 强制重算受影响 `daily_activity`，同时保留同日全量批次的失效明细清理语义。
+  - **P2 同日不同时区偏移统一排位**：将批次预检扩展至同日碰撞样本（`same_by_id`），在同日遇到不同偏移/时区记录时同样执行 `_activity_placement_rank` 并在 6 条 `ON CONFLICT` 分支中统一写入胜出 `(timestamp, bucket_start, timezone)` 及非 UTC `daily_activity.timezone`，确保 `A→B`、`B→A` 与 `A+B` 同步结果完全一致。
+  - **P2 全零独立卡路里值保护与日期/偏移排位解耦**：`noop_cal_days` 仅阻止全零卡路里覆写既有正值热量并跳过无共享零热量新行，不再阻断跨日迁移与同日非 UTC 偏移升级，并补齐新迁入空日的 `daily_activity` 回退写入。
+  - **P2 年度报告 HTML 冷缓存 Singleflight 并发合并恢复**：`/api/annual-report/html` 恢复异步 `get_or_set_async` 单飞合并与 `_WeightedCacheValue` 字节权重记账，在保留每次请求独立 CSP `nonce` 与写缓存前版本漂移守卫的前提下，消除并发冷访问重复计算年度指标。
+- **全链路性能优化（存储、分析、年报、MCP 与 Web）**：
+  - **SQLite 导出与取消**：`export_rows("activity_samples")` 对单一偏移且时间戳唯一的常规数据集启用 `idx_activity_samples_user_timestamp` 覆盖索引流式快路径（零 `TEMP B-TREE`，99,360 行实测提速 **1.32×**，遇到 DST 混合偏移自动无缝回退）；`Database.query_deadline` 新增 `cancel_event` 支持 MCP 超时/取消即时中断底层 SQLite 查询。
+  - **分析与年报 SQL 精简**：`_extract_vitals` 将最多 732 次按日心率/血氧查询合并为单次年度覆盖扫描（`build_annual_report` SQL 次数由 266 降至 85，**-68%**）；`get_heart_rate_summary` 缓存跨月合并结果（热命中 0 SQL）；`get_anomalies` 复用纯基线缓存（`include_current=False`）；`get_overview` 去重睡眠聚合；`_sample_stats("spo2", daily=True)` 复用日序列；`find_data_gaps` 改用 `set` 查重。
+  - **MCP 工具体积瘦身与共享线缓存**：精简 `_METRIC_EVIDENCE_SCHEMA` 重复属性定义，全量 `tools/list` 体积从 `62,441 B` 降至 **`49,097 B`**（**-21.4%**），只读 `--agent` 从 `25,011 B` 降至 **`19,548 B`**（**-21.8%**）；新增 `_WireCachedPayload` 在 `raw`/`agent`/`agent_json` 间共享计算结果与一致 `generated_at` 并消除冗余序列化；`_pack_sample_page` 复用 `total_available` 缓存；`sync_recent` `output_schema` 补齐 `error`/`error_code`/`retryable`。
+  - **Web 仪表盘低带宽按需查询**：`GET /api/sleep` 新增 `include_stages`、`compact_stages` 与 `limit`（含 `has_more`/`total_available`/`truncated`），`GET /api/activity-samples` 新增 `include_total`；前端「数据」页浏览明细默认启用轻载模式，睡眠明细载荷缩减约 **47%**。
+- **安全、正确性、CLI 与前端细节加固**：
+  - **鉴权与 API 防护**：`_gate()` 对非 `/api/auth/*` 路径提前 fail-closed 拦截零作用域数据库 API Key（不触碰凭据库与 `last_used_at`）；非 HTML `GET /` 校验 `_allowed_origin`；`/docs` 401/403 响应补齐安全响应头；全部 17 个 `_cached_json` 读接口接入 `db.query_deadline`（超时返回 HTTP `504`）；`/api/status` 返回 `can_sync`；`file_lock` / `config_lock` / `_vault_file_lock` 新增只读卷回退（`EROFS`/`EACCES`/`EPERM`）；`MiFitnessCloudAdapter._request` 在信号量内锁定局部 `client` 引用。
+  - **睡眠评分、年报与 CLI 健壮性**：`_best_main_sleep_score` 改为逐候选日 ±2 天窗口执行 `select_main_sleep`，剔除重叠重复睡眠并保护 `9999-12-31` 边界；`resolve_target_year` 忽略 `abnormal_heart_beat` 杂表；`get_personal_records` MCP 证据截止至本地今日；`export_annual_html` 拒绝 Windows 保留设备名并设置嵌套新建目录 `0o700` 权限；CLI `_open_service` 对既有库默认只读打开且按 `_cli_owns_db` 精确回收连接；`setup` 支持免 `--mode` 直接传入 `--user-id` + `--pass-token` 并拒绝混用 `--password`；`terminal_qr.py` 在 Windows 自动启用 VT ANSI 模式；`_fail` 在 `serve`/`export` 时路由至 `stderr`。
+  - **Web 仪表盘与年度报告交互修复**：修复午夜自动刷新丢滚动位置、异步分块加载失败状态清理、离线/无权限（`can_sync=false`）同步按钮引导与 `cancelled` 态展示、只读弹窗与模态框 `#app.inert` 焦点管理、移动端触控区 44px 与 `charts.css` 范围选择器样式、Safari/非 AbortError 下载回退与 Blob 60 秒回收、年度报告 `paper` 主题 WCAG AA 对比度及字体就绪导出 PNG。
+
 ## 1.1.5（跨日期多记录热量守恒、并发续页快照一致性与真实账号全链路深度审查修复，2026-12-30）
 
 **从 1.1.0–1.1.4 升级**：沿用 **SQLite v13**，零表结构迁移、零新增依赖、REST/MCP/CLI 接口完全向后兼容。
