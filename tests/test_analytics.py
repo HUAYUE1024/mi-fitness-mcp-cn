@@ -904,7 +904,8 @@ def test_personal_deviation_thresholds(tmp_path, monkeypatch, metric, prior, cur
     from mi_fitness_mcp.services.query_service import metric_evidence
 
     def series(name, start, end, **kwargs):
-        vals = [prior] * 31 if (date.fromisoformat(end) - date.fromisoformat(start)).days == 30 else current
+        span = (date.fromisoformat(end) - date.fromisoformat(start)).days + 1
+        vals = [prior] * span if span >= 28 else current
         points = [{"date": (date.fromisoformat(start) + timedelta(days=i)).isoformat(), "value": v}
                   for i, v in enumerate(vals)]
         return points, metric_evidence(start, end, "unit", len(vals), end)

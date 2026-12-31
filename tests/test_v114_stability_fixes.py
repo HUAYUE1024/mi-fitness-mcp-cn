@@ -264,7 +264,8 @@ def test_cross_date_distance_only_and_zero_cal_preserve_steps_and_calories(tmp_p
     finally:
         db_dist.close()
 
-    # 1D: standalone 0.0 kcal arriving onto an EMPTY day must not delete/wipe another day's row
+    # 1D: standalone 0.0 kcal (+08:00) colliding with UTC row upgrades placement to +08:00
+    # (matching B->A and one-shot A+B) while value protection preserves all steps, distance, and positive calories.
     db_zero = Database(tmp_path / "zero.db")
     try:
         db_zero.upsert_activity_bundle(
@@ -280,11 +281,13 @@ def test_cross_date_distance_only_and_zero_cal_preserve_steps_and_calories(tmp_p
             {"2026-06-02": (False, True)},
         )
         dz, sz = _dump_activity(db_zero)
-        assert "2026-06-02" not in dz
-        assert dz["2026-06-01"]["steps"] == 1200
-        assert dz["2026-06-01"]["distance_m"] == 950.0
-        assert dz["2026-06-01"]["active_kcal"] == 45.0
-        assert len(sz) == 1 and sz[0]["date"] == "2026-06-01"
+        assert "2026-06-01" not in dz
+        assert dz["2026-06-02"]["steps"] == 1200
+        assert dz["2026-06-02"]["distance_m"] == 950.0
+        assert dz["2026-06-02"]["active_kcal"] == 45.0
+        assert len(sz) == 1 and sz[0]["date"] == "2026-06-02"
+        assert sz[0]["steps"] == 1200 and sz[0]["distance_m"] == 950.0 and sz[0]["active_kcal"] == 45.0
+        _assert_daily_sample_parity(db_zero, ["2026-06-01", "2026-06-02"])
     finally:
         db_zero.close()
 

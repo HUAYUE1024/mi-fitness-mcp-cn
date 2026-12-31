@@ -217,14 +217,15 @@ def test_zero_calorie_noop_does_not_delete_cross_day_sample(tmp_path):
             {"2026-06-01": (True, False), "2026-06-02": (False, True)},
         )
 
-        # Day 2 (which already has positive calories) gets a standalone zero-cal no-op with a colliding PK from Day 1.
+        # Day 2 (which already has positive calories) gets a lower-ranked UTC standalone zero-cal no-op
+        # colliding with Day 1's Asia/Shanghai sample: Day 1's sample must remain intact on Day 1.
         zero_cal_daily = DailyActivity(
             id="mi_fitness_activity_2026-06-02",
             provider="mi_fitness",
             source_type="cloud_session",
             user_id="u1",
-            timezone="Asia/Shanghai",
-            collected_at=_dt("2026-06-02T00:05:00+08:00"),
+            timezone="UTC",
+            collected_at=_dt("2026-06-02T00:05:00+00:00"),
             date="2026-06-02",
             steps=0,
             steps_recorded=False,
@@ -236,11 +237,11 @@ def test_zero_calorie_noop_does_not_delete_cross_day_sample(tmp_path):
             provider="mi_fitness",
             source_type="cloud_session",
             user_id="u1",
-            timezone="Asia/Shanghai",
-            collected_at=_dt("2026-06-02T00:05:00+08:00"),
+            timezone="UTC",
+            collected_at=_dt("2026-06-02T00:05:00+00:00"),
             date="2026-06-02",
-            timestamp=_dt("2026-06-02T00:05:00+08:00"),
-            bucket_start="2026-06-02T00:00:00+08:00",
+            timestamp=_dt("2026-06-02T00:05:00+00:00"),
+            bucket_start="2026-06-02T00:00:00+00:00",
             sid="band",
             steps=None,
             distance_m=0.0,
@@ -249,11 +250,14 @@ def test_zero_calorie_noop_does_not_delete_cross_day_sample(tmp_path):
         )
         db.upsert_activity_bundle([zero_cal_daily], [zero_cal_sample], "u1", {"2026-06-02": (False, True)})
 
-        # Original Day 1 sample must still be intact!
+        # Original Day 1 sample must still be intact on Day 1 (and Day 2's 25 kcal preserved)!
         day1_items = db.activity_samples_page("u1", "2026-06-01", "2026-06-01", granularity="minute")["items"]
         assert len(day1_items) == 1
         assert day1_items[0]["steps"] == 300
         assert day1_items[0]["active_kcal"] == 18.0
+        day2_items = db.activity_samples_page("u1", "2026-06-02", "2026-06-02", granularity="minute")["items"]
+        assert len(day2_items) == 1
+        assert day2_items[0]["active_kcal"] == 25.0
     finally:
         db.close()
 
