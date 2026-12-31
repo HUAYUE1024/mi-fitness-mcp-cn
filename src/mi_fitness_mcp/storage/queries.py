@@ -371,8 +371,64 @@ class StorageQueries:
                         "请升级程序或使用匹配的备份；可运行 doctor --offline 检查。"
                     )
                 count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] if include_count else None
-                sql = f"SELECT {select} {source} ORDER BY {order_sql}"
-                with contextlib.closing(conn.execute(sql, params)) as cursor:
+                eff_source, eff_params, eff_order = source, params, order_sql
+                if data_type == "activity_samples":
+                    # Fast covering-index probe: when all rows in range share one canonical fixed offset,
+                    # have unique timestamps, and date == substr(timestamp, 1, 10), lexical timestamp order
+                    # equals (date, epoch, id) order — streaming straight off idx_activity_samples_user_timestamp
+                    # with zero strftime() and zero TEMP B-TREE.
+                    next_d = _next_day(end_date)
+                    head = conn.execute(
+                        "SELECT timestamp FROM activity_samples "
+                        "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? LIMIT 1",
+                        (user_id, start_date, next_d),
+                    ).fetchone()
+                    head_ts = str(head[0]) if head and head[0] is not None else ""
+                    off = head_ts[19:] if len(head_ts) >= 20 and head_ts[10] == "T" else ""
+                    valid_off = off == "Z" or (len(off) == 6 and off[0] in "+-" and off[3] == ":")
+                    if valid_off:
+                        pat = "????-??-??T??:??:??" + off
+                        has_nonuniform = (
+                            conn.execute(
+                                "SELECT 1 FROM activity_samples "
+                                "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                                "AND timestamp NOT GLOB ? LIMIT 1",
+                                (user_id, start_date, next_d, pat),
+                            ).fetchone()
+                            is not None
+                        )
+                        if not has_nonuniform:
+                            ts_cnt = int(
+                                conn.execute(
+                                    "SELECT COUNT(*) FROM activity_samples "
+                                    "WHERE user_id = ? AND timestamp >= ? AND timestamp < ?",
+                                    (user_id, start_date, next_d),
+                                ).fetchone()[0]
+                                or 0
+                            )
+                            date_cnt = (
+                                count
+                                if count is not None
+                                else int(conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0] or 0)
+                            )
+                            if ts_cnt == date_cnt and ts_cnt > 0:
+                                has_dup_ts = (
+                                    conn.execute(
+                                        "SELECT 1 FROM activity_samples "
+                                        "WHERE user_id = ? AND timestamp >= ? AND timestamp < ? "
+                                        "GROUP BY timestamp HAVING COUNT(*) > 1 LIMIT 1",
+                                        (user_id, start_date, next_d),
+                                    ).fetchone()
+                                    is not None
+                                )
+                                if not has_dup_ts:
+                                    eff_source = (
+                                        "FROM activity_samples WHERE user_id = ? AND timestamp >= ? AND timestamp < ?"
+                                    )
+                                    eff_params = [user_id, start_date, next_d]
+                                    eff_order = "timestamp ASC"
+                sql = f"SELECT {select} {eff_source} ORDER BY {eff_order}"
+                with contextlib.closing(conn.execute(sql, eff_params)) as cursor:
                     yield count, cursor
             finally:
                 try:

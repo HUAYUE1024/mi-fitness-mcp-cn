@@ -274,19 +274,24 @@ class Database(StorageMigrations, StorageQueries):
         outer = depth == 1
         try:
             deadline = getattr(self._local, "query_deadline", None) if outer else None
-            if deadline is not None:
+            cancel_event = getattr(self._local, "query_cancel_event", None) if outer else None
+            if deadline is not None or cancel_event is not None:
                 def _check_deadline() -> int:
-                    return 1 if time.monotonic() >= deadline else 0
+                    if cancel_event is not None and cancel_event.is_set():
+                        return 1
+                    if deadline is not None and time.monotonic() >= deadline:
+                        return 1
+                    return 0
 
                 conn.set_progress_handler(_check_deadline, 4096)
             try:
                 yield conn
             except sqlite3.OperationalError as exc:
-                if getattr(self._local, "query_deadline", None) is not None and "interrupted" in str(exc).lower():
+                if (deadline is not None or cancel_event is not None) and "interrupted" in str(exc).lower():
                     raise TimeoutError("SQLite query timed out") from exc
                 raise
             finally:
-                if deadline is not None:
+                if deadline is not None or cancel_event is not None:
                     with contextlib.suppress(sqlite3.Error):
                         conn.set_progress_handler(None, 0)
         except BaseException:
@@ -305,17 +310,28 @@ class Database(StorageMigrations, StorageQueries):
             yield conn
 
     @contextmanager
-    def query_deadline(self, timeout_seconds: float | None) -> Iterator[None]:
-        """Interrupt SQLite statements on the current thread if they exceed timeout_seconds."""
-        if timeout_seconds is None or timeout_seconds <= 0:
+    def query_deadline(
+        self,
+        timeout_seconds: float | None,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> Iterator[None]:
+        """Interrupt SQLite statements on the current thread if they exceed timeout_seconds or cancel_event fires."""
+        has_timeout = timeout_seconds is not None and timeout_seconds > 0
+        if not has_timeout and cancel_event is None:
             yield
             return
-        prev = getattr(self._local, "query_deadline", None)
-        self._local.query_deadline = time.monotonic() + timeout_seconds
+        prev_deadline = getattr(self._local, "query_deadline", None)
+        prev_cancel = getattr(self._local, "query_cancel_event", None)
+        if has_timeout:
+            self._local.query_deadline = time.monotonic() + float(timeout_seconds)
+        if cancel_event is not None:
+            self._local.query_cancel_event = cancel_event
         try:
             yield
         finally:
-            self._local.query_deadline = prev
+            self._local.query_deadline = prev_deadline
+            self._local.query_cancel_event = prev_cancel
 
     @contextmanager
     def _read_snapshot(self) -> Iterator[sqlite3.Connection]:
@@ -655,6 +671,7 @@ class Database(StorageMigrations, StorageQueries):
                 for r in samples_by_day.get(day_str, {}).values():
                     all_incoming_target[r.id] = day_str
             cross_by_id: dict[str, tuple[Any, ...]] = {}
+            same_by_id: dict[str, tuple[Any, ...]] = {}
             if all_incoming_target:
                 incoming_ids = list(all_incoming_target)
                 for k in range(0, len(incoming_ids), del_chunk_size):
@@ -668,6 +685,8 @@ class Database(StorageMigrations, StorageQueries):
                     ):
                         if row[1] != all_incoming_target[row[0]]:
                             cross_by_id[row[0]] = row
+                        else:
+                            same_by_id[row[0]] = row
 
             noop_cal_days: set[str] = set()
             for day_str, (has_activity, has_calories) in day_streams.items():
@@ -680,15 +699,14 @@ class Database(StorageMigrations, StorageQueries):
                     )
                     if incoming_cal_total == 0.0 and (existing_pos_cal or cross_pos_cal):
                         noop_cal_days.add(day_str)
-                        if not existing_by_day[day_str]:
-                            daily_unique.pop((user_id, f"mi_fitness_activity_{day_str}"), None)
+                        daily_unique.pop((user_id, f"mi_fitness_activity_{day_str}"), None)
 
-            # Collect every day that might be touched by cross-day merges/moves and capture
-            # legacy pre-v1.1.0 daily_activity rows (steps/distance with no backing step samples).
+            # Collect every day that might be touched by cross-day merges/moves (including
+            # all-zero calorie streams whose placement rank may still move a row across days
+            # while value protection preserves the non-zero calories) and capture legacy
+            # pre-v1.1.0 daily_activity rows (steps/distance with no backing step samples).
             cross_candidate_days: set[str] = set()
             for day_str in all_days:
-                if day_str in noop_cal_days:
-                    continue
                 for r in samples_by_day.get(day_str, {}).values():
                     old = cross_by_id.get(r.id)
                     if old is not None:
@@ -730,13 +748,20 @@ class Database(StorageMigrations, StorageQueries):
                         samp_kcal,
                     )
 
-            # Resolve cross-day PK collisions by merging streams instead of blindly deleting old rows.
+            # Resolve cross-day PK collisions by merging per-row observed fields instead of
+            # letting day-level stream flags blindly delete an un-synced stream at a shared minute.
+            # Also apply the exact same placement rank to same-day PK collisions with differing
+            # timezone offsets and to noop_cal_days (separating value protection from placement).
             reconcile_days: set[str] = set()
             stale_cross_ids: list[str] = []
             in_place_updates: list[tuple[Any, ...]] = []
+            noop_placement_updates: list[tuple[Any, ...]] = []
+            noop_cross_moved_rows: dict[str, list[BaseModel]] = {}
             protected_ids_by_day: dict[str, set[str]] = {}
             dropped_from_day: set[str] = set()
             cross_preserved_cal_days: set[str] = set()
+            same_day_winning_tz: dict[str, str] = {}
+            cross_merged_days: set[str] = set()
 
             # Pre-compute which cross-day candidate dates will have positive standalone calories
             # (from surviving DB rows or incoming rows after placement resolution) so zero-valued
@@ -759,20 +784,18 @@ class Database(StorageMigrations, StorageQueries):
                             days_with_pos_cal.add(row[0])
 
                 for day_str in all_days:
-                    if day_str in noop_cal_days:
-                        continue
                     has_activity, has_calories = day_streams[day_str]
+                    is_noop_cal = day_str in noop_cal_days
                     day_map = samples_by_day.get(day_str)
                     if not day_map:
                         continue
-                    has_steps_in_day = any(getattr(r, "steps", None) is not None for r in day_map.values())
-                    is_full_authoritative = has_activity and has_calories and has_steps_in_day
                     for (_uid_k, rid), r in day_map.items():
                         old = cross_by_id.get(rid)
                         new_kcal = float(getattr(r, "active_kcal", 0.0) or 0.0)
                         new_csrc = str(getattr(r, "calories_source", "none") or "none")
+                        inc_has_cal = has_calories and not is_noop_cal and new_csrc == "calories"
                         if old is None:
-                            if day_str in cross_candidate_days and new_csrc == "calories" and new_kcal > 0.0:
+                            if day_str in cross_candidate_days and inc_has_cal and new_kcal > 0.0:
                                 days_with_pos_cal.add(day_str)
                             continue
                         old_day = old[1]
@@ -793,29 +816,64 @@ class Database(StorageMigrations, StorageQueries):
                         incoming_wins = inc_rank >= old_rank
                         target_day = day_str if incoming_wins else old_day
                         cross_decisions[(day_str, rid)] = (incoming_wins, target_day)
-                        if is_full_authoritative:
-                            if incoming_wins and new_csrc == "calories" and new_kcal > 0.0:
-                                days_with_pos_cal.add(day_str)
-                            elif not incoming_wins and old_csrc == "calories" and old_kcal > 0.0:
-                                days_with_pos_cal.add(old_day)
-                            continue
-                        if (not has_activity and has_calories) or (has_activity and has_calories):
-                            if new_csrc == "calories" and new_kcal > 0.0:
+                        if inc_has_cal:
+                            if new_kcal > 0.0:
                                 days_with_pos_cal.add(target_day)
                         elif old_csrc == "calories" and old_kcal > 0.0:
                             days_with_pos_cal.add(target_day)
 
             for day_str in all_days:
-                if day_str in noop_cal_days:
-                    continue
                 has_activity, has_calories = day_streams[day_str]
+                is_noop_cal = day_str in noop_cal_days
                 day_map = samples_by_day.get(day_str)
                 if not day_map:
                     continue
                 has_steps_in_day = any(getattr(r, "steps", None) is not None for r in day_map.values())
-                is_full_authoritative = has_activity and has_calories and has_steps_in_day
 
                 for (uid_k, rid), r in list(day_map.items()):
+                    # Same-day PK collision: enforce identical placement rank as one-shot cloud_activity.py.
+                    same_old = same_by_id.get(rid)
+                    if same_old is not None:
+                        old_ts = same_old[2]
+                        old_bucket = str(same_old[3] or "")
+                        old_tz = str(same_old[4] or "UTC")
+                        old_sid_s = str(same_old[5] or "")
+                        old_col = same_old[6]
+                        r_ts_val = getattr(r, "timestamp", None)
+                        r_ts_iso = r_ts_val.isoformat() if isinstance(r_ts_val, datetime) else str(r_ts_val or "")
+                        r_bucket = str(getattr(r, "bucket_start", "") or "")
+                        r_tz = str(getattr(r, "timezone", "UTC") or "UTC")
+                        if (r_ts_iso, r_bucket, r_tz) != (str(old_ts or ""), old_bucket, old_tz):
+                            inc_rank = _activity_placement_rank(
+                                r_ts_val, r_tz, getattr(r, "collected_at", None), str(getattr(r, "sid", "") or ""), day_str
+                            )
+                            old_rank = _activity_placement_rank(old_ts, old_tz, old_col, old_sid_s, day_str)
+                            if inc_rank < old_rank:
+                                if not is_noop_cal:
+                                    old_ts_dt = (
+                                        datetime.fromisoformat(old_ts)
+                                        if isinstance(old_ts, str) and old_ts
+                                        else old_ts
+                                    )
+                                    day_map[(uid_k, rid)] = r.model_copy(
+                                        update={"timestamp": old_ts_dt, "bucket_start": old_bucket, "timezone": old_tz}
+                                    )
+                                    if old_tz != "UTC":
+                                        same_day_winning_tz[day_str] = old_tz
+                            elif is_noop_cal:
+                                merged_col = _max_collected_at(getattr(r, "collected_at", None), old_col)
+                                merged_col_iso = (
+                                    merged_col.isoformat() if isinstance(merged_col, datetime) else merged_col
+                                )
+                                noop_placement_updates.append(
+                                    (r_ts_iso, r_bucket, r_tz, merged_col_iso, user_id, rid)
+                                )
+                                if r_tz != "UTC":
+                                    same_day_winning_tz[day_str] = r_tz
+                            elif r_tz != "UTC":
+                                same_day_winning_tz[day_str] = r_tz
+                        continue
+
                     old = cross_by_id.get(rid)
                     if old is None:
                         continue
@@ -839,19 +897,6 @@ class Database(StorageMigrations, StorageQueries):
 
                     incoming_wins, target_day = cross_decisions[(day_str, rid)]
 
-                    if is_full_authoritative:
-                        if incoming_wins:
-                            stale_cross_ids.append(rid)
-                            reconcile_days.add(old_day)
-                        else:
-                            # Keep strictly higher-ranked placement on old_day instead of letting a
-                            # lower-ranked cross-chunk duplicate steal the row across calendar days.
-                            protected_ids_by_day.setdefault(old_day, set()).add(rid)
-                            dropped_from_day.add(day_str)
-                            del day_map[(uid_k, rid)]
-                            reconcile_days.add(day_str)
-                        continue
-
                     new_steps = getattr(r, "steps", None)
                     new_dist = float(getattr(r, "distance_m", 0.0) or 0.0)
                     new_kcal = float(getattr(r, "active_kcal", 0.0) or 0.0)
@@ -859,10 +904,35 @@ class Database(StorageMigrations, StorageQueries):
                     new_sid_s = str(getattr(r, "sid", "") or "")
                     merged_col = _max_collected_at(getattr(r, "collected_at", None), old_col)
 
-                    if not has_activity and has_calories:
+                    # Determine per-row which stream(s) actually observed this physical minute
+                    # (a day with both streams can still contain minutes observed by only one stream).
+                    inc_has_step = has_activity and (
+                        new_steps is not None or new_dist > 0.0 or new_csrc in ("steps", "none")
+                    )
+                    inc_has_cal = has_calories and not is_noop_cal and new_csrc == "calories"
+
+                    if is_noop_cal:
+                        # All-zero standalone calorie stream: protect positive calories while still
+                        # honoring deterministic placement rank across calendar days.
                         m_steps = old_steps
                         m_dist = old_dist
-                        m_sid = (old_sid_s or new_sid_s) if (old_steps is not None or old_dist > 0.0) else (new_sid_s or old_sid_s)
+                        m_sid = (
+                            (old_sid_s or new_sid_s)
+                            if (old_steps is not None or old_dist > 0.0)
+                            else (new_sid_s or old_sid_s)
+                        )
+                        if old_kcal > 0.0:
+                            m_kcal, m_csrc = old_kcal, old_csrc
+                        else:
+                            m_kcal, m_csrc = new_kcal, new_csrc
+                    elif not has_activity and has_calories:
+                        m_steps = old_steps
+                        m_dist = old_dist
+                        m_sid = (
+                            (old_sid_s or new_sid_s)
+                            if (old_steps is not None or old_dist > 0.0)
+                            else (new_sid_s or old_sid_s)
+                        )
                         if (
                             new_kcal == 0.0
                             and old_csrc == "steps"
@@ -884,25 +954,57 @@ class Database(StorageMigrations, StorageQueries):
                                 m_kcal, m_csrc = old_kcal, old_csrc
                             else:
                                 m_kcal, m_csrc = new_kcal, new_csrc
+                        elif not inc_has_cal:
+                            if old_csrc == "calories" and (old_kcal > 0.0 or target_day in days_with_pos_cal):
+                                m_kcal, m_csrc = old_kcal, "calories"
+                            elif new_kcal == 0.0 and new_dist == 0.0 and old_kcal > 0.0:
+                                m_kcal, m_csrc = old_kcal, old_csrc
+                            else:
+                                m_kcal, m_csrc = new_kcal, new_csrc
                         elif new_kcal == 0.0 and new_dist == 0.0 and old_kcal > 0.0:
                             m_kcal, m_csrc = old_kcal, old_csrc
                         else:
                             m_kcal, m_csrc = new_kcal, new_csrc
                     else:
-                        m_steps = new_steps
-                        m_dist = new_dist
-                        m_sid = new_sid_s or old_sid_s
-                        if old_csrc == "calories" and (old_kcal > 0.0 or target_day in days_with_pos_cal):
-                            m_kcal, m_csrc = old_kcal, "calories"
+                        # has_activity and has_steps_in_day (with or without standalone calories at day level).
+                        if inc_has_step:
+                            m_steps = new_steps
+                            m_dist = new_dist
+                            m_sid = new_sid_s or old_sid_s
                         else:
-                            m_kcal, m_csrc = new_kcal, new_csrc
+                            m_steps = old_steps
+                            m_dist = old_dist
+                            m_sid = (
+                                (old_sid_s or new_sid_s)
+                                if (old_steps is not None or old_dist > 0.0)
+                                else (new_sid_s or old_sid_s)
+                            )
+                        if inc_has_cal:
+                            if (
+                                new_kcal == 0.0
+                                and old_csrc == "steps"
+                                and old_kcal > 0.0
+                                and target_day not in days_with_pos_cal
+                            ):
+                                m_kcal, m_csrc = old_kcal, old_csrc
+                            else:
+                                m_kcal, m_csrc = new_kcal, "calories"
+                        elif old_csrc == "calories" and (old_kcal > 0.0 or target_day in days_with_pos_cal):
+                            m_kcal, m_csrc = old_kcal, "calories"
+                        elif inc_has_step:
+                            if target_day in days_with_pos_cal:
+                                m_kcal, m_csrc = 0.0, "none"
+                            else:
+                                m_kcal, m_csrc = new_kcal, new_csrc
+                        else:
+                            m_kcal, m_csrc = old_kcal, old_csrc
 
                     reconcile_days.add(old_day)
                     reconcile_days.add(day_str)
 
                     if incoming_wins:
                         stale_cross_ids.append(rid)
-                        day_map[(uid_k, rid)] = r.model_copy(
+                        merged_rec = r.model_copy(
                             update={
                                 "steps": m_steps,
                                 "distance_m": m_dist,
@@ -912,13 +1014,26 @@ class Database(StorageMigrations, StorageQueries):
                                 "collected_at": merged_col,
                             }
                         )
-                        if has_activity and not has_calories and m_csrc == "calories" and target_day in days_with_pos_cal:
-                            cross_preserved_cal_days.add(day_str)
+                        if is_noop_cal:
+                            noop_cross_moved_rows.setdefault(day_str, []).append(merged_rec)
+                        else:
+                            day_map[(uid_k, rid)] = merged_rec
+                            cross_merged_days.add(day_str)
+                            if has_activity and not has_calories and m_csrc == "calories" and target_day in days_with_pos_cal:
+                                cross_preserved_cal_days.add(day_str)
                     else:
-                        merged_col_iso = merged_col.isoformat() if isinstance(merged_col, datetime) else merged_col
-                        in_place_updates.append(
-                            (m_steps, m_dist, m_kcal, m_csrc, m_sid, merged_col_iso, user_id, rid)
-                        )
+                        if not is_noop_cal or (m_steps, m_dist, m_kcal, m_csrc) != (
+                            old_steps,
+                            old_dist,
+                            old_kcal,
+                            old_csrc,
+                        ):
+                            merged_col_iso = (
+                                merged_col.isoformat() if isinstance(merged_col, datetime) else merged_col
+                            )
+                            in_place_updates.append(
+                                (m_steps, m_dist, m_kcal, m_csrc, m_sid, merged_col_iso, user_id, rid)
+                            )
                         protected_ids_by_day.setdefault(old_day, set()).add(rid)
                         dropped_from_day.add(day_str)
                         del day_map[(uid_k, rid)]
@@ -941,6 +1056,13 @@ class Database(StorageMigrations, StorageQueries):
                     "WHERE user_id = ? AND id = ?",
                     in_place_updates,
                 )
+            if noop_placement_updates:
+                conn.executemany(
+                    "UPDATE activity_samples SET timestamp = ?, bucket_start = ?, timezone = ?, "
+                    "collected_at = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE user_id = ? AND id = ?",
+                    noop_placement_updates,
+                )
             for day_str in dropped_from_day:
                 if not samples_by_day.get(day_str):
                     daily_unique.pop((user_id, f"mi_fitness_activity_{day_str}"), None)
@@ -961,6 +1083,19 @@ class Database(StorageMigrations, StorageQueries):
                     if ex_has_cal or day_str in cross_preserved_cal_days or inc_cal_sum > 0.0:
                         ex_cal_sum = sum(float(r[4] or 0.0) for r in ex_rows if r[1] == "calories")
                         step_only_preserved_cal[day_str] = round(ex_cal_sum + inc_cal_sum, 2)
+            if same_day_winning_tz:
+                for key, rec in list(daily_unique.items()):
+                    d_str = getattr(rec, "date", None)
+                    win_tz = same_day_winning_tz.get(d_str) if d_str else None
+                    if win_tz and getattr(rec, "timezone", "UTC") == "UTC":
+                        daily_unique[key] = rec.model_copy(update={"timezone": win_tz})
+                for d_str, win_tz in same_day_winning_tz.items():
+                    if d_str in noop_cal_days:
+                        conn.execute(
+                            "UPDATE daily_activity SET timezone = ?, updated_at = CURRENT_TIMESTAMP "
+                            "WHERE user_id = ? AND id = ? AND timezone = 'UTC'",
+                            (win_tz, user_id, f"mi_fitness_activity_{d_str}"),
+                        )
             if step_only_preserved_cal:
                 for key, rec in list(daily_unique.items()):
                     d_str = getattr(rec, "date", None)
@@ -1037,10 +1172,12 @@ class Database(StorageMigrations, StorageQueries):
             )
             cal_merge_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
+                "timestamp = excluded.timestamp, bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 f"active_kcal = excluded.active_kcal, calories_source = excluded.calories_source, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE (active_kcal, calories_source, collected_at) IS NOT "
-                f"(excluded.active_kcal, excluded.calories_source, {collected_expr})"
+                f"WHERE (timestamp, bucket_start, timezone, active_kcal, calories_source, collected_at) IS NOT "
+                f"(excluded.timestamp, excluded.bucket_start, excluded.timezone, "
+                f"excluded.active_kcal, excluded.calories_source, {collected_expr})"
             )
             step_preserve_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
@@ -1062,29 +1199,37 @@ class Database(StorageMigrations, StorageQueries):
             )
             dist_replace_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
+                "timestamp = excluded.timestamp, bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 "distance_m = excluded.distance_m, "
                 "active_kcal = excluded.active_kcal, calories_source = excluded.calories_source, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE (distance_m, active_kcal, calories_source, collected_at) IS NOT "
-                f"(excluded.distance_m, excluded.active_kcal, excluded.calories_source, {collected_expr})"
+                f"WHERE (timestamp, bucket_start, timezone, distance_m, active_kcal, calories_source, collected_at) IS NOT "
+                f"(excluded.timestamp, excluded.bucket_start, excluded.timezone, "
+                f"excluded.distance_m, excluded.active_kcal, excluded.calories_source, {collected_expr})"
             )
             dist_preserve_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
+                "timestamp = excluded.timestamp, bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 "distance_m = excluded.distance_m, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE (distance_m, collected_at) IS NOT (excluded.distance_m, {collected_expr})"
+                f"WHERE (timestamp, bucket_start, timezone, distance_m, collected_at) IS NOT "
+                f"(excluded.timestamp, excluded.bucket_start, excluded.timezone, excluded.distance_m, {collected_expr})"
             )
             nodist_replace_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
+                "timestamp = excluded.timestamp, bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 "active_kcal = excluded.active_kcal, calories_source = excluded.calories_source, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE (active_kcal, calories_source, collected_at) IS NOT "
-                f"(excluded.active_kcal, excluded.calories_source, {collected_expr})"
+                f"WHERE (timestamp, bucket_start, timezone, active_kcal, calories_source, collected_at) IS NOT "
+                f"(excluded.timestamp, excluded.bucket_start, excluded.timezone, "
+                f"excluded.active_kcal, excluded.calories_source, {collected_expr})"
             )
             nodist_preserve_cal_suffix = (
                 " ON CONFLICT(user_id, id) DO UPDATE SET "
+                "timestamp = excluded.timestamp, bucket_start = excluded.bucket_start, timezone = excluded.timezone, "
                 f"collected_at = {collected_expr}, updated_at = CURRENT_TIMESTAMP "
-                f"WHERE collected_at IS NOT {collected_expr}"
+                f"WHERE (timestamp, bucket_start, timezone, collected_at) IS NOT "
+                f"(excluded.timestamp, excluded.bucket_start, excluded.timezone, {collected_expr})"
             )
 
             fully_replaced_days: set[str] = set()
@@ -1092,6 +1237,9 @@ class Database(StorageMigrations, StorageQueries):
             for day_str in all_days:
                 has_activity, has_calories = day_streams[day_str]
                 if day_str in noop_cal_days:
+                    moved = noop_cross_moved_rows.get(day_str)
+                    if moved:
+                        _upsert_samples_full(moved, fresh_day=not existing_by_day[day_str])
                     continue
                 day_rows = list(samples_by_day.get(day_str, {}).values())
                 if not day_rows and day_str in dropped_from_day:
@@ -1181,7 +1329,7 @@ class Database(StorageMigrations, StorageQueries):
                             suffix = dist_replace_cal_suffix if has_pos_dist else nodist_replace_cal_suffix
                             _exec_multi_conflict([encode_sample(r) for r in day_rows], suffix)
                 elif has_activity and has_calories:
-                    if has_steps_in_day and day_str not in dropped_from_day:
+                    if has_steps_in_day and day_str not in dropped_from_day and day_str not in cross_merged_days:
                         fully_replaced_days.add(day_str)
                     obsolete = [row[0] for row in existing_rows if row[0] not in new_id_set]
                     if obsolete:
@@ -1313,11 +1461,45 @@ class Database(StorageMigrations, StorageQueries):
                         (final_steps, final_rec, final_dist, final_kcal, user_id, f"mi_fitness_activity_{affected_day}"),
                     )
                 elif rem and rem[0] > 0:
-                    conn.execute(
+                    cur = conn.execute(
                         "UPDATE daily_activity SET steps = ?, steps_recorded = ?, distance_m = ?, active_kcal = ?, "
                         "updated_at = CURRENT_TIMESTAMP WHERE user_id = ? AND id = ?",
                         (int(rem[1]), int(rem[2] or 0), float(rem[3]), float(rem[4]), user_id, f"mi_fitness_activity_{affected_day}"),
                     )
+                    if cur.rowcount == 0:
+                        meta_row = raw_cur.execute(
+                            "SELECT timezone, MAX(collected_at) FROM activity_samples "
+                            "WHERE user_id = ? AND date = ?",
+                            (user_id, affected_day),
+                        ).fetchone()
+                        tz_val = str(meta_row[0] or "UTC") if meta_row else "UTC"
+                        col_val = meta_row[1] if meta_row else None
+                        conn.execute(
+                            "INSERT INTO daily_activity "
+                            "(id, provider, source_type, source_record_id, user_id, device_id, timezone, "
+                            "collected_at, date, steps, distance_m, active_kcal, total_kcal, floors, "
+                            "active_minutes, steps_recorded) "
+                            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                            (
+                                f"mi_fitness_activity_{affected_day}",
+                                "mi_fitness",
+                                "cloud_session",
+                                None,
+                                user_id,
+                                None,
+                                tz_val,
+                                col_val,
+                                affected_day,
+                                int(rem[1]),
+                                float(rem[3]),
+                                float(rem[4]),
+                                None,
+                                None,
+                                None,
+                                int(rem[2] or 0),
+                            ),
+                        )
+                        stats["added"] += 1
                 else:
                     conn.execute(
                         "DELETE FROM daily_activity WHERE user_id = ? AND id = ?",
