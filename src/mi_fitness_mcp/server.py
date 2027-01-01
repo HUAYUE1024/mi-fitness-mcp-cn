@@ -437,6 +437,8 @@ def _agent_text(name: str, payload: dict) -> str:
                     desc += " 暂无逐日同步凭据"
                 else:
                     desc += f' 同步 {sync["synced_days"]}/{sync["eligible_days"]} 天（已过补传期确认 {sync["closed_days"]} 天）'
+                if sync.get("failed_days"):
+                    desc += f' {sync["failed_days"]} 天同步未完成'
                 if not cov["observed_days"]:
                     desc += " 无本地记录，不代表测量值为零"
         if ev.get("note"):
@@ -890,7 +892,7 @@ class ToolSpec:
                     if "default" in value:
                         opt_prop["default"] = value["default"]
                 properties[k] = opt_prop
-        schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": not agent_mode}
+        schema: dict[str, Any] = {"type": "object", "properties": properties, "additionalProperties": False}
         if self.required:
             schema["required"] = list(self.required)
         output = _TRUSTED_OUTPUT if name in _STRUCTURED_TOOLS else None
@@ -1057,9 +1059,9 @@ async def _invoke_tool(
     args = arguments or {}
     json_text = for_agent_wire and os.environ.get("MI_FITNESS_MCP_TEXT") == "json"
     try:
-        if agent_mode and args.keys() - spec.properties.keys():
+        if args.keys() - spec.properties.keys():
             raise ValueError(f"unknown argument; use only: {', '.join(spec.properties)}")
-        args = {k: v for k, v in args.items() if k in spec.properties and (v is not None or k in spec.required)}
+        args = {k: v for k, v in args.items() if v is not None or k in spec.required}
         missing_req = [k for k in spec.required if k not in args or args[k] is None]
         if missing_req:
             raise ValueError(f"Missing required parameter: {missing_req[0]}")

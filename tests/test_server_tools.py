@@ -535,7 +535,8 @@ async def test_agent_hr_summary_weights_observed_days_not_weeks(demo_server, mon
 
 async def test_agent_bucket_caps_and_optional_null(demo_server, monkeypatch):
     args = {"metric": "steps", "start_date": "2000-01-01", "end_date": "2010-01-01", "aggregation": None}
-    assert (await call("query_metric_series", {**args, "unknown": 1}))["status"] == "ok"
+    assert (await call("query_metric_series", args))["status"] == "ok"
+    assert (await call("query_metric_series", {**args, "unknown": 1}))["error_code"] == "invalid_argument"
     monkeypatch.setattr(server, "agent_mode", True)
     for gran in ("week", "month"):
         series = {**args, "granularity": gran}
@@ -1040,3 +1041,16 @@ async def test_agent_total_sleep_baseline_includes_naps_and_keeps_main_separate(
         assert metric["baseline_delta"] == 0 and "baseline_delta=0" in reply.content[0].text
         assert set(data["baseline_evidence"]) == {series, "stress"}
         assert data["associations"][0]["left"] == series
+
+
+@pytest.mark.parametrize("agent", [False, True])
+async def test_range_typo_cannot_silently_expand_to_thirty_days(demo_server, monkeypatch, agent):
+    monkeypatch.setattr(server, "agent_mode", agent)
+    tool = next(t for t in await server.list_tools() if t.name == "get_health_context")
+    assert tool.input_schema["additionalProperties"] is False
+    params = {"end_date": "2026-05-02", "metrics": ["steps"], "compare": "none"}
+    for arg in ("start_data", "startDate"):
+        typo = await call("get_health_context", {**params, arg: "2026-05-01"})
+        assert typo["error_code"] == "invalid_argument"
+    correct = await call("get_health_context", {**params, "start_date": "2026-05-01"})
+    assert correct["data"]["period"]["days"] == 2
