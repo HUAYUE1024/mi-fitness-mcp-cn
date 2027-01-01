@@ -195,7 +195,9 @@ def test_compact_dashboard_skips_report_and_shares_chart_reads(client, monkeypat
 
 
 def test_analytics_endpoints_return_data(client):
-    w = window(client)
+    # A single month-to-date day can legitimately contain no completed night.
+    extent = client.get("/api/coverage").json()["data"][0]
+    w = {"start_date": extent["first_date"], "end_date": extent["last_date"]}
     assert client.get("/api/overview").json()["data"]["date"]
     assert client.get("/api/report", params=w).json()["data"]["metrics"]["total_steps"] >= 0
     summary = client.get("/api/sleep-summary", params=w).json()["data"]
@@ -2143,3 +2145,37 @@ def test_qr_compat_does_not_override_other_routing_errors(client, monkeypatch, d
                         lambda **kw: httpx.AsyncClient(transport=httpx.MockTransport(reply), **kw))
     assert client.post("/api/auth/qr/start?region=cn&allow_unconfirmed_region=true").status_code == 409
     assert not client.app.state.qr_sessions
+
+
+def test_report_totals_and_chart_share_snapshot_across_writer_commit(client, monkeypatch):
+    from contextlib import closing
+
+    from mi_fitness_mcp.models import DailyActivity
+
+    db = client.app.state.default_context.query_service.db
+    day = "2020-05-02"
+
+    def activity(date, steps):
+        return DailyActivity(id=date, date=date, user_id=DEMO_USER_ID, provider="mi_fitness",
+                             source_type="cloud_session", steps=steps)
+
+    with closing(Database(db.db_path)) as writer:
+        writer.upsert("daily_activity", [activity("2020-05-01", 100), activity(day, 100)])
+        original = db.daily_activity_days
+        committed = False
+
+        def read_then_commit(*args, **kwargs):
+            nonlocal committed
+            rows = original(*args, **kwargs)
+            if not committed:
+                committed = True
+                assert writer.upsert("daily_activity", [activity(day, 200)])["updated"] == 1
+            return rows
+
+        monkeypatch.setattr(db, "daily_activity_days", read_then_commit)
+        for expected in (100, 200):
+            res = client.get("/api/report", params={"start_date": day, "end_date": day, "chart_metric": "steps"})
+            assert res.status_code == 200 and committed
+            r = res.json()["data"]
+            assert r["metrics"]["total_steps"] == r["daily"]["steps"]["current"][0] == expected
+            assert r["change_pct"]["total_steps"] == expected - 100

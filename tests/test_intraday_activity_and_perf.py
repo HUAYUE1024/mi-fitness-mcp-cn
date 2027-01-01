@@ -389,7 +389,7 @@ def test_v12_to_v13_migration_preserves_all_data_and_v12_rejects_v13(tmp_path, m
 
     # Upgrade v12 -> v13 preserves every row, sync failure, and existing ["read", "sync"] key scope.
     with closing(Database(db_path)) as db, db._get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='activity_samples'").fetchone()
         assert conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' AND name='idx_sleep_sessions_user_start_at'").fetchone()
         assert conn.execute("SELECT COUNT(*) FROM daily_activity").fetchone()[0] == 1

@@ -569,6 +569,7 @@ def _aggregate_sleep_days_bundle(
         nap_kept = [it for it in kept if it["sleep_type"] == "nap"]
         unk_kept = [it for it in kept if it["sleep_type"] == "unknown"]
 
+        main_stages: Counter[str] = Counter()
         stage_minutes: dict[str, int] = {}
         stage_session_count = 0
         for it in kept:
@@ -576,6 +577,8 @@ def _aggregate_sleep_days_bundle(
             if not totals:
                 continue
             stage_session_count += 1
+            if it["sleep_type"] == "main":
+                main_stages.update(totals)
             for st_name, st_mins in totals.items():
                 stage_minutes[st_name] = stage_minutes.get(st_name, 0) + st_mins
         public_items = (
@@ -701,6 +704,7 @@ def _aggregate_sleep_days_bundle(
                 "stage_conflict_minutes": conflicts,
                 "overlap_note": overlap_note,
                 "_overlap_notes": tuple(overlap_notes),
+                "_main_stages": main_stages,
                 "stage_minutes": stage_minutes,
                 "sessions": public_items,
             }
@@ -721,6 +725,7 @@ def aggregate_sleep_days(
     )
     for d in days_out:
         d.pop("_overlap_notes", None)
+        d.pop("_main_stages", None)
     return days_out
 
 
@@ -773,11 +778,14 @@ def summarize_sleep_days(
         invalid_reason_totals.update(d.get("invalid_reason_counts") or {})
     unbucketed_invalid = sum(unbucketed_invalid_reasons.values())
     invalid_reason_totals.update(unbucketed_invalid_reasons)
-    total_stage_minutes: dict[str, int] = {}
+    # Count only minutes assigned by the shared interval resolver, never raw overlaps.
+    main_stages: Counter[str] = Counter()
+    total_stage_minutes: Counter[str] = Counter()
     for d in days:
-        for st_name, st_mins in d["stage_minutes"].items():
-            total_stage_minutes[st_name] = total_stage_minutes.get(st_name, 0) + st_mins
-    total_staged = sum(total_stage_minutes.values())
+        main_stages.update(d["_main_stages"])
+        total_stage_minutes.update(d["stage_minutes"])
+    main_staged = main_stages.total()
+    total_staged = total_stage_minutes.total()
     combined_note: str | None = None
     for d in days:
         parts = d.get("_overlap_notes")
@@ -794,11 +802,11 @@ def summarize_sleep_days(
         "avg_bedtime": None,
         "avg_wake_time": None,
         "bedtime_variability_minutes": None,
-        "stage_nights": 0,
         "overlap_excluded": 0,
-        "stage_share_pct": {},
         "short_nights_under_6h": 0,
         **main_part,
+        "stage_nights": sum(bool(d["_main_stages"]) for d in days),
+        "stage_share_pct": {k: round(v / main_staged * 100, 1) for k, v in main_stages.items()} if main_staged else {},
         "aggregation": main_part.get("aggregation", REPORT_CHARTS["sleep_minutes"]),
         "wake_date_basis": SLEEP_WAKE_DATE_BASIS,
         "sleep_scope_note": SLEEP_SCOPE_NOTE,

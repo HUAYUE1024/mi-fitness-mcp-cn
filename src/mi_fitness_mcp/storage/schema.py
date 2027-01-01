@@ -90,7 +90,7 @@ def _build_encoder(
         return _encode_stress
 
     if insert_columns == (
-        *COMMON_COLUMNS, "date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal", "calories_source"
+        *COMMON_COLUMNS, "date", "timestamp", "bucket_start", "sid", "steps", "distance_m", "active_kcal", "calories_source", "calories_sid"
     ):
         def _encode_activity_sample(r: BaseModel) -> tuple[Any, ...]:
             c7 = r.collected_at  # type: ignore[attr-defined]
@@ -100,7 +100,7 @@ def _build_encoder(
             return (
                 r.id, r.provider, r.source_type, r.source_record_id,  # type: ignore[attr-defined]
                 r.user_id, r.device_id, r.timezone, s7,  # type: ignore[attr-defined]
-                r.date, s9, r.bucket_start, r.sid, r.steps, r.distance_m, r.active_kcal, r.calories_source,  # type: ignore[attr-defined]
+                r.date, s9, r.bucket_start, r.sid, r.steps, r.distance_m, r.active_kcal, r.calories_source, r.calories_sid,  # type: ignore[attr-defined]
             )
 
         return _encode_activity_sample
@@ -170,13 +170,14 @@ class Table:
             for c in ("steps", "steps_recorded"):
                 updates[c] = f"CASE WHEN excluded.steps_recorded = 0 AND {STEP_OBSERVED} THEN {c} ELSE excluded.{c} END"
             for c in ("distance_m", "timezone"):
+                # Keep existing observations, but a partial page may supply a first measured zero.
                 updates[c] = (
-                    f"CASE WHEN excluded.steps_recorded = 0 AND excluded.distance_m = 0 "
-                    f"AND ({STEP_OBSERVED} OR distance_m > 0) THEN {c} ELSE excluded.{c} END"
+                    f"CASE WHEN excluded.steps_recorded = 0 AND COALESCE(excluded.distance_m, 0) = 0 "
+                    f"AND ({STEP_OBSERVED} OR distance_m IS NOT NULL) THEN COALESCE({c}, excluded.{c}) ELSE excluded.{c} END"
                 )
             updates["active_kcal"] = (
-                "CASE WHEN excluded.steps_recorded = 0 AND excluded.distance_m = 0 "
-                "AND excluded.active_kcal = 0 AND active_kcal > 0 "
+                "CASE WHEN excluded.steps_recorded = 0 AND COALESCE(excluded.distance_m, 0) = 0 "
+                "AND COALESCE(excluded.active_kcal, 0) = 0 AND active_kcal IS NOT NULL "
                 "THEN active_kcal ELSE excluded.active_kcal END"
             )
             updates["collected_at"] = (
@@ -327,7 +328,7 @@ _TABLES = (
         "daily_activity",
         "daily_activity",
         "date TEXT NOT NULL, steps INTEGER NOT NULL DEFAULT 0, "
-        "distance_m REAL NOT NULL DEFAULT 0, active_kcal REAL NOT NULL DEFAULT 0, "
+        "distance_m REAL, active_kcal REAL, "
         "total_kcal REAL, floors INTEGER, active_minutes INTEGER, steps_recorded BOOLEAN",
         "date",
         "date",
@@ -410,8 +411,8 @@ _TABLES = (
         "activity_samples",
         "date TEXT NOT NULL, timestamp TIMESTAMP NOT NULL, bucket_start TEXT NOT NULL, "
         "sid TEXT NOT NULL DEFAULT '', steps INTEGER, "
-        "distance_m REAL NOT NULL DEFAULT 0, active_kcal REAL NOT NULL DEFAULT 0, "
-        "calories_source TEXT NOT NULL DEFAULT 'steps'",
+        "distance_m REAL, active_kcal REAL, "
+        "calories_source TEXT NOT NULL DEFAULT 'steps', calories_sid TEXT",
         "timestamp",
         "timestamp",
         extra_indexes=(("user_date_bucket", "user_id, date, bucket_start, steps, distance_m, active_kcal, sid"),),

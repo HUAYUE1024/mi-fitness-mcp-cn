@@ -115,7 +115,8 @@ def test_step_only_resync_preserves_daily_intraday_energy_parity(tmp_path):
         daily = qs.get_daily_summaries(DAY, DAY)[0]
         minute = qs.get_activity_samples(DAY, DAY, granularity="minute")["items"]
         assert daily["steps"] == sum(r["steps"] or 0 for r in minute) == 500
-        assert daily["active_kcal"] == pytest.approx(sum(r["active_kcal"] for r in minute))
+        assert [r["active_kcal"] for r in minute] == [10.0, None]
+        assert daily["active_kcal"] == pytest.approx(sum(r["active_kcal"] or 0 for r in minute))
         assert daily["active_kcal"] == pytest.approx(10.0)
 
 
@@ -145,8 +146,8 @@ def test_calorie_only_followup_never_discards_distance_only_samples(tmp_path):
         day = qs.get_daily_summaries(DAY, DAY)[0]
         rows = qs.get_activity_sample_rows(DAY, DAY)
         assert day["distance_m"] == 500
-        assert sum(x["distance_m"] for x in rows) == 500
-        assert day["active_kcal"] == pytest.approx(sum(x["active_kcal"] for x in rows)) == pytest.approx(30.0)
+        assert [(x["distance_m"], x["active_kcal"]) for x in rows] == [(500, None), (None, 30)]
+        assert day["active_kcal"] == pytest.approx(30.0)
 
 
 def test_legacy_daily_partial_calorie_backfill_keeps_steps_unknown_in_samples(tmp_path):

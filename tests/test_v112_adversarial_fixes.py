@@ -133,7 +133,7 @@ def test_p0_cross_chunk_cross_offset_epoch_no_theft_or_double_count(tmp_path):
         d21 = qs.get_daily_summaries("2026-12-21", "2026-12-21")[0]
         r21 = qs.get_activity_sample_rows("2026-12-21", "2026-12-21")
         assert d21["active_kcal"] == pytest.approx(100.0)
-        assert sum(r["active_kcal"] for r in r21) == pytest.approx(100.0)
+        assert [r["active_kcal"] for r in r21] == [None, 100.0]
         assert d21["steps"] == sum(r["steps"] or 0 for r in r21) == 100
 
 
@@ -214,9 +214,9 @@ def test_p0_touch_api_key_last_used_rolls_back_on_upgrade_and_skips_when_locked(
         assert elapsed < 1.0
         assert not db._observer.in_transaction
 
-        # 2) External schema upgrade v13 -> v14: touch raises ValueError AND rolls back obs transaction cleanly!
+        # 2) External schema upgrade v14 -> v15: touch raises ValueError AND rolls back obs transaction cleanly!
         with closing(sqlite3.connect(db_path)) as upgrader:
-            upgrader.execute("PRAGMA user_version = 14")
+            upgrader.execute("PRAGMA user_version = 15")
             upgrader.commit()
         with pytest.raises(ValueError, match="高于当前支持"):
             db.touch_api_key_last_used("k1", "2026-12-28T02:00:00+00:00")
@@ -224,7 +224,7 @@ def test_p0_touch_api_key_last_used_rolls_back_on_upgrade_and_skips_when_locked(
         # Verify another writer is NOT locked out!
         with closing(sqlite3.connect(db_path, timeout=1)) as ext:
             ext.execute("BEGIN IMMEDIATE")
-            ext.execute("PRAGMA user_version = 13")
+            ext.execute("PRAGMA user_version = 14")
             ext.commit()
 
 
@@ -240,8 +240,8 @@ def test_p1_distance_only_steps_stream_preserves_existing_steps_with_parity(tmp_
         day = qs.get_daily_summaries(DAY, DAY)[0]
         rows = qs.get_activity_sample_rows(DAY, DAY)
         assert day["steps"] == sum(r["steps"] or 0 for r in rows) == 5000
-        assert day["distance_m"] == pytest.approx(sum(r["distance_m"] for r in rows)) == pytest.approx(500.0)
-        assert day["active_kcal"] == pytest.approx(sum(r["active_kcal"] for r in rows)) == pytest.approx(20.0)
+        assert [(r["distance_m"], r["active_kcal"]) for r in rows] == [(None, None), (500, 20)]
+        assert (day["distance_m"], day["active_kcal"]) == (500, 20)
 
 
 def test_p1_ancient_sync_failure_does_not_starve_incremental_sync(tmp_path):

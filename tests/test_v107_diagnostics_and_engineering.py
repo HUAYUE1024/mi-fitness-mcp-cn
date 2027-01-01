@@ -97,7 +97,7 @@ def test_zero_byte_preexisting_file_initializes_v12(tmp_path):
     with closing(Database(p)):
         pass
     with closing(sqlite3.connect(p)) as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
 
 
 def test_api_missing_fastapi_has_install_hint(monkeypatch, capsys):
@@ -332,7 +332,7 @@ def test_v9_v10_v11_to_v12_upgrade_readonly_keys_and_wal_rollback(tmp_path):
         assert maintain(p)["integrity"] == "ok"
 
         with closing(Database(p)) as upgraded, upgraded._get_connection() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
             for tb in legacy_tables:
                 expected = 2 if (ver == 11 and tb == "daily_activity") else 1
                 assert conn.execute(f"SELECT COUNT(*) FROM {tb}").fetchone()[0] == expected

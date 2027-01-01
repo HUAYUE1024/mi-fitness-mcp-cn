@@ -567,9 +567,9 @@ async def test_ttl_cache_get_or_set_async_clones_outside_lock():
     assert lock_held_during_read == [False], "_read_value/_clone must run after releasing self._lock"
 
 
-def test_annual_extract_workouts_forwards_force_refresh(monkeypatch):
+def test_annual_extract_workouts_forwards_force_refresh(monkeypatch, tmp_path):
     """P2: build_annual_report(force_refresh=True) must forward force_refresh=True to _workout_days."""
-    db = demo_database()
+    db = Database(tmp_path / "annual.db")
     try:
         qs = AnalyticsService(db, DEMO_USER_ID)
         seen_flags: list[bool] = []
@@ -580,15 +580,10 @@ def test_annual_extract_workouts_forwards_force_refresh(monkeypatch):
             return orig(start, end, force_refresh=force_refresh)
 
         monkeypatch.setattr(qs, "_workout_days", spy_workout_days)
-        today = local_today_str()
-        yr = int(today[:4])
-        # Ensure workouts have synced_days so _extract_workouts enters the synced_by_month branch.
-        with db._write_connection() as conn:
-            conn.execute(
-                "INSERT OR IGNORE INTO sync_days (user_id, data_type, day) VALUES (?, 'workouts', ?)",
-                (DEMO_USER_ID, f"{yr}-01-15"),
-            )
-            conn.commit()
+        # Use a completed year even on January 1; seed evidence through the real writer.
+        yr = int(local_today_str()[:4]) - 1
+        day = f"{yr}-01-15"
+        db.upsert_with_cursor("workouts", [], DEMO_USER_ID, completed=(day, day))
         build_annual_report(qs, year=yr, force_refresh=True)
         assert seen_flags and all(flag is True for flag in seen_flags)
     finally:

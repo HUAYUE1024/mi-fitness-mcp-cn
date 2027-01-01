@@ -429,3 +429,60 @@ def test_newer_schema_after_writer_wait_blocks_migration(tmp_path, monkeypatch):
     with sqlite3.connect(path) as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION + 1
         assert conn.execute("SELECT COUNT(*) FROM sqlite_schema").fetchone()[0] == 0
+
+
+def test_v13_activity_migration_and_offline_backup_preserve_evidence(tmp_path):
+    from contextlib import closing
+
+    from mi_fitness_mcp.storage import DatabaseNotReadyError
+    from mi_fitness_mcp.storage.maintenance import maintain
+
+    src, backup = tmp_path / "v13.db", tmp_path / "copy.db"
+    with closing(Database(src)) as db:
+        db.upsert_with_cursor("daily_activity", [], "u", completed=("2025-05-01", "2025-05-02"))
+        db.record_sync_failure("u", "workouts", "2025-05-01", "2025-05-01", "incomplete")
+    with closing(sqlite3.connect(src)) as conn:
+        for name in ("daily_activity", "activity_samples"):
+            conn.execute(f"DROP TABLE {name}")
+            ddl = TABLES[name].ddl().replace(", calories_sid TEXT", "")
+            for c in ("distance_m", "active_kcal"):
+                ddl = ddl.replace(f"{c} REAL", f"{c} REAL NOT NULL DEFAULT 0")
+            conn.execute(ddl)
+        conn.executemany(
+            "INSERT INTO daily_activity(id,user_id,provider,source_type,date,steps,steps_recorded,distance_m,active_kcal)"
+            " VALUES (?,?,'mi_fitness','cloud_session','2025-05-01',0,1,?,?)",
+            [("a", "u", 0, 55), ("a", "v", 100, 0)],
+        )
+        conn.execute(
+            "INSERT INTO activity_samples(id,user_id,provider,source_type,date,timestamp,bucket_start,steps,distance_m,active_kcal)"
+            " VALUES ('a','u','mi_fitness','cloud_session','2025-05-01','2025-05-01T01:00:00+00:00',"
+            "'2025-05-01T01:00:00+00:00',0,0,55)"
+        )
+        conn.execute("PRAGMA user_version=13")
+        conn.commit()
+    with closing(Database(src, read_only=True)) as ro, pytest.raises(DatabaseNotReadyError):
+        ro.cache_token()
+    maintain(src, backup)
+    with closing(sqlite3.connect(src)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        # Fail after the first activity table is copied: both table rewrites must roll back.
+        conn.execute("ALTER TABLE activity_samples ADD COLUMN unrecognized TEXT")
+        conn.commit()
+        with pytest.raises(sqlite3.DatabaseError, match="lossy migration"):
+            Database(src)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert conn.execute("SELECT distance_m FROM daily_activity WHERE user_id='u'").fetchone()[0] == 0
+        conn.execute("ALTER TABLE activity_samples DROP COLUMN unrecognized")
+        conn.commit()
+    for path in (src, backup):
+        with closing(Database(path)) as db, db._get_connection() as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 14
+            assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+            assert [tuple(r) for r in conn.execute(
+                "SELECT user_id, steps, steps_recorded, distance_m, active_kcal FROM daily_activity ORDER BY user_id"
+            )] == [("u", 0, 1, None, 55), ("v", 0, 1, 100, None)]
+            assert tuple(conn.execute("SELECT steps,distance_m,active_kcal,calories_sid FROM activity_samples").fetchone()) == (
+                0, None, 55, None,
+            )
+            assert db.get_sync_state("u", "daily_activity")["completed_through"] == "2025-05-02"
+            assert db.failed_sync_days("u", "workouts", "2025-05-01", "2025-05-02") == ["2025-05-01"]

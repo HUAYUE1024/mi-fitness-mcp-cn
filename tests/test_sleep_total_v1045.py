@@ -517,7 +517,7 @@ def test_legacy_v11_rows_are_not_rewritten_and_stay_compatible(tmp_path):
     db_path = tmp_path / "legacy.db"
     with closing(Database(db_path)) as db:
         with db._get_connection() as conn:
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
         # Simulate legacy DB rows stored by v1.0.4: one main (is_nap=0) + one heuristic nap (is_nap=1).
         db.upsert(
             "sleep",
@@ -689,3 +689,23 @@ def test_four_segment_version_rules_in_publish_workflow():
     pat = m_full.group(1)
     assert re.match(pat, "v1.0.4.5").group(1) == "1.0.4.5"
     assert re.match(pat, "v1.0.4").group(1) == "1.0.4"
+
+
+def test_conflicting_main_stage_never_reappears_in_agent_share(tmp_path):
+    day = "2026-05-01"
+    with closing(Database(tmp_path / "main_share.db")) as db:
+        db.upsert("sleep", [
+            _sess("one", day+"T00:00:00+08:00", day+"T01:00:00+08:00", asleep=60, awake=0,
+                  is_nap=False, stages=[("light", 60)]),
+            _sess("two", day+"T00:40:00+08:00", day+"T01:40:00+08:00", asleep=60, awake=0,
+                  is_nap=False, stages=[("deep", 20), ("rem", 40)]),
+            _sess("nap", day+"T15:00:00+08:00", day+"T15:20:00+08:00", asleep=20, awake=0,
+                  is_nap=True, stages=[("deep", 20)]),
+        ])
+        s = AnalyticsService(db, UID).get_health_context(
+            start_date=day, end_date=day, metrics=["sleep"], detail="full", compare="none",
+        )["sleep"]
+        assert s["total_sleep_minutes_sum"] == 120 and s["avg_asleep_minutes"] == 60
+        assert s["stage_conflict_minutes"] == 20 and s["stage_nights"] == 1
+        assert s["stage_share_pct"] == {"light": 50, "rem": 50}
+        assert s["total_stage_share_pct"] == {"light": 40, "rem": 40, "deep": 20}

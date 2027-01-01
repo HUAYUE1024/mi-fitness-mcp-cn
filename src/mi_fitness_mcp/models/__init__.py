@@ -30,8 +30,8 @@ class DailyActivity(BaseEntity):
     date: str = Field(description="Date in YYYY-MM-DD format")
     steps: int = Field(ge=0, le=MAX_SQLITE_LIMIT, description="Number of steps")
     steps_recorded: bool = Field(True, description="Whether the source actually supplied a step count")
-    distance_m: float = Field(ge=0, allow_inf_nan=False, description="Distance in meters")
-    active_kcal: float = Field(ge=0, allow_inf_nan=False, description="Active calories burned")
+    distance_m: float | None = Field(None, ge=0, allow_inf_nan=False, description="Distance in meters")
+    active_kcal: float | None = Field(None, ge=0, allow_inf_nan=False, description="Active calories burned")
     total_kcal: float | None = Field(None, ge=0, allow_inf_nan=False, description="Total calories")
     floors: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Floors climbed")
     active_minutes: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Active minutes")
@@ -52,12 +52,16 @@ class ActivitySample(BaseEntity):
     bucket_start: str = Field(description="30-minute local bucket start ISO timestamp")
     sid: str = Field(default="", description="Winning source stream identifier within the 30-minute bucket")
     steps: int | None = Field(None, ge=0, le=MAX_SQLITE_LIMIT, description="Steps recorded in this minute (null when calorie-only)")
-    distance_m: float = Field(default=0.0, ge=0, allow_inf_nan=False, description="Distance in meters for this minute")
-    active_kcal: float = Field(default=0.0, ge=0, allow_inf_nan=False, description="Active calories burned in this minute")
+    distance_m: float | None = Field(None, ge=0, allow_inf_nan=False, description="Distance in meters for this minute")
+    active_kcal: float | None = Field(None, ge=0, allow_inf_nan=False, description="Active calories burned in this minute")
     calories_source: Literal["calories", "steps", "none"] = Field(
         default="steps",
         description="Origin of active_kcal: standalone calories stream, step payload fallback, or none",
     )
+    # A winning calorie stream need not be the winning step device.
+    calories_sid: str | None = Field(None, exclude=True, repr=False)
+    # Transient reconciliation hint: absence after device dedup is not a missing upload.
+    discarded_stream: Literal["steps", "calories"] | None = Field(None, exclude=True, repr=False)
 
     @field_validator("date")
     @classmethod

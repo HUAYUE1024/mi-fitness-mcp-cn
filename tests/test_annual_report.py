@@ -105,11 +105,11 @@ def _activity(day: str, steps: int, *, steps_recorded: bool = True) -> DailyActi
 
 
 def test_special_edition_version_and_themes():
-    assert mi_fitness_mcp.__version__ == "1.1.6"
+    assert mi_fitness_mcp.__version__ == "1.1.7"
     assert set(list_themes()) >= {"moonlight", "paper"}
 
 
-def test_cross_midnight_and_cross_year_sleep_boundaries(tmp_path):
+def test_cross_midnight_and_cross_year_sleep_boundaries(tmp_path, monkeypatch):
     db = Database(tmp_path / "sleep_bounds.db")
     try:
         db.upsert(
@@ -132,6 +132,8 @@ def test_cross_midnight_and_cross_year_sleep_boundaries(tmp_path):
             ],
         )
         svc = AnalyticsService(db, "u1")
+        now = datetime(2026, 12, 31, 23, 59, tzinfo=TZ_SH)
+        monkeypatch.setattr("mi_fitness_mcp.reporting._now", lambda _: now)
         with reporting_time("Asia/Shanghai"):
             report_2026 = build_annual_report(svc, year=2026)
             report_2027 = build_annual_report(svc, year=2027)
@@ -149,6 +151,13 @@ def test_cross_midnight_and_cross_year_sleep_boundaries(tmp_path):
         assert slp["earliest_wake_day"]["wake_date"] == "2026-05-02"
         # 2027 catches the 2026-12-31 -> 2027-01-01 cross-year session once today reaches 2027.
         assert report_2027["period"]["is_future_year"] is True
+        assert not report_2027["sleep"]["has_data"]
+        now = datetime(2027, 1, 1, 8, tzinfo=TZ_SH)
+        with reporting_time("Asia/Shanghai"):
+            new_year = build_annual_report(svc)
+        assert new_year["year"] == 2027 and not new_year["period"]["is_future_year"]
+        assert new_year["sleep"]["main_sleep_nights"] == 1
+        assert new_year["sleep"]["latest_bedtime_night"]["wake_date"] == "2027-01-01"
     finally:
         db.close()
 
@@ -958,3 +967,35 @@ def test_rest_annual_report_scope_enforcement_and_account_isolation(tmp_path, mo
         assert ha.status_code == 200 and hb.status_code == 200
         assert "11,111" in ha.text and "22,222" not in ha.text
         assert "22,222" in hb.text and "11,111" not in hb.text
+
+
+@pytest.mark.parametrize("annual", [True, False])
+def test_annual_and_overview_use_one_snapshot(tmp_path, monkeypatch, annual):
+    from contextlib import closing
+
+    path = tmp_path / "compound.db"
+    day = "2025-06-02"
+    with closing(Database(path)) as db, closing(Database(path)) as writer:
+        svc = AnalyticsService(db, "u1")
+        db.upsert("daily_activity", [_activity(day, 100)])
+        original = db.daily_activity_days
+
+        def interrupt(*args, **kwargs):
+            rows = original(*args, **kwargs)
+            monkeypatch.setattr(db, "daily_activity_days", original)
+            writer.upsert("daily_activity", [_activity(day, 200)])
+            writer.upsert("sleep", [_sleep(
+                "late", datetime(2025, 6, 1, 22, tzinfo=TZ_SH), datetime(2025, 6, 2, 6, tzinfo=TZ_SH),
+            )])
+            return rows
+
+        def read():
+            if annual:
+                r = build_annual_report(svc, year=2025)
+                return r["activity"]["total_steps"], r["sleep"]["has_data"]
+            r = svc.get_overview(day)
+            return r["today"]["steps"], r["sleep_last_night"] is not None
+
+        monkeypatch.setattr(db, "daily_activity_days", interrupt)
+        assert read() == (100, False)
+        assert read() == (200, True)

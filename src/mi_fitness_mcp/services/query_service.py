@@ -202,7 +202,7 @@ def workout_cutoff() -> date:
 
 def workout_evidence(
     start: str, end: str, unit: str, synced: set[str] | None, recorded: set[str], observed: set[str],
-    *, total: int, measured: int, additive: bool = True, grace_synced: bool = False,
+    *, total: int, measured: int, additive: bool = True, grace_synced: bool = False, failed_days: int = 0,
 ) -> dict:
     """Closed days without a session prove a zero total, never a latest/min/max reading."""
     empty = synced - recorded if synced is not None else set()
@@ -282,6 +282,12 @@ def workout_evidence(
     if measured < total:
         name = "热量" if unit.startswith("kcal") else "距离"
         ev["note"] = f"仅统计有{name}记录的运动" if measured else f"运动未记录{name}"
+    if failed_days:
+        cov["failed_sync_days"] = failed_days
+        ev.update(quality="partial", completeness="partial")
+        ev["note"] = (ev.get("note", "") + f" 有 {failed_days} 天同步未完成，仅显示已保存记录。").strip()
+        if not total:
+            ev["source"] = "partial_sync"
     return ev
 
 
@@ -530,6 +536,24 @@ class QueryService:
         finally:
             _PINNED_CACHE_VERSIONS.reset(token)
 
+    @contextmanager
+    def _report_snapshot(self) -> Iterator[None]:
+        """Pin both the report's SQLite view and the matching cache generation."""
+        with self._pin_cache_version(), self.db._read_snapshot() as conn:
+            # BEGIN is deferred. Establish a read before accepting even a warm subquery.
+            conn.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone()
+            if self._cache_version() == self._cache_version(unpinned=True):
+                yield
+                return
+            # A commit raced the first read. Neither generation is safe to reuse.
+            versions = dict(_PINNED_CACHE_VERSIONS.get() or {})
+            versions[self._instance_id] = f"snapshot-{next(_QS_INSTANCE_SEQ)}"
+            token = _PINNED_CACHE_VERSIONS.set(versions)
+            try:
+                yield
+            finally:
+                _PINNED_CACHE_VERSIONS.reset(token)
+
     def _cached(
         self,
         operation: str,
@@ -552,6 +576,9 @@ class QueryService:
         # Bound the number of queries/cache entries even for a 0001..9999 request.
         if not (
             180 <= (last - first).days + 1 <= 3660 and cache_enabled()
+            # A forced report cannot reuse monthly blocks. Only the multi-zone
+            # summary benefits from bounded chunks on a fresh scan.
+            and (not force_refresh or operation == "heart_rate_summary")
             and data_type in ("heart_rate", "spo2", "stress") and self.db.has_time_index(data_type)
         ):
             return [self._cached(
@@ -739,6 +766,19 @@ class QueryService:
             force_refresh=force_refresh,
         )
 
+    @staticmethod
+    def _sleep_padded_bounds(start_date: str, end_date: str) -> tuple[str, str]:
+        # Include neighbouring nights across offsets (-12 to +14); clamp at the calendar edges.
+        first = date.fromisoformat(start_date).toordinal()
+        last = date.fromisoformat(end_date).toordinal()
+        return date.fromordinal(max(1, first - 2)).isoformat(), date.fromordinal(min(date.max.toordinal(), last + 2)).isoformat()
+
+    def _sleep_inputs(self, start: str, end: str) -> list[dict[str, Any]]:
+        # Only for the interval resolver / select_main_sleep. Both already parse
+        # and validate stages. Never expose raw stage JSON via detail endpoints.
+        lower, upper = self._sleep_padded_bounds(start, end)
+        return self.db.query("sleep", self.user_id, lower, upper, columns=(*_SLEEP_BASE_COLS, "stages"))
+
     def get_sleep_sessions(
         self,
         start_date: str,
@@ -796,6 +836,13 @@ class QueryService:
         if include_naps:
             return all_sessions
         return [s for s in all_sessions if s.get("is_nap") is False]
+
+    def _workout_sync_health(self, start: str, end: str, check_grace: bool) -> tuple[bool, int]:
+        if start > end:
+            return False, 0
+        failed = self.db.failed_sync_days(self.user_id, "workouts", start, end)
+        grace = check_grace and bool(self.db.synced_days(self.user_id, "workouts", start, end, closed_only=False))
+        return grace, len(failed)
 
     def _workout_days(self, start: str, end: str, *, force_refresh: bool) -> tuple[dict, set[str]]:
         return self._cached(
@@ -861,23 +908,14 @@ class QueryService:
         visible = [] if start > through else [w for w in workouts if w["start_at"][:10] <= through]
         # No match for a filter does not prove an empty workout day.
         synced = None if filtered or start > through else set(self.db.synced_days(self.user_id, "workouts", start, through))
-        grace_synced = False
-        if not filtered and start <= through and not synced and not visible:
-            with self.db._get_connection() as conn:
-                grace_synced = (
-                    conn.execute(
-                        "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
-                        (self.user_id, start, through),
-                    ).fetchone()
-                    is not None
-                )
+        grace_synced, failed = self._workout_sync_health(start, through, synced is not None and not synced and not visible)
         days = {w["start_at"][:10] for w in visible}
         n = len(visible)
 
         def evidence(unit: str, known: list[dict]) -> dict:
             observed = {w["start_at"][:10] for w in known}
             return workout_evidence(
-                start, end, unit, synced, days, observed, total=n, measured=len(known), grace_synced=grace_synced
+                start, end, unit, synced, days, observed, total=n, measured=len(known), grace_synced=grace_synced, failed_days=failed
             )
 
         fields = {"count": evidence("sessions", visible)}
@@ -1182,6 +1220,8 @@ class QueryService:
                     synced = sync["synced_days"]
                     if not eligible:
                         status = "future"
+                    elif sync.get("failed_days"):
+                        status = "partial"
                     elif not synced:
                         status = "unknown"
                     else:
@@ -1258,9 +1298,10 @@ class QueryService:
             through = min(end_date, local_today_str())
             fields = {}
             if data_type == "workouts":
-                daily, evidence, fields = self._workout_series(
-                    column, start_date, end_date, daily_how, granularity, unit, force_refresh=force_refresh,
-                )
+                with self._report_snapshot():
+                    daily, evidence, fields = self._workout_series(
+                        column, start_date, end_date, daily_how, granularity, unit, force_refresh=force_refresh,
+                    )
                 evidence.update(aggregation=how, daily_aggregation=daily_how)
             else:
                 daily = self._daily_values(
@@ -1318,11 +1359,19 @@ class QueryService:
                     stop = date.fromordinal(min(day.toordinal() + 6, date.max.toordinal()))
                 else:
                     stop = day.replace(day=calendar.monthrange(day.year, day.month)[1])
+                first_day = max(key, start_date)
+                last_day = min(stop.isoformat(), through)
+                if data_type == "workouts" and key not in fields:
+                    # With no sessions these points are confirmed rest days. A
+                    # subset of them is not evidence of a zero for the bucket.
+                    span = (date.fromisoformat(last_day) - date.fromisoformat(first_day)).days + 1
+                    if len(values) < span:
+                        continue
                 points.append({
-                    "date": key, "start_date": max(key, start_date), "end_date": min(stop.isoformat(), through),
+                    "date": key, "start_date": first_day, "end_date": last_day,
                     "observed_days": len(values), "value": _round(_combine(values, how), 2),
                 })
-                if fields:
+                if fields and evidence["field_coverage"]["missing_records"]:
                     points[-1]["field_coverage"] = field_coverage(*fields.get(key, (0, 0)))
             return points, evidence
 
@@ -1346,26 +1395,17 @@ class QueryService:
             values = dict(self._daily_values("workouts", column, how, start, through, force_refresh=force_refresh)) if rows else {}
         total = sum(r["sessions"] for r in rows.values())
         measured = sum(r["kcal_count"] for r in rows.values()) if column == "calories_kcal" else total
-        grace_synced = False
-        if start <= through and not synced and not rows:
-            with self.db._get_connection() as conn:
-                grace_synced = (
-                    conn.execute(
-                        "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
-                        (self.user_id, start, through),
-                    ).fetchone()
-                    is not None
-                )
+        grace_synced, failed = self._workout_sync_health(start, through, not synced and not rows)
         ev = workout_evidence(start, end, unit, synced, set(rows), values.keys() & rows.keys(),
-                              total=total, measured=measured, additive=how == "sum", grace_synced=grace_synced)
+                              total=total, measured=measured, additive=how == "sum", grace_synced=grace_synced, failed_days=failed)
         fields = {}
-        if measured < total:
-            # Include same-day omissions even when the subtotal and day coverage are both positive.
+        if measured < total or granularity != "day":
+            # Track real sessions (including measured zero) separately from rest days.
             for day, row in rows.items():
                 counts = fields.setdefault(_bucket(day, granularity), [0, 0])
                 counts[0] += row["sessions"]
                 counts[1] += row["kcal_count"]
-            if how == "latest":
+            if measured < total and how == "latest":
                 # A missing last session must not promote an earlier day's value to "latest".
                 last = {_bucket(day, granularity): day for day in rows}
                 values = {d: v for d, v in values.items() if last.get(_bucket(d, granularity)) in values}
@@ -1392,23 +1432,15 @@ class QueryService:
                 if s[column] is not None
             ]
         if data_type == "sleep" and column == "time_asleep_minutes":
-            start_dt = date.fromisoformat(start_date)
-            end_dt = date.fromisoformat(end_date)
-            pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
-            pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
+            sessions = self._sleep_inputs(start_date, end_date)
             if metric_name in ("total_sleep_minutes", "nap_sleep_minutes"):
-                sessions = self.get_sleep_sessions(
-                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh,
-                )
                 days = aggregate_sleep_days(sessions, start_date=start_date, end_date=end_date)
                 if metric_name == "total_sleep_minutes":
                     return [(d["date"], d["total_sleep_minutes"]) for d in days if d["has_sleep"] and d["total_sleep_minutes"] is not None]
                 return [(d["date"], d["nap_sleep_minutes"]) for d in days if d["nap_count"] > 0 and d["nap_sleep_minutes"] is not None]
-            sessions = self.get_sleep_sessions(
-                pad_start, pad_end, include_naps=False, force_refresh=force_refresh,
-            )
+            mains = [s for s in sessions if classify_sleep_session(s) == "main"]
             selected = [
-                s for s in select_main_sleep(sessions)
+                s for s in select_main_sleep(mains)
                 if start_date <= str(s.get("end_at") or "")[:10] <= end_date
             ]
             return sorted(main_sleep_by_day(selected).items())
@@ -1443,7 +1475,7 @@ class QueryService:
     ) -> list[dict[str, Any]]:
         """Share unrounded counts and sums with reports, not just chart averages."""
         first, last = start_date, end_date
-        if data_type in ("heart_rate", "spo2", "stress") and cache_enabled():
+        if not force_refresh and data_type in ("heart_rate", "spo2", "stress") and cache_enabled():
             end = date.fromisoformat(end_date)
             if (end - date.fromisoformat(start_date)).days >= 85:
                 first = start_date[:8] + "01"

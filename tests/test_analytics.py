@@ -999,3 +999,92 @@ def test_future_rows_do_not_enter_display_values_charts_or_evidence(svc, monkeyp
     assert svc.get_sleep_summary(LAST, LAST)["nights"] == 0
     assert svc.get_overview(LAST)["today"] is None
     assert svc.get_health_context(days=1, end_date=LAST, metrics=["steps"])["metrics"]["steps"]["value"] is None
+
+
+def test_day_only_sync_proof_is_not_intraday_evidence(tmp_path):
+    from contextlib import closing
+
+    with closing(Database(tmp_path / "legacy.db")) as db:
+        svc = AnalyticsService(db, "u")
+        first, second = "2025-06-01", "2025-06-02"
+        row = DailyActivity(id="legacy", date=first, steps=0, user_id="u", provider="mi_fitness", source_type="cloud_session")
+        db.upsert_with_cursor("daily_activity", [row], "u", completed=(first, second))
+        db.upsert_with_cursor("daily_activity", [], "other", completed=(first, second))
+        daily, detail = svc.get_data_coverage(["daily_activity", "activity_samples"], start_date=first, end_date=first)
+        assert daily["sync"]["status"] == "complete"
+        assert detail["sync"]["status"] == "unknown"
+        assert detail["sync"]["last_synced_date"] is None
+        mixed, = svc.get_data_coverage(["activity_samples"], start_date=first, end_date=second)
+        assert mixed["sync"]["status"] == "partial"
+        assert mixed["sync"]["synced_days"] == mixed["sync"]["closed_days"] == 1
+        assert mixed["sync"]["last_synced_date"] == second  # Confirmed empty, no day row or samples.
+        other, = AnalyticsService(db, "other").get_data_coverage(["activity_samples"], start_date=first, end_date=second)
+        assert other["sync"]["status"] == "complete"
+
+
+def test_fresh_wide_report_skips_month_partitions_without_changing_values(svc, monkeypatch):
+    period = ("2024-07-01", LAST)
+    params = {"metrics": ["heart_rate", "stress", "spo2"], "compare": False}
+    expected = svc.get_period_report(*period, **params)
+    original = svc.db.aggregate
+    reads = []
+
+    def count(kind, account, start, end, *args, **kwargs):
+        reads.append((kind, start, end))
+        return original(kind, account, start, end, *args, **kwargs)
+
+    monkeypatch.setattr(svc.db, "aggregate", count)
+    assert svc.get_period_report(*period, force_refresh=True, **params) == expected
+    assert reads and all((a, b) == period for _, a, b in reads)
+    assert len(reads) == len({kind for kind, *_ in reads})
+
+
+@pytest.mark.parametrize("granularity", ["week", "month"])
+def test_partial_empty_days_do_not_prove_a_zero_workout_bucket(tmp_path, granularity):
+    from contextlib import closing
+
+    from mi_fitness_mcp.models import Workout
+
+    first, last = "2025-06-02", "2025-06-08"
+    with closing(Database(tmp_path / "weekly.db")) as db:
+        q = AnalyticsService(db, "u")
+        db.upsert_with_cursor("workouts", [], "u", completed=(first, last))
+        db.record_sync_failure("u", "workouts", last, last, "incomplete_page")
+        for metric in ("workout_minutes", "workout_kcal"):
+            assert len(q.get_metric_series(metric, first, last)) == 6
+            pts, ev = q.get_metric_series_with_evidence(metric, first, last, granularity)
+            assert not pts and ev["coverage"]["failed_sync_days"] == 1
+        db.upsert_with_cursor("workouts", [], "u", completed=(last, last))
+        point, = q.get_metric_series("workout_minutes", first, last, granularity)
+        assert point["value"] == 0 and point["observed_days"] == 7
+
+        # A measured zero is a real record, including in a partial interval.
+        db.upsert("workouts", [Workout(
+            provider="mi_fitness", source_type="cloud_session", user_id="u",
+            id="w", workout_id="w", activity_type="running", duration_minutes=20, calories_kcal=0,
+            start_at=first + "T10:00:00+00:00", end_at=first + "T10:20:00+00:00",
+        )])
+        db.record_sync_failure("u", "workouts", last, last, "incomplete_page")
+        point, = q.get_metric_series("workout_kcal", first, last, granularity)
+        assert point["value"] == 0 and point["observed_days"] == 6
+
+
+@pytest.mark.parametrize("scope", ["main", "total"])
+def test_report_reuses_daily_values_for_charts_and_isolates_variants(svc, scope, monkeypatch):
+    args = {"metrics": ["sleep", "steps", "workouts"], "sleep_scope": scope}
+    start = "2025-06-15"
+    expected_sleep = svc.get_metric_series("sleep_minutes" if scope == "main" else "total_sleep_minutes", start, LAST)
+    expected = {p["date"]: p["value"] for p in expected_sleep}
+
+    def redundant(*args, **kwargs):
+        pytest.fail("report already computed the chart values")
+
+    monkeypatch.setattr(svc, "get_metric_series_with_evidence", redundant)
+    report = svc.get_period_report(start, LAST, chart_metric="all", force_refresh=True, **args)
+    assert set(report["daily"]) == {"steps", "sleep_minutes", "workout_minutes"}
+    points = report["daily"]["sleep_minutes"]["current"]
+    assert points == [expected.get(f"2025-06-{day}") for day in range(15, 31)]
+    points.clear()
+    assert svc.get_period_report(start, LAST, chart_metric="all", **args)["daily"]["sleep_minutes"]["current"]
+    assert "daily" not in svc.get_period_report(start, LAST, **args)
+    assert set(svc.get_period_report(start, LAST, chart_metric="steps", **args)["daily"]) == {"steps"}

@@ -1277,7 +1277,7 @@ def extract_annual_metrics(
     """Mine all real health dimensions for a calendar year with honest coverage & degradation."""
     step_goal = validate_step_goal(step_goal)
 
-    with service._pin_cache_version():
+    with service._report_snapshot():
         resolved_year, resolution = resolve_target_year(service, year, force_refresh=force_refresh)
         today_str = local_today_str()
         today_date = date.fromisoformat(today_str)

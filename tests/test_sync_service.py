@@ -160,3 +160,48 @@ async def test_concurrent_sync_is_rejected_instead_of_queued(monkeypatch):
         )
     release.set()
     await first
+
+
+async def test_failed_refresh_suspends_empty_workout_proof_until_success(tmp_path, monkeypatch):
+    from contextlib import closing
+
+    from mi_fitness_mcp import server
+    from mi_fitness_mcp.adapters.base import InvalidRecordError
+    from mi_fitness_mcp.services.analytics import AnalyticsService
+    from mi_fitness_mcp.storage import Database
+
+    day = "2026-05-01"
+
+    class Adapter(FakeAdapter):
+        def iter_workouts(self, start, end):
+            if self.bad:
+                raise InvalidRecordError("invalid_duration", field="duration", expected="int", received="bad")
+            return []
+
+    with closing(Database(tmp_path / "refresh.db")) as db:
+        adapter = Adapter()
+        sync = SyncService(adapter, db)
+        q = AnalyticsService(db, "u1")
+        monkeypatch.setattr(server, "query_service", q)
+        monkeypatch.setattr(server, "agent_mode", True)
+        db.upsert_with_cursor("workouts", [], "other", completed=(day, day))
+        for bad in (False, True, False):
+            adapter.bad = bad
+            result = await sync.sync_data_type("workouts", day, day, force_full=True)
+            assert result["status"] == ("incomplete" if bad else "ok")
+            assert db.failed_sync_days("u1", "workouts", day, day) == ([day] if bad else [])
+            assert db.get_sync_state("u1", "workouts")["completed_through"] == (None if bad else day)
+            assert db.synced_days("other", "workouts", day, day) == [day]
+            cov = q.get_data_coverage(["workouts"], start_date=day, end_date=day)[0]["sync"]
+            assert cov["status"] == ("partial" if bad else "complete")
+            assert cov["closed_days"] == cov["synced_days"] == int(not bad)
+            report = q.get_period_report(day, day, metrics=["workouts"], compare=False)
+            assert set(report["metrics"].values()) == {None if bad else 0}
+            series = q.get_metric_series("workout_minutes", day, day)
+            assert series == ([] if bad else [{"date": day, "value": 0}])
+            payload, text = await server._call_tool_payload(
+                "get_health_context", {"start_date": day, "end_date": day, "metrics": ["workouts"], "compare": "none"},
+                for_agent_wire=True,
+            )
+            assert payload["data"]["metrics"]["workouts"]["value"] == (None if bad else 0)
+            assert ("同步未完成" in text) == bad

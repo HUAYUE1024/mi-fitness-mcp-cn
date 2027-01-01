@@ -280,7 +280,7 @@ def test_v11_maintenance_backup_migration_and_rollback(tmp_path, monkeypatch):
 
     # Upgrade v11 -> v12 preserves every table, cursor, sync_failures, and defaults api_keys to ["read"].
     with closing(Database(v11_db)) as db, db._get_connection() as conn:
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 13
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION == 14
         assert conn.execute("SELECT COUNT(*) FROM daily_activity").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM sleep_sessions").fetchone()[0] == 1
         assert conn.execute("SELECT COUNT(*) FROM sync_cursor").fetchone()[0] == 1

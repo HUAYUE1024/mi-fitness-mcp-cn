@@ -17,7 +17,7 @@ from .schema import TABLES, Table
 logger = logging.getLogger(__name__)
 
 LEGACY_TABLE_SUFFIX = "_legacy_v2"
-SCHEMA_VERSION = 13  # Intraday minute-level activity_samples table + sleep start_at index.
+SCHEMA_VERSION = 14  # Nullable activity distance/energy and independent calorie source identity.
 
 
 _CLEANUP_TABLE = "CREATE TABLE IF NOT EXISTS secret_cleanup (id INTEGER PRIMARY KEY, pending BLOB)"
@@ -59,7 +59,9 @@ _V12_REQUIRED_TABLES: frozenset[str] = _V11_REQUIRED_TABLES
 
 
 def _required_tables_for_version(version: int) -> frozenset[str]:
-    if version >= 12:
+    if version >= 13:
+        return REQUIRED_TABLES
+    if version == 12:
         return _V12_REQUIRED_TABLES
     if version == 11:
         return _V11_REQUIRED_TABLES
@@ -245,6 +247,15 @@ def retry_pending_secret_cleanup(db) -> bool:
             return False
 
 
+def activity_projection(columns, available: set[str]) -> str:
+    """Project legacy rows for both migration and offline backup. Never infer a measured zero."""
+    nullable = {"steps_recorded", "calories_sid"} - available
+    return ", ".join(
+        "NULL" if c in nullable else f"NULLIF({c}, 0)" if c in ("distance_m", "active_kcal") else c
+        for c in columns
+    )
+
+
 class StorageMigrations:
     def _finish_cleanup_if_allowed(self, conn: sqlite3.Connection) -> None:
         try:
@@ -401,7 +412,13 @@ class StorageMigrations:
         pk_cols = [r["name"] for r in sorted(info, key=lambda r: r["pk"]) if r["pk"]]
         legacy = table.name + LEGACY_TABLE_SUFFIX
         recovery = conn.execute(f"PRAGMA table_info({legacy})").fetchone() is not None
-        if info and pk_cols != ["user_id", "id"]:
+        activity = table.data_type in ("daily_activity", "activity_samples")
+        # SQLite cannot remove NOT NULL in place. Reuse the transactional legacy copy.
+        legacy_activity = activity and (
+            any(r["notnull"] and r["name"] in ("distance_m", "active_kcal") for r in info)
+            or (table.data_type == "activity_samples" and not any(r["name"] == "calories_sid" for r in info))
+        )
+        if info and (pk_cols != ["user_id", "id"] or legacy_activity):
             if recovery:
                 # Two old-format copies: do not guess which backup to overwrite.
                 raise sqlite3.DatabaseError(f"Conflicting legacy tables: {table.name} and {legacy}")
@@ -409,7 +426,7 @@ class StorageMigrations:
             recovery = True
         conn.execute(table.ddl())
         if (
-            pk_cols == ["user_id", "id"] and table.data_type == "daily_activity"
+            not legacy_activity and pk_cols == ["user_id", "id"] and table.data_type == "daily_activity"
             and not any(r["name"] == "steps_recorded" for r in info)
         ):
             conn.execute("ALTER TABLE daily_activity ADD COLUMN steps_recorded BOOLEAN")
@@ -417,10 +434,11 @@ class StorageMigrations:
             columns = (*table.insert_columns, "created_at", "updated_at")
             cols = ", ".join(columns)
             select = cols
-            if table.data_type == "daily_activity":
+            if activity:
                 legacy_cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({legacy})")}
-                if "steps_recorded" not in legacy_cols:
-                    select = ", ".join("NULL" if name == "steps_recorded" else name for name in columns)
+                if legacy_cols - set(columns):
+                    raise sqlite3.DatabaseError(f"Unexpected columns in {legacy}; refusing lossy migration")
+                select = activity_projection(columns, legacy_cols)
             # A v4 app might have synced into the new table after an interrupted migration.
             # Keep those newer rows on PK conflicts; other constraint errors roll back.
             conn.execute(

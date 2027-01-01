@@ -56,7 +56,7 @@ class ActivityRecords:
         # cross-chunk boundary epochs with conflicting offsets (e.g. UTC vs +08:00 across a
         # 7-day chunk boundary) resolve to the exact same winning local date in every chunk.
         # parsed_steps: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, dist, kcal)
-        parsed_steps: list[tuple[int, int, str, datetime, datetime, str, str, int | None, float, float]] = []
+        parsed_steps: list[tuple[int, int, str, datetime, datetime, str, str, int | None, float | None, float | None]] = []
         for item in records:
             measured_day: str | None = None
             try:
@@ -110,7 +110,7 @@ class ActivityRecords:
             sid = str(item.get("sid") or "")
             tz_name = str(item.get("zone_name") or "UTC")
             parsed_steps.append(
-                (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, distance or 0.0, calories or 0.0)
+                (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, steps_int, distance, calories)
             )
 
         # parsed_cals: (raw_ts, zone_offset, date_str, measured_at, collected_at, tz_name, sid, kcal)
@@ -273,8 +273,10 @@ class ActivityRecords:
             else:
                 if steps_int is not None:
                     prev[0] = (prev[0] or 0) + steps_int
-                prev[1] += distance
-                prev[2] += calories
+                if distance is not None:
+                    prev[1] = (prev[1] or 0.0) + distance
+                if calories is not None:
+                    prev[2] = (prev[2] or 0.0) + calories
                 if collected_at > prev[4]:
                     prev[4] = collected_at
                 if tz_name != "UTC":
@@ -327,8 +329,8 @@ class ActivityRecords:
                     for m_entry in ts_map.values():
                         if m_entry[0] is not None:
                             s_sum += m_entry[0]
-                        d_sum += m_entry[1]
-                        k_sum += m_entry[2]
+                        d_sum += m_entry[1] or 0.0
+                        k_sum += m_entry[2] or 0.0
                     if s_sum > MAX_SQLITE_LIMIT or not math.isfinite(d_sum) or not math.isfinite(k_sum):
                         raise InvalidRecordError(
                             "invalid_activity_total",
@@ -371,6 +373,8 @@ class ActivityRecords:
             step_kcal_total = 0.0
             # winning_steps_by_ts[raw_ts] = [steps_int_or_None, dist, step_kcal, measured_at, collected_at, tz, sid]
             winning_steps_by_ts: dict[int, list[Any]] = {}
+            discarded_steps: set[int] = set()
+            discarded_cals: set[int] = set()
 
             for bucket, sids in step_buckets.get(date_str, {}).items():
                 win_sid = max(
@@ -384,6 +388,9 @@ class ActivityRecords:
                     ),
                 )
                 winner = sids[win_sid]
+                for sid in sids:
+                    if sid != win_sid:
+                        discarded_steps.update(step_minutes[date_str][bucket][sid])
                 steps_total += winner[0]
                 distance_total += winner[1]
                 step_kcal_total += winner[2]
@@ -394,8 +401,9 @@ class ActivityRecords:
                     else:
                         if m_entry[0] is not None:
                             prev[0] = (prev[0] or 0) + m_entry[0]
-                        prev[1] += m_entry[1]
-                        prev[2] += m_entry[2]
+                        for idx in (1, 2):
+                            if m_entry[idx] is not None:
+                                prev[idx] = (prev[idx] or 0.0) + m_entry[idx]
                         if m_entry[4] > prev[4]:
                             prev[4] = m_entry[4]
 
@@ -409,6 +417,9 @@ class ActivityRecords:
                         key=lambda s: (sids[s], 0 if s.startswith("hlth.gen_") else 1, s),
                     )
                     cal_stream_total += sids[win_cal_sid]
+                    for sid in sids:
+                        if sid != win_cal_sid:
+                            discarded_cals.update(cal_minutes[date_str][bucket][sid])
                     for raw_ts, c_entry in cal_minutes[date_str][bucket][win_cal_sid].items():
                         prev = winning_cals_by_ts.get(raw_ts)
                         if prev is None:
@@ -433,8 +444,10 @@ class ActivityRecords:
 
             # Never discard positive step-embedded calories when the standalone calorie stream only emitted 0.0.
             use_standalone_cal = bool(cal_date_buckets) and (cal_stream_total > 0.0 or step_kcal_total == 0.0)
+            # Bucket scores use zero as the additive identity; evidence comes only from winners.
+            observed_distance = any(r[1] is not None for r in winning_steps_by_ts.values())
+            observed_kcal = use_standalone_cal or any(r[2] is not None for r in winning_steps_by_ts.values())
             active_kcal_total = round(cal_stream_total if use_standalone_cal else step_kcal_total, 2)
-            distance_total = round(distance_total, 2)
 
             meta = daily_meta[date_str]
             has_activity_stream = bool(winning_steps_by_ts)
@@ -454,8 +467,8 @@ class ActivityRecords:
                     date=date_str,
                     steps=steps_total,
                     steps_recorded=has_steps_observed,
-                    distance_m=distance_total,
-                    active_kcal=active_kcal_total,
+                    distance_m=round(distance_total, 2) if observed_distance else None,
+                    active_kcal=active_kcal_total if observed_kcal else None,
                     created_at=now,
                     updated_at=now,
                 )
@@ -465,13 +478,18 @@ class ActivityRecords:
             for raw_ts in all_ts:
                 s_row = winning_steps_by_ts.get(raw_ts)
                 c_row = winning_cals_by_ts.get(raw_ts) if use_standalone_cal else None
+                discarded = None
+                if s_row is None and raw_ts in discarded_steps:
+                    discarded = "steps"
+                elif use_standalone_cal and c_row is None and raw_ts in discarded_cals:
+                    discarded = "calories"
                 if s_row is not None and c_row is not None:
                     measured_at = s_row[3]
                     collected_at = max(s_row[4], c_row[2])
                     tz_name = s_row[5] if s_row[5] != "UTC" else c_row[3]
                     sid_val = s_row[6] or c_row[4]
                     steps_val = s_row[0]
-                    dist_val = float(s_row[1])
+                    dist_val = s_row[1]
                     kcal_val = float(c_row[0])
                     cal_src = "calories"
                 elif s_row is not None:
@@ -480,9 +498,9 @@ class ActivityRecords:
                     tz_name = s_row[5]
                     sid_val = s_row[6]
                     steps_val = s_row[0]
-                    dist_val = float(s_row[1])
-                    kcal_val = 0.0 if use_standalone_cal else float(s_row[2])
-                    cal_src = "none" if use_standalone_cal else "steps"
+                    dist_val = s_row[1]
+                    kcal_val = None if use_standalone_cal else s_row[2]
+                    cal_src = "none" if kcal_val is None else "steps"
                 else:
                     assert c_row is not None
                     measured_at = c_row[1]
@@ -490,7 +508,7 @@ class ActivityRecords:
                     tz_name = c_row[3]
                     sid_val = c_row[4]
                     steps_val = None
-                    dist_val = 0.0
+                    dist_val = None
                     kcal_val = float(c_row[0])
                     cal_src = "calories"
 
@@ -517,6 +535,8 @@ class ActivityRecords:
                         distance_m=dist_val,
                         active_kcal=kcal_val,
                         calories_source=cal_src,
+                        calories_sid=c_row[4] if c_row is not None else None,
+                        discarded_stream=discarded,
                         created_at=now,
                         updated_at=now,
                     )

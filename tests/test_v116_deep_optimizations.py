@@ -1011,6 +1011,7 @@ def test_same_date_offset_rank_independent_across_sequences(
             for payload, s, e in seq:
                 assert _mock_activity_sync(db, payload, s, e)["status"] == "ok"
             snaps.append(_snapshot_activity(db, d, d))
+            assert db.query("daily_activity", "u_act", d, d)[0]["timezone"] == snaps[-1][4][0][3]
         finally:
             db.close()
 
@@ -1027,6 +1028,7 @@ def test_same_date_offset_rank_independent_across_sequences(
         (20, 0, 8, "2026-12-21"),   # cross-day forward (+08 beats UTC)
         (2, 0, -5, "2026-12-19"),   # cross-day backward (-05 beats UTC)
         (8, 0, 8, "2026-12-20"),    # same-day zero-calorie offset upgrade
+        (8, 8, 9, "2026-12-20"),    # two non-UTC zones, including a no-op calorie upload
     ],
 )
 def test_all_zero_calorie_stream_preserves_kcal_and_deterministic_placement(
@@ -1054,6 +1056,7 @@ def test_all_zero_calorie_stream_preserves_kcal_and_deterministic_placement(
             for payload, s, e in seq:
                 assert _mock_activity_sync(db, payload, s, e)["status"] == "ok"
             snaps.append(_snapshot_activity(db, span_start, span_end))
+            assert db.query("daily_activity", "u_act", win_day, win_day)[0]["timezone"] == snaps[-1][4][0][3]
         finally:
             db.close()
 
@@ -1061,6 +1064,57 @@ def test_all_zero_calorie_stream_preserves_kcal_and_deterministic_placement(
         assert day_tot == row_tot == (100, 70.0, 5.0)
         assert mins[0]["date"] == win_day
     assert len({s[4][0] for s in snaps}) == 1
+
+
+def test_activity_partial_fields_zero_stream_and_superseded_minutes(tmp_path):
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    day = "2026-12-20"
+    ts = int(datetime(2026, 12, 20, 8, tzinfo=UTC).timestamp())
+    phone = _act_item(ts, {"steps": 100, "distance": 70}, sid="hlth.gen_phone")
+    band = _act_item(ts + 60, {"steps": 200, "distance": 140})
+    cal = _act_item(ts, {"calories": 15})
+    zero = _act_item(ts, {"calories": 0})
+    with closing(Database(tmp_path / "fields.db")) as db:
+        def sync(steps, calories, expected):
+            pages = {"steps": steps, "calories": calories}
+            assert _mock_activity_sync(db, pages, day, day)["status"] == "ok"
+            daily, minutes, *_ = _snapshot_activity(db, day, day)
+            assert daily == minutes == expected
+
+        sync([phone], [cal], (100, 70, 15))
+        # A rejected source is different from an independent minute missing on replay.
+        sync([phone, band], [cal], (200, 140, 15))
+        sync([band], [zero], (200, 140, 15))
+        # A real zero in a non-empty stream still supersedes the old value.
+        sync([band], [zero, _act_item(ts + 60, {"calories": 7})], (200, 140, 7))
+        # A step-only minute must not revive the rejected calorie source either.
+        losing_cal = _act_item(ts + 60, {"calories": 7}, sid="hlth.gen_phone")
+        sync([band], [cal, losing_cal], (200, 140, 15))
+
+
+@pytest.mark.parametrize(("initial", "cal", "change", "expected"), [
+    ([{"steps": 100, "distance": 70}, {"distance": 10, "calories": 5}], None, {"calories": 19}, (100, 80, 19)),
+    ([{"distance": 9}], 11, {"distance": 9}, (0, 9, 11)),
+    ([{"calories": 1}], None, {"calories": 0}, (0, 0, 1)),
+])
+def test_activity_partial_refresh_conserves_distance_and_calories(tmp_path, initial, cal, change, expected):
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    day = "2026-12-20"
+    ts = int(datetime(2026, 12, 20, 8, tzinfo=UTC).timestamp())
+    with closing(Database(tmp_path / "distance.db")) as db:
+        pages = {"steps": [_act_item(ts + 60 * i, value) for i, value in enumerate(initial)]}
+        if cal is not None:
+            pages["calories"] = [_act_item(ts, {"calories": cal})]
+        assert _mock_activity_sync(db, pages, day, day)["status"] == "ok"
+        update = {"steps": [_act_item(ts + 120, change)]}
+        for _ in range(2):
+            assert _mock_activity_sync(db, update, day, day)["status"] == "ok"
+            daily, minutes, *_ = _snapshot_activity(db, day, day)
+            assert daily == minutes == expected
 
 
 @pytest.mark.parametrize("prior_stream", ["steps", "calories", "zero_steps"])
@@ -1099,6 +1153,9 @@ def test_cross_date_dual_stream_day_preserves_prior_independent_minute_and_same_
         [(b, d2, d2), (a, d1, d1)],
         [(together, d1, d2)],
         [(a, d1, d1), (b, d2, d2), (a, d1, d1)],
+        # After placement moves, the next B is a same-day collision, not a new full minute.
+        [(a, d1, d1), (b, d2, d2), (b, d2, d2)],
+        [(b, d2, d2), (a, d1, d1), (b, d2, d2)],
     ]
     snaps = []
     for idx, seq in enumerate(seqs):
@@ -1139,3 +1196,86 @@ def test_cross_date_dual_stream_day_preserves_prior_independent_minute_and_same_
     finally:
         db_del.close()
 
+
+
+@pytest.mark.parametrize("stream", ["steps", "calories"])
+@pytest.mark.parametrize("prior_offset", [0, 8])
+def test_replay_does_not_restore_device_absent_from_winning_bucket(tmp_path, stream, prior_offset):
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    ts = int(datetime(2026, 5, 1, 20, tzinfo=UTC).timestamp())
+    day, first = "2026-05-02", "2026-05-01" if not prior_offset else "2026-05-02"
+    win = {"steps": [_act_item(ts + 60, {"steps": 200, "distance": 140})],
+           "calories": [_act_item(ts, {"calories": 15})]}
+    if stream == "steps":
+        old = {"steps": [_act_item(ts, {"steps": 100, "distance": 70}, sid="hlth.gen_phone", offset_hours=prior_offset)],
+               "calories": [_act_item(ts, {"calories": 15}, offset_hours=prior_offset)]}
+    else:
+        # sid alone is the band's; only calories_sid identifies the former calorie winner.
+        old = {"steps": [_act_item(ts + 60, {"steps": 200, "distance": 140}, offset_hours=prior_offset)],
+               "calories": [_act_item(ts + 60, {"calories": 7}, sid="hlth.gen_phone", offset_hours=prior_offset)]}
+    path = tmp_path / "switch.db"
+    with closing(Database(path)) as db:
+        assert _mock_activity_sync(db, old, first, first)["status"] == "ok"
+    with closing(Database(path)) as db:
+        for _ in range(2):
+            assert _mock_activity_sync(db, win, day, day)["status"] == "ok"
+            daily, minutes, *_ = _snapshot_activity(db, first, day)
+            assert daily == minutes == (200, 140, 15)
+
+
+@pytest.mark.parametrize("provided", [False, True])
+def test_activity_missing_fields_vs_explicit_zero(tmp_path, provided):
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    ts = int(datetime(2026, 5, 1, 5, tzinfo=UTC).timestamp())
+    start, end = "2026-05-01", "2026-05-02"
+    extras = {"distance": 0, "calories": 0} if provided else {}
+    batch = {"steps": [_act_item(ts, {"steps": 1000, "distance": 700, "calories": 40}),
+                       _act_item(ts + 86400, {"steps": 1000, **extras})]}
+    with closing(Database(tmp_path / "fields.db")) as db:
+        for _ in range(2):
+            assert _mock_activity_sync(db, batch, start, end)["status"] == "ok"
+        q = AnalyticsService(db, "u_act")
+        report = q.get_period_report(end, end)
+        assert report["change_pct"]["total_steps"] == 0
+        coverage = q.get_data_coverage(["daily_activity", "activity_samples"], start_date=end, end_date=end,
+                                       include_fields=True)
+        for field, key in (("distance_m", "total_distance_km"), ("active_kcal", "total_active_kcal")):
+            expected = 0 if provided else None
+            assert report["metrics"][key] == expected
+            assert report["evidence"][key]["coverage"]["observed_days"] == int(provided)
+            assert all(row["field_counts"][field] == int(provided) for row in coverage)
+            assert report["change_pct"].get(key) == (-100 if provided else None)
+            assert q.get_metric_series(field, end, end) == ([{"date": end, "value": 0}] if provided else [])
+            for granularity in ("minute", "30m", "hour"):
+                assert q.get_activity_samples(end, end, granularity=granularity)["items"][0][field] == expected
+
+
+@pytest.mark.parametrize("offset", [0, 60])
+@pytest.mark.parametrize(("first", "second", "expected"), [
+    (("steps", {"steps": 1}), {"distance": 0}, (1, 0, None)),
+    (("calories", {"calories": 0}), {"steps": 1}, (1, None, 0)),
+    (("calories", {"calories": 0}), {"distance": 0}, (None, 0, 0)),
+    (("calories", {"calories": 0}), {"steps": 1, "calories": 5}, (1, None, 5)),
+])
+def test_partial_activity_retains_measured_zero(tmp_path, offset, first, second, expected):
+    from contextlib import closing
+    from datetime import UTC, datetime
+
+    ts = int(datetime(2026, 5, 1, 5, tzinfo=UTC).timestamp())
+    day = "2026-05-01"
+    with closing(Database(tmp_path / "partial.db")) as db:
+        stream, values = first
+        initial = {stream: [_act_item(ts, values)]}
+        assert _mock_activity_sync(db, initial, day, day)["status"] == "ok"
+        for _ in range(2):
+            pages = {"steps": [_act_item(ts + offset, second)]}
+            assert _mock_activity_sync(db, pages, day, day)["status"] == "ok"
+            daily = db.daily_activity_days("u_act", day, day)[0]
+            assert (daily["steps"], daily["distance_m"], daily["active_kcal"]) == expected
+            with db._get_connection() as conn:
+                row = conn.execute("SELECT SUM(steps), SUM(distance_m), SUM(active_kcal) FROM activity_samples").fetchone()
+                assert tuple(row) == expected

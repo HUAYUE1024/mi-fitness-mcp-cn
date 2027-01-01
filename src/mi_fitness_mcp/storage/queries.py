@@ -124,6 +124,13 @@ def _next_day(value: str) -> str:
     return _after_day_prefix(day.isoformat()) if day == date.max else (day + timedelta(days=1)).isoformat()
 
 
+# A failed refresh leaves the last good data intact, not proof of current absence.
+_EFFECTIVE_SYNC = """FROM sync_days AS d
+    WHERE d.user_id=? AND d.data_type=? AND d.day BETWEEN ? AND ?
+    AND NOT EXISTS (SELECT 1 FROM sync_failures AS f
+                    WHERE f.user_id=d.user_id AND f.data_type=d.data_type AND f.day=d.day)"""
+
+
 class StorageQueries:
     def has_time_index(self, data_type: str) -> bool:
         """Don't turn a missing index into a full table scan per month."""
@@ -830,7 +837,7 @@ class StorageQueries:
                 f"FROM daily_activity WHERE {where} GROUP BY date ORDER BY date",
                 params,
             ).fetchall()
-        return [{k: v for k, v in dict(row).items() if k == "steps" or v is not None} for row in rows]
+        return [{k: v for k, v in dict(row).items() if k in ("steps", "distance_m", "active_kcal") or v is not None} for row in rows]
 
     def daily_max_steps(self, user_id: str, *, end_date: str | None = None) -> list[tuple[str, int]]:
         """Fetch deduplicated daily max steps across history (optionally capped at end_date) in one indexed scan."""
@@ -1245,12 +1252,15 @@ class StorageQueries:
                 source = f"FROM {table.name} WHERE {where}"
                 days = None
                 count: int | None = None
-                precomputed_steps: int | None = None
+                precomputed: dict[str, int] = {}
                 if data_type in _DENSE_SKIP_TABLES:
                     if include_fields and data_type == "activity_samples":
-                        # Combine total count and non-null steps count in one covering index pass.
-                        row_cnt = conn.execute(f"SELECT COUNT(*), COUNT(steps) {source}", params).fetchone()
-                        count, precomputed_steps = row_cnt[0], row_cnt[1]
+                        # All nullable activity fields in one covering index pass.
+                        row_cnt = conn.execute(
+                            f"SELECT COUNT(*), COUNT(steps), COUNT(distance_m), COUNT(active_kcal) {source}", params
+                        ).fetchone()
+                        count = row_cnt[0]
+                        precomputed = dict(zip(("steps", "distance_m", "active_kcal"), row_cnt[1:], strict=True))
                     else:
                         count = conn.execute(f"SELECT COUNT(*) {source}", params).fetchone()[0]
                     if not count:
@@ -1278,11 +1288,25 @@ class StorageQueries:
                     # activity_samples is persisted atomically with daily_activity, so sync_days lives under daily_activity.
                     sync_type = "daily_activity" if data_type == "activity_samples" else data_type
                     # The latest cursor alone cannot establish continuous sync coverage.
+                    sync_source = _EFFECTIVE_SYNC
+                    if data_type == "activity_samples":
+                        # Pre-v13 daily proofs predate minute storage. A daily row without
+                        # any samples is not proof of an empty day; keep truly empty days.
+                        sync_source += """
+                            AND (NOT EXISTS (SELECT 1 FROM daily_activity a
+                                              WHERE a.user_id=d.user_id AND a.date=d.day)
+                                 OR EXISTS (SELECT 1 FROM activity_samples m
+                                            WHERE m.user_id=d.user_id AND m.date=d.day))"""
                     item["sync"] = dict(conn.execute(
                         "SELECT COUNT(*) AS synced_days, COALESCE(SUM(closed), 0) AS closed_days, "
-                        "MAX(day) AS last_synced_date FROM sync_days "
-                        "WHERE user_id=? AND data_type=? AND day BETWEEN ? AND ?", (user_id, sync_type, *window),
+                        f"MAX(day) AS last_synced_date {sync_source}", (user_id, sync_type, *window),
                     ).fetchone())
+                    failed = conn.execute(
+                        "SELECT COUNT(*) FROM sync_failures WHERE user_id=? AND data_type=? AND day BETWEEN ? AND ?",
+                        (user_id, sync_type, *window),
+                    ).fetchone()[0]
+                    if failed:
+                        item["sync"]["failed_days"] = failed
                 results.append(item)
                 if include_fields:
                     counts = {}
@@ -1292,8 +1316,8 @@ class StorageQueries:
                             continue
                         if field == "steps" and data_type == "daily_activity":
                             optional.append(f"COUNT(CASE WHEN {STEP_OBSERVED} THEN steps END) AS steps")
-                        elif field == "steps" and precomputed_steps is not None:
-                            counts[field] = precomputed_steps
+                        elif field in precomputed:
+                            counts[field] = precomputed[field]
                         elif "NOT NULL" in spec:
                             # All dense sample metrics are required; don't scan those tables again.
                             counts[field] = item["record_count"]

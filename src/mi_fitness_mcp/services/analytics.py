@@ -84,7 +84,7 @@ def _deviation_level(name: str, values: list[float], prior: float) -> tuple[str 
 
 def _comparable(key: str, ev: dict) -> bool:
     cov = ev["coverage"]
-    if cov.get("future_days") or ev.get("field_coverage", {}).get("missing_records"):
+    if cov.get("future_days") or cov.get("failed_sync_days") or ev.get("field_coverage", {}).get("missing_records"):
         return False
     if key == "weight_kg_end":
         return cov["observed_days"] > 0
@@ -176,14 +176,6 @@ class AnalyticsService(QueryService):
             original_count = len(sessions)
             sessions = select_main_sleep(sessions)
             overlap_excluded = original_count - len(sessions)
-        stage_days = set()
-        stage_minutes: dict[str, int] = {}
-        for session in sessions:
-            for stage in session.get("stages") or []:
-                stage_days.add(session["end_at"][:10])
-                name = stage["stage"]
-                stage_minutes[name] = stage_minutes.get(name, 0) + stage["minutes"]
-        staged = sum(stage_minutes.values())
         bed_mins: list[int] = []
         wake_mins: list[int] = []
         for s in sessions:
@@ -227,7 +219,6 @@ class AnalyticsService(QueryService):
         return {
             "nights": len(nightly),
             **({"daily": [{"date": d, "value": v} for d, v in sorted(nightly.items())]} if include_daily else {}),
-            "stage_nights": len(stage_days),
             "overlap_excluded": overlap_excluded,
             "aggregation": REPORT_CHARTS["sleep_minutes"],
             "avg_asleep_minutes": round(statistics.fmean(nightly.values())) if nightly else None,
@@ -236,19 +227,8 @@ class AnalyticsService(QueryService):
             "avg_bedtime": _clock(avg_bed) if avg_bed is not None else None,
             "avg_wake_time": _clock(avg_wake) if avg_wake is not None else None,
             "bedtime_variability_minutes": round(statistics.pstdev(bed_offsets)) if bed_offsets else None,
-            "stage_share_pct": (
-                {n: round(m / staged * 100, 1) for n, m in stage_minutes.items()} if staged else {}
-            ),
             "short_nights_under_6h": sum(v < 360 for v in nightly.values()),
         }
-
-    def _sleep_padded_bounds(self, start_date: str, end_date: str) -> tuple[str, str]:
-        start_dt = date.fromisoformat(start_date)
-        end_dt = date.fromisoformat(end_date)
-        # Offsets span up to 26h (-12 to +14) plus overnight sleep up to 24h -> +/-2 days keeps dedup window-invariant.
-        pad_start = (start_dt - timedelta(days=2)).isoformat() if start_dt.toordinal() > 2 else date.min.isoformat()
-        pad_end = (end_dt + timedelta(days=2)).isoformat() if end_dt.toordinal() <= date.max.toordinal() - 2 else date.max.isoformat()
-        return pad_start, pad_end
 
     def get_sleep_summary(
         self,
@@ -276,13 +256,8 @@ class AnalyticsService(QueryService):
                     include_timeline=include_timeline,
                     main_summary_builder=self._summarize_sleep_sessions,
                 )
-            pad_start, pad_end = self._sleep_padded_bounds(start_date, through)
-            with readonly_cache_reads():
-                all_sessions = self.get_sleep_sessions(
-                    pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh
-                )
             return summarize_sleep_days(
-                all_sessions,
+                self._sleep_inputs(start_date, through),
                 start_date=start_date,
                 end_date=through,
                 include_daily=include_daily,
@@ -353,7 +328,10 @@ class AnalyticsService(QueryService):
             }
 
         def _compute() -> dict[str, Any]:
-            options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh, "sleep_scope": sleep_scope}
+            # Keep chart inputs local to this computation, never on the service or public payload.
+            charts = {m: {} for m in REPORT_CHARTS if chart_metric in ("all", m)}
+            options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh,
+                       "sleep_scope": sleep_scope, "charts": charts}
             current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard)
             cov = {"current": current["coverage"]}
             result = {**current, "coverage": cov, "change_pct": {},
@@ -456,16 +434,8 @@ class AnalyticsService(QueryService):
                         cov[name + "_comparable"] = not blocked and key in left["evidence"] and all(
                             _comparable(key, w["evidence"][key]) for w in (left, right)
                         )
-            return result
-
-        with self._pin_cache_version():
-            report = self._cached(
-                "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
-                                  "compare": compare, "prior_ev": chart_metric == "all", "ss": sleep_scope},
-                end_date, _compute, force_refresh=force_refresh,
-            )
-            if chart_metric is None:
-                return report
+            if not charts:
+                return result
             first = date.fromisoformat(prior["start_date"]) if prior else start
             dates = [(first + timedelta(days=i)).isoformat() for i in range((end - first).days + 1)]
             daily = {}
@@ -473,15 +443,25 @@ class AnalyticsService(QueryService):
                 if chart_metric not in ("all", metric) or _CHART_GROUP[metric] not in wanted:
                     continue
                 series_metric = "total_sleep_minutes" if (metric == "sleep_minutes" and sleep_scope == "total") else metric
-                points, _ = self.get_metric_series_with_evidence(series_metric, dates[0], end_date, force_refresh=force_refresh)
-                values = {p["date"]: p["value"] for p in points}
+                values = charts[metric]
+                if metric == "avg_heart_rate":  # Overall sample means do not contain daily heart-rate values.
+                    points = self.get_metric_series(metric, dates[0], end_date, force_refresh=force_refresh)
+                    values = {p["date"]: p["value"] for p in points}
                 series = [values.get(day) for day in dates]
                 daily[metric] = {
                     "unit": METRIC_UNITS[series_metric],
                     "aggregation": "sum_all_sleep_net_by_wake_date" if series_metric == "total_sleep_minutes" else aggregation,
                     "previous": series[:-length], "current": series[-length:],
                 }
-            return {**report, "daily": daily}
+            result["daily"] = daily
+            return result
+
+        with self._report_snapshot():
+            return self._cached(
+                "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
+                                  "compare": compare, "chart": chart_metric, "ss": sleep_scope},
+                end_date, _compute, force_refresh=force_refresh,
+            )
 
     def _sample_stats(
         self, metric: str, start: str, end: str, *, daily: bool = False, force_refresh: bool = False,
@@ -534,7 +514,7 @@ class AnalyticsService(QueryService):
     def _period_metrics(
         self, start_date: str, end_date: str, *, wanted: tuple[str, ...], activity: bool,
         daily_samples: bool = False, force_refresh: bool = False, summary: bool = True,
-        sleep_scope: str = "main",
+        sleep_scope: str = "main", charts: dict[str, dict] | None = None,
     ) -> dict[str, Any]:
         # Device time may be ahead. Restrict every input, not just the coverage denominator.
         uid, start, end = self.user_id, start_date, min(end_date, local_today_str())
@@ -550,6 +530,8 @@ class AnalyticsService(QueryService):
             with readonly_cache_reads():
                 rows = [] if future else self.get_daily_summaries(start, end, force_refresh=force_refresh)
             stats = _step_stats(rows, start, end_date)
+            if charts and "steps" in charts:
+                charts["steps"].update((r["date"], r["steps"]) for r in rows)
             days = [r["date"] for r in rows if r["steps"] is not None]
             cov.update(steps_days=len(days), steps_missing_days=stats["missing_days"],
                        steps_data_through=stats["data_through"])
@@ -573,16 +555,8 @@ class AnalyticsService(QueryService):
                     "km", dist_dates)
                 put("total_active_kcal", round(sum(kcal_rows)) if kcal_rows else None, "kcal", kcal_dates)
         if "sleep" in wanted:
-            if future:
-                all_sessions: list[dict[str, Any]] = []
-            else:
-                pad_start, pad_end = self._sleep_padded_bounds(start, end)
-                with readonly_cache_reads():
-                    all_sessions = self.get_sleep_sessions(
-                        pad_start, pad_end, include_naps=True, compact_stages=False, force_refresh=force_refresh
-                    )
             sleep_sum = summarize_sleep_days(
-                all_sessions,
+                [] if future else self._sleep_inputs(start, end),
                 start_date=start,
                 end_date=end,
                 include_daily=True,
@@ -599,6 +573,8 @@ class AnalyticsService(QueryService):
                 chosen_days = daily_main
                 mean = sleep_sum["avg_asleep_minutes"]
                 agg_label = REPORT_CHARTS["sleep_minutes"]
+            if charts and "sleep_minutes" in charts:
+                charts["sleep_minutes"].update(chosen_days)
             cov["sleep_days"] = len(chosen_days)
             put("avg_sleep_minutes", mean, "min/night" if sleep_scope == "main" else "min/day", chosen_days)
             evidence["avg_sleep_minutes"].update(
@@ -664,17 +640,11 @@ class AnalyticsService(QueryService):
                 put("min_spo2", stats["min"], unit, days, sample_count=count)
         if "workouts" in wanted:
             rows, synced = ({}, set()) if future else self._workout_days(start, end, force_refresh=force_refresh)
-            grace_synced = False
-            if not future and not synced and not rows:
-                with self.db._get_connection() as conn:
-                    grace_synced = (
-                        conn.execute(
-                            "SELECT 1 FROM sync_days WHERE user_id=? AND data_type='workouts' AND day BETWEEN ? AND ? LIMIT 1",
-                            (uid, start, end),
-                        ).fetchone()
-                        is not None
-                    )
+            grace_synced, failed = self._workout_sync_health(start, end, not synced and not rows)
             recorded = set(rows)
+            if charts and "workout_minutes" in charts:
+                charts["workout_minutes"].update(dict.fromkeys(synced - recorded, 0))
+                charts["workout_minutes"].update((d, row["duration_minutes"]) for d, row in rows.items())
             count = sum(r["sessions"] for r in rows.values())
             kcal_count = sum(r["kcal_count"] for r in rows.values())
             cov.update(workout_synced_days=len(synced), workout_recorded_days=len(recorded),
@@ -686,7 +656,7 @@ class AnalyticsService(QueryService):
                 measured = kcal_count if key == "workout_kcal" else count
                 ev = workout_evidence(
                     start, end_date, unit, synced, recorded, set(observed),
-                    total=count, measured=measured, grace_synced=grace_synced,
+                    total=count, measured=measured, grace_synced=grace_synced, failed_days=failed,
                 )
                 evidence[key] = ev
                 values[key] = workout_total(observed.values(), ev)
@@ -808,7 +778,7 @@ class AnalyticsService(QueryService):
                 },
             }
 
-        with self._pin_cache_version():
+        with self._report_snapshot():
             return self._cached(
                 "overview",
                 {"d": day},
@@ -833,7 +803,7 @@ class AnalyticsService(QueryService):
             raise ValueError("end_date must allow 30 baseline days and be no later than today")
         start = (end - timedelta(days=days - 1)).isoformat()
         last = end.isoformat()
-        with self._pin_cache_version():
+        with self._report_snapshot():
             with readonly_cache_reads():
                 baseline = self.get_personal_insights(
                     start,
@@ -993,7 +963,7 @@ class AnalyticsService(QueryService):
                 "note": "相关系数仅描述历史样本，未经显著性检验，不代表因果。",
             }
 
-        with self._pin_cache_version():
+        with self._report_snapshot():
             return self._cached(
                 "personal_insights",
                 {
@@ -1163,7 +1133,7 @@ class AnalyticsService(QueryService):
                 "current_goal_streak_days": run if ongoing else 0,
             }
 
-        with self._pin_cache_version():
+        with self._report_snapshot():
             return self._cached(
                 "personal_records",
                 {"g": step_goal, "today": today},
@@ -1250,7 +1220,7 @@ class AnalyticsService(QueryService):
                 )
             return report
 
-        with self._pin_cache_version():
+        with self._report_snapshot():
             return self._cached(
                 "data_gaps",
                 {"s": start_date, "e": end_date, "t": list(wanted), "primary": primary_only, "ss": sleep_scope},
@@ -1511,7 +1481,7 @@ class AnalyticsService(QueryService):
                         result["association_note"] = insights["note"]
             return result
 
-        with self._pin_cache_version():
+        with self._report_snapshot():
             return self._cached(
                 "health_context",
                 {

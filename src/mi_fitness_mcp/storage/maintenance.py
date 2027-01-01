@@ -7,7 +7,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from . import SCHEMA_VERSION, Database
-from .migrations import reopen_recent_days
+from .migrations import activity_projection, reopen_recent_days
 from .schema import TABLES
 
 _COLUMNS = {t.name: sorted(t.all_columns) for t in TABLES.values()}
@@ -19,7 +19,7 @@ _COLUMNS["sync_failures"] = ["data_type", "day", "failed_at", "reason", "user_id
 
 def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
     version = conn.execute(f"PRAGMA {schema}.user_version").fetchone()[0]
-    if version not in (7, 8, 9, 10, 11, 12, SCHEMA_VERSION):
+    if not 7 <= version <= SCHEMA_VERSION:
         raise ValueError("仅支持当前版本的数据库，请先确认版本")
     if conn.execute(f"PRAGMA {schema}.integrity_check").fetchone() != ("ok",):
         raise ValueError("SQLite 完整性检查失败")
@@ -37,8 +37,10 @@ def _inspect(conn: sqlite3.Connection, schema: str) -> dict:
         if version < 13 and table == "activity_samples" and kind is None:
             counts[table] = 0
             continue
-        columns = conn.execute(f"PRAGMA {schema}.table_xinfo({table})")
-        if kind != ("table",) or sorted(row[1] for row in columns) != expected:
+        columns = sorted(row[1] for row in conn.execute(f"PRAGMA {schema}.table_xinfo({table})"))
+        if version < 14 and table == "activity_samples" and "calories_sid" not in columns:
+            expected = [c for c in expected if c != "calories_sid"]
+        if kind != ("table",) or columns != expected:
             raise ValueError("数据表结构不匹配")
         counts[table] = conn.execute(f"SELECT count(*) FROM {schema}.{table}").fetchone()[0]
     # Report candidates only. Different devices may legitimately overlap.
@@ -71,11 +73,16 @@ def maintain(source: Path, output: Path | None = None) -> dict:
             with conn:
                 conn.execute("BEGIN")
                 original = _inspect(conn, "src")
+                version = conn.execute("PRAGMA src.user_version").fetchone()[0]
                 for table, columns in _COLUMNS.items():
                     if not original["rows"][table]:
                         continue
                     names = ", ".join(columns)
-                    conn.execute(f"INSERT INTO main.{table} ({names}) SELECT {names} FROM src.{table}")
+                    select = names
+                    if version < 14 and table in ("daily_activity", "activity_samples"):
+                        present = {r[1] for r in conn.execute(f"PRAGMA src.table_info({table})")}
+                        select = activity_projection(columns, present)
+                    conn.execute(f"INSERT INTO main.{table} ({names}) SELECT {select} FROM src.{table}")
                 reopen_recent_days(conn)
             if conn.execute("PRAGMA main.wal_checkpoint(TRUNCATE)").fetchone()[0]:
                 raise ValueError("备份写入未完成")
