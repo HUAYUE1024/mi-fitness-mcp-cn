@@ -60,3 +60,47 @@ def test_extended_comparison_exits_nonzero_on_contract_mismatches(tmp_path, monk
         benchmark.main()
     assert exc.value.code
     benchmark_extended.verify_extended_compatibility(before, before)
+
+
+async def test_live_benchmark_never_migrates_or_requests_cloud_credentials(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    from mi_fitness_mcp import auth, server
+    from mi_fitness_mcp.config import Config
+    from mi_fitness_mcp.storage import SCHEMA_VERSION, DatabaseNotReadyError
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "tools"))
+    import benchmark
+
+    path = tmp_path / "installed.db"
+    Database(path).close()
+    cfg = Config(mode="mi_fitness_cloud", database_path=path)
+
+    def account(*, local_only):
+        assert local_only
+        return cfg, "benchmark-fixture", None
+
+    monkeypatch.setattr(auth, "load_default_account", account)
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION - 1}")
+        with pytest.raises(DatabaseNotReadyError):
+            await benchmark._benchmark_live(1)
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION - 1
+        conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
+
+    async def fake(name, args):
+        assert not server.demo_mode and server.db._read_only
+        assert name != "get_connection_status"
+        return {"status": "ok"}, "{}"
+
+    monkeypatch.setattr(server, "_call_tool_payload", fake)
+    result = await benchmark._benchmark_live(1)
+    assert result["source"] == "local_read_only" and "get_health_context_30d" in result["tools"]
+
+    async def error(name, args):
+        return {"status": "error"}, "{}"
+
+    monkeypatch.setattr(server, "_call_tool_payload", error)
+    with pytest.raises(RuntimeError, match="Benchmark failed"):
+        await benchmark._benchmark_live(1)

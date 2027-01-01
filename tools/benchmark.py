@@ -9,7 +9,7 @@ Measures:
 Usage:
     python tools/benchmark.py --mode mock --save-baseline baseline.json
     python tools/benchmark.py --mode mock --compare baseline.json
-    python tools/benchmark.py --mode live
+    python tools/benchmark.py --mode live  # local read-only account, no cloud or migration
     python tools/benchmark.py --mode mock --extended --compare baseline.json
 
 For an exact release comparison, run this same script with PYTHONPATH pointing
@@ -295,14 +295,16 @@ async def _benchmark_mcp_tools(
     start_7d: str,
     end_date: str,
     iterations: int = 15,
+    *,
+    config: Any = None,
 ) -> dict[str, Any]:
     import sqlite3
 
     from mi_fitness_mcp import server
     from mi_fitness_mcp.services.analytics import AnalyticsService
 
-    server.db = db
-    server.demo_mode = True
+    previous = server.db, server.demo_mode, server.query_service, server.config
+    server.db, server.demo_mode, server.config = db, config is None, config
     server.query_service = AnalyticsService(db, user_id)
 
     # Count real sqlite3.connect calls during tool execution
@@ -317,6 +319,7 @@ async def _benchmark_mcp_tools(
 
     tool_cases: list[tuple[str, str, dict[str, Any]]] = [
         ("get_health_overview", "get_health_overview", {"date": end_date}),
+        ("get_health_context_30d", "get_health_context", {"end_date": end_date, "days": 30}),
         ("get_period_report_30d", "get_period_report", {"start_date": start_30d, "end_date": end_date}),
         ("get_heart_rate_summary_30d", "get_heart_rate_summary", {"start_date": start_30d, "end_date": end_date}),
         ("get_personal_records", "get_personal_records", {"step_goal": 8000}),
@@ -347,19 +350,23 @@ async def _benchmark_mcp_tools(
                     server.query_service.clear_cache()
                 connect_counter["n"] = 0
                 t0 = time.perf_counter()
-                (content,) = await server.call_tool(tool_name, args)
+                payload, wire = await server._call_tool_payload(tool_name, args)
                 cold_latencies.append((time.perf_counter() - t0) * 1000.0)
+                if payload.get("status") != "ok":
+                    raise RuntimeError(f"Benchmark failed: {tool_name} (cold)")
                 if i == 0:
                     cold_sqlite_opens = connect_counter["n"]
-                    payload_text = content.text
+                    payload_text = wire
 
             # Warm calls (do NOT clear cache)
             warm_latencies: list[float] = []
             connect_counter["n"] = 0
             for _ in range(iterations):
                 t0 = time.perf_counter()
-                (content,) = await server.call_tool(tool_name, args)
+                payload, wire = await server._call_tool_payload(tool_name, args)
                 warm_latencies.append((time.perf_counter() - t0) * 1000.0)
+                if payload.get("status") != "ok":
+                    raise RuntimeError(f"Benchmark failed: {tool_name} (warm)")
             warm_sqlite_opens = round(connect_counter["n"] / iterations, 2)
 
             payload_bytes = len(payload_text.encode("utf-8"))
@@ -375,6 +382,8 @@ async def _benchmark_mcp_tools(
             }
     finally:
         sqlite3.connect = real_connect  # type: ignore[assignment]
+        server.clear_caches()
+        server.db, server.demo_mode, server.query_service, server.config = previous
 
     return results
 
@@ -490,61 +499,24 @@ async def _benchmark_cloud_mock(rtt_ms: float = 40.0) -> dict[str, Any]:
 
 
 async def _benchmark_live(iterations: int = 5) -> dict[str, Any]:
-    """Run read + status benchmarks against real local config & Xiaomi credentials."""
-    from mi_fitness_mcp import server
-    from mi_fitness_mcp.adapters.mi_fitness_cloud import MiFitnessCloudAdapter
-    from mi_fitness_mcp.auth import load_mi_fitness_token
-    from mi_fitness_mcp.config import load_config
-    from mi_fitness_mcp.services.analytics import AnalyticsService
-    from mi_fitness_mcp.services.sync_service import SyncService
+    """Time real local reads. Never migrate a live database or refresh a cloud login."""
+    from contextlib import closing
+
+    from mi_fitness_mcp.auth import load_default_account
+    from mi_fitness_mcp.reporting import local_now, reporting_time
     from mi_fitness_mcp.storage import Database
 
-    cfg = load_config()
-    if cfg.mode != "mi_fitness_cloud":
-        raise RuntimeError("Live mode requires configured mi_fitness_cloud mode (`mi-fitness-mcp setup`)")
-    user_id, pass_token = load_mi_fitness_token()
-    if not user_id or not pass_token:
-        raise RuntimeError("Live mode requires Xiaomi credentials in OS keyring")
-
-    db = Database(cfg.database_path)
-    adapter = MiFitnessCloudAdapter(user_id=user_id, pass_token=pass_token, region=cfg.region)
-    adapter.http_timeout = cfg.http_timeout_seconds
-    adapter.request_retries = cfg.request_retries
-    adapter.max_pages = cfg.max_pages
-
-    server.config = cfg
-    server.db = db
-    server.adapter = adapter
-    server.sync_service = SyncService(adapter, db, cfg.default_lookback_days, cfg.sync_chunk_days)
-    server.query_service = AnalyticsService(db, user_id)
-    server.demo_mode = False
-
-    end_dt = date.today()
-    start_30d = (end_dt - timedelta(days=29)).isoformat()
-    start_7d = (end_dt - timedelta(days=6)).isoformat()
-    end_str = end_dt.isoformat()
-
-    try:
-        tools_report = await _benchmark_mcp_tools(db, user_id, start_30d, start_7d, end_str, iterations=iterations)
-
-        status_latencies: list[float] = []
-        for _ in range(3):
-            t0 = time.perf_counter()
-            await server.call_tool("get_connection_status", {})
-            status_latencies.append((time.perf_counter() - t0) * 1000.0)
-
-        return {
-            "tools": tools_report,
-            "live_connection_status": {
-                "cold_ms": round(status_latencies[0], 2),
-                "warm_p50_ms": percentile(status_latencies[1:], 50),
-                "warm_p95_ms": percentile(status_latencies[1:], 95),
-            },
-        }
-    finally:
-        await adapter.close()
-        if hasattr(db, "close"):
-            db.close()
+    cfg, user_id, _ = load_default_account(local_only=True)
+    if not user_id:
+        raise RuntimeError("Live mode requires a configured local account")
+    with closing(Database(cfg.database_path, read_only=True)) as db, reporting_time(cfg.timezone):
+        db.cache_token()  # Fail before timing if this release cannot read the installed schema.
+        end = local_now().date()
+        results = await _benchmark_mcp_tools(
+            db, user_id, (end - timedelta(days=29)).isoformat(), (end - timedelta(days=6)).isoformat(),
+            end.isoformat(), iterations=iterations, config=cfg,
+        )
+    return {"tools": results, "source": "local_read_only"}
 
 
 def _pct_delta(before: float, after: float) -> str:

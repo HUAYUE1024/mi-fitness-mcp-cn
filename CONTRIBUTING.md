@@ -24,6 +24,8 @@ pytest
 python -m build
 ```
 
+For read timing against a prepared local account, run `python tools/benchmark.py --mode live` from an editable install. This opens SQLite read-only, uses the reporting timezone, and does not check the cloud or migrate the database. Incompatible schemas and tool errors stop the benchmark. Use `--mode mock` for reproducible offline comparisons. Keep local benchmark output out of commits.
+
 ## Release cadence
 
 Batch routine audit fixes into planned releases instead of publishing each one immediately. Keep fixes in focused commits so they can be reviewed or reverted independently. Ship urgent security or data-integrity fixes as standalone patches; use semantic versioning (fixes: patch, compatible features: minor, incompatible changes: major).
