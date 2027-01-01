@@ -979,15 +979,75 @@ def test_qr_image_failure_is_distinct_from_ticket_failure(client, monkeypatch):
     assert "not-for-client" not in result.text and not client.app.state.qr_sessions
 
 
-def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch):
+@pytest.mark.parametrize("too_deep", [False, True])
+def test_qr_poll_rejects_non_object_provider_response(client, monkeypatch, too_deep):
     monkeypatch.setattr(client.app.state, "demo", False)
     seed_qr_session(client.app.state)
+    if too_deep:
+        def reject(_):
+            raise RecursionError("private-payload")
+
+        monkeypatch.setattr(auth_routes.qr_login, "_parse_xiaomi_json", reject)
 
     async def get(*_, **__):
         return httpx.Response(200, json=[])
 
     monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
-    assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).status_code == 502
+    res = client.get("/api/auth/qr/poll", params={"token": "fixture"})
+    assert res.status_code == 502 and "private-payload" not in res.text
+    assert client.get("/api/auth/qr/poll", params={"token": "fixture"}).json() == {"status": "expired"}
+    assert "lp" not in client.app.state.qr_sessions["fixture"]
+
+
+@pytest.mark.parametrize("delay", [0, 5, 10, 11])
+def test_qr_grace_only_finishes_polls_started_before_expiry(client, monkeypatch, delay):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    now = 100.0
+    # Only replace the route's clock, not the event loop's monotonic time.
+    monkeypatch.setattr(auth_routes, "time", SimpleNamespace(time=time.time, monotonic=lambda: now))
+
+    async def ticket(*args, **kwargs):
+        return auth_routes.qr_login.Ticket(b"fixture", "https://c3.lp.account.xiaomi.com/poll", "", True, 102.0)
+
+    async def get(*args, **kwargs):
+        nonlocal now
+        assert delay, "expired ticket must not start a new poll"
+        now = 102.0 + delay
+        return httpx.Response(200, json={"code": 0, "userId": "fixture-user", "passToken": "fixture-token"})
+
+    monkeypatch.setattr(auth_routes.qr_login, "fetch_ticket", ticket)
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    data = client.post("/api/auth/qr/start").json()
+    if not delay:
+        now = 102.0
+        assert client.get(data["qr_image"]).status_code == 404
+    res = client.get("/api/auth/qr/poll", params={"token": data["qr_token"]})
+    assert res.json()["status"] == ("confirmed" if delay == 5 else "expired")
+    assert bool(res.json().get("api_key")) == (delay == 5)
+    assert "lp" not in state.qr_sessions[data["qr_token"]]
+
+
+@pytest.mark.parametrize("error", [httpx.ReadTimeout, httpx.ReadError])
+def test_qr_grace_does_not_keep_a_failed_poll_alive(client, monkeypatch, error):
+    state = client.app.state
+    monkeypatch.setattr(state, "demo", False)
+    seed_qr_session(state)
+    sess = state.qr_sessions["fixture"]
+    sess["png"] = b"fixture"
+    now = 1.0
+    sess["expires_at_mono"] = 2.0
+    monkeypatch.setattr(auth_routes, "time", SimpleNamespace(monotonic=lambda: now))
+
+    async def get(*args, **kwargs):
+        nonlocal now
+        now = 2.0
+        raise error("fixture")
+
+    monkeypatch.setattr(auth_routes, "_get_qr_http_client", lambda _: SimpleNamespace(get=get))
+    res = client.get("/api/auth/qr/poll", params={"token": "fixture"})
+    assert res.json() == {"status": "expired"}
+    assert not {"lp", "png", "polling"}.intersection(sess)
 
 
 @pytest.mark.parametrize("payload", [
@@ -1735,7 +1795,7 @@ async def test_qr_poll_single_inflight(monkeypatch, end):
             assert await auth_routes.qr_cancel(req, "fixture") == {"status": "expired"}
             assert not state.qr_sessions
         elif end == "expire":
-            state.qr_sessions["fixture"]["expires_at_mono"] = time.monotonic() - 1
+            state.qr_sessions["fixture"]["expires_at_mono"] = time.monotonic() - auth_routes.qr_login.POLL_GRACE_SECONDS - 1
     finally:
         finish.set()
         result = await task

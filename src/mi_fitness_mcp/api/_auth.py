@@ -888,11 +888,15 @@ async def revoke_key(key_prefix: str, request: Request) -> dict:
 # ---------------------------------------------------------------- 扫码登录
 
 
-def _qr_session_expired(sess: dict, *, now_wall: float | None = None, now_mono: float | None = None) -> bool:
+def _qr_session_expired(
+    sess: dict, *, now_wall: float | None = None, now_mono: float | None = None, finishing_poll: bool = False,
+) -> bool:
+    # A valid in-flight poll may finish late; never extend the ticket for new requests.
+    grace = qr_login.POLL_GRACE_SECONDS if finishing_poll else 0
     exp_mono = sess.get("expires_at_mono")
     if exp_mono is not None:
-        return (time.monotonic() if now_mono is None else now_mono) > exp_mono
-    return (time.time() if now_wall is None else now_wall) - sess["created_at"] > sess["expires_in"] + 10
+        return (time.monotonic() if now_mono is None else now_mono) >= exp_mono + grace
+    return (time.time() if now_wall is None else now_wall) - sess["created_at"] >= sess["expires_in"] + grace
 
 
 async def _prune_qr_sessions(sessions: dict[str, dict]) -> None:
@@ -988,7 +992,7 @@ async def qr_start(
             issue_key=issue_key,
             grant_sync=bool(grant_sync) if issue_key else False,
             created_at=time.time(),
-            expires_at_mono=ticket.expires_at + 10,
+            expires_at_mono=ticket.expires_at,
             expires_in=expires_in,
             status="waiting",
             png=ticket.png,
@@ -1021,7 +1025,7 @@ async def qr_start(
 @router.get("/api/auth/qr/{token}.png")
 async def qr_png(token: str, request: Request) -> Response:
     sess = request.app.state.qr_sessions.get(token)
-    if sess is None or sess.get("status") == "expired" or _qr_session_expired(sess):
+    if sess is None or sess.get("status") != "waiting" or _qr_session_expired(sess):
         raise HTTPException(status_code=404, detail="二维码不存在或已过期")
     png = sess.get("png")
     if png is None:
@@ -1083,7 +1087,7 @@ async def qr_poll(token: str, request: Request) -> dict:
         client = _get_qr_http_client(sess)
         resp = await client.get(sess["lp"], timeout=15)
         # During a long poll the browser may cancel the ticket, or its grace period may end.
-        if sess["status"] == "expired" or _qr_session_expired(sess):
+        if sess["status"] == "expired" or _qr_session_expired(sess, finishing_poll=True):
             sess["status"] = "expired"
             await _close_qr(sess)
             return {"status": "expired"}
@@ -1092,23 +1096,19 @@ async def qr_poll(token: str, request: Request) -> dict:
         sess["status"] = "expired"
         await _close_qr(sess)
         raise HTTPException(exc.status_code, str(exc)) from None
-    except httpx.ReadTimeout:
+    except ProxyConfigurationError as exc:
+        raise HTTPException(503, str(exc)) from None
+    except (httpx.HTTPError, anyio.ClosedResourceError, RuntimeError) as exc:
+        if not isinstance(exc, httpx.ReadTimeout) and sess["status"] != "expired" and not _qr_session_expired(sess):
+            raise HTTPException(502, "无法连接小米扫码服务，请检查网络和代理设置") from None
+        result = None
+    finally:
+        sess.pop("polling", None)
+    if result is None:
         if sess["status"] == "expired" or _qr_session_expired(sess):
             sess["status"] = "expired"
             await _close_qr(sess)
             return {"status": "expired"}
-        return {"status": sess["status"]}
-    except ProxyConfigurationError as exc:
-        raise HTTPException(503, str(exc)) from None
-    except (httpx.HTTPError, anyio.ClosedResourceError, RuntimeError):
-        if sess["status"] == "expired":
-            return {"status": "expired"}
-        raise HTTPException(502, "无法连接小米扫码服务，请检查网络和代理设置") from None
-    except ValueError as exc:
-        raise HTTPException(status_code=502, detail="小米返回了意外的登录响应") from exc
-    finally:
-        sess.pop("polling", None)
-    if result is None:
         return {"status": "waiting"}
     user_id, pass_token = result
     verify_session = sess.get("region_verified") is False

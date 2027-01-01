@@ -11,6 +11,7 @@ from mi_fitness_mcp.auth.password_login import _normalize_xiaomi_user_id, _parse
 from mi_fitness_mcp.security import xiaomi_https_url
 
 LOGIN_URL_ENDPOINT = "https://account.xiaomi.com/longPolling/loginUrl"
+POLL_GRACE_SECONDS = 10
 
 
 class QRLoginError(Exception):
@@ -72,6 +73,13 @@ def _check_ticket_region(
     raise QRLoginError(409, f"{reason}。请核对账号区域，并检查服务端的代理 / VPN 出口，或改用密码登录。")
 
 
+def _qr_response(response: httpx.Response) -> dict:
+    try:
+        return _parse_xiaomi_json(response.text)
+    except (ValueError, RecursionError):
+        raise QRLoginError(502, "小米返回了意外的登录响应，未保存登录。") from None
+
+
 async def fetch_ticket(client: httpx.AsyncClient, region: str, *, allow_unconfirmed_region: bool) -> Ticket:
     params = {
         "_qrsize": "480",
@@ -86,7 +94,7 @@ async def fetch_ticket(client: httpx.AsyncClient, region: str, *, allow_unconfir
     resp = await client.get(LOGIN_URL_ENDPOINT, params=params)
     if resp.status_code != 200:
         raise QRLoginError(502, "小米登录服务未返回扫码票据，请检查网络和代理设置")
-    data = _parse_xiaomi_json(resp.text)
+    data = _qr_response(resp)
     if "qr" not in data or "lp" not in data:
         raise QRLoginError(502, "小米未返回完整二维码")
     timeout = data.get("timeout", 300)
@@ -121,7 +129,7 @@ def poll_result(response: httpx.Response) -> tuple[str, str] | None:
         return None
     if response.status_code != 200:
         raise QRLoginError(502, "小米扫码轮询异常，请检查网络和代理设置")
-    body = _parse_xiaomi_json(response.text)
+    body = _qr_response(response)
     code = body.get("code")
     if type(code) is int and code != 0:
         return None

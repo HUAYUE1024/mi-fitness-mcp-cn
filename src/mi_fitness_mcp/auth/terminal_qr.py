@@ -10,7 +10,13 @@ import httpx
 from PIL import Image, ImageOps
 
 from mi_fitness_mcp.auth.password_login import _login_device_id
-from mi_fitness_mcp.auth.qr_login import QRLoginError, client_options, fetch_ticket, poll_result
+from mi_fitness_mcp.auth.qr_login import (
+    POLL_GRACE_SECONDS,
+    QRLoginError,
+    client_options,
+    fetch_ticket,
+    poll_result,
+)
 from mi_fitness_mcp.security import ProxyConfigurationError, build_async_http_client
 
 
@@ -94,9 +100,13 @@ async def scan(region: str, *, allow_unconfirmed_region: bool) -> tuple[str, str
                         resp = await client.get(ticket.poll_url, timeout=15)
                     except httpx.ReadTimeout:
                         result = None
+                    except httpx.HTTPError:
+                        if time.monotonic() >= ticket.expires_at:
+                            break
+                        raise
                     else:
                         # Same grace as Web: finish only a poll started before expiry.
-                        if time.monotonic() > ticket.expires_at + 10:
+                        if time.monotonic() >= ticket.expires_at + POLL_GRACE_SECONDS:
                             break
                         result = poll_result(resp)
                     if result is not None:
