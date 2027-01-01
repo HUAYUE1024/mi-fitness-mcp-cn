@@ -268,9 +268,11 @@ def workout_evidence(
         if proven and (cov.get("grace_days") or cov.get("in_progress_days")):
             ev.update(quality="in_progress", note="仅已确认日期为零；近期日期仍可补传，不代表全期无运动。")
     elif not measured:
+        # A recent sync can confirm the session, not the freshness of a missing field.
+        field_ev = metric_evidence(start, end, unit, 0, None)
         ev.update(source="field_missing", quality="empty", data_through=None,
-                  stale=metric_evidence(start, end, unit, 0, None)["stale"], staleness_days=None,
-                  includes_in_progress_day=False)
+                  stale=field_ev["stale"], freshness="unknown" if field_ev["stale"] else field_ev["freshness"],
+                  staleness_days=None, includes_in_progress_day=False)
     elif measured < total:
         ev.update(source="device_recorded", quality="partial")
     else:
@@ -1157,18 +1159,34 @@ class QueryService:
                 fetch_limit = 1
             else:
                 fetch_limit = limit + 1
-            rows = self.db.query(
-                data_type,
-                self.user_id,
-                start_date,
-                end_date,
-                where=where,
-                limit=fetch_limit,
-                columns=columns,
-                after=after,
-                include_rowid=True,
-            )
-            has_more = limit is not None and len(rows) > limit
+
+            def count_rows() -> int:
+                return self.db.count(data_type, self.user_id, start_date, end_date, where=where)
+
+            total = None
+            with self.db._read_snapshot():
+                rows = self.db.query(
+                    data_type,
+                    self.user_id,
+                    start_date,
+                    end_date,
+                    where=where,
+                    limit=fetch_limit,
+                    columns=columns,
+                    after=after,
+                    include_rowid=True,
+                )
+                has_more = limit is not None and len(rows) > limit
+                if has_more:
+                    # The first SELECT fixes the SQLite snapshot. Never mix it with
+                    # a total cached before a concurrent commit, or cache it as newer.
+                    if self._cache_version(unpinned=True) != self._cache_version():
+                        total = count_rows()
+                    else:
+                        total = self._cached(
+                            f"sample_count:{data_type}", {"s": start_date, "e": end_date, "w": where},
+                            end_date, count_rows, force_refresh=force_refresh,
+                        )
             page = rows[:limit] if has_more else rows
             next_cursor: str | None = None
             if has_more and page:
@@ -1180,19 +1198,19 @@ class QueryService:
                 "count": len(items),
                 "has_more": has_more,
                 "next_cursor": next_cursor,
+                **({"total_available": total} if has_more else {}),
             }
 
-        # Avoid pinning huge raw sample pages in QueryService's unbudgeted LRU cache.
-        if limit is None or limit > 2000:
-            return _compute()
-
-        return self._cached(
-            f"sample_page:{data_type}",
-            {"s": start_date, "e": end_date, "w": where, "l": limit, "c": cursor},
-            end_date,
-            _compute,
-            force_refresh=force_refresh,
-        )
+        with self._pin_cache_version():
+            if limit is None or limit > 2000:
+                return _compute()
+            return self._cached(
+                f"sample_page:{data_type}",
+                {"s": start_date, "e": end_date, "w": where, "l": limit, "c": cursor},
+                end_date,
+                _compute,
+                force_refresh=force_refresh,
+            )
 
     def get_data_coverage(
         self, data_types: list[str] | None = None, *, force_refresh: bool = False, include_fields: bool = False,

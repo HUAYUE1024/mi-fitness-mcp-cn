@@ -134,15 +134,18 @@ _DEFAULT_QUERY_TIMEOUT_SECONDS = 30.0
 
 
 class _WireCachedPayload:
-    """Cached tool payload shared across raw, agent-text, and agent-json wire formats."""
+    """Share one computation, retaining only the wire format charged at insertion."""
 
-    __slots__ = ("payload", "formats", "weight", "_lock")
+    __slots__ = ("payload", "wire_key", "formatted", "weight")
 
     def __init__(self, payload: dict[str, Any], wire_key: str, formatted: tuple[dict[str, Any], str, int]) -> None:
         self.payload = payload
-        self.formats: dict[str, tuple[dict[str, Any], str, int]] = {wire_key: formatted}
+        self.wire_key = wire_key
+        self.formatted = formatted
         self.weight = formatted[2]
-        self._lock = threading.Lock()
+        # A short summary or compact JSON is not the size of the retained raw data.
+        if wire_key == "agent" or formatted[0] is not payload:
+            self.weight += len(_serialize(payload).encode("utf-8"))
 
     def resolve(
         self,
@@ -153,22 +156,18 @@ class _WireCachedPayload:
         copy_result: bool,
     ) -> tuple[dict[str, Any], str, int]:
         wire_key = ("agent_json" if json_text else "agent") if for_agent_wire else "raw"
-        with self._lock:
-            hit = self.formats.get(wire_key)
-        if hit is None:
-            raw_entry = self.formats.get("raw")
-            raw_text = raw_entry[1] if raw_entry is not None else None
-            raw_bytes = raw_entry[2] if raw_entry is not None else None
+        hit = self.formatted
+        if wire_key != self.wire_key:
+            # Alternate renderings are transient: growing a live entry bypasses the LRU budget.
+            raw = self.wire_key == "raw"
             hit = _format_mcp_wire(
                 name,
                 self.payload,
-                raw_text,
-                raw_bytes,
+                hit[1] if raw else None,
+                hit[2] if raw else None,
                 for_agent_wire=for_agent_wire,
                 json_text=json_text,
             )
-            with self._lock:
-                self.formats.setdefault(wire_key, hit)
         out_payload, text, byte_len = hit
         if copy_result:
             out_payload = copy.deepcopy(out_payload)
@@ -402,8 +401,9 @@ def _agent_text(name: str, payload: dict) -> str:
         if not comparison and "previous_period" in data:
             prior = item.get("previous_value") if isinstance(item, dict) else data.get("previous_metrics", {}).get(key)
             desc += f' 上期={prior if prior is not None else "未知"}'
-        if ev["stale"] and ev["quality"] != "future" and not ("sync" in ev and not cov["observed_days"]):
-            desc += " 数据非最新"
+        if (ev["stale"] and ev["quality"] != "future" and ev.get("source") != "field_missing"
+                and not ("sync" in ev and not cov["observed_days"])):
+            desc += " 数据非最新" if ev["data_through"] else " 本区间无记录，可核对同步范围"
         if cov.get("grace_days"):
             desc += f' 上传宽限期 {cov["grace_days"]} 天不参与对比'
         if cov.get("not_applicable_days"):
@@ -579,7 +579,7 @@ async def _on_call_tool(_ctx: Any, params: Any) -> CallToolResult:
 _PROMPTS = {
     "morning_brief": ("晨报：昨晚主睡眠、昨日步数和静息心率。", "date", "醒来日期 YYYY-MM-DD，默认今天"),
     "weekly_review": ("周报：对比前一周和个人基线。", "end_date", "结束日期 YYYY-MM-DD，默认昨天"),
-    "sleep_audit": ("睡眠时长、规律、分期覆盖和历史关联。", "days", "天数 1–365，默认 30"),
+    "sleep_audit": ("睡眠时长、规律和分期覆盖。", "days", "天数 1–365，默认 30"),
     "training_load_check": ("训练量、步数与恢复趋势。", "days", "天数 1–365，默认 14"),
     "annual_review": ("年度健康回顾：按记录覆盖情况总结指定年份。", "year", "年份 YYYY，默认报告时区的当年"),
 }
@@ -656,10 +656,9 @@ async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
         )
     elif name == "sleep_audit":
         text = (
-            f'get_health_context(days={days}, end_date="{end}", metrics=["sleep"], detail="full", include_baseline=false) '
-            '分析主睡眠时长、作息、短睡晚数和分期覆盖。另用 '
-            f'get_personal_insights(end_date="{today}", window=30, metrics=["sleep","stress","workouts"]) '
-            '说明截至昨天的 30 天关联，注明配对数，不能当做因果关系。'
+            f'get_health_context(days={days}, end_date="{end}", metrics=["sleep"], sleep_scope="main", '
+            'detail="full", compare="none", include_baseline=false) '
+            '按醒来日说明主睡眠时长、作息、短睡晚数和分期覆盖。分期占比不是时长，缺少分期不能说深睡为零。'
         )
     else:
         weekly = name == "weekly_review"
@@ -676,27 +675,40 @@ async def _on_get_prompt(_ctx: Any, params: Any) -> GetPromptResult:
     return GetPromptResult(description=desc, messages=[PromptMessage(role="user", content=TextContent(type="text", text=text))])
 
 
+def _server_instructions(*, agent: bool = False, allow_recent_sync: bool = False, demo: bool = False) -> str:
+    """Guide the host using only capabilities exposed by this stdio session."""
+    if demo:
+        access = "演示模式：标明是模拟数据，不代表本人，不同步。"
+    elif agent and not allow_recent_sync:
+        access = "仅查本地，不能同步；近期记录不足时建议用户先在本机核对同步。"
+    else:
+        sync = "sync_recent（最近 1–7 天）" if agent else "sync_data"
+        access = f"仅在用户明确授权范围后用 {sync}，成功后重查；force_refresh 只刷新查询缓存。"
+    charts = (
+        f"日图最多 {AGENT_DAY_LIMIT} 天，长区间省略 chart_metric，趋势用周（最多 {AGENT_WEEK_LIMIT} 周）"
+        f"或月（最多 {AGENT_MONTH_LIMIT} 月）粒度。"
+    ) if agent else ""
+    return (
+        "你是个人运动记录助手。用用户的语言先回答问题，再列区间、单位、有效天数及各项截至日；证据不足先说明。"
+        "只查所问指标，不主动导出或分享，不索要凭据，不作诊断。"
+        "优先 structuredContent；按返回的 timezone 和 period 解读今天，不把 generated_at 当 data_through。"
+        "日常用 get_health_context，例如近一周睡眠 days=7,metrics=['sleep'],compare='none',include_baseline=false；"
+        "指定日期用 start_date + end_date，不再传 days。主睡眠按醒来日，含小睡用 sleep_scope='total'。"
+        "周报用 get_period_report，趋势用 query_metric_series，年度用 annual_review 提示词或无图区间报告。"
+        f"{charts}"
+        "个人基线用 get_personal_insights；偏离用 get_anomalies，先看 reason，空列表不代表正常。"
+        "上期对比用 compare='previous_period'，只引用返回的 change_pct；有 change_pct_suppressed 不自行补算，今日累计不当整天。"
+        "核对 metrics 的 stale 和 evidence.coverage；stale=false 不等于完整。缺测不补零，不拿旧记录冒充今天。"
+        "排查缺口用 get_data_coverage 限定起止日和 data_types（步数 daily_activity），看 sync；字段用 include_fields=true。"
+        "运动热量看 field_coverage，普通心率不代替静息心率，不混用按天与按样本均值。"
+        f"{access}"
+    )
+
+
 app = Server(
     "mi-fitness-mcp",
     version=__version__,
-    instructions=(
-        "日常问答：最近睡得怎么样→get_health_context(metrics=['sleep']); 近一周比前一周→days=7,compare='previous_period'。"
-        "年度回顾→annual_review 提示词；只读模式用 get_period_report 汇总年初到报告日，省略 chart_metric。"
-        "趋势→query_metric_series(metric='steps',granularity='week'); 个人基线→get_personal_insights(window=30)，默认昨天; "
-        "覆盖→get_data_coverage(include_fields=true)，排查缺测时同时传起止日查看 sync，核对进程版本看 runtime。最近身体怎么样/有什么异常→优先 get_anomalies，须带观测天数，不诊断。"
-        "历史区间的 staleness_days 相对末日，stale=false 不代表完整。仅近期 stale=true 才提示过期，须说明截至日或未知。仅当用户授权且工具可用时调用 sync_recent 再查询；"
-        "失败请用户手动登录或同步，绝不索要密码。"
-        "Local history. Prefer get_health_context(metrics, start_date OR days, end_date). For current data only "
-        "set compare='none' and include_baseline=false. Use structuredContent. Changes use matched closed days, "
-        "not in-progress display values. Agent: get_period_report charts ≤31 days; omit chart_metric or use "
-        f"query_metric_series ({_AGENT_SERIES_LIMITS}). "
-        "Compact context: check metrics for stale, period for common day counts, evidence for units and coverage. "
-        "comparison.full_period_metrics use value vs previous_value on the original dates. "
-        "Use get_data_coverage(include_fields=true) for field availability. Report dates, units, observed days "
-        "and data_through. Missing is not zero. Check field_coverage before quoting workout totals. "
-        "Do not substitute all HR for resting HR or mix sample- and day-weighted means. "
-        "Never ask for login secrets. Do not diagnose from these data."
-    ),
+    instructions=_server_instructions(),
     on_list_tools=_on_list_tools,
     on_call_tool=_on_call_tool,
     on_list_prompts=_on_list_prompts,
@@ -1960,7 +1972,12 @@ async def main(demo: bool = False, *, agent: bool = False, allow_recent_sync: bo
         pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="mi-fitness-query")
         _query_pool = pool
         async with stdio_server() as (read_stream, write_stream):
-            await app.run(read_stream, write_stream, app.create_initialization_options())
+            options = app.create_initialization_options()
+            if agent or demo_mode:
+                options.instructions = _server_instructions(
+                    agent=agent, allow_recent_sync=allow_recent_sync, demo=demo_mode,
+                )
+            await app.run(read_stream, write_stream, options)
     finally:
         _query_pool = None
         _lazy_credentials = None

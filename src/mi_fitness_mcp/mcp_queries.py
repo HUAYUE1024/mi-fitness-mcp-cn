@@ -232,16 +232,7 @@ def _pack_sample_page(
     if page["has_more"]:
         body["truncated"] = True
         body["limit_applied"] = eff_limit
-        if hasattr(qs, "_cached"):
-            body["total_available"] = qs._cached(
-                f"sample_count:{data_type}",
-                {"s": start_date, "e": end_date, "w": where},
-                end_date,
-                lambda: qs.db.count(data_type, qs.user_id, start_date, end_date, where=where),
-                force_refresh=force_refresh,
-            )
-        else:
-            body["total_available"] = qs.db.count(data_type, qs.user_id, start_date, end_date, where=where)
+        body["total_available"] = page["total_available"]
         if page["next_cursor"] is not None:
             body["next_cursor"] = page["next_cursor"]
             body["hint"] = hint

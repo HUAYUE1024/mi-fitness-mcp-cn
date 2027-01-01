@@ -33,6 +33,60 @@ async def call(name, arguments=None):
     return json.loads(content.text)
 
 
+async def test_short_agent_text_cannot_hide_oversized_cached_payload(demo_server, monkeypatch):
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    server._mcp_response_cache.clear()
+    args = {"days": 7, "metrics": ["steps"]}
+    monkeypatch.setattr(server, "_MCP_CACHE_MAX_ENTRY_BYTES", 1024)
+    payload, text = await server._call_tool_payload("get_health_context", args, for_agent_wire=True)
+    assert len(text.encode()) < 1024 < len(server._serialize(payload).encode())
+    assert server._mcp_response_cache.stats()["size"] == 0
+
+
+@pytest.mark.parametrize("write_first", [False, True])
+async def test_sample_page_count_and_rows_share_snapshot(tmp_path, monkeypatch, write_first):
+    from contextlib import closing
+    from datetime import datetime
+
+    from mi_fitness_mcp.models import HeartRateSample
+
+    path = tmp_path / "pages.db"
+    day = "2025-04-01"
+
+    def sample(i):
+        return HeartRateSample(id=str(i), user_id="demo", provider="mi_fitness", source_type="cloud_session",
+                               timestamp=datetime(2025, 4, 1, 7, i), bpm=60 + i, sample_type="resting")
+
+    with closing(Database(path)) as db, closing(Database(path)) as writer:
+        db.upsert("heart_rate", [sample(i) for i in range(3)])
+        monkeypatch.setattr(server, "query_service", AnalyticsService(db, "demo"))
+        original = db.query
+        args = {"start_date": day, "end_date": day, "limit": 1, "sample_type": "resting"}
+        if write_first:
+            # Warm the count but not this page. A commit can race the first SELECT.
+            zero = (await call("query_heart_rate", {**args, "limit": 0}))["data"]
+            assert zero["count"] == 0 and zero["total_available"] == 3
+
+        def concurrent_write(*a, **kw):
+            if write_first:
+                writer.upsert("heart_rate", [sample(3)])
+                return original(*a, **kw)
+            rows = original(*a, **kw)
+            writer.upsert("heart_rate", [sample(3)])
+            return rows
+
+        monkeypatch.setattr(db, "query", concurrent_write)
+        first = (await call("query_heart_rate", args))["data"]
+        assert first["samples"][0]["bpm"] == 60 and first["total_available"] == (4 if write_first else 3)
+        monkeypatch.setattr(db, "query", original)
+        second = (await call("query_heart_rate", {**args, "cursor": first["next_cursor"]}))["data"]
+        assert second["samples"][0]["bpm"] == 61 and second["total_available"] == 4
+        monkeypatch.setattr(db, "count", lambda *a, **kw: pytest.fail("unchanged count not reused"))
+        third = (await call("query_heart_rate", {**args, "cursor": second["next_cursor"]}))["data"]
+        assert third["samples"][0]["bpm"] == 62 and third["total_available"] == 4
+
+
 @pytest.mark.asyncio
 async def test_every_tool_is_registered_with_a_valid_schema():
     tools = await server.list_tools()
@@ -550,10 +604,15 @@ async def test_compact_agent_evidence_and_guidance(fixed_agent_day, monkeypatch)
 
     monkeypatch.setattr(server, "agent_mode", True)
     monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
-    hints = server.app.create_initialization_options().instructions
+    hints = server._server_instructions(agent=True)
     for keyword in ("metrics=['sleep']", "query_metric_series", "get_personal_insights", "get_data_coverage",
-                    "get_anomalies", "stale", "sync_recent"):
+                    "get_anomalies", "stale", "timezone", "data_through", "change_pct_suppressed"):
         assert keyword in hints
+    assert "sync_recent" not in hints and "sync_data" not in hints and "get_annual_report" not in hints
+    assert "sync_recent" in server._server_instructions(agent=True, allow_recent_sync=True)
+    assert "sync_recent" not in server._server_instructions(agent=True, allow_recent_sync=True, demo=True)
+    full = server.app.create_initialization_options().instructions
+    assert "sync_data" in full and "sync_recent" not in full
     bad = await call("get_health_context", {"start_date": "2024-02-02", "end_date": "2024-02-01"})
     assert bad["error_code"] == "invalid_argument" and "日期顺序" in bad["error"]
     params = SimpleNamespace(name="get_health_context", arguments={"metrics": ["steps"], "days": 7})
@@ -563,6 +622,33 @@ async def test_compact_agent_evidence_and_guidance(fixed_agent_day, monkeypatch)
     for key in ("data_through", "quality", "baseline_mean", "change_pct"):
         assert f"{key}={item[key]}" in text
     assert "覆盖" in text and item["stale"] is False
+
+
+async def test_agent_empty_open_day_does_not_claim_a_sync_failure(demo_server, monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(server, "agent_mode", True)
+    monkeypatch.setattr(server, "query_service", AnalyticsService(demo_server, "empty"))
+    monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
+    params = SimpleNamespace(name="get_health_context", arguments={"metrics": ["sleep"], "days": 1, "compare": "none"})
+    reply = await server._on_call_tool(None, params)
+    assert not reply.is_error
+    item = reply.structured_content["data"]["metrics"]["sleep"]
+    assert item["value"] is None and item["data_through"] is None
+    text = reply.content[0].text
+    assert "进行中" in text and "核对同步" in text and "数据非最新" not in text
+
+
+def test_agent_does_not_mistake_missing_calories_for_no_workout():
+    from mi_fitness_mcp.services.query_service import local_today_str, workout_evidence
+
+    day = local_today_str()
+    ev = workout_evidence(day, day, "kcal", set(), {day}, set(), total=1, measured=0, grace_synced=True)
+    assert ev["source"] == "field_missing" and ev["freshness"] == "unknown"
+    data = {"metrics": {"workout_kcal": None}, "evidence": {"workout_kcal": ev}}
+    text = server._agent_text("get_period_report", {"data_mode": "demo", "data": data})
+    assert "运动未记录热量" in text and "0/1 次" in text
+    assert "区间无记录" not in text and "数据非最新" not in text
 
 
 async def test_sync_recent_opt_in_window_and_persistent_limit(demo_server, monkeypatch):
@@ -991,10 +1077,18 @@ async def test_agent_sleep_audit_text_matches_filtered_data(fixed_agent_day, mon
 
     monkeypatch.setattr(server, "agent_mode", True)
     monkeypatch.delenv("MI_FITNESS_MCP_TEXT", raising=False)
-    args = {"days": 30, "metrics": ["sleep"], "detail": "full", "include_baseline": False}
+    prompt = await server._on_get_prompt(None, SimpleNamespace(name="sleep_audit", arguments={"days": "7"}))
+    instructions = prompt.messages[0].content.text
+    assert 'days=7' in instructions and 'metrics=["sleep"]' in instructions and 'compare="none"' in instructions
+    assert "stress" not in instructions and "workouts" not in instructions
+    args = {"days": 7, "metrics": ["sleep"], "detail": "full", "include_baseline": False,
+            "compare": "none", "sleep_scope": "main"}
     params = SimpleNamespace(name="get_health_context", arguments=args)
     reply = await server._on_call_tool(None, params)
-    sleep = reply.structured_content["data"]["sleep"]
+    data = reply.structured_content["data"]
+    assert set(data["metrics"]) == {"sleep"}
+    assert not {"associations", "baseline_period", "previous_period"}.intersection(data)
+    sleep = data["sleep"]
     text = reply.content[0].text
     assert sleep["avg_bedtime"] in text and sleep["avg_wake_time"] in text
     assert f'不足 6 小时 {sleep["short_nights_under_6h"]}/{sleep["nights"]} 晚' in text
