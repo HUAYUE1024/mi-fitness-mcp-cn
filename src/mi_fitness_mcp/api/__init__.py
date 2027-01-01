@@ -145,10 +145,11 @@ def _static_version_and_sig() -> str:
     ):
         return _INSTALLED_STATIC_VERSION
     static_dir = WEB_ASSETS_DIR / "static"
-    commit = build_commit() or __version__
-    if not static_dir.is_dir():
-        return hashlib.sha256(f"{__version__}:{commit}:{_annual_renderer_digest()}".encode()).hexdigest()[:12]
     with _STATIC_VERSION_LOCK:
+        # Concurrent cold requests must not each launch Git before the first cache fill.
+        commit = build_commit() or __version__
+        if not static_dir.is_dir():
+            return hashlib.sha256(f"{__version__}:{commit}:{_annual_renderer_digest()}".encode()).hexdigest()[:12]
         for _attempt in range(3):
             static_entries = _scan_static_entries(static_dir)
             extra_entries = _extra_version_entries()

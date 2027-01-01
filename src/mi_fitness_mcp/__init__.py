@@ -20,8 +20,10 @@ def build_commit() -> str:
     import subprocess
 
     def git(*args):
+        # Git must not inherit the pipe a Windows host is reading for stdio commands.
         return subprocess.check_output(
-            ["git", "--no-optional-locks", *args], cwd=root, stderr=subprocess.DEVNULL, timeout=3,
+            ["git", "--no-optional-locks", *args], cwd=root,
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=3,
         ).strip()
 
     try:

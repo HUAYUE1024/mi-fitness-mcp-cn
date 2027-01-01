@@ -1824,6 +1824,32 @@ def test_stored_api_key_is_not_a_bearer_and_revocation_still_works(client):
     assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 401
 
 
+def test_concurrent_asset_revision_does_not_inherit_host_stdin(tmp_path, monkeypatch):
+    import subprocess
+    from concurrent.futures import ThreadPoolExecutor
+    from functools import cache
+
+    import mi_fitness_mcp
+    from mi_fitness_mcp import api
+
+    (tmp_path / ".git").mkdir()
+    monkeypatch.setattr(mi_fitness_mcp, "__file__", str(tmp_path / "src/mi_fitness_mcp/__init__.py"))
+    monkeypatch.setattr(api, "build_commit", cache(mi_fitness_mcp.build_commit.__wrapped__))
+    monkeypatch.setattr(api, "WEB_ASSETS_DIR", tmp_path)
+    calls = []
+
+    def git(cmd, **kwargs):
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        calls.append(cmd[2])
+        return b"abc123" if cmd[2] == "rev-parse" else b""
+
+    monkeypatch.setattr(subprocess, "check_output", git)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        versions = list(pool.map(lambda _: api._static_version_and_sig(), range(8)))
+    assert len(set(versions)) == 1
+    assert calls == ["rev-parse", "status"]
+
+
 def test_weekly_brief_can_request_previous_evidence_without_charts(client):
     params = {"start_date": "2025-06-02", "end_date": "2025-06-08", "metrics": "sleep"}
 
