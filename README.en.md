@@ -237,6 +237,13 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # Privacy-safe read-only sl
 | **Full MCP** `serve` | **26** tools (incl. `query_activity_samples`, `get_annual_report` HTML export, raw records, gaps & sync) + **5** prompts | Querying intraday activity details, generating annual HTML via AI, or authorizing full queries/sync (do not mount alongside `--agent`) |
 | **Cloud Agents** (Dot / Muse / Grok Bot) | `mi-fitness-mcp brief` or Web **Insights → 给 Agent** | Reviewing and pasting curated summaries into cloud-hosted chats (`127.0.0.1:8321` is not a remote MCP endpoint) |
 
+### Personal agent instructions (unreleased, on main)
+
+- **Local MCP:** restart the server and reconnect the client. The initialization `instructions` match read-only, opt-in recent sync, full or demo mode. Hosts decide whether to use them. They neither change global client settings nor grant permissions.
+- **Chat-only clients (Dot, Muse, Grok Bot):** in **Insights → 给 Agent**, choose **系统提示词** and click **复制提示词**. Paste the data-free instructions into your agent's custom instructions or at the start of a chat. Switch back to text or JSON and separately review and share only the metrics you select.
+
+Try “How many nights have sleep records in the last seven days? Are there enough stage records to discuss deep sleep?” The `sleep_audit` prompt requests only sleep, through yesterday. If today's date differs from your phone, check the report's `timezone`. Set the MCP process's `MI_FITNESS_TIMEZONE` to your IANA zone and restart if necessary. Generation time is not the last measurement date.
+
 ### MCP Configuration
 
 Merge into your client's `mcpServers` (see [mcp-server-config.example.json](mcp-server-config.example.json) and [mcp-server-config.local.example.json](mcp-server-config.local.example.json); GUI hosts without shell `PATH` can invoke `uvx` with `["mi-fitness-mcp", "serve", "--agent"]`):

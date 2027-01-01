@@ -263,6 +263,13 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 | **完整模式** `serve` | **26** 工具（含 `query_activity_samples` 日内明细、`get_annual_report` 离线导出、原始明细、个人纪录与云同步）+ **5** 提示词 | 需要查询分钟/30分钟活动明细、导出年度报告 HTML 或由 AI 触发同步（勿与 `--agent` 同时挂载） |
 | **云端 Agent**（Dot / Muse / Grok Bot） | `mi-fitness-mcp brief` 或网页「洞察 → 给 Agent」 | 手机或网页端粘贴审阅后的精简文本 / JSON 摘要 |
 
+### 给个人 Agent 设置提示词（当前 main，尚未发版）
+
+- **本机 MCP**：重启服务并让客户端重新连接。握手的 `instructions` 会根据只读、允许近期同步、完整或演示模式给出不同指引。客户端是否采纳取决于宿主；这不会更改客户端的全局设置或授予权限。
+- **Dot / Muse / Grok Bot 等纯聊天入口**：打开「洞察 → 给 Agent」，把格式选成「系统提示词」，点「复制提示词」，粘贴到自定义指令或对话开头。提示词不含数据。切回「对话摘要」或 JSON，勾选需要的指标，检查预览后再单独分享。
+
+试问：“最近 7 天睡得怎么样？有几晚有记录？分期够不够判断深睡？”只查睡眠可用 `sleep_audit`（默认截至昨天）。需要对比时再问“与上期相比，可比的日期有哪些？”如果今天的日期与手机不同，先核对响应的 `timezone`；可为 MCP 进程显式设置 `MI_FITNESS_TIMEZONE=Asia/Shanghai` 后重启。生成时间不等于最后一条记录的日期。
+
 ### 快速配置本机 MCP
 
 在客户端的 `mcpServers` 中任选一种配置（演示配置见 [mcp-server-config.example.json](mcp-server-config.example.json)，真实只读配置见 [mcp-server-config.local.example.json](mcp-server-config.local.example.json)；GUI 客户端若找不到命令，可将 `command` 改为 `uvx` 并配 `["mi-fitness-mcp", "serve", "--agent"]`）：
