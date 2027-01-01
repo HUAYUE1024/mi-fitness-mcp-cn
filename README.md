@@ -29,6 +29,8 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
+> **源码提示**：以下为已发布版本。当前未发布源码（1.1.7）使用 SQLite v14；从旧版切换前请先阅读下方「升级与回退」说明并完整备份。
+
 > **最新正式版 [`v1.1.6`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6)**（SQLite v13）：深度稳定性与全栈性能优化版——修复跨日期双流同日碰撞字段覆盖、统一同日/跨日不同时区偏移排位并将全零卡路里值保护与日期排位解耦，同时恢复年报 HTML 异步单飞缓存合并；合并年报生命体征扫描使年报 SQL 查询减少 **68%**，精简 MCP 工具定义体积 **21%+** 并支持 SQLite 协作式取消，加速单偏移日内活动覆盖索引流式导出（**1.32×**），补齐零作用域 Key 前置拦截、REST 查询超时保护、CLI 默认只读与 Web 低带宽/无障碍细节修复（SQLite v13、零迁移、零新增依赖）。从 `v1.0.5–1.0.26` 升级自动原子迁移至 v13（建议升级前停服备份）。支持中国大陆（`cn`）及海外全区域（`de` / `i2` / `ru` / `sg` / `us`）。
 
 <p align="center">
@@ -145,20 +147,24 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 在「洞察」页顶部可直接预览或导出**年度健康报告**；下方区间报告支持步数、运动时长、心率与睡眠四图切换、上期虚线对照、触屏/键盘逐日滑动、一键打印 PDF，以及「给 Agent」精选摘要复制（支持对话摘要与 `mi-fitness.brief.v1` JSON 两种格式）。
 
 <details>
-<summary><strong>展开：统计口径、智能补缺、SQLite v13 离线维护与升级指南</strong></summary>
+<summary><strong>展开：统计口径、智能补缺、SQLite v14 离线维护与升级指南</strong></summary>
 
 - **展示与可比变化分离**：曲线保留今天实时读数，但同比/环比变化仅使用两期对齐的已结束日（运动另排除上传宽限期），缺测不补零，明确记录的 `0` 步与 `0` 千卡完整保留。
-- **日内步数与热量明细（[#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17)）**：同步 `daily_activity` 时自动按 30 分钟桶对手机/手环多源 `sid` 去重并持久化分钟级记录到 `activity_samples` 表（`SUM` 与 `daily_activity` 严格一致，零额外云端请求）；支持 `GET /api/activity-samples?granularity=30m|hour|minute`、MCP `query_activity_samples` 与 `export --type activity_samples`。
+- **日内步数与热量明细（[#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17)）**：同步 `daily_activity` 时自动按 30 分钟桶对手机/手环多源 `sid` 去重并持久化分钟级记录到 `activity_samples` 表（同批观测按字段汇总，不增加云端请求）；支持 `GET /api/activity-samples?granularity=30m|hour|minute`、MCP `query_activity_samples` 与 `export --type activity_samples`。
+- **有日报，没分钟数据？** 旧库升级不会生成历史分钟记录。用 `get_data_coverage` 同查 `daily_activity` 和 `activity_samples`，并指定起止日。只有日报的日期不再算作明细已同步；如需补拉，请确认备份后执行 `mi-fitness-mcp sync --type daily_activity --start-date YYYY-MM-DD --end-date YYYY-MM-DD`。智能补缺只查整日缺口；云端是否仍保存明细取决于上游。
+- **运动趋势**：只有部分休息日得到同步确认时，不将整周或整月显示为零。完整空区间和实际记录的零值仍可见。
 - **睡眠双口径**：主睡眠按醒来日用于作息规律与夜间分析；全天总睡眠汇总主睡眠、小睡及未知分类片段并跨设备去重；周/月睡眠趋势默认按有效日等权均值（需合计请选「合计」或传 `aggregation="sum"`）。分期仅统计实际有分期的记录，不把缺失分期伪造成 0 分钟深睡。
 - **静息心率与运动热量**：静息心率只采用实测 `sample_type=resting` 且按有效日等权；运动热量附带 `field_coverage` 记录率，不把缺失热量当作 0 千卡。
 - **智能补缺**：在「洞察 → 数据缺口」或 `POST /api/sync` 传 `gaps_only: true`（限 1–90 天核心 5 类）仅拉取整日无记录区间，不移动常规增量游标。
-- **离线数据库维护**（支持 v7–v13，不复制凭据或 Key，不自动覆盖原库）：
+- **离线数据库维护**（支持 v7–v14，不复制凭据或 Key，不自动覆盖原库）：
   ```bash
   mi-fitness-mcp database check   --source health.db
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **升级与回退（SQLite v12 → v13 / v11 → v13）**：升级前请停服并保存包含未合并 WAL、配置与凭据库的完整快照。`v13` 新增 `activity_samples` 表与睡眠/限流索引，不修改已有健康记录与游标；从 `1.0.4.5` 及更早（`≤v11`）跨级升级时，既有未吊销 Key 默认迁为只读 `["read"]`。旧版（`≤v12`）程序会拒绝打开 v13，降级须恢复升级前完整快照。
+- **升级与回退：当前源码使用 SQLite v14（未发布）**：先停掉旧服务及 Agent，备份完整数据库（含未合并的 WAL）、配置和凭据库，并预留重建两张活动表及索引的空间。上面的健康数据备份不包含凭据，不能代替原版本完整快照。先运行 `mi-fitness-mcp doctor --offline` 核对路径与版本；首次用新版可写方式打开时，SQLite 在同一事务内离线迁移。再核对版本、重启只读 Agent。只读查询和 doctor 不升级。旧程序拒绝 v14，降级需恢复升级前快照。从 ≤v11 升级的既有 Key 默认迁为只读。
+- **缺测与实测 0**：旧库的活动距离和活动热量 0 可能是默认值，升级时在日表和分钟表中按未知（`NULL`）处理，保留行、正值、步数记录标志与游标。不自动联网补算。新版按设备实际字段判断，明确上报 0 仍是 0；只累计有值记录，全缺返回空，不能据此推断下降。旧的混合来源没有独立热量设备标识，不猜测其归属。
+- **同步与查询**：上次成功后若重刷失败，保留原数据，但未解决的失败日不再证明“无运动”；覆盖率返回 `partial` 和 `failed_days`，成功重试后恢复。主睡眠与全天占比都不分配冲突分钟。普通 MCP 与 `--agent` 均拒绝未声明参数（`invalid_argument`），请使用 `start_date` / `end_date`。
 
 </details>
 
@@ -306,7 +312,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 | `get_anomalies` | 1–31 天相对个人基线的显著偏离筛选（非临床标准：步数降 ≥40%、主睡眠 ±20% 且 ≥45m、静息心率升 ≥8% 或 ≥5 bpm、血氧降 ≥2 百分点、压力升 ≥10 分、体重 ±2%，需 2 天同向或 1.5 倍大幅偏离） |
 
 - **5 个内置提示词**（完整模式与 `--agent` 均可用）：`morning_brief`、`weekly_review`、`sleep_audit`、`training_load_check`、`annual_review`（`--agent` 下 `annual_review` 自动限定为只读 `get_period_report` + 按月 `query_metric_series`）。
-- **文本兼容与只读保护**：`--agent` 默认返回精简中文文本 + 完整 `structuredContent`（旧宿主仅解析 JSON 文本时可设 `"env": {"MI_FITNESS_MCP_TEXT": "json"}`）；首次查询以 SQLite `mode=ro` 打开已就绪的 v13，缺库或版本不符返回 `not_configured`，绝不建库或静默迁移。
+- **文本兼容与只读保护**：`--agent` 默认返回精简中文文本 + 完整 `structuredContent`（旧宿主仅解析 JSON 文本时可设 `"env": {"MI_FITNESS_MCP_TEXT": "json"}`）；首次查询以 SQLite `mode=ro` 打开已就绪的 v14，缺库或版本不符返回 `not_configured`，绝不建库或静默迁移。
 - **可选 `sync_recent`**：启用 `--allow-recent-sync` 后仅同步含今天 1–7 天，成功后跨进程冷却 1 小时，失败冷却 60 秒（遵守上游 `Retry-After`，持久化上限 30 天并标注 `retry_after_truncated`）。
 
 </details>

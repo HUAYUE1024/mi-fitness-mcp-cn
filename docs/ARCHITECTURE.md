@@ -40,7 +40,7 @@ src/mi_fitness_mcp/
 │   └── export.py        # Shared streaming CSV/JSON serializers (CLI + REST)
 ├── storage/
 │   ├── schema.py        # Declarative 9-table specs (incl. intraday activity_samples), covering indexes, compiled encoders
-│   ├── migrations.py    # Atomic schema creation and upgrades through v13 (activity_samples + sleep start_at index + scoped api_keys)
+│   ├── migrations.py    # Atomic schema creation and upgrades through v14 (nullable activity metrics + per-stream provenance)
 │   ├── queries.py       # Projected reads, streaming snapshots, skip-scan day queries, 30m/hour intraday bucketing
 │   └── __init__.py      # Thread-local WAL SQLite, multi-row upserts, atomic chunk & activity bundle writes
 └── web_assets/

@@ -29,6 +29,8 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+> **Source checkout**: This unreleased tree (1.1.7) uses SQLite v14. The release below uses v13. Read the upgrade notes and take a full backup before switching.
+
 > **Latest release [`v1.1.6`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6)** (SQLite v13): Deep stability & full-stack performance release — preserves per-minute step/calorie fields during cross-day dual-stream merges, unifies same-day & cross-day timezone offset placement ranking, decouples zero-calorie value protection from placement updates, and restores async singleflight coalescing for annual report HTML; cuts annual report SQL queries by **68%**, trims MCP `tools/list` schema payloads by **21%+** with cooperative SQLite query cancellation, accelerates uniform-offset intraday activity CSV/JSON exports (**1.32×** covering-index scan), and hardens zero-scope key rejection, REST query deadlines (`504`), read-only CLI defaults, and web accessibility/bandwidth. Stays on SQLite v13 with zero migration from `v1.1.0–1.1.5` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
 
 <p align="center">
@@ -129,19 +131,23 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 | Interactive OpenAPI Docs | `http://127.0.0.1:8321/docs` |
 
 <details>
-<summary><strong>Expand: Metric semantics, intraday activity, smart gap-fill, SQLite v13 maintenance & upgrade notes</strong></summary>
+<summary><strong>Expand: Metric semantics, intraday activity, smart gap-fill, SQLite v14 maintenance & upgrade notes</strong></summary>
 
 - **Display vs. comparable changes**: Charts retain today's live readings, while period-over-period `%` deltas compare aligned closed days only (workouts also exclude upload grace days). Gaps stay blank; recorded zeros remain `0`.
-- **Intraday steps & calories ([#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17))**: Syncing `daily_activity` deduplicates multi-device (`sid`) records per 30-minute bucket and stores minute-level rows in `activity_samples` (`SUM` matches `daily_activity`, zero extra cloud requests). Query via `GET /api/activity-samples?granularity=30m|hour|minute`, MCP `query_activity_samples`, or stream via `export --type activity_samples`.
+- **Intraday steps & calories ([#17](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/issues/17))**: Syncing `daily_activity` deduplicates multi-device (`sid`) records per 30-minute bucket and stores minute-level rows in `activity_samples` (per-field aggregation, no extra cloud requests). Query via `GET /api/activity-samples?granularity=30m|hour|minute`, MCP `query_activity_samples`, or stream via `export --type activity_samples`.
+- **Daily history but no minute records?** Upgrading cannot reconstruct samples. Compare `daily_activity` and `activity_samples` in `get_data_coverage` with explicit dates. A daily-only record no longer proves intraday coverage. After backing up, opt in to a targeted refresh with `mi-fitness-mcp sync --type daily_activity --start-date YYYY-MM-DD --end-date YYYY-MM-DD`. Gap-fill only checks whole missing days; cloud retention varies.
+- **Workout charts**: A few confirmed rest days cannot prove a zero for an entire week or month. Fully confirmed empty intervals and measured zeros remain visible.
 - **Dual sleep scope & weighting**: Main sleep anchors bedtime/wake analysis by wake date; all-day total sleep merges main sleep, naps, and unknown segments with cross-device deduplication. Weekly/monthly sleep trends default to equal-day averages (`aggregation="sum"` for totals). Resting HR uses measured resting samples only (equal-day weighted).
 - **Smart gap-fill (`gaps_only: true`)**: Preview missing days in Insights or call `POST /api/sync` with `gaps_only: true` (1–90 days across core 5 types) to backfill only whole missing days without moving incremental cursors.
-- **Offline database tools** (supports schema `v7–v13`; copies health rows and cursors without API keys or credentials):
+- **Offline database tools** (supports schema `v7–v14`; copies health rows and cursors without API keys or credentials):
   ```bash
   mi-fitness-mcp database check   --source health.db
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **Upgrading to SQLite `v13` (`v12 → v13` or `≤v11 → v13`)**: Stop all readers/writers and take a full pre-upgrade snapshot (SQLite DB + uncheckpointed WAL + config + secret vault). Upgrading to `v13` adds the `activity_samples` table and sleep/cooldown indexes without altering existing health rows or cursors (upgrading from `≤v11` also migrates legacy keys to read-only `["read"]`). Older `≤v12` binaries refuse to open `v13`; rollback requires restoring the pre-upgrade snapshot.
+- **Unreleased SQLite v14 upgrade**: Stop old clients, take a full snapshot (DB, uncheckpointed WAL, config, secret vault) and allow space to rebuild both activity tables and their indexes. A health-only backup is not a rollback image. Check the path with `mi-fitness-mcp doctor --offline`. The first writable open migrates atomically offline. Check the version again before restarting read-only agents. Neither doctor nor read-only queries migrate. Older versions reject v14; restore the original snapshot to downgrade. Legacy keys from ≤v11 still migrate to read-only.
+- **Activity evidence**: Legacy zero distances and active calories could be defaults. Migration treats them as unknown (SQL NULL) in daily and minute rows, retaining positive values, step provenance, rows and cursors. No network backfill. New explicit zeros count; absent fields do not. Only measured values contribute; no values means no total or percentage change. No calorie device identity is inferred for old mixed-source rows.
+- **Sync and queries**: A failed refresh keeps prior records but suspends proof of empty workout days until a successful retry. Coverage reports `partial` with `failed_days`. Both sleep stage distributions exclude conflicting minutes. Full and agent MCP modes reject undeclared arguments (`invalid_argument`); use `start_date` / `end_date`.
 
 </details>
 
@@ -269,7 +275,7 @@ For full mode (26 tools incl. `query_activity_samples` and `get_annual_report`),
 | `get_anomalies` | 1–31 day deviations vs. prior 30-day baseline (non-clinical: steps −40%, main sleep ±20% & ≥45m, resting HR +8% or +5 bpm, SpO₂ −2pp, stress +10, weight ±2%) |
 
 - **5 built-in MCP Prompts** (exposed in both full and `--agent` modes): `morning_brief`, `weekly_review`, `sleep_audit`, `training_load_check`, and `annual_review` (in `--agent`, `annual_review` uses `get_period_report` + monthly `query_metric_series`).
-- **Read-only guard & JSON compatibility**: `--agent` opens prepared `v13` databases with `mode=ro` and returns `not_configured` if missing or incompatible (never creates or migrates DBs). Set `MI_FITNESS_MCP_TEXT=json` for legacy hosts that parse only text JSON rather than `structuredContent`.
+- **Read-only guard & JSON compatibility**: `--agent` opens prepared `v14` databases with `mode=ro` and returns `not_configured` if missing or incompatible (never creates or migrates DBs). Set `MI_FITNESS_MCP_TEXT=json` for legacy hosts that parse only text JSON rather than `structuredContent`.
 - **Optional `sync_recent`**: `--allow-recent-sync` syncs 1–7 days including today with cross-process cooldowns persisted in SQLite (1h after success, 60s after failure, honoring upstream `Retry-After` up to a 30-day cap with `retry_after_truncated`).
 
 </details>
