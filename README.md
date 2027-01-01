@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.7"><img src="https://img.shields.io/badge/release-v1.1.7-d4a664.svg" alt="Release v1.1.7"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.8"><img src="https://img.shields.io/badge/release-v1.1.8-d4a664.svg" alt="Release v1.1.8"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,9 +29,9 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-> **最新正式版 [`v1.1.7`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.7)**：区分实测 0 与缺测，修复历史分钟覆盖误判，统一报告与图表的读取快照，减少长区间重复查询。扫码登录现可识别中国大陆 `c3` 票据。
+> **最新正式版 [`v1.1.8`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.8)**：修复周/月运动时长因热量缺测而消失、周摘要对比预览失败的问题。个人 Agent 减少重复读取，可单独复制不含健康数据的提示词。
 
-> **升级前请备份**：首次可写打开会离线迁移到 SQLite v14。请先停止旧服务和 Agent，完整备份数据库（含 WAL）、配置及凭据库。旧版无法直接打开 v14。
+> **升级前请备份**：从 1.1.7 升级沿用 SQLite v14，无需再次迁库。更早的库在首次可写打开时离线迁移。请先停止旧服务和 Agent，完整备份数据库（含 WAL）、配置及凭据库。不支持 v14 的旧程序无法直接打开升级后的库。
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 年度报告与本地 Web 仪表盘动态预览" width="820">
@@ -45,10 +45,10 @@
 
 ```bash
 # 1. 打开 2026 合成示例「年度健康报告」（零外链、约 79 KB 单文件网页；省略 --year 则演示当年）
-uvx --from "mi-fitness-mcp==1.1.7" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.8" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. 启动单端口本地 Web 仪表盘（http://127.0.0.1:8321）
-uvx --from "mi-fitness-mcp[all]==1.1.7" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.8" mi-fitness-mcp dashboard --demo
 
 # 3. Docker 一行体验（需先在当前终端设置 MI_FITNESS_API_KEY，并在接入页填入同一密钥）
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -162,7 +162,7 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **升级与回退：SQLite v14**：先停掉旧服务及 Agent，备份完整数据库（含未合并的 WAL）、配置和凭据库，并预留重建两张活动表及索引的空间。上面的健康数据备份不包含凭据，不能代替原版本完整快照。先运行 `mi-fitness-mcp doctor --offline` 核对路径与版本；首次用新版可写方式打开时，SQLite 在同一事务内离线迁移。再核对版本、重启只读 Agent。只读查询和 doctor 不升级。旧程序拒绝 v14，降级需恢复升级前快照。从 ≤v11 升级的既有 Key 默认迁为只读。
+- **升级与回退：SQLite v14**：先停掉旧服务及 Agent，备份完整数据库（含未合并的 WAL）、配置和凭据库，并预留重建两张活动表及索引的空间。上面的健康数据备份不包含凭据，不能代替原版本完整快照。先运行 `mi-fitness-mcp doctor --offline` 核对路径与版本；首次用新版可写方式打开时，SQLite 在同一事务内离线迁移。再核对版本、重启只读 Agent。只读查询和 doctor 不升级。回退到不支持 v14 的版本时需恢复升级前快照。从 ≤v11 升级的既有 Key 默认迁为只读。
 - **缺测与实测 0**：旧库的活动距离和活动热量 0 可能是默认值，升级时在日表和分钟表中按未知（`NULL`）处理，保留行、正值、步数记录标志与游标。不自动联网补算。新版按设备实际字段判断，明确上报 0 仍是 0；只累计有值记录，全缺返回空，不能据此推断下降。旧的混合来源没有独立热量设备标识，不猜测其归属。
 - **同步与查询**：上次成功后若重刷失败，保留原数据，但未解决的失败日不再证明“无运动”；覆盖率返回 `partial` 和 `failed_days`，成功重试后恢复。主睡眠与全天占比都不分配冲突分钟。普通 MCP 与 `--agent` 均拒绝未声明参数（`invalid_argument`），请使用 `start_date` / `end_date`。
 
@@ -176,7 +176,7 @@ mi-fitness-mcp dashboard       # 启动 http://127.0.0.1:8321 并自动打开浏
 
 ```bash
 # 方式 A：uv tool 全局安装（推荐）
-uv tool install --force "mi-fitness-mcp[all]==1.1.7"
+uv tool install --force "mi-fitness-mcp[all]==1.1.8"
 
 # 方式 B：pip 安装
 pip install -U "mi-fitness-mcp[all]"
@@ -263,7 +263,7 @@ mi-fitness-mcp doctor --diagnose sleep --days 14     # 睡眠专项只读脱敏�
 | **完整模式** `serve` | **26** 工具（含 `query_activity_samples` 日内明细、`get_annual_report` 离线导出、原始明细、个人纪录与云同步）+ **5** 提示词 | 需要查询分钟/30分钟活动明细、导出年度报告 HTML 或由 AI 触发同步（勿与 `--agent` 同时挂载） |
 | **云端 Agent**（Dot / Muse / Grok Bot） | `mi-fitness-mcp brief` 或网页「洞察 → 给 Agent」 | 手机或网页端粘贴审阅后的精简文本 / JSON 摘要 |
 
-### 给个人 Agent 设置提示词（当前 main，尚未发版）
+### 给个人 Agent 设置提示词
 
 - **本机 MCP**：重启服务并让客户端重新连接。握手的 `instructions` 会根据只读、允许近期同步、完整或演示模式给出不同指引。客户端是否采纳取决于宿主；这不会更改客户端的全局设置或授予权限。
 - **Dot / Muse / Grok Bot 等纯聊天入口**：打开「洞察 → 给 Agent」，把格式选成「系统提示词」，点「复制提示词」，粘贴到自定义指令或对话开头。提示词不含数据。切回「对话摘要」或 JSON，勾选需要的指标，检查预览后再单独分享。
