@@ -15,7 +15,7 @@
   <a href="https://pypi.org/project/mi-fitness-mcp/"><img src="https://img.shields.io/badge/PyPI-mi--fitness--mcp-blue.svg" alt="PyPI"></a>
   <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/pkgs/container/mi-fitness-mcp-cn"><img src="https://img.shields.io/badge/Docker-GHCR-2496ED.svg" alt="Docker"></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.11%2B-blue.svg" alt="Python 3.11+"></a>
-  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6"><img src="https://img.shields.io/badge/release-v1.1.6-d4a664.svg" alt="Release v1.1.6"></a>
+  <a href="https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.7"><img src="https://img.shields.io/badge/release-v1.1.7-d4a664.svg" alt="Release v1.1.7"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green.svg" alt="MIT License"></a>
 </p>
 
@@ -29,9 +29,9 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Source checkout**: This unreleased tree (1.1.7) uses SQLite v14. The release below uses v13. Read the upgrade notes and take a full backup before switching.
+> **Latest release [`v1.1.7`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.7)** distinguishes measured zeros from missing data, corrects historical intraday coverage, and reuses one database snapshot for reports and charts. Long-range queries do less work. QR login now recognizes mainland China’s `c3` tickets.
 
-> **Latest release [`v1.1.6`](https://github.com/HUAYUE1024/mi-fitness-mcp-cn/releases/tag/v1.1.6)** (SQLite v13): Deep stability & full-stack performance release — preserves per-minute step/calorie fields during cross-day dual-stream merges, unifies same-day & cross-day timezone offset placement ranking, decouples zero-calorie value protection from placement updates, and restores async singleflight coalescing for annual report HTML; cuts annual report SQL queries by **68%**, trims MCP `tools/list` schema payloads by **21%+** with cooperative SQLite query cancellation, accelerates uniform-offset intraday activity CSV/JSON exports (**1.32×** covering-index scan), and hardens zero-scope key rejection, REST query deadlines (`504`), read-only CLI defaults, and web accessibility/bandwidth. Stays on SQLite v13 with zero migration from `v1.1.0–1.1.5` and zero new dependencies. Supports China (`cn`) and global regions (`de`, `i2`, `ru`, `sg`, `us`).
+> **Back up before upgrading**: The first writable open migrates to SQLite v14 offline. Stop older services and agents and back up the database (including its WAL), configuration, and secret vault. Older versions cannot open v14.
 
 <p align="center">
   <img src="docs/images/demo.gif" alt="Mi Fitness MCP v1.0.26 Annual Report & Local Web Dashboard Demo" width="820">
@@ -45,10 +45,10 @@ First-time package or image installation needs network access; every demo below 
 
 ```bash
 # 1. Open the 2026 synthetic Annual Health Report (~79 KB standalone zero-network HTML; omit --year for current year)
-uvx --from "mi-fitness-mcp==1.1.6" mi-fitness-mcp annual --demo --year 2026 --open
+uvx --from "mi-fitness-mcp==1.1.7" mi-fitness-mcp annual --demo --year 2026 --open
 
 # 2. Launch the single-port local web dashboard (http://127.0.0.1:8321)
-uvx --from "mi-fitness-mcp[all]==1.1.6" mi-fitness-mcp dashboard --demo
+uvx --from "mi-fitness-mcp[all]==1.1.7" mi-fitness-mcp dashboard --demo
 
 # 3. One-line Docker demo (set MI_FITNESS_API_KEY first and enter the same key on the Access page)
 docker run --rm -p 127.0.0.1:8321:8321 -e MI_FITNESS_API_KEY -e MI_FITNESS_DEMO=1 ghcr.io/huayue1024/mi-fitness-mcp-cn:latest
@@ -145,7 +145,7 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
   mi-fitness-mcp database backup  --source health.db --output backup.db
   mi-fitness-mcp database restore --source backup.db --output restored.db
   ```
-- **Unreleased SQLite v14 upgrade**: Stop old clients, take a full snapshot (DB, uncheckpointed WAL, config, secret vault) and allow space to rebuild both activity tables and their indexes. A health-only backup is not a rollback image. Check the path with `mi-fitness-mcp doctor --offline`. The first writable open migrates atomically offline. Check the version again before restarting read-only agents. Neither doctor nor read-only queries migrate. Older versions reject v14; restore the original snapshot to downgrade. Legacy keys from ≤v11 still migrate to read-only.
+- **SQLite v14 upgrade**: Stop old clients, take a full snapshot (DB, uncheckpointed WAL, config, secret vault) and allow space to rebuild both activity tables and their indexes. A health-only backup is not a rollback image. Check the path with `mi-fitness-mcp doctor --offline`. The first writable open migrates atomically offline. Check the version again before restarting read-only agents. Neither doctor nor read-only queries migrate. Older versions reject v14; restore the original snapshot to downgrade. Legacy keys from ≤v11 still migrate to read-only.
 - **Activity evidence**: Legacy zero distances and active calories could be defaults. Migration treats them as unknown (SQL NULL) in daily and minute rows, retaining positive values, step provenance, rows and cursors. No network backfill. New explicit zeros count; absent fields do not. Only measured values contribute; no values means no total or percentage change. No calorie device identity is inferred for old mixed-source rows.
 - **Sync and queries**: A failed refresh keeps prior records but suspends proof of empty workout days until a successful retry. Coverage reports `partial` with `failed_days`. Both sleep stage distributions exclude conflicting minutes. Full and agent MCP modes reject undeclared arguments (`invalid_argument`); use `start_date` / `end_date`.
 
@@ -159,7 +159,7 @@ mi-fitness-mcp dashboard       # Starts http://127.0.0.1:8321 and opens your bro
 
 ```bash
 # Recommended: uv tool global install
-uv tool install --force "mi-fitness-mcp[all]==1.1.6"
+uv tool install --force "mi-fitness-mcp[all]==1.1.7"
 
 # Or pip
 pip install -U "mi-fitness-mcp[all]"
