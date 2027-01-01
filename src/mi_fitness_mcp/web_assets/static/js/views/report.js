@@ -212,7 +212,9 @@ function briefReading(m, unit) {
   if (m.future_days) fields.push(`未来 ${m.future_days} 天不计`);
   if (m.grace_days) fields.push(`补传期 ${m.grace_days} 天`);
   if (m.data_through) fields.push(`截至 ${m.data_through}`);
-  if (m.stale) fields.push('数据非最新');
+  if (m.stale && m.source !== 'field_missing' && m.quality !== 'future') {
+    fields.push(m.data_through ? '数据非最新' : '区间无记录，可核对同步范围');
+  }
   if (m.overlap_uncertain_days) fields.push(`重叠或分期不确定 ${m.overlap_uncertain_days} 天`);
   if (m.field_coverage?.missing_records) {
     fields.push(`有值 ${m.field_coverage.observed_records}/${m.field_coverage.total_records} 次`);
@@ -244,6 +246,17 @@ export function briefText(brief) {
   return lines.join('\n');
 }
 
+export function briefPreview(format, brief) {
+  if (format === 'prompt') {
+    return '你是我的运动记录助手。只根据我主动提供的摘要回答，不假定能访问设备或云端。'
+      + '用我的语言先给一句结论，再列统计区间、时区、单位、有效天数和各项数据截至日。'
+      + '区分真实零值、缺测和今天尚未结束。没有记录不代表没有运动，旧记录不当作今天的数据。'
+      + '只引用摘要提供的可比区间和变化率；证据不足就说明缺什么，不自行估算。'
+      + '按需给一个可执行的下一步，不作诊断，不索要账号、密码或密钥。';
+  }
+  return format === 'json' ? JSON.stringify(brief, null, 2) : briefText(brief);
+}
+
 // Cache within one dialog and one selected scope; never request unchecked groups.
 export function weeklyBriefLoader(end, signal) {
   const reports = new Map();
@@ -251,7 +264,7 @@ export function weeklyBriefLoader(end, signal) {
     const metrics = [...new Set(keys.map(briefGroup))].sort().join(',');
     if (!reports.has(metrics)) {
       const pending = get('/api/report', {
-        start_date: addDays(end, -6), end_date: end, chart_metric: 'all', metrics,
+        start_date: addDays(end, -6), end_date: end, metrics,
       }, { signal }).then(res => {
         if (!res.ok) reports.delete(metrics);
         return res;
@@ -270,10 +283,10 @@ function previewBrief(r, metric) {
     <div class="brief-body">
       <div class="brief-head"><h2 class="card-title">给 Agent</h2>
         <select class="select" data-format aria-label="摘要格式">
-          <option value="text">对话摘要</option><option value="json">JSON</option>
+          <option value="text">对话摘要</option><option value="json">JSON</option><option value="prompt">系统提示词</option>
         </select>
       </div>
-      <p class="muted">只复制所选汇总，不含账号或明细。</p>
+      <p class="muted" data-brief-hint>只复制所选汇总，不含账号或明细。</p>
       <fieldset class="brief-fieldset"><legend>分享指标</legend>${choices.map(([key, title]) => html`
         <label class="check"><input data-brief type="checkbox" value="${key}" ${key === CHARTS[metric][0] ? raw('checked') : ''}> ${title}</label>`)}
       </fieldset>
@@ -296,23 +309,27 @@ function previewBrief(r, metric) {
   const preview = el.querySelector('textarea'), button = el.querySelector('[data-copy-brief]');
   const retryBtn = el.querySelector('[data-retry-brief]');
   const format = el.querySelector('[data-format]');
+  const hint = el.querySelector('[data-brief-hint]'), summaryHint = hint.textContent;
+  const fields = el.querySelector('fieldset'), comparison = el.querySelector('[data-compare]');
   const weekAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
   const loadWeekReport = weeklyBriefLoader(r.period.end_date, weekAbort?.signal);
-  let seq = 0, brief;
-  function render() {
-    if (!brief) return;
-    if (retryBtn) retryBtn.hidden = true;
-    preview.value = format.value === 'json' ? JSON.stringify(brief, null, 2) : briefText(brief);
+  let seq = 0;
+  function render(brief) {
+    preview.value = briefPreview(format.value, brief);
     preview.scrollTop = 0;
     button.disabled = false;
   }
-  async function refresh(event) {
-    if (event?.target === format) return render();
+  async function refresh() {
     const request = ++seq;
-    brief = null;
     if (retryBtn) retryBtn.hidden = true;
+    const prompt = format.value === 'prompt';
+    fields.hidden = comparison.hidden = prompt;
+    hint.textContent = prompt ? '不含个人数据。粘贴到 Agent 的自定义指令，再单独分享选好的摘要。' : summaryHint;
+    button.textContent = prompt ? '复制提示词' : '复制摘要';
+    preview.setAttribute('aria-label', prompt ? '系统提示词预览' : '摘要预览');
+    if (prompt) return render();
     const keys = Array.from(el.querySelectorAll('[data-brief]:checked'), box => box.value);
-    const compare = el.querySelector('[data-compare]').value;
+    const compare = comparison.value;
     button.disabled = true;
     preview.value = keys.length ? '正在准备…' : '请至少选择一个指标。';
     if (!keys.length) return;
@@ -327,13 +344,12 @@ function previewBrief(r, metric) {
       }
       report = res.data;
     }
-    brief = agentBrief(report, keys, compare !== 'current');
-    render();
+    render(agentBrief(report, keys, compare !== 'current'));
   }
   el.addEventListener('change', refresh);
   retryBtn?.addEventListener('click', refresh);
   button.addEventListener('click', async () => {
-    if (!await copy(preview.value, '已复制所选摘要')) {
+    if (!await copy(preview.value, format.value === 'prompt' ? '已复制系统提示词' : '已复制所选摘要')) {
       preview.focus();
       preview.select();
     }

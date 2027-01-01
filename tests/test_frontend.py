@@ -1810,6 +1810,7 @@ def test_weekly_agent_preview_fetches_only_selected_groups_and_retries(tmp_path)
         globalThis.fetch = async url => {
           const params = new URL(url, 'http://localhost').searchParams;
           calls.push(params.get('metrics'));
+          assert.equal(params.has('chart_metric'), false, 'summary does not need daily charts');
           assert.equal(params.get('start_date'), '2026-04-06');
           return Response.json({ data: {} }, { status: calls.length === 2 ? 503 : 200 });
         };
@@ -1829,7 +1830,7 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
     _run_module_test(tmp_path, r"""
         import assert from 'node:assert/strict';
         globalThis.localStorage = { getItem: () => '' };
-        const { agentBrief, briefText } = await import('./js/views/report.js');
+        const { agentBrief, briefText, briefPreview } = await import('./js/views/report.js');
         const { setReportingZone, todayStr } = await import('./js/lib/format.js');
         const instant = new Date('2025-06-30T00:30:00Z');
         setReportingZone('America/Los_Angeles');
@@ -1872,6 +1873,22 @@ def test_agent_brief_shares_only_checked_metrics_across_both_periods(tmp_path):
         assert.ok(!JSON.stringify(closed).includes('weight_kg_end'));
         assert.ok(!('comparison' in agentBrief(report, keys, false)));
         const message = briefText(closed);
+        assert.equal(briefPreview('text', closed), message);
+        assert.deepEqual(JSON.parse(briefPreview('json', closed)), JSON.parse(JSON.stringify(closed)));
+        const prompt = briefPreview('prompt', closed);
+        assert.equal(prompt, briefPreview('prompt'));
+        assert.match(prompt, /缺测/);
+        assert.doesNotMatch(prompt, /2024-|420|2000|weight_kg_end/);
+        const open = agentBrief(report, ['avg_sleep_minutes'], false);
+        open.metrics.avg_sleep_minutes.data_through = null;
+        assert.match(briefText(open), /核对同步/);
+        assert.doesNotMatch(briefText(open), /数据非最新/);
+        const kcal = briefText({ period: report.period, metrics: { workout_kcal: {
+          value: null, source: 'field_missing', stale: true, note: '运动未记录热量',
+          field_coverage: { observed_records: 0, missing_records: 1, total_records: 1 },
+        } } });
+        assert.match(kcal, /运动未记录热量/);
+        assert.doesNotMatch(kcal, /区间无记录|核对同步|数据非最新/);
         assert.match(message, /主睡眠（醒来日）：未知/);
         assert.match(message, /日均步数：0 步，覆盖 1\/7 天，缺 6 天/);
         assert.match(message, /03-06 = 100 vs .*02-28 = 100，变化 0/);
