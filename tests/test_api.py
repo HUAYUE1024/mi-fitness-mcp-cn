@@ -1824,6 +1824,22 @@ def test_stored_api_key_is_not_a_bearer_and_revocation_still_works(client):
     assert client.get("/api/info", headers={"X-API-Key": key}).status_code == 401
 
 
+def test_weekly_brief_can_request_previous_evidence_without_charts(client):
+    params = {"start_date": "2025-06-02", "end_date": "2025-06-08", "metrics": "sleep"}
+
+    def report(**extra):
+        return client.get("/api/report", params={**params, **extra}).json()["data"]
+
+    plain = report()
+    assert "previous_evidence" not in plain
+    brief = report(include_previous_evidence="true")
+    assert "daily" not in brief
+    assert set(brief["previous_evidence"]) == set(brief["previous_metrics"]) == {"avg_sleep_minutes"}
+    assert brief["previous_evidence"] == report(chart_metric="all")["previous_evidence"]
+    assert report() == plain
+    assert client.get("/api/report", params={**params, "include_previous_evidence": "bad"}).status_code == 422
+
+
 async def test_workout_field_coverage_rest_mcp_and_agent(client, monkeypatch):
     from mi_fitness_mcp import server
     from mi_fitness_mcp.models import Workout
@@ -1858,6 +1874,8 @@ async def test_workout_field_coverage_rest_mcp_and_agent(client, monkeypatch):
     assert ev["coverage"]["observed_days"] == 0 and ev["field_coverage"]["missing_records"] == 1
     assert not svc.get_metric_series("workout_kcal", day, day)
     assert not svc.get_metric_series("workout_kcal", day, after, "week")
+    series, _ = await tool("query_metric_series", metric="workout_minutes", granularity="week", detail="summary")
+    assert series["summary"]["sum"] == 60
     assert svc.get_period_report(day, after)["metrics"]["workout_kcal"] is None
     summary, _ = await tool("query_workouts", detail="summary")
     assert summary["total_calories_kcal"] is summary["total_distance_km"] is None

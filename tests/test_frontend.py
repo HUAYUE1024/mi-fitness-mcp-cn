@@ -1811,18 +1811,25 @@ def test_weekly_agent_preview_fetches_only_selected_groups_and_retries(tmp_path)
           const params = new URL(url, 'http://localhost').searchParams;
           calls.push(params.get('metrics'));
           assert.equal(params.has('chart_metric'), false, 'summary does not need daily charts');
+          assert.equal(params.get('include_previous_evidence'), 'true');
           assert.equal(params.get('start_date'), '2026-04-06');
-          return Response.json({ data: {} }, { status: calls.length === 2 ? 503 : 200 });
+          const evidence = { avg_sleep_minutes: {}, avg_heart_rate: {}, avg_resting_heart_rate: {},
+            workout_kcal: {}, avg_daily_steps: {} };
+          const metrics = Object.fromEntries(Object.keys(evidence).map(k => [k, null]));
+          const data = { period: {}, previous_period: {}, metrics, previous_metrics: metrics,
+            evidence, previous_evidence: calls.length === 3 ? {} : evidence };
+          return Response.json({ data }, { status: calls.length === 2 ? 503 : 200 });
         };
         const load = weeklyBriefLoader('2026-04-12', new AbortController().signal);
         const sleep = ['avg_sleep_minutes'];
         await Promise.all([load(sleep), load(sleep)]);
         const heart = ['avg_resting_heart_rate', 'avg_heart_rate'];
         assert.equal((await load(heart)).ok, false);
+        assert.equal((await load(heart)).ok, false, 'missing evidence must be retryable');
         assert.equal((await load(heart)).ok, true);
         await load(sleep);
-        await load(['workout_kcal', 'avg_daily_steps']);
-        assert.deepEqual(calls, ['sleep', 'heart_rate', 'heart_rate', 'steps,workouts']);
+        assert.equal((await load(['workout_kcal', 'avg_daily_steps'])).ok, true);
+        assert.deepEqual(calls, ['sleep', 'heart_rate', 'heart_rate', 'heart_rate', 'steps,workouts']);
     """)
 
 

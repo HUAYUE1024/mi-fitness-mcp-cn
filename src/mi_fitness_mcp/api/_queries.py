@@ -562,10 +562,11 @@ async def personal_insights(request: Request, end_date: Date | None = None, wind
 @router.get("/api/report")
 async def get_report(
     request: Request, start_date: Date, end_date: Date, chart_metric: str | None = None, metrics: str | None = None,
-    sleep_scope: str = "main",
+    sleep_scope: str = "main", include_previous_evidence: bool = False,
 ) -> Response:
-    """周报/月报：区间指标 + 与上一等长区间的对比。"""
-    if set(request.query_params) - {"start_date", "end_date", "metrics", "chart_metric", "sleep_scope"}:
+    """区间指标和等长上期对比；可单独请求上期证据，无需逐日图表。"""
+    if set(request.query_params) - {"start_date", "end_date", "metrics", "chart_metric", "sleep_scope",
+                                    "include_previous_evidence"}:
         raise HTTPException(400, "unknown report parameter")
     if sleep_scope not in ("main", "total"):
         raise HTTPException(400, "sleep_scope 必须是 main 或 total")
@@ -577,12 +578,13 @@ async def get_report(
     return await _cached_json(
         request,
         "report",
-        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric, "metrics": metrics, "sleep_scope": sleep_scope},
+        {"start_date": start_date, "end_date": end_date, "chart_metric": chart_metric, "metrics": metrics,
+         "sleep_scope": sleep_scope, "include_previous_evidence": include_previous_evidence},
         end_date,
         lambda qs: {"status": "ok", "data": qs.get_period_report(
             start_date, end_date, chart_metric=chart_metric,
             metrics=[m.strip() for m in metrics.split(",")] if metrics is not None else None,
-            sleep_scope=sleep_scope,
+            sleep_scope=sleep_scope, include_previous_evidence=include_previous_evidence,
         )},
     )
 

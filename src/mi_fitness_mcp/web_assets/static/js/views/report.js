@@ -260,18 +260,21 @@ export function briefPreview(format, brief) {
 // Cache within one dialog and one selected scope; never request unchecked groups.
 export function weeklyBriefLoader(end, signal) {
   const reports = new Map();
-  return keys => {
+  return async keys => {
     const metrics = [...new Set(keys.map(briefGroup))].sort().join(',');
     if (!reports.has(metrics)) {
-      const pending = get('/api/report', {
-        start_date: addDays(end, -6), end_date: end, metrics,
-      }, { signal }).then(res => {
-        if (!res.ok) reports.delete(metrics);
-        return res;
-      });
-      reports.set(metrics, pending);
+      // Don't let the global GET cache pin an incomplete 200 response across retries.
+      reports.set(metrics, get('/api/report', {
+        start_date: addDays(end, -6), end_date: end, metrics, include_previous_evidence: true,
+      }, { signal, cache: false }));
     }
-    return reports.get(metrics);
+    const res = await reports.get(metrics);
+    const r = res.data;
+    if (res.ok && r?.period && r.previous_period && keys.every(k =>
+      r.evidence?.[k] && r.previous_evidence?.[k] && r.metrics?.[k] !== undefined &&
+      r.previous_metrics?.[k] !== undefined)) return res;
+    reports.delete(metrics);
+    return res.ok ? { ok: false, error: '周摘要或上期证据不完整，请检查服务版本后重试。' } : res;
   };
 }
 
