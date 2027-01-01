@@ -260,6 +260,38 @@ def test_overview_and_records(svc):
     assert records["longest_goal_streak_days"] >= 1
 
 
+@pytest.mark.parametrize("scope", ["main", "total"])
+def test_context_reuses_primary_days_for_gaps_without_a_second_scan(tmp_path, scope, monkeypatch):
+    from contextlib import closing
+
+    with closing(Database(tmp_path / "gaps.db")) as db:
+        generate_demo_data(db, days=14, seed=7, end=END)
+        db.record_sync_failure(DEMO_USER_ID, "sleep", LAST, LAST, "incomplete_page")
+        q = AnalyticsService(db, DEMO_USER_ID)
+        types = ["stress", "sleep", "heart_rate", "daily_activity", "spo2"]
+        expected = q.find_data_gaps(START, LAST, types, primary_only=True, sleep_scope=scope)
+        metrics = ["stress", "sleep", "heart_rate", "steps", "spo2"]
+        args = {"start_date": START, "end_date": LAST, "metrics": metrics, "sleep_scope": scope}
+        assert "gaps" not in q.get_period_report(**args, compare=False)
+        reads = []
+        fetch = q._sleep_inputs
+
+        def count(start, end):
+            reads.append((start, end))
+            return fetch(start, end)
+
+        monkeypatch.setattr(q, "_sleep_inputs", count)
+        result = q.get_health_context(**args, compare="none", force_refresh=True)
+        assert reads == [(START, LAST)]
+        assert result["gaps"] == [
+            {"data_type": g["data_type"], "missing_days": g["missing_days"], "ranges": g["gaps"]}
+            for g in expected
+        ]
+        assert result["gaps"][1]["ranges"][-1]["end_date"] == LAST
+        assert "gaps" not in q.get_period_report(**args, compare=False)
+        assert "gaps" not in q.get_health_context(**args, compare="none", detail="summary")
+
+
 def test_find_data_gaps_merges_consecutive_days(tmp_path):
     db = Database(tmp_path / "g.db")
     generate_demo_data(db, days=10, seed=3, end=END)
@@ -1042,6 +1074,27 @@ def test_fresh_wide_report_skips_month_partitions_without_changing_values(svc, m
     assert svc.get_period_report(*period, force_refresh=True, **params) == expected
     assert reads and all((a, b) == period for _, a, b in reads)
     assert len(reads) == len({kind for kind, *_ in reads})
+
+
+@pytest.mark.parametrize("granularity", ["week", "month"])
+def test_workout_duration_bucket_does_not_require_calories(tmp_path, granularity):
+    from contextlib import closing
+
+    from mi_fitness_mcp.models import Workout
+
+    day = "2025-06-02"
+    with closing(Database(tmp_path / "duration.db")) as db:
+        q = AnalyticsService(db, "u")
+        db.upsert("workouts", [Workout(
+            provider="mi_fitness", source_type="cloud_session", user_id="u",
+            id="w", workout_id="w", activity_type="running", duration_minutes=60, calories_kcal=None,
+            start_at=day + "T10:00:00+00:00", end_at=day + "T11:00:00+00:00",
+        )])
+        for agg in ("sum", "avg", "min", "max", "latest"):
+            points, ev = q.get_metric_series_with_evidence("workout_minutes", day, day, granularity, agg)
+            assert [p["value"] for p in points] == [60]
+            assert ev["field_coverage"]["observed_records"] == 1
+            assert not q.get_metric_series("workout_kcal", day, day, granularity, agg)
 
 
 @pytest.mark.parametrize("granularity", ["week", "month"])

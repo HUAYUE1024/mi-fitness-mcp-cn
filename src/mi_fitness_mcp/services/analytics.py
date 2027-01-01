@@ -269,7 +269,8 @@ class AnalyticsService(QueryService):
     def get_period_report(
         self, start_date: str, end_date: str, *, force_refresh: bool = False, for_dashboard: bool = False,
         chart_metric: str | None = None, metrics: list[str] | None = None, compare: bool = True,
-        sleep_scope: str = "main",
+        sleep_scope: str = "main", include_previous_evidence: bool = False,
+        _include_gaps: bool = False,
     ) -> dict[str, Any]:
         """Read only requested groups. A single chart also scopes its report by default."""
         if sleep_scope not in ("main", "total"):
@@ -324,15 +325,24 @@ class AnalyticsService(QueryService):
             charts = {m: {} for m in REPORT_CHARTS if chart_metric in ("all", m)}
             options = {"wanted": wanted, "activity": all_activity, "force_refresh": force_refresh,
                        "sleep_scope": sleep_scope, "charts": charts}
-            current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard)
+            # Only the Agent needs gaps. Keep the raw observed dates local to this snapshot.
+            gap_days = {} if _include_gaps and start_date < today else None
+            current = self._period_metrics(start_date, end_date, **options, daily_samples=for_dashboard,
+                                           gap_days=gap_days)
             cov = {"current": current["coverage"]}
             result = {**current, "coverage": cov, "change_pct": {},
                       "period": {"start_date": start_date, "end_date": end_date, "days": length}}
+            if gap_days:
+                last = min(end_date, (date.fromisoformat(today) - timedelta(days=1)).isoformat())
+                types = [HEALTH_CONTEXT_METRICS[name][2] for name in wanted]
+                result["gaps"] = self.find_data_gaps(
+                    start_date, last, [t for t in types if t in gap_days], _observed=gap_days,
+                )
             if prior:
                 previous = self._period_metrics(**prior, **options, summary=False)
                 cov["previous"] = previous["coverage"]
                 suppressed = {}
-                if chart_metric == "all":
+                if chart_metric == "all" or include_previous_evidence:
                     result["previous_evidence"] = previous["evidence"]
                 result.update(previous_period=prior, previous_metrics=previous["metrics"],
                               change_pct_suppressed=suppressed)
@@ -451,7 +461,8 @@ class AnalyticsService(QueryService):
         with self._report_snapshot():
             return self._cached(
                 "period_report", {"s": start_date, "e": end_date, "groups": wanted, "activity": all_activity,
-                                  "compare": compare, "chart": chart_metric, "ss": sleep_scope},
+                                  "compare": compare, "chart": chart_metric, "ss": sleep_scope,
+                                  "prior_evidence": include_previous_evidence, "gaps": _include_gaps},
                 end_date, _compute, force_refresh=force_refresh,
             )
 
@@ -507,6 +518,7 @@ class AnalyticsService(QueryService):
         self, start_date: str, end_date: str, *, wanted: tuple[str, ...], activity: bool,
         daily_samples: bool = False, force_refresh: bool = False, summary: bool = True,
         sleep_scope: str = "main", charts: dict[str, dict] | None = None,
+        gap_days: dict | None = None,
     ) -> dict[str, Any]:
         # Device time may be ahead. Restrict every input, not just the coverage denominator.
         uid, start, end = self.user_id, start_date, min(end_date, local_today_str())
@@ -525,6 +537,8 @@ class AnalyticsService(QueryService):
             if charts and "steps" in charts:
                 charts["steps"].update((r["date"], r["steps"]) for r in rows)
             days = [r["date"] for r in rows if r["steps"] is not None]
+            if gap_days is not None:
+                gap_days["daily_activity"] = days
             cov.update(steps_days=len(days), steps_missing_days=stats["missing_days"],
                        steps_data_through=stats["data_through"])
             for key, field, unit in (("total_steps", "total_steps", "steps"), ("avg_daily_steps", "avg_steps", "steps/day")):
@@ -568,6 +582,8 @@ class AnalyticsService(QueryService):
             if charts and "sleep_minutes" in charts:
                 charts["sleep_minutes"].update(chosen_days)
             cov["sleep_days"] = len(chosen_days)
+            if gap_days is not None:
+                gap_days["sleep"] = chosen_days.keys()
             put("avg_sleep_minutes", mean, "min/night" if sleep_scope == "main" else "min/day", chosen_days)
             evidence["avg_sleep_minutes"].update(
                 aggregation=agg_label,
@@ -608,6 +624,8 @@ class AnalyticsService(QueryService):
                     days = self._valid_days_in_range(key, start, end) if count else []
                     value = self.db.sample_mean(sum(r[i] for r in heart), count)
                 cov[key + "_days"] = len(days)
+                if gap_days is not None and i:
+                    gap_days["heart_rate"] = days  # Resting samples only.
                 put("avg_" + key, value, "bpm", days, source="resting" if i else "all_samples", sample_count=count)
                 evidence["avg_" + key].update(aggregation="mean_of_daily_means" if i else "mean_of_samples",
                                               weighting="day" if i else "sample")
@@ -624,6 +642,8 @@ class AnalyticsService(QueryService):
                 else (self._valid_days_in_range(key, start, end) if count else [])
             )
             cov[key + "_days"] = len(days)
+            if gap_days is not None:
+                gap_days[key] = days
             put("avg_" + key, stats["avg"], unit, days, sample_count=count)
             if key == "stress":
                 evidence["avg_stress"].update(aggregation="mean_of_daily_means", weighting="day")
@@ -1135,6 +1155,7 @@ class AnalyticsService(QueryService):
         data_types: list[str] | None = None,
         *,
         force_refresh: bool = False, primary_only: bool = False, sleep_scope: str = "main",
+        _observed: dict | None = None,
     ) -> list[dict[str, Any]]:
         """每类数据在区间内没有任何记录的日期，合并成连续区间，帮助判断是没戴还是没同步。"""
         if sleep_scope not in ("main", "total"):
@@ -1167,7 +1188,9 @@ class AnalyticsService(QueryService):
             )
             for data_type in wanted:
                 present = set()
-                if primary_only and data_type in primary:
+                if _observed is not None:
+                    dates = _observed[data_type]
+                elif primary_only and data_type in primary:
                     metric = primary[data_type]
                     with readonly_cache_reads():
                         points = self.get_metric_series(metric, start_date, end_date, force_refresh=force_refresh)
@@ -1206,6 +1229,8 @@ class AnalyticsService(QueryService):
                 )
             return report
 
+        if _observed is not None:
+            return _compute()  # Already inside the caller's report snapshot and cache.
         with self._report_snapshot():
             return self._cached(
                 "data_gaps",
@@ -1270,7 +1295,7 @@ class AnalyticsService(QueryService):
             with readonly_cache_reads():
                 report = self.get_period_report(
                     start, anchor, metrics=list(wanted), compare=compare == "previous_period",
-                    force_refresh=force_refresh, sleep_scope=sleep_scope,
+                    force_refresh=force_refresh, sleep_scope=sleep_scope, _include_gaps=detail != "summary",
                 )
             rep_metrics, rep_evidence = report["metrics"], report["evidence"]
             rep_change = report["change_pct"]
@@ -1349,12 +1374,9 @@ class AnalyticsService(QueryService):
             selected_metrics: dict[str, Any] = {}
             evidence: dict[str, Any] = {}
             highlights: list[dict[str, Any]] = []
-            gap_types: list[str] = []
 
             for name in wanted:
-                rep_key, base_key, data_type = HEALTH_CONTEXT_METRICS[name]
-                if data_type in DEFAULT_GAP_TYPES:
-                    gap_types.append(data_type)
+                rep_key, base_key, _ = HEALTH_CONTEXT_METRICS[name]
                 ev = _clone(rep_evidence[rep_key])
                 val = rep_metrics.get(rep_key)
                 evidence[name] = ev
@@ -1445,18 +1467,14 @@ class AnalyticsService(QueryService):
                 result["baseline_evidence"] = _clone(insights["evidence"])
             if "sleep" in wanted and detail != "summary":
                 result["sleep"] = _clone(report["sleep"])
-            if gap_types and detail != "summary" and start < local_today_str():
-                last = min(anchor, (date.fromisoformat(local_today_str()) - timedelta(days=1)).isoformat())
-                gaps = self.find_data_gaps(
-                    start, last, gap_types, force_refresh=force_refresh, primary_only=True, sleep_scope=sleep_scope
-                )
+            if "gaps" in report:
                 result["gaps"] = [
                     {
                         "data_type": g["data_type"],
                         "missing_days": g["missing_days"],
-                        "ranges": g["gaps"],
+                        "ranges": _clone(g["gaps"]),
                     }
-                    for g in gaps
+                    for g in report["gaps"]
                 ]
             if detail == "full":
                 result["coverage"] = _clone(report["coverage"])

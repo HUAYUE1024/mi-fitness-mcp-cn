@@ -1412,7 +1412,9 @@ class QueryService:
         else:
             values = dict(self._daily_values("workouts", column, how, start, through, force_refresh=force_refresh)) if rows else {}
         total = sum(r["sessions"] for r in rows.values())
-        measured = sum(r["kcal_count"] for r in rows.values()) if column == "calories_kcal" else total
+        # Duration is measured even when a device omitted calories.
+        measured_key = "kcal_count" if column == "calories_kcal" else "sessions"
+        measured = total if measured_key == "sessions" else sum(r[measured_key] for r in rows.values())
         grace_synced, failed = self._workout_sync_health(start, through, not synced and not rows)
         ev = workout_evidence(start, end, unit, synced, set(rows), values.keys() & rows.keys(),
                               total=total, measured=measured, additive=how == "sum", grace_synced=grace_synced, failed_days=failed)
@@ -1422,7 +1424,7 @@ class QueryService:
             for day, row in rows.items():
                 counts = fields.setdefault(_bucket(day, granularity), [0, 0])
                 counts[0] += row["sessions"]
-                counts[1] += row["kcal_count"]
+                counts[1] += row[measured_key]
             if measured < total and how == "latest":
                 # A missing last session must not promote an earlier day's value to "latest".
                 last = {_bucket(day, granularity): day for day in rows}
