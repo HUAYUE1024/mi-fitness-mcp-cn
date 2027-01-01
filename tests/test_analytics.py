@@ -341,13 +341,18 @@ def test_personal_records_keeps_ongoing_streak_with_partial_today_and_validates_
     with pytest.raises(ValueError, match="step_goal"):
         svc.get_personal_records(step_goal=0)
 
-    # Far-future date must not count as ongoing.
+    # A device clock ahead of the reporting day must neither break nor extend a streak.
     db.upsert(
         "daily_activity",
-        [DailyActivity(id="d4", date="2099-01-01", steps=12000, distance_m=8000, active_kcal=400, **base)],
+        [DailyActivity(id=d, date=d, steps=12000, distance_m=8000, active_kcal=400, **base)
+         for d in ("2026-04-11", "2026-04-12", "2026-04-13", "2099-01-01")],
     )
     rec2 = svc.get_personal_records(step_goal=8000, force_refresh=True)
-    assert rec2["current_goal_streak_days"] == 0
+    assert rec2 == rec
+    monkeypatch.setattr(analytics_mod, "local_today_str", lambda: "2026-04-11")
+    rec3 = svc.get_personal_records(step_goal=8000)
+    assert rec3["current_goal_streak_days"] == 1 and rec3["longest_goal_streak_days"] == 2
+    assert rec3["most_steps_day"]["date"] == "2026-04-11"
     db.close()
 
 

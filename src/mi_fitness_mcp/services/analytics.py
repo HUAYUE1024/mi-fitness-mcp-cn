@@ -24,6 +24,7 @@ from mi_fitness_mcp.services.query_service import (
     _pct_change,
     _quality_label,
     _round,
+    _valid_iso_day,
     _validate_range,
     aggregate_sleep_stages,
     metric_evidence,
@@ -52,15 +53,6 @@ _CHART_GROUP = {"steps": "steps", "sleep_minutes": "sleep", "avg_heart_rate": "h
 
 _SAMPLED_MEANS = {"avg_sleep_minutes", "avg_heart_rate", "avg_resting_heart_rate",
                   "avg_spo2", "min_spo2", "avg_stress"}
-
-
-def _valid_iso_day(value: Any) -> bool:
-    if not isinstance(value, str) or len(value) != 10:
-        return False
-    try:
-        return date.fromisoformat(value).isoformat() == value
-    except ValueError:
-        return False
 
 
 def _deviation_level(name: str, values: list[float], prior: float) -> tuple[str | None, int]:
@@ -1064,29 +1056,23 @@ class AnalyticsService(QueryService):
         def _compute() -> dict[str, Any]:
             uid = self.user_id
             resting = {"sample_type": "resting"}
-            daily_steps = self.db.daily_max_steps(uid)
+            daily_steps = self.db.daily_max_steps(uid, end_date=today)
             longest_streak = run = 0
-            last_met_day: str | None = None
+            last_met_day: date | None = None
             most_steps_day: dict[str, Any] | None = None
             for day, steps in daily_steps:
-                try:
-                    day_dt = _date(day)
-                except ValueError:
+                if not _valid_iso_day(day):
                     continue
-                if day <= today and steps > 0 and (most_steps_day is None or steps > most_steps_day["steps"]):
+                if steps > 0 and (most_steps_day is None or steps > most_steps_day["steps"]):
                     most_steps_day = {"date": day, "steps": steps}
                 if steps >= step_goal:
-                    consecutive = (
-                        last_met_day is not None and (day_dt - _date(last_met_day)).days == 1
-                    )
+                    day_dt = date.fromisoformat(day)
+                    consecutive = last_met_day is not None and (day_dt - last_met_day).days == 1
                     run = run + 1 if consecutive else 1
                     longest_streak = max(longest_streak, run)
-                    last_met_day = day
-            # 目前仍在进行的连续达标：最后一个达标日必须是今天或昨天（含 ±1 天跨时区容差）
-            ongoing = (
-                last_met_day is not None
-                and -1 <= (_date(today) - _date(last_met_day)).days <= 1
-            )
+                    last_met_day = day_dt
+            # Today may still be in progress. Only today or yesterday can anchor a live streak.
+            ongoing = last_met_day is not None and (date.fromisoformat(today) - last_met_day).days in (0, 1)
             return {
                 "most_steps_day": most_steps_day,
                 "longest_workout": self.db.top(
